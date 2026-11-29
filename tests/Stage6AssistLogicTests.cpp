@@ -1,0 +1,506 @@
+#include "core/Data.h"
+#include "logic/AssistScheduler.h"
+#include "logic/ConflictChecker.h"
+#include "logic/MeetingAnalyzer.h"
+#include "logic/RunTimeCalibrator.h"
+
+#include <cassert>
+#include <iostream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+using namespace railweave::core;
+using namespace railweave::logic;
+
+namespace {
+
+Station makeStation(const std::string& id, const std::string& name, int level) {
+    Station s;
+    s.id = id;
+    s.name = name;
+    s.level = level;
+    return s;
+}
+
+Section makeSection(const std::string& id,
+                    const std::string& netId,
+                    const std::string& a,
+                    const std::string& b,
+                    SectionDirection dir,
+                    int64_t baseRunSec = 300,
+                    std::optional<int64_t> minHeadwaySec = std::nullopt) {
+    Section sec;
+    sec.id = id;
+    sec.name = id;
+    sec.sectionNetId = netId;
+    sec.startStationId = a;
+    sec.endStationId = b;
+    sec.direction = dir;
+    sec.baseRunTime = Duration{baseRunSec};
+    if (minHeadwaySec.has_value()) {
+        sec.minHeadway = Duration{*minHeadwaySec};
+    }
+    return sec;
+}
+
+TrainType makeTrainType(const std::string& id,
+                        const std::string& name,
+                        int level,
+                        int defaultStopLevel = 0) {
+    TrainType tt;
+    tt.id = id;
+    tt.name = name;
+    tt.diaName = name;
+    tt.level = level;
+    tt.defaultStopLevel = defaultStopLevel;
+    return tt;
+}
+
+Train makeCustomTrain(const std::string& id,
+                      const std::string& num,
+                      const std::string& ttId,
+                      const std::vector<StationID>& stIds,
+                      const std::vector<SectionID>& secIds,
+                      const std::vector<TraversalDirection>& dirs,
+                      const std::vector<ScheduleRecord>& recs,
+                      bool isTemplateOnly = false) {
+    Train t;
+    t.id = id;
+    t.trainNumber = num;
+    t.trainTypeId = ttId;
+    t.isTemplateOnly = isTemplateOnly;
+    t.route.sectionIds = secIds;
+    t.route.directions = dirs;
+    t.schedule.id = "sched_" + id;
+    for (std::size_t i = 0; i < stIds.size(); ++i) {
+        const OccurrenceID oid = id + "_occ_" + std::to_string(i);
+        t.route.occurrences.push_back(RouteOccurrence{oid, stIds[i]});
+        ScheduleRecord r = recs[i];
+        r.occurrenceId = oid;
+        r.stationId = stIds[i];
+        t.schedule.records.push_back(std::move(r));
+    }
+    return t;
+}
+
+ScheduleRecord stopRec(std::optional<int64_t> arr,
+                       std::optional<int64_t> dep,
+                       const std::string& platform = "") {
+    ScheduleRecord r;
+    r.stopType = StopType::Stop;
+    if (arr.has_value()) r.arrivalTime = ServiceTime{*arr};
+    if (dep.has_value()) r.departureTime = ServiceTime{*dep};
+    r.platform = platform;
+    return r;
+}
+
+ScheduleRecord passRec(std::optional<int64_t> passTime) {
+    ScheduleRecord r;
+    r.stopType = StopType::Pass;
+    if (passTime.has_value()) r.departureTime = ServiceTime{*passTime};
+    return r;
+}
+
+ProjectDocument buildSingleTrackCorridorDoc() {
+    ProjectDocument doc;
+    auto& net = doc.railwayNetwork;
+
+    SectionNet snet;
+    snet.id = "net_single";
+    snet.name = "SingleLineNet";
+    snet.isDoubleLine = false;
+    assert(net.addSectionNet(snet).success);
+
+    assert(net.addStation(makeStation("st_A", "甲站", 5)).success);
+    assert(net.addStation(makeStation("st_B", "乙站", 1)).success);  // 低等级小站
+    assert(net.addStation(makeStation("st_C", "丙站", 4)).success);  // 可会车高等级站
+    assert(net.addStation(makeStation("st_D", "丁站", 5)).success);
+
+    assert(net.addSection(makeSection("sec_AB", "net_single", "st_A", "st_B",
+                                      SectionDirection::Bidirectional, 300, 180)).success);
+    assert(net.addSection(makeSection("sec_BC", "net_single", "st_B", "st_C",
+                                      SectionDirection::Bidirectional, 300, 180)).success);
+    assert(net.addSection(makeSection("sec_CD", "net_single", "st_C", "st_D",
+                                      SectionDirection::Bidirectional, 300, 180)).success);
+
+    Line line;
+    line.id = "line_1";
+    line.name = "单线走廊";
+    line.stationIds = {"st_A", "st_B", "st_C", "st_D"};
+    line.sectionIds = {"sec_AB", "sec_BC", "sec_CD"};
+    assert(net.addLine(line).success);
+
+    doc.trainTypes["tt_express"] = makeTrainType("tt_express", "特快", 10, 3);
+    doc.trainTypes["tt_local"] = makeTrainType("tt_local", "普客", 2, 0);
+
+    return doc;
+}
+
+void testRunTimeCalibrator() {
+    std::cout << "[Test] RunTimeCalibrator...\n";
+    ProjectDocument doc = buildSingleTrackCorridorDoc();
+
+    const std::vector<StationID> st = {"st_A", "st_B", "st_C"};
+    const std::vector<SectionID> sec = {"sec_AB", "sec_BC"};
+    const std::vector<TraversalDirection> dirs = {
+        TraversalDirection::StartToEnd, TraversalDirection::StartToEnd};
+
+    // Train 1: AB = 240s, BC = 360s (Pass at B)
+    doc.trains["t1"] = makeCustomTrain(
+        "t1", "K1", "tt_local", st, sec, dirs,
+        {stopRec(std::nullopt, 8 * 3600), passRec(8 * 3600 + 240),
+         stopRec(8 * 3600 + 600, std::nullopt)});
+
+    // Train 2: AB = 300s, BC = 300s
+    doc.trains["t2"] = makeCustomTrain(
+        "t2", "K2", "tt_local", st, sec, dirs,
+        {stopRec(std::nullopt, 9 * 3600), stopRec(9 * 3600 + 300, 9 * 3600 + 360),
+         stopRec(9 * 3600 + 660, std::nullopt)});
+
+    // Train 3: AB = 360s, BC = 420s
+    doc.trains["t3"] = makeCustomTrain(
+        "t3", "K3", "tt_local", st, sec, dirs,
+        {stopRec(std::nullopt, 10 * 3600), stopRec(10 * 3600 + 360, 10 * 3600 + 420),
+         stopRec(10 * 3600 + 840, std::nullopt)});
+
+    // Train 4: AB = 420s, BC = 0s (0s invalid/ignored)
+    doc.trains["t4"] = makeCustomTrain(
+        "t4", "K4", "tt_local", st, sec, dirs,
+        {stopRec(std::nullopt, 11 * 3600), stopRec(11 * 3600 + 420, 11 * 3600 + 420),
+         stopRec(11 * 3600 + 420, std::nullopt)});
+
+    // Template train: AB = 120s (ignored when sourceTrainIds is empty)
+    doc.trains["t_tpl"] = makeCustomTrain(
+        "t_tpl", "TPL", "tt_express", st, sec, dirs,
+        {stopRec(std::nullopt, 7 * 3600), passRec(7 * 3600 + 120),
+         stopRec(7 * 3600 + 240, std::nullopt)},
+        true);
+
+    // 1. All non-template trains, Median mode
+    // sec_AB samples: [240, 300, 360, 420] -> min=240, median=(300+360)/2=330
+    // sec_BC samples: [300, 360, 420] -> min=300, median=360
+    const auto medEntries = RunTimeCalibrator::previewCalibration(doc, {}, CalibrationAggregate::Median);
+    assert(medEntries.size() == 2);
+    for (const auto& e : medEntries) {
+        if (e.sectionId == "sec_AB") {
+            assert(e.sampleCount == 4);
+            assert(e.minSampleSec == 240);
+            assert(e.medianSampleSec == 330);
+            assert(e.proposedBaseRunTime.seconds == 330);
+        } else if (e.sectionId == "sec_BC") {
+            assert(e.sampleCount == 3);
+            assert(e.minSampleSec == 300);
+            assert(e.medianSampleSec == 360);
+            assert(e.proposedBaseRunTime.seconds == 360);
+        } else {
+            assert(false);
+        }
+    }
+
+    // 2. Minimum mode & explicit inclusion of template train
+    const auto minEntries = RunTimeCalibrator::previewCalibration(
+        doc, {"t1", "t_tpl"}, CalibrationAggregate::Minimum);
+    assert(minEntries.size() == 2);
+    for (const auto& e : minEntries) {
+        if (e.sectionId == "sec_AB") {
+            assert(e.sampleCount == 2);
+            assert(e.minSampleSec == 120);
+            assert(e.proposedBaseRunTime.seconds == 120);
+        }
+    }
+}
+
+void testConflictCheckerAllFourAndIncremental() {
+    std::cout << "[Test] ConflictChecker...\n";
+    ProjectDocument doc = buildSingleTrackCorridorDoc();
+
+    const std::vector<StationID> fwdSt = {"st_A", "st_B", "st_C", "st_D"};
+    const std::vector<SectionID> fwdSec = {"sec_AB", "sec_BC", "sec_CD"};
+    const std::vector<TraversalDirection> fwdDir = {
+        TraversalDirection::StartToEnd,
+        TraversalDirection::StartToEnd,
+        TraversalDirection::StartToEnd};
+
+    const std::vector<StationID> revSt = {"st_D", "st_C", "st_B", "st_A"};
+    const std::vector<SectionID> revSec = {"sec_CD", "sec_BC", "sec_AB"};
+    const std::vector<TraversalDirection> revDir = {
+        TraversalDirection::EndToStart,
+        TraversalDirection::EndToStart,
+        TraversalDirection::EndToStart};
+
+    // Train A (slow): A(08:00) -> B(08:05/08:06, P1) -> C(08:11/08:12) -> D(08:25)
+    doc.trains["tA"] = makeCustomTrain(
+        "tA", "K101", "tt_local", fwdSt, fwdSec, fwdDir,
+        {stopRec(std::nullopt, 8 * 3600),
+         stopRec(8 * 3600 + 300, 8 * 3600 + 360, "P1"),
+         stopRec(8 * 3600 + 660, 8 * 3600 + 720, "P1"),
+         stopRec(8 * 3600 + 1500, std::nullopt)});
+
+    // Train B (same dir fast):
+    // - sec_AB: enters 08:01 (gap=60s < 180s HeadwayViolation), leaves 08:04 (exit gap=60s, IllegalOvertake? No, 08:01..08:04 vs 08:00..08:05 IS IllegalOvertake!)
+    // - st_B: stops 08:04..08:07 at P1 -> PlatformOverlap with tA [08:05..08:06]!
+    // - sec_BC: enters 08:07, leaves 08:10 (vs tA 08:06..08:11 -> HeadwayViolation + IllegalOvertake? Wait: 08:07>08:06 & 08:10<08:11 yes!)
+    // - sec_CD: enters 08:16 (gap=240s >= 180s), leaves 08:22 (< tA 08:25) -> pure IllegalOvertake without entry/exit headway violation!
+    doc.trains["tB"] = makeCustomTrain(
+        "tB", "G102", "tt_express", fwdSt, fwdSec, fwdDir,
+        {stopRec(std::nullopt, 8 * 3600 + 60),
+         stopRec(8 * 3600 + 240, 8 * 3600 + 420, "P1"),
+         stopRec(8 * 3600 + 600, 8 * 3600 + 960, "P2"),
+         stopRec(8 * 3600 + 1320, std::nullopt)});
+
+    // Train C (opposite dir): D(08:10) -> C(08:15, untimed Pass!) -> B(08:20) -> A(08:25)
+    // Interpolated C at C = 08:15 -> sec_CD [08:10, 08:15] collides head-on with tA [08:12, 08:25]!
+    doc.trains["tC"] = makeCustomTrain(
+        "tC", "K201", "tt_local", revSt, revSec, revDir,
+        {stopRec(std::nullopt, 8 * 3600 + 600),
+         passRec(std::nullopt),
+         stopRec(8 * 3600 + 1200, 8 * 3600 + 1260),
+         stopRec(8 * 3600 + 1500, std::nullopt)});
+
+    // Template train overlapping everything: MUST be excluded!
+    doc.trains["t_tpl"] = makeCustomTrain(
+        "t_tpl", "TPL1", "tt_local", fwdSt, fwdSec, fwdDir,
+        {stopRec(std::nullopt, 8 * 3600 + 30),
+         stopRec(8 * 3600 + 330, 8 * 3600 + 350, "P1"),
+         stopRec(8 * 3600 + 650, 8 * 3600 + 710, "P1"),
+         stopRec(8 * 3600 + 1400, std::nullopt)},
+        true);
+
+    ConflictCheckOptions opts;
+    opts.checkPlatformOverlap = true;
+    opts.defaultMinHeadwaySeconds = 180;
+
+    const auto all = ConflictChecker::checkAll(doc, opts);
+    bool hasHeadOn = false;
+    bool hasHeadway = false;
+    bool hasOvertake = false;
+    bool hasPlatform = false;
+    std::string firstKey;
+    for (const auto& c : all) {
+        assert(c.trainA != "t_tpl" && c.trainB != "t_tpl");
+        assert(c.trainA <= c.trainB);
+        if (firstKey.empty()) firstKey = c.conflictKey;
+        if (c.type == GlobalConflictType::SingleTrackHeadOn && c.sectionId == "sec_CD") {
+            hasHeadOn = true;
+        }
+        if (c.type == GlobalConflictType::HeadwayViolation && c.sectionId == "sec_AB") {
+            hasHeadway = true;
+        }
+        if (c.type == GlobalConflictType::IllegalOvertake && c.sectionId == "sec_CD") {
+            hasOvertake = true;
+        }
+        if (c.type == GlobalConflictType::PlatformOverlap && c.stationId == "st_B") {
+            hasPlatform = true;
+        }
+    }
+    assert(hasHeadOn);
+    assert(hasHeadway);
+    assert(hasOvertake);
+    assert(hasPlatform);
+
+    // Platform overlap disabled when checkPlatformOverlap == false
+    ConflictCheckOptions noPlatOpts = opts;
+    noPlatOpts.checkPlatformOverlap = false;
+    const auto noPlat = ConflictChecker::checkAll(doc, noPlatOpts);
+    for (const auto& c : noPlat) {
+        assert(c.type != GlobalConflictType::PlatformOverlap);
+    }
+
+    // Incremental checkSections only returns conflicts for specified section/station
+    const auto incOnlyAB = ConflictChecker::checkSections(doc, {"sec_AB"}, {}, opts);
+    assert(!incOnlyAB.empty());
+    for (const auto& c : incOnlyAB) {
+        assert(c.sectionId == "sec_AB");
+    }
+
+    // Ignored conflict key filtering
+    ConflictCheckOptions ignOpts = opts;
+    ignOpts.ignoredConflictKeys.insert(firstKey);
+    const auto filtered = ConflictChecker::checkAll(doc, ignOpts);
+    assert(filtered.size() + 1 == all.size());
+    for (const auto& c : filtered) {
+        assert(c.conflictKey != firstKey);
+    }
+}
+
+void testMeetingAnalyzer() {
+    std::cout << "[Test] MeetingAnalyzer...\n";
+    ProjectDocument doc = buildSingleTrackCorridorDoc();
+
+    const std::vector<StationID> fwdSt = {"st_A", "st_B", "st_C", "st_D"};
+    const std::vector<SectionID> fwdSec = {"sec_AB", "sec_BC", "sec_CD"};
+    const std::vector<TraversalDirection> fwdDir = {
+        TraversalDirection::StartToEnd,
+        TraversalDirection::StartToEnd,
+        TraversalDirection::StartToEnd};
+
+    const std::vector<StationID> revSt = {"st_D", "st_C", "st_B", "st_A"};
+    const std::vector<SectionID> revSec = {"sec_CD", "sec_BC", "sec_AB"};
+    const std::vector<TraversalDirection> revDir = {
+        TraversalDirection::EndToStart,
+        TraversalDirection::EndToStart,
+        TraversalDirection::EndToStart};
+
+    // Train 1 (fwd): A(08:00) -> B(08:05/08:05) -> C(08:10/08:15) -> D(08:20)
+    doc.trains["t1"] = makeCustomTrain(
+        "t1", "1001", "tt_local", fwdSt, fwdSec, fwdDir,
+        {stopRec(std::nullopt, 8 * 3600),
+         passRec(8 * 3600 + 300),
+         stopRec(8 * 3600 + 600, 8 * 3600 + 900),
+         stopRec(8 * 3600 + 1200, std::nullopt)});
+
+    // Train 2 (rev, valid meet at C): D(08:07) -> C(08:12/08:13) -> B(08:18) -> A(08:23)
+    doc.trains["t2"] = makeCustomTrain(
+        "t2", "1002", "tt_local", revSt, revSec, revDir,
+        {stopRec(std::nullopt, 8 * 3600 + 420),
+         stopRec(8 * 3600 + 720, 8 * 3600 + 780),
+         passRec(8 * 3600 + 1080),
+         stopRec(8 * 3600 + 1380, std::nullopt)});
+
+    // Train 3 (rev, head-on collision with t1 in sec_BC): D(08:00) -> C(08:05/08:06) -> B(08:11) -> A(08:16)
+    doc.trains["t3"] = makeCustomTrain(
+        "t3", "1004", "tt_local", revSt, revSec, revDir,
+        {stopRec(std::nullopt, 8 * 3600),
+         stopRec(8 * 3600 + 300, 8 * 3600 + 360),
+         passRec(8 * 3600 + 660),
+         stopRec(8 * 3600 + 960, std::nullopt)});
+
+    // minStationLevel = 3 (skips st_B level=1, recommends st_A level=5 on left & st_C level=4 on right!)
+    const auto res = MeetingAnalyzer::analyzeLine(doc, "line_1", 3);
+    assert(res.success);
+
+    bool foundMeetAtC = false;
+    bool foundCollisionBC = false;
+    for (const auto& row : res.value) {
+        if (row.kind == MeetingEventKind::StationMeet && row.stationId == "st_C") {
+            foundMeetAtC = true;
+        }
+        if (row.kind == MeetingEventKind::SectionCollision && row.sectionId == "sec_BC") {
+            foundCollisionBC = true;
+            assert(row.candidateStations.size() == 2);
+            assert(row.candidateStations[0].stationId == "st_A");
+            assert(row.candidateStations[0].stationLevel >= 3);
+            assert(row.candidateStations[1].stationId == "st_C");
+            assert(row.candidateStations[1].stationLevel >= 3);
+        }
+    }
+    assert(foundMeetAtC);
+    assert(foundCollisionBC);
+}
+
+void testAssistSchedulerFixesAndSlots() {
+    std::cout << "[Test] AssistScheduler...\n";
+    ProjectDocument doc = buildSingleTrackCorridorDoc();
+
+    const std::vector<StationID> fwdSt = {"st_A", "st_B", "st_C"};
+    const std::vector<SectionID> fwdSec = {"sec_AB", "sec_BC"};
+    const std::vector<TraversalDirection> fwdDir = {
+        TraversalDirection::StartToEnd, TraversalDirection::StartToEnd};
+
+    const std::vector<StationID> revSt = {"st_C", "st_B", "st_A"};
+    const std::vector<SectionID> revSec = {"sec_BC", "sec_AB"};
+    const std::vector<TraversalDirection> revDir = {
+        TraversalDirection::EndToStart, TraversalDirection::EndToStart};
+
+    // High-priority express vs low-priority local colliding in sec_BC
+    doc.trains["t_exp"] = makeCustomTrain(
+        "t_exp", "Z1", "tt_express", fwdSt, fwdSec, fwdDir,
+        {stopRec(std::nullopt, 8 * 3600),
+         stopRec(8 * 3600 + 300, 8 * 3600 + 360),
+         stopRec(8 * 3600 + 660, std::nullopt)});
+
+    doc.trains["t_loc"] = makeCustomTrain(
+        "t_loc", "K2", "tt_local", revSt, revSec, revDir,
+        {stopRec(std::nullopt, 8 * 3600 + 420),
+         stopRec(8 * 3600 + 720, 8 * 3600 + 780),
+         stopRec(8 * 3600 + 1080, std::nullopt)});
+
+    ConflictCheckOptions opts;
+    opts.defaultMinHeadwaySeconds = 180;
+    const auto initialConflicts = ConflictChecker::checkAll(doc, opts);
+    assert(initialConflicts.size() == 1);
+    assert(initialConflicts[0].type == GlobalConflictType::SingleTrackHeadOn);
+
+    // 1. Both unlocked -> lower-priority t_loc should be preferred to yield
+    const auto fixes = AssistScheduler::generateConflictFixes(doc, initialConflicts[0], {}, opts);
+    assert(!fixes.empty());
+    assert(fixes[0].conflictsBefore == 1);
+    assert(fixes[0].conflictsAfter == 0);
+    assert(fixes[0].netReduction == 1);
+    assert(fixes[0].edits.size() == 1);
+    assert(fixes[0].edits[0].trainId == "t_loc");
+
+    // Verify applying fix[0] actually removes conflict
+    ProjectDocument fixedDoc = doc;
+    fixedDoc.trains[fixes[0].edits[0].trainId].schedule = fixes[0].edits[0].updatedSchedule;
+    assert(ConflictChecker::checkAll(fixedDoc, opts).empty());
+
+    // 2. Lock t_loc -> only t_exp can be moved!
+    const auto lockedFixes = AssistScheduler::generateConflictFixes(
+        doc, initialConflicts[0], {"t_loc"}, opts);
+    assert(!lockedFixes.empty());
+    for (const auto& f : lockedFixes) {
+        assert(f.edits.size() == 1);
+        assert(f.edits[0].trainId == "t_exp");
+    }
+
+    // 3. Both locked -> empty
+    assert(AssistScheduler::generateConflictFixes(
+               doc, initialConflicts[0], {"t_exp", "t_loc"}, opts)
+               .empty());
+
+    // 4. Headway violation fix test
+    ProjectDocument hwDoc = buildSingleTrackCorridorDoc();
+    hwDoc.trains["t_fast"] = makeCustomTrain(
+        "t_fast", "G1", "tt_express", fwdSt, fwdSec, fwdDir,
+        {stopRec(std::nullopt, 9 * 3600),
+         passRec(9 * 3600 + 300),
+         stopRec(9 * 3600 + 600, std::nullopt)});
+    hwDoc.trains["t_slow"] = makeCustomTrain(
+        "t_slow", "K1", "tt_local", fwdSt, fwdSec, fwdDir,
+        {stopRec(std::nullopt, 9 * 3600 + 60),
+         stopRec(9 * 3600 + 360, 9 * 3600 + 420),
+         stopRec(9 * 3600 + 720, std::nullopt)});
+
+    const auto hwConflicts = ConflictChecker::checkAll(hwDoc, opts);
+    assert(!hwConflicts.empty());
+    const auto hwFixes = AssistScheduler::generateConflictFixes(hwDoc, hwConflicts[0], {}, opts);
+    assert(!hwFixes.empty());
+    assert(hwFixes[0].netReduction > 0);
+    assert(hwFixes[0].conflictsAfter < hwFixes[0].conflictsBefore);
+
+    // 5. findConflictFreeSlots
+    TrainRoute probeRoute;
+    probeRoute.occurrences = {
+        RouteOccurrence{"p_0", "st_A"},
+        RouteOccurrence{"p_1", "st_B"},
+        RouteOccurrence{"p_2", "st_C"}};
+    probeRoute.sectionIds = {"sec_AB", "sec_BC"};
+    probeRoute.directions = fwdDir;
+
+    const auto slots = AssistScheduler::findConflictFreeSlots(
+        fixedDoc, probeRoute, "tt_local",
+        ServiceTime{8 * 3600}, ServiceTime{8 * 3600 + 3600}, 300, opts);
+    assert(!slots.empty());
+    assert(slots.front().conflictCount == 0);
+    // Departure at 08:00 collides with t_exp (also 08:00), so it must NOT be conflictCount == 0
+    bool eightOClockHasConflict = false;
+    for (const auto& s : slots) {
+        if (s.departureTime.seconds == 8 * 3600) {
+            eightOClockHasConflict = (s.conflictCount > 0);
+        }
+    }
+    assert(eightOClockHasConflict);
+}
+
+}  // namespace
+
+int main() {
+    testRunTimeCalibrator();
+    testConflictCheckerAllFourAndIncremental();
+    testMeetingAnalyzer();
+    testAssistSchedulerFixesAndSlots();
+    std::cout << "All Stage6AssistLogicTests passed!\n";
+    return 0;
+}

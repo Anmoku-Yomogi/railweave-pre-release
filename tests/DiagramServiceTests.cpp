@@ -1,0 +1,433 @@
+#include "core/Data.h"
+#include "logic/DiagramService.h"
+#include "logic/PathFinder.h"
+#include "logic/RouteService.h"
+#include "logic/TimetableService.h"
+
+#include <cassert>
+#include <iostream>
+
+using namespace railweave::core;
+using namespace railweave::logic;
+
+namespace {
+
+Station makeSt(const std::string& id, const std::string& name, int level = 1) {
+    Station st;
+    st.id = id;
+    st.name = name;
+    st.level = level;
+    return st;
+}
+
+Section makeSec(const std::string& id,
+                const std::string& netId,
+                const std::string& a,
+                const std::string& b,
+                SectionDirection dir,
+                int64_t runSec = 180) {
+    Section s;
+    s.id = id;
+    s.name = id;
+    s.sectionNetId = netId;
+    s.startStationId = a;
+    s.endStationId = b;
+    s.direction = dir;
+    s.baseRunTime = Duration{runSec};
+    return s;
+}
+
+Train makeTimedTrain(const std::string& id,
+                     const std::string& num,
+                     const std::string& ttId,
+                     const std::vector<StationID>& stIds,
+                     const std::vector<SectionID>& secIds,
+                     const std::vector<TraversalDirection>& dirs,
+                     int64_t startSec,
+                     int64_t hopSec) {
+    Train t;
+    t.id = id;
+    t.trainNumber = num;
+    t.trainTypeId = ttId;
+    t.route.sectionIds = secIds;
+    t.route.directions = dirs;
+    t.schedule.id = "sched_" + id;
+    for (std::size_t i = 0; i < stIds.size(); ++i) {
+        const OccurrenceID oid = id + "_occ_" + std::to_string(i);
+        t.route.occurrences.push_back(RouteOccurrence{oid, stIds[i]});
+        ScheduleRecord rec;
+        rec.occurrenceId = oid;
+        rec.stationId = stIds[i];
+        rec.stopType = StopType::Stop;
+        const int64_t arrival = startSec + static_cast<int64_t>(i) * (hopSec + 60);
+        if (i == 0) {
+            rec.departureTime = ServiceTime{startSec};
+        } else if (i + 1 == stIds.size()) {
+            rec.arrivalTime = ServiceTime{arrival - 60};
+        } else {
+            rec.arrivalTime = ServiceTime{arrival - 60};
+            rec.departureTime = ServiceTime{arrival};
+        }
+        t.schedule.records.push_back(rec);
+    }
+    return t;
+}
+
+void buildMixedCorridorDoc(ProjectDocument& doc) {
+    auto& net = doc.railwayNetwork;
+    assert(net.addStation(makeSt("st_A", "甲站", 5)).success);
+    assert(net.addStation(makeSt("st_B", "乙站", 2)).success);
+    assert(net.addStation(makeSt("st_C", "丙站", 4)).success);
+    assert(net.addStation(makeSt("st_D", "丁站", 6)).success);
+
+    // A <-> B: 复线单向 (AB_fwd ForwardOnly, BA_bwd ForwardOnly B->A)
+    assert(net.addSection(makeSec("sec_AB_fwd", RailwayNetwork::kDefaultNetId, "st_A", "st_B",
+                                  SectionDirection::ForwardOnly, 180))
+               .success);
+    assert(net.addSection(makeSec("sec_BA_bwd", RailwayNetwork::kDefaultNetId, "st_B", "st_A",
+                                  SectionDirection::ForwardOnly, 180))
+               .success);
+
+    // B <-> C: 双向单线 (BC_bi Bidirectional)
+    assert(net.addSection(makeSec("sec_BC_bi", RailwayNetwork::kDefaultNetId, "st_B", "st_C",
+                                  SectionDirection::Bidirectional, 240))
+               .success);
+
+    // A -> D 直达支线 (用于自定义寻路测试)
+    assert(net.addSection(makeSec("sec_CD_bi", RailwayNetwork::kDefaultNetId, "st_C", "st_D",
+                                  SectionDirection::Bidirectional, 300))
+               .success);
+
+    Line line1;
+    line1.id = "line_main";
+    line1.name = "甲丙干线";
+    line1.stationIds = {"st_A", "st_B", "st_C"};
+    line1.sectionIds = {"sec_AB_fwd", "sec_BC_bi"};
+    assert(net.addLine(line1).success);
+
+    TrainType ttExp;
+    ttExp.id = "tt_exp";
+    ttExp.name = "特快";
+    ttExp.diaName = "特";
+    ttExp.defaultStopLevel = 4;
+    ttExp.runTimeFactor = 0.8;
+    ttExp.color = "#E60033";
+    doc.trainTypes["tt_exp"] = ttExp;
+
+    // 正向列车 A -> B -> C
+    doc.trains["tr_fwd"] = makeTimedTrain(
+        "tr_fwd", "K101", "tt_exp", {"st_A", "st_B", "st_C"},
+        {"sec_AB_fwd", "sec_BC_bi"},
+        {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd},
+        8 * 3600, 180);
+
+    // 反向列车 C -> B -> A（经双向单线 BC_bi 与复线对向轨道 BA_bwd）
+    doc.trains["tr_rev"] = makeTimedTrain(
+        "tr_rev", "K102", "tt_exp", {"st_C", "st_B", "st_A"},
+        {"sec_BC_bi", "sec_BA_bwd"},
+        {TraversalDirection::EndToStart, TraversalDirection::StartToEnd},
+        8 * 3600 + 120, 180);
+}
+
+void testAxisModesAndOppositeTrackRule() {
+    ProjectDocument doc;
+    buildMixedCorridorDoc(doc);
+
+    // 1. 按线路建轴 (ByLine: A -> B -> C)
+    auto lineAxisRes = DiagramService::buildAxisFromLine(doc.railwayNetwork, "line_main");
+    assert(lineAxisRes.success);
+    const DiagramAxis& axis = lineAxisRes.value;
+    assert(axis.occurrences.size() == 3);
+    assert(!axis.hopIsBidirectionalSingleTrack[0]);  // A-B 是复线单向
+    assert(axis.hopIsBidirectionalSingleTrack[1]);   // B-C 是双向单线
+    assert(axis.oppositeSectionIds[0].size() == 1 &&
+           axis.oppositeSectionIds[0][0] == "sec_BA_bwd");
+
+    // 1a. 关闭“同时绘制对向车道”时：
+    //     - tr_fwd (A->B->C) 完整绘制 (2 跳, 4 个时空点: A发, B到, B发, C到)
+    //     - tr_rev (C->B->A) 仅绘制 B-C 双向单线段 (C发, B到)，绝不绘制 B-A 复线对向段！
+    DiagramRenderOptions optsNoOpp;
+    optsNoOpp.includeOppositeTrack = false;
+    auto dispNoOpp = DiagramService::buildDisplayData(doc, axis, optsNoOpp);
+    assert(dispNoOpp.trainRuns.size() == 2);
+
+    const DiagramTrainRun* revRunNoOpp = nullptr;
+    for (const auto& r : dispNoOpp.trainRuns) {
+        if (r.trainId == "tr_rev") revRunNoOpp = &r;
+    }
+    assert(revRunNoOpp != nullptr);
+    assert(revRunNoOpp->segments.size() == 1);
+    assert(revRunNoOpp->segments[0].points.size() == 2);
+    assert(revRunNoOpp->segments[0].points[0].stationIndex == 2);  // C
+    assert(revRunNoOpp->segments[0].points[1].stationIndex == 1);  // B
+
+    // 验证双向单线上的相向占用冲突被精确检测出来（tr_fwd 与 tr_rev 在 sec_BC_bi 时间重叠）
+    assert(!dispNoOpp.conflicts.empty());
+    assert(dispNoOpp.conflicts[0].sectionId == "sec_BC_bi");
+
+    // 1b. 开启“同时绘制对向车道”时：tr_rev 完整绘制 C -> B -> A（2 跳全部命中）
+    DiagramRenderOptions optsWithOpp;
+    optsWithOpp.includeOppositeTrack = true;
+    auto dispWithOpp = DiagramService::buildDisplayData(doc, axis, optsWithOpp);
+    const DiagramTrainRun* revRunWithOpp = nullptr;
+    for (const auto& r : dispWithOpp.trainRuns) {
+        if (r.trainId == "tr_rev") revRunWithOpp = &r;
+    }
+    assert(revRunWithOpp != nullptr);
+    assert(revRunWithOpp->segments.size() == 1);
+    assert(revRunWithOpp->segments[0].points.size() == 4);  // C发, B到, B发, A到
+    assert(revRunWithOpp->segments[0].points.front().stationIndex == 2);
+    assert(revRunWithOpp->segments[0].points.back().stationIndex == 0);
+
+    // 2. 倒置线路测试
+    const DiagramAxis inv = DiagramService::invertAxis(doc.railwayNetwork, axis);
+    assert(inv.inverted);
+    assert(inv.occurrences[0].stationId == "st_C");
+    assert(inv.occurrences[1].stationId == "st_B");
+    assert(inv.occurrences[2].stationId == "st_A");
+    assert(inv.sectionIds[0] == "sec_BC_bi");
+    assert(inv.sectionIds[1] == "sec_BA_bwd");  // 自动切换到反向主区间！
+    assert(inv.hopIsBidirectionalSingleTrack[0]);
+    assert(!inv.hopIsBidirectionalSingleTrack[1]);
+
+    // 倒置后关闭对向车道：tr_rev 完整绘制（现为正方向），tr_fwd 仅保留双向单线 BC 段！
+    auto dispInvNoOpp = DiagramService::buildDisplayData(doc, inv, optsNoOpp);
+    assert(dispInvNoOpp.stationRows[0].stationId == "st_C");
+    assert(dispInvNoOpp.stationRows[2].stationId == "st_A");
+    assert(dispInvNoOpp.timetableColumns.size() == 2);
+    const DiagramTrainRun* fwdAfterInv = nullptr;
+    for (const auto& r : dispInvNoOpp.trainRuns) {
+        if (r.trainId == "tr_fwd") fwdAfterInv = &r;
+    }
+    assert(fwdAfterInv != nullptr);
+    assert(fwdAfterInv->segments[0].points.size() == 2);  // 仅 A->B->C 中的 B->C 双向单线段
+
+    // 二次倒置恢复原状
+    const DiagramAxis restored = DiagramService::invertAxis(doc.railwayNetwork, inv);
+    assert(!restored.inverted);
+    assert(restored.occurrences[0].stationId == "st_A");
+    assert(restored.sectionIds[0] == "sec_AB_fwd");
+
+    // 3. 按车次绘制 (ByTrain) 与自定义起终点寻路 (CustomOriginDest)
+    auto trainAxisRes = DiagramService::buildAxisFromTrain(doc.railwayNetwork, doc.trains.at("tr_rev"));
+    assert(trainAxisRes.success);
+    assert(trainAxisRes.value.occurrences.front().stationId == "st_C");
+    assert(trainAxisRes.value.occurrences.back().stationId == "st_A");
+
+    PathFinder::RouteRequest req;
+    req.origin = "st_A";
+    req.destination = "st_D";
+    auto customRes = DiagramService::buildAxesFromCustomEndpoints(doc.railwayNetwork, req);
+    assert(customRes.success && !customRes.value.empty());
+    assert(customRes.value[0].occurrences.size() == 4);
+    assert(customRes.value[0].occurrences.back().stationId == "st_D");
+}
+
+void testPerStationCustomScheduling() {
+    ProjectDocument doc;
+    buildMixedCorridorDoc(doc);
+
+    PathFinder::RouteRequest req;
+    req.origin = "st_A";
+    req.destination = "st_D";
+    auto candRes = RouteService::buildFromWaypoints(doc.railwayNetwork, req);
+    assert(candRes.success);
+
+    Train customTrain;
+    customTrain.id = "tr_custom";
+    customTrain.trainNumber = "G88";
+    customTrain.trainTypeId = "tt_exp";
+    customTrain.route = candRes.value.route;
+    customTrain.schedule = TimetableService::initializeSchedule(
+        doc, customTrain.route, customTrain.trainTypeId, ScheduleInitMode::AllStop, "sched_custom");
+
+    TrainSchedulePlan plan = DiagramService::buildDefaultSchedulePlan(doc, customTrain);
+    plan.anchorTime = ServiceTime{9 * 3600};
+    plan.defaultDwellSeconds = 60;
+    plan.stopAccelDecelPenaltySeconds = 20;
+    plan.roundingSeconds = 30;
+
+    // 自定义单站设置：B 站通过（Pass），C 站停车并设置定制停站 180 秒，C->D 覆盖运行时分 420 秒
+    plan.stationRules[1].stopType = StopType::Pass;
+    plan.stationRules[2].stopType = StopType::Stop;
+    plan.stationRules[2].customDwellSeconds = 180;
+    plan.stationRules[3].overrideRunTimeSeconds = 420;
+    plan.stationRules[2].platform = "3";
+
+    auto genRes = DiagramService::generateScheduleFromPlan(doc, customTrain, plan);
+    assert(genRes.success);
+    const auto& recs = genRes.value.records;
+    assert(recs.size() == 4);
+
+    // A: 09:00 发
+    assert(!recs[0].arrivalTime.has_value());
+    assert(recs[0].departureTime->seconds == 9 * 3600);
+    // B: Pass（无到达时刻，出发记录通过时刻）
+    assert(recs[1].stopType == StopType::Pass);
+    assert(!recs[1].arrivalTime.has_value());
+    assert(recs[1].departureTime.has_value());
+    // C: Stop，停站时长应精确为 180 秒，站台为 "3"
+    assert(recs[2].stopType == StopType::Stop);
+    assert(recs[2].platform == "3");
+    assert(recs[2].departureTime->seconds - recs[2].arrivalTime->seconds == 180);
+    // C->D: 覆盖区间运行时分为 420 秒
+    assert(recs[3].arrivalTime->seconds - recs[2].departureTime->seconds == 420);
+    assert(!recs[3].departureTime.has_value());
+
+    // 测试按终到时刻倒推
+    plan.anchorByArrival = true;
+    plan.anchorTime = ServiceTime{10 * 3600};
+    auto backRes = DiagramService::generateScheduleFromPlan(doc, customTrain, plan);
+    assert(backRes.success);
+    assert(backRes.value.records.back().arrivalTime->seconds == 10 * 3600);
+    assert(backRes.value.records[2].departureTime->seconds == 10 * 3600 - 420);
+    assert(backRes.value.records[2].arrivalTime->seconds == 10 * 3600 - 420 - 180);
+}
+
+void testDiagramExcludesTemplateOnlyTrains() {
+    ProjectDocument doc;
+    doc.railwayNetwork.addStation(makeSt("A", "A"));
+    doc.railwayNetwork.addStation(makeSt("B", "B"));
+    SectionNet net1;
+    net1.id = "net1";
+    net1.name = "N1";
+    doc.railwayNetwork.addSectionNet(net1);
+    doc.railwayNetwork.addSection(makeSec("sec1", "net1", "A", "B", SectionDirection::Bidirectional, 300));
+
+    TrainType tt;
+    tt.id = "tt";
+    tt.diaName = "G";
+    tt.name = "HighSpeed";
+    tt.color = "#FF0000";
+    tt.defaultStopLevel = 1;
+    tt.runTimeFactor = 1.0;
+    doc.trainTypes.emplace(tt.id, tt);
+
+    Train tmpl = makeTimedTrain("tr_tmpl", "G100", "tt", {"A", "B"}, {"sec1"},
+                                {TraversalDirection::StartToEnd}, 28800, 300);
+    tmpl.isTemplateOnly = true;
+    doc.trains.emplace(tmpl.id, tmpl);
+
+    Train realTr = makeTimedTrain("tr_real", "G101", "tt", {"A", "B"}, {"sec1"},
+                                  {TraversalDirection::StartToEnd}, 32400, 300);
+    realTr.isTemplateOnly = false;
+    doc.trains.emplace(realTr.id, realTr);
+
+    PathFinder::RouteRequest req;
+    req.origin = "A";
+    req.destination = "B";
+    auto axesRes = DiagramService::buildAxesFromCustomEndpoints(doc.railwayNetwork, req);
+    assert(axesRes.success && !axesRes.value.empty());
+
+    auto disp = DiagramService::buildDisplayData(doc, axesRes.value.front());
+    assert(disp.trainRuns.size() == 1);
+    assert(disp.trainRuns[0].trainId == "tr_real");
+    assert(disp.timetableColumns.size() == 1);
+    assert(disp.timetableColumns[0].trainId == "tr_real");
+}
+
+void testUntimedPassSegmentDrawing() {
+    ProjectDocument doc;
+    doc.railwayNetwork.addStation(makeSt("A", "A站", 5));
+    doc.railwayNetwork.addStation(makeSt("B", "B站", 1));
+    doc.railwayNetwork.addStation(makeSt("C", "C站", 1));
+    doc.railwayNetwork.addStation(makeSt("D", "D站", 5));
+
+    // A-B (180s), B-C (360s, 双向单线), C-D (180s) -> 总基准时分 720s
+    doc.railwayNetwork.addSection(
+        makeSec("sec_AB", RailwayNetwork::kDefaultNetId, "A", "B", SectionDirection::Bidirectional, 180));
+    doc.railwayNetwork.addSection(
+        makeSec("sec_BC", RailwayNetwork::kDefaultNetId, "B", "C", SectionDirection::Bidirectional, 360));
+    doc.railwayNetwork.addSection(
+        makeSec("sec_CD", RailwayNetwork::kDefaultNetId, "C", "D", SectionDirection::Bidirectional, 180));
+
+    TrainType tt;
+    tt.id = "tt_exp";
+    tt.diaName = "G";
+    tt.name = "高铁";
+    tt.color = "#DC2626";
+    doc.trainTypes[tt.id] = tt;
+
+    // 仅起终点 A(08:00 发) 与 D(08:12 到) 有时刻，中间 B、C 为无明确时刻的 StopType::Pass
+    Train passTr;
+    passTr.id = "tr_pass";
+    passTr.trainNumber = "G1";
+    passTr.trainTypeId = "tt_exp";
+    passTr.route.occurrences = {{"o1", "A"}, {"o2", "B"}, {"o3", "C"}, {"o4", "D"}};
+    passTr.route.sectionIds = {"sec_AB", "sec_BC", "sec_CD"};
+    passTr.route.directions = {TraversalDirection::StartToEnd,
+                               TraversalDirection::StartToEnd,
+                               TraversalDirection::StartToEnd};
+    passTr.schedule.id = "sched_pass";
+    passTr.schedule.records = {
+        {"o1", "A", std::nullopt, ServiceTime{28800}, StopType::Stop, ""},
+        {"o2", "B", std::nullopt, std::nullopt, StopType::Pass, ""},
+        {"o3", "C", std::nullopt, std::nullopt, StopType::Pass, ""},
+        {"o4", "D", ServiceTime{29520}, std::nullopt, StopType::Stop, ""},
+    };
+    doc.trains.emplace(passTr.id, passTr);
+
+    PathFinder::RouteRequest fullReq;
+    fullReq.origin = "A";
+    fullReq.destination = "D";
+    auto fullAxes = DiagramService::buildAxesFromCustomEndpoints(doc.railwayNetwork, fullReq);
+    assert(fullAxes.success && !fullAxes.value.empty());
+
+    DiagramDisplayData fullDisp = DiagramService::buildDisplayData(doc, fullAxes.value.front());
+    assert(fullDisp.trainRuns.size() == 1);
+    assert(fullDisp.trainRuns[0].segments.size() == 1);
+    const auto& pts = fullDisp.trainRuns[0].segments[0].points;
+    assert(pts.size() == 4);
+    assert(pts[0].timeSeconds == 28800);
+    assert(pts[1].timeSeconds == 28980 && pts[1].stopType == StopType::Pass);
+    assert(pts[2].timeSeconds == 29340 && pts[2].stopType == StopType::Pass);
+    assert(pts[3].timeSeconds == 29520 && pts[3].stopType == StopType::Stop);
+    // 原时刻表矩阵不得伪造无时间通过站的打印时刻
+    assert(!fullDisp.timetableColumns[0].cells[1].departure.has_value());
+    assert(!fullDisp.timetableColumns[0].cells[2].departure.has_value());
+
+    // 在部分子轴 B -> C -> D 上（首锚点 A 不在当前轴内），仍可连续绘出 B->C->D
+    PathFinder::RouteRequest subReq;
+    subReq.origin = "B";
+    subReq.destination = "D";
+    auto subAxes = DiagramService::buildAxesFromCustomEndpoints(doc.railwayNetwork, subReq);
+    assert(subAxes.success && !subAxes.value.empty());
+    DiagramDisplayData subDisp = DiagramService::buildDisplayData(doc, subAxes.value.front());
+    assert(subDisp.trainRuns.size() == 1);
+    assert(subDisp.trainRuns[0].segments.size() == 1);
+    assert(subDisp.trainRuns[0].segments[0].points.size() == 3);
+    assert(subDisp.trainRuns[0].segments[0].points[0].timeSeconds == 28980);
+    assert(subDisp.timetableColumns[0].sortTimeSeconds == 29520);
+
+    // 在纯无时刻通过段子轴 B -> C 上（两端锚点 A、D 均不在轴内），仍可绘出 B->C 且排序键回退到有效插值时刻
+    PathFinder::RouteRequest bcReq;
+    bcReq.origin = "B";
+    bcReq.destination = "C";
+    auto bcAxes = DiagramService::buildAxesFromCustomEndpoints(doc.railwayNetwork, bcReq);
+    assert(bcAxes.success && !bcAxes.value.empty());
+    DiagramDisplayData bcDisp = DiagramService::buildDisplayData(doc, bcAxes.value.front());
+    assert(bcDisp.trainRuns.size() == 1);
+    assert(bcDisp.trainRuns[0].segments.size() == 1);
+    assert(bcDisp.trainRuns[0].segments[0].points.size() == 2);
+    assert(bcDisp.trainRuns[0].segments[0].points[0].timeSeconds == 28980);
+    assert(bcDisp.trainRuns[0].segments[0].points[1].timeSeconds == 29340);
+    assert(bcDisp.timetableColumns[0].sortTimeSeconds == 28980);
+
+    // 对向列车在双向单线 B<->C 与无时间通过线段重叠，应检测出冲突
+    Train oppTr = makeTimedTrain("tr_opp", "G2", "tt_exp", {"C", "B"}, {"sec_BC"},
+                                 {TraversalDirection::EndToStart}, 29040, 180);
+    doc.trains.emplace(oppTr.id, oppTr);
+    DiagramDisplayData conflictDisp = DiagramService::buildDisplayData(doc, fullAxes.value.front());
+    assert(!conflictDisp.conflicts.empty());
+}
+
+}  // namespace
+
+int main() {
+    testAxisModesAndOppositeTrackRule();
+    testPerStationCustomScheduling();
+    testDiagramExcludesTemplateOnlyTrains();
+    testUntimedPassSegmentDrawing();
+    std::cout << "DiagramServiceTests: ALL PASSED\n";
+    return 0;
+}

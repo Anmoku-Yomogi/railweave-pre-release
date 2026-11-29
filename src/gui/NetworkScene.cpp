@@ -1,0 +1,2016 @@
+#include "gui/NetworkScene.h"
+#include "app/Commands.h"
+#include "app/TrainCommands.h"
+#include "gui/Dialogs.h"
+#include "gui/QtSessionBridge.h"
+#include "gui/RouteOverlay.h"
+#include "logic/PathFinder.h"
+
+#include <QAction>
+#include <QActionGroup>
+#include <QColor>
+#include <QGraphicsSceneContextMenuEvent>
+#include <QGraphicsSceneMouseEvent>
+#include <QInputDialog>
+#include <QKeyEvent>
+#include <QMenu>
+#include <QMessageBox>
+#include <QPainter>
+#include <QPen>
+#include <algorithm>
+#include <cmath>
+#include <unordered_set>
+
+namespace railweave::gui {
+
+namespace {
+
+QPointF unitNormalVec(const QPointF& a, const QPointF& b) {
+    const double dx = b.x() - a.x();
+    const double dy = b.y() - a.y();
+    const double len = std::hypot(dx, dy);
+    if (len < 1e-6) return QPointF(0.0, -1.0);
+    return QPointF(-dy / len, dx / len);
+}
+
+bool canTraverse(const core::Section& sec,
+                 const core::StationID& fromId,
+                 const core::StationID& toId) {
+    if (sec.startStationId == fromId && sec.endStationId == toId) {
+        return sec.direction == core::SectionDirection::Bidirectional ||
+               sec.direction == core::SectionDirection::ForwardOnly;
+    }
+    if (sec.endStationId == fromId && sec.startStationId == toId) {
+        return sec.direction == core::SectionDirection::Bidirectional ||
+               sec.direction == core::SectionDirection::BackwardOnly;
+    }
+    return false;
+}
+
+}  // namespace
+
+NetworkScene::NetworkScene(QtSessionBridge* bridge, QObject* parent)
+    : QGraphicsScene(parent),
+      bridge_(bridge),
+      branchSectionType_(AppSettings::instance().defaultBranchSectionType()),
+      routeOverlay_(std::make_unique<RouteOverlay>(this)) {
+    setSceneRect(-2500, -2500, 5000, 5000);
+    connect(this, &QGraphicsScene::selectionChanged, this, &NetworkScene::onSceneSelectionChanged);
+    if (bridge_) {
+        connect(bridge_, &QtSessionBridge::documentReset, this, [this]() {
+            previewRoute_.reset();
+            highlightedTrainId_.reset();
+            pickAnchorStationId_.reset();
+            rebuildFromActiveLayout();
+        });
+        connect(bridge_, &QtSessionBridge::dataChanged, this, &NetworkScene::applyEvents);
+    }
+    rebuildFromActiveLayout();
+}
+
+NetworkScene::~NetworkScene() {
+    if (routeOverlay_) {
+        routeOverlay_->clear();
+        routeOverlay_.reset();
+    }
+}
+
+void NetworkScene::setToolMode(EditorTool tool) {
+    if (toolMode_ == tool) return;
+    clearTransientPreviews();
+    toolMode_ = tool;
+    emit toolModeChanged(toolMode_);
+}
+
+void NetworkScene::setRenderOptions(const RenderOptions& opts) {
+    renderOptions_ = opts;
+    rebuildFromActiveLayout();
+}
+
+void NetworkScene::setBranchSectionType(QuickSectionType type) {
+    if (branchSectionType_ == type) return;
+    branchSectionType_ = type;
+    emit branchSectionTypeChanged(branchSectionType_);
+    if (branchingFromStation_) {
+        emit reachabilityHintChanged(
+            QStringLiteral("从此站引出新车站 [%1]：固定 45° 方向，点击放置，右键或 Esc 取消")
+                .arg(quickSectionTypeLabel(branchSectionType_)),
+            false);
+    }
+}
+
+void NetworkScene::setQuickSectionType(QuickSectionType type) {
+    if (quickSectionType_ == type) return;
+    quickSectionType_ = type;
+    emit quickSectionConfigChanged();
+}
+
+void NetworkScene::setQuickSectionActionMode(QuickSectionActionMode mode) {
+    if (quickSectionActionMode_ == mode) return;
+    quickSectionActionMode_ = mode;
+    if (pendingSectionStart_) {
+        pendingSectionStart_.reset();
+        if (previewLine_) {
+            removeItem(previewLine_);
+            delete previewLine_;
+            previewLine_ = nullptr;
+        }
+    }
+    emit quickSectionConfigChanged();
+}
+
+void NetworkScene::setQuickSectionNetId(const core::SectionNetID& netId) {
+    if (quickSectionNetId_ == netId) return;
+    quickSectionNetId_ = netId;
+    emit quickSectionConfigChanged();
+}
+
+void NetworkScene::setQuickSectionRunTime(std::optional<core::Duration> dur) {
+    if (quickSectionRunTime_ == dur) return;
+    quickSectionRunTime_ = dur;
+    emit quickSectionConfigChanged();
+}
+
+StationGraphicsItem* NetworkScene::findStationItem(const core::StationID& id) const {
+    return stationItems_.value(QtSessionBridge::toQString(id), nullptr);
+}
+
+SectionGraphicsItem* NetworkScene::findSectionItem(const core::SectionID& id) const {
+    return sectionItems_.value(QtSessionBridge::toQString(id), nullptr);
+}
+
+std::vector<core::StationID> NetworkScene::selectedStationIds() const {
+    std::vector<core::StationID> out;
+    for (const auto* item : selectedItems()) {
+        if (item->type() == StationGraphicsItem::Type) {
+            out.push_back(static_cast<const StationGraphicsItem*>(item)->stationId());
+        }
+    }
+    return out;
+}
+
+std::vector<core::SectionID> NetworkScene::selectedSectionIds() const {
+    std::vector<core::SectionID> out;
+    for (const auto* item : selectedItems()) {
+        if (item->type() == SectionGraphicsItem::Type) {
+            out.push_back(static_cast<const SectionGraphicsItem*>(item)->sectionId());
+        }
+    }
+    return out;
+}
+
+void NetworkScene::selectEntities(const std::vector<core::StationID>& stationIds,
+                                  const std::vector<core::SectionID>& sectionIds) {
+    QSignalBlocker blocker(this);
+    clearSelection();
+    for (const auto& sid : stationIds) {
+        if (auto* item = findStationItem(sid)) {
+            item->setSelected(true);
+        }
+    }
+    for (const auto& secId : sectionIds) {
+        if (auto* item = findSectionItem(secId)) {
+            item->setSelected(true);
+        }
+    }
+    refreshControlPointHandles();
+    blocker.unblock();
+    emit entitySelectionChanged();
+}
+
+void NetworkScene::rebuildFromActiveLayout() {
+    clearTransientPreviews();
+    if (routeOverlay_) {
+        routeOverlay_->clear();
+    }
+    for (auto* cp : cpHandles_) {
+        removeItem(cp);
+        delete cp;
+    }
+    cpHandles_.clear();
+
+    QSignalBlocker blocker(this);
+    clear();
+    stationItems_.clear();
+    sectionItems_.clear();
+
+    if (!bridge_) return;
+    const core::NetworkLayout* layout = bridge_->activeLayout();
+    if (!layout) return;
+
+    const auto& doc = bridge_->document();
+
+    for (const auto& [sid, sl] : layout->stationLayouts) {
+        if (!doc.railwayNetwork.getStation(sid)) continue;
+        auto* item = new StationGraphicsItem(sid, this);
+        addItem(item);
+        item->syncFromModel(doc, *layout, renderOptions_);
+        stationItems_.insert(QtSessionBridge::toQString(sid), item);
+    }
+
+    for (const auto& [secId, scl] : layout->sectionLayouts) {
+        const core::Section* sec = doc.railwayNetwork.getSection(secId);
+        if (!sec) continue;
+        auto* item = new SectionGraphicsItem(secId, this);
+        addItem(item);
+        const QPointF p0 = stationCurrentPos(sec->startStationId);
+        const QPointF p1 = stationCurrentPos(sec->endStationId);
+        item->syncFromModel(doc, *layout, renderOptions_, p0, p1);
+        sectionItems_.insert(QtSessionBridge::toQString(secId), item);
+    }
+
+    syncRouteOverlay();
+    updateDynamicSceneRect();
+    blocker.unblock();
+    update();
+    emit entitySelectionChanged();
+}
+
+void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events) {
+    if (!bridge_) return;
+    const core::LayoutID activeId = bridge_->activeLayoutId();
+
+    bool fullRebuild = false;
+    bool overlayDirty = false;
+    std::unordered_set<core::StationID> dirtyStations;
+    std::unordered_set<core::SectionID> dirtySections;
+
+    for (const auto& ev : events) {
+        switch (ev.entity) {
+            case core::DataChangedEvent::EntityType::Station:
+                dirtyStations.insert(ev.entityId);
+                overlayDirty = true;
+                break;
+            case core::DataChangedEvent::EntityType::Section:
+                dirtySections.insert(ev.entityId);
+                overlayDirty = true;
+                break;
+            case core::DataChangedEvent::EntityType::Train:
+            case core::DataChangedEvent::EntityType::TrainType:
+                overlayDirty = true;
+                break;
+            case core::DataChangedEvent::EntityType::Layout:
+                if (ev.entityId == activeId) {
+                    fullRebuild = true;
+                }
+                break;
+            case core::DataChangedEvent::EntityType::Line:
+            case core::DataChangedEvent::EntityType::SectionNet:
+            case core::DataChangedEvent::EntityType::StationLevelConfig:
+                fullRebuild = true;
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (fullRebuild) {
+        // 尽量保留当前选中集合
+        const auto selSt = selectedStationIds();
+        const auto selSec = selectedSectionIds();
+        rebuildFromActiveLayout();
+        selectEntities(selSt, selSec);
+        return;
+    }
+
+    for (const auto& sid : dirtyStations) {
+        syncSingleStation(sid);
+        syncConnectedSectionsForStation(sid);
+    }
+    for (const auto& secId : dirtySections) {
+        syncSingleSection(secId);
+    }
+    refreshControlPointHandles();
+    if (overlayDirty) {
+        syncRouteOverlay();
+    }
+}
+
+void NetworkScene::syncRouteOverlay() {
+    if (!routeOverlay_ || !bridge_) return;
+    const auto* layout = bridge_->activeLayout();
+    if (!layout) {
+        routeOverlay_->clear();
+        return;
+    }
+    const auto& doc = bridge_->document();
+    if (previewRoute_) {
+        routeOverlay_->setRoute(doc, *layout, previewRoute_->route, previewRoute_->color,
+                                &previewRoute_->autoFilled, &previewRoute_->turnbacks);
+        return;
+    }
+    if (highlightedTrainId_) {
+        auto it = doc.trains.find(*highlightedTrainId_);
+        if (it != doc.trains.end() && !it->second.route.occurrences.empty()) {
+            const QColor col(QtSessionBridge::toQString(
+                doc.getEffectiveTrainTypeColor(it->second.trainTypeId)));
+            routeOverlay_->setRoute(doc, *layout, it->second.route,
+                                    col.isValid() ? col : QColor("#2563EB"));
+            return;
+        }
+    }
+    routeOverlay_->clear();
+}
+
+void NetworkScene::setHighlightedTrainRoute(const std::optional<core::TrainID>& trainId) {
+    highlightedTrainId_ = trainId;
+    previewRoute_.reset();
+    syncRouteOverlay();
+}
+
+void NetworkScene::setPreviewRoute(const core::TrainRoute& route,
+                                   const QColor& color,
+                                   const std::vector<bool>& autoFilled,
+                                   const std::vector<std::size_t>& turnbacks) {
+    previewRoute_ = PreviewOverlayState{route, color, autoFilled, turnbacks};
+    syncRouteOverlay();
+}
+
+void NetworkScene::clearRouteOverlay() {
+    previewRoute_.reset();
+    highlightedTrainId_.reset();
+    if (routeOverlay_) {
+        routeOverlay_->clear();
+    }
+}
+
+void NetworkScene::setPickAnchorStation(const std::optional<core::StationID>& stationId) {
+    pickAnchorStationId_ = stationId;
+}
+
+void NetworkScene::syncSingleStation(const core::StationID& id) {
+    if (!bridge_) return;
+    const core::NetworkLayout* layout = bridge_->activeLayout();
+    const QString key = QtSessionBridge::toQString(id);
+    auto* existing = stationItems_.value(key, nullptr);
+
+    const bool shouldExist =
+        layout && bridge_->document().railwayNetwork.getStation(id) != nullptr &&
+        layout->stationLayouts.find(id) != layout->stationLayouts.end();
+
+    if (!shouldExist) {
+        if (existing) {
+            removeItem(existing);
+            stationItems_.remove(key);
+            delete existing;
+        }
+        return;
+    }
+
+    if (!existing) {
+        existing = new StationGraphicsItem(id, this);
+        addItem(existing);
+        stationItems_.insert(key, existing);
+    }
+    existing->syncFromModel(bridge_->document(), *layout, renderOptions_);
+    ensureSceneCoversRect(QRectF(existing->pos(), QSizeF(1.0, 1.0)), 1500.0);
+}
+
+void NetworkScene::syncSingleSection(const core::SectionID& id) {
+    if (!bridge_) return;
+    const core::NetworkLayout* layout = bridge_->activeLayout();
+    const QString key = QtSessionBridge::toQString(id);
+    auto* existing = sectionItems_.value(key, nullptr);
+    const core::Section* sec = bridge_->document().railwayNetwork.getSection(id);
+
+    const bool shouldExist =
+        layout && sec != nullptr &&
+        layout->sectionLayouts.find(id) != layout->sectionLayouts.end();
+
+    if (!shouldExist) {
+        if (existing) {
+            removeItem(existing);
+            sectionItems_.remove(key);
+            delete existing;
+        }
+        return;
+    }
+
+    if (!existing) {
+        existing = new SectionGraphicsItem(id, this);
+        addItem(existing);
+        sectionItems_.insert(key, existing);
+    }
+    existing->syncFromModel(bridge_->document(), *layout, renderOptions_,
+                            stationCurrentPos(sec->startStationId),
+                            stationCurrentPos(sec->endStationId));
+}
+
+void NetworkScene::syncConnectedSectionsForStation(const core::StationID& stationId) {
+    if (!bridge_) return;
+    const core::NetworkLayout* layout = bridge_->activeLayout();
+    if (!layout) return;
+    const auto& doc = bridge_->document();
+    for (const core::Section* sec : doc.railwayNetwork.getConnectedSections(stationId)) {
+        if (auto* secItem = findSectionItem(sec->id)) {
+            secItem->syncFromModel(doc, *layout, renderOptions_,
+                                   stationCurrentPos(sec->startStationId),
+                                   stationCurrentPos(sec->endStationId));
+        }
+    }
+}
+
+QPointF NetworkScene::stationCurrentPos(const core::StationID& id) const {
+    if (auto* item = findStationItem(id)) {
+        return item->pos();
+    }
+    if (bridge_ && bridge_->activeLayout()) {
+        auto it = bridge_->activeLayout()->stationLayouts.find(id);
+        if (it != bridge_->activeLayout()->stationLayouts.end()) {
+            return QPointF(it->second.pos.x, it->second.pos.y);
+        }
+    }
+    return QPointF(0.0, 0.0);
+}
+
+QPointF NetworkScene::constrainStationDragPosition(const QPointF& candidate) const {
+    if (!bridge_ || !bridge_->activeLayout()) return candidate;
+    const auto& cfg = bridge_->activeLayout()->layoutConfig;
+    if (!cfg.snapToGrid || cfg.gridSize <= 1.0) return candidate;
+    return QPointF(std::round(candidate.x() / cfg.gridSize) * cfg.gridSize,
+                   std::round(candidate.y() / cfg.gridSize) * cfg.gridSize);
+}
+
+void NetworkScene::beginStationDrag(const core::StationID& anchorStationId) {
+    draggingStations_ = true;
+    dragStartPositions_.clear();
+    if (auto* item = findStationItem(anchorStationId)) {
+        dragStartPositions_[anchorStationId] = item->pos();
+    }
+    for (const auto& sid : selectedStationIds()) {
+        if (auto* item = findStationItem(sid)) {
+            dragStartPositions_[sid] = item->pos();
+        }
+    }
+}
+
+void NetworkScene::onStationPreviewMoved(const core::StationID& stationId) {
+    if (auto* st = findStationItem(stationId)) {
+        ensureSceneCoversRect(QRectF(st->pos(), QSizeF(1.0, 1.0)), 1500.0);
+    }
+    syncConnectedSectionsForStation(stationId);
+    refreshControlPointHandles();
+}
+
+void NetworkScene::updateDynamicSceneRect() {
+    QRectF bounds = itemsBoundingRect();
+    QRectF base(-1500.0, -1000.0, 3000.0, 2000.0);
+    if (!bounds.isNull()) {
+        bounds.adjust(-2500.0, -2500.0, 2500.0, 2500.0);
+        base = base.united(bounds);
+    }
+    setSceneRect(base);
+}
+
+void NetworkScene::ensureSceneCoversRect(const QRectF& target, double margin) {
+    QRectF padded = target.adjusted(-margin, -margin, margin, margin);
+    QRectF cur = sceneRect();
+    if (!cur.contains(padded)) {
+        setSceneRect(cur.united(padded));
+    }
+}
+
+void NetworkScene::endStationDrag() {
+    if (!draggingStations_ || !bridge_) return;
+    draggingStations_ = false;
+
+    std::unordered_map<core::StationID, core::Point2D> moved;
+    for (const auto& [sid, startPos] : dragStartPositions_) {
+        if (auto* item = findStationItem(sid)) {
+            const QPointF endPos = item->pos();
+            if (std::hypot(endPos.x() - startPos.x(), endPos.y() - startPos.y()) > 0.5) {
+                moved[sid] = core::Point2D{endPos.x(), endPos.y()};
+            }
+        }
+    }
+    dragStartPositions_.clear();
+
+    if (!moved.empty()) {
+        auto cmd = std::make_unique<app::MoveStationCommand>(bridge_->activeLayoutId(),
+                                                            std::move(moved));
+        bridge_->execute(std::move(cmd), true);
+    }
+}
+
+void NetworkScene::requestInlineRenameStation(const core::StationID& stationId) {
+    if (!bridge_) return;
+    const core::Station* st = bridge_->document().railwayNetwork.getStation(stationId);
+    if (!st) return;
+
+    bool ok = false;
+    const QString nextName = QInputDialog::getText(
+        nullptr, QStringLiteral("重命名车站"), QStringLiteral("车站名称:"),
+        QLineEdit::Normal, QtSessionBridge::toQString(st->name), &ok);
+    if (!ok) return;
+
+    const QString trimmed = nextName.trimmed();
+    if (trimmed.isEmpty()) {
+        QMessageBox::warning(nullptr, QStringLiteral("名称无效"),
+                             QStringLiteral("车站名称不能为空。"));
+        return;
+    }
+
+    core::Station updated = *st;
+    updated.name = QtSessionBridge::fromQString(trimmed);
+    bridge_->execute(std::make_unique<app::ModifyStationCommand>(std::move(updated)), false);
+}
+
+void NetworkScene::onControlPointPreviewMoved(const core::SectionID& sectionId,
+                                              std::size_t cpIndex,
+                                              const QPointF& scenePos) {
+    if (!bridge_ || !bridge_->activeLayout()) return;
+    const auto& doc = bridge_->document();
+    const auto& layout = *bridge_->activeLayout();
+    const core::Section* sec = doc.railwayNetwork.getSection(sectionId);
+    auto sclIt = layout.sectionLayouts.find(sectionId);
+    auto* secItem = findSectionItem(sectionId);
+    if (!sec || sclIt == layout.sectionLayouts.end() || !secItem) return;
+
+    const QPointF startPos = stationCurrentPos(sec->startStationId);
+    const QPointF endPos = stationCurrentPos(sec->endStationId);
+    const QPointF offVec = unitNormalVec(startPos, endPos) * sclIt->second.parallelOffset;
+    const QPointF p0 = startPos + offVec;
+    const QPointF p1 = endPos + offVec;
+
+    std::vector<core::Offset2D> cps = sclIt->second.controlPoints;
+    if (cpIndex >= cps.size()) return;
+
+    if (cps.size() == 1) {
+        const QPointF mid((p0.x() + p1.x()) * 0.5, (p0.y() + p1.y()) * 0.5);
+        cps[0] = core::Offset2D{scenePos.x() - mid.x(), scenePos.y() - mid.y()};
+    } else {
+        const QPointF anchor = (cpIndex == 0) ? p0 : p1;
+        cps[cpIndex] = core::Offset2D{scenePos.x() - anchor.x(), scenePos.y() - anchor.y()};
+    }
+
+    secItem->syncFromModel(doc, layout, renderOptions_, startPos, endPos, &cps);
+}
+
+void NetworkScene::commitControlPointMove(const core::SectionID& sectionId,
+                                          std::size_t cpIndex,
+                                          const QPointF& scenePos) {
+    if (!bridge_ || !bridge_->activeLayout()) return;
+    const auto& doc = bridge_->document();
+    const auto& layout = *bridge_->activeLayout();
+    const core::Section* sec = doc.railwayNetwork.getSection(sectionId);
+    auto sclIt = layout.sectionLayouts.find(sectionId);
+    if (!sec || sclIt == layout.sectionLayouts.end()) return;
+
+    const QPointF startPos = stationCurrentPos(sec->startStationId);
+    const QPointF endPos = stationCurrentPos(sec->endStationId);
+    const QPointF offVec = unitNormalVec(startPos, endPos) * sclIt->second.parallelOffset;
+    const QPointF p0 = startPos + offVec;
+    const QPointF p1 = endPos + offVec;
+
+    core::SectionLayout updated = sclIt->second;
+    if (cpIndex >= updated.controlPoints.size()) return;
+
+    if (updated.controlPoints.size() == 1) {
+        const QPointF mid((p0.x() + p1.x()) * 0.5, (p0.y() + p1.y()) * 0.5);
+        updated.controlPoints[0] = core::Offset2D{scenePos.x() - mid.x(), scenePos.y() - mid.y()};
+    } else {
+        const QPointF anchor = (cpIndex == 0) ? p0 : p1;
+        updated.controlPoints[cpIndex] =
+            core::Offset2D{scenePos.x() - anchor.x(), scenePos.y() - anchor.y()};
+    }
+
+    bridge_->execute(
+        std::make_unique<app::ModifySectionLayoutCommand>(
+            bridge_->activeLayoutId(), sectionId, std::move(updated), "调整区间曲线控制点"),
+        true);
+}
+
+void NetworkScene::refreshControlPointHandles() {
+    for (auto* cp : cpHandles_) {
+        removeItem(cp);
+        delete cp;
+    }
+    cpHandles_.clear();
+
+    if (!bridge_ || !bridge_->activeLayout()) return;
+    const auto selSecs = selectedSectionIds();
+    if (selSecs.size() != 1 || !selectedStationIds().empty()) {
+        return;
+    }
+
+    const core::SectionID& secId = selSecs.front();
+    const core::Section* sec = bridge_->document().railwayNetwork.getSection(secId);
+    const auto& layout = *bridge_->activeLayout();
+    auto sclIt = layout.sectionLayouts.find(secId);
+    if (!sec || sclIt == layout.sectionLayouts.end()) return;
+
+    const auto& cps = sclIt->second.controlPoints;
+    if (cps.empty()) return;
+
+    const QPointF startPos = stationCurrentPos(sec->startStationId);
+    const QPointF endPos = stationCurrentPos(sec->endStationId);
+    const QPointF offVec = unitNormalVec(startPos, endPos) * sclIt->second.parallelOffset;
+    const QPointF p0 = startPos + offVec;
+    const QPointF p1 = endPos + offVec;
+
+    for (std::size_t i = 0; i < cps.size(); ++i) {
+        QPointF anchor;
+        if (cps.size() == 1) {
+            anchor = QPointF((p0.x() + p1.x()) * 0.5, (p0.y() + p1.y()) * 0.5);
+        } else {
+            anchor = (i == 0) ? p0 : p1;
+        }
+        auto* handle = new ControlPointHandleItem(secId, i, this);
+        handle->setUpdatingFromModel(true);
+        addItem(handle);
+        handle->setPos(anchor.x() + cps[i].x, anchor.y() + cps[i].y);
+        handle->setUpdatingFromModel(false);
+        cpHandles_.push_back(handle);
+    }
+}
+
+void NetworkScene::onSceneSelectionChanged() {
+    refreshControlPointHandles();
+    emit entitySelectionChanged();
+}
+
+void NetworkScene::drawBackground(QPainter* painter, const QRectF& rect) {
+    QGraphicsScene::drawBackground(painter, rect);
+    if (!bridge_ || !bridge_->activeLayout()) return;
+    const auto& cfg = bridge_->activeLayout()->layoutConfig;
+    if (!cfg.showGrid || cfg.gridSize < 4.0) return;
+
+    double step = cfg.gridSize;
+    const double scale = std::max(0.001, std::hypot(painter->worldTransform().m11(),
+                                                    painter->worldTransform().m12()));
+    while (step * scale < 14.0) {
+        step *= 2.0;
+    }
+    const double left = std::floor(rect.left() / step) * step;
+    const double top = std::floor(rect.top() / step) * step;
+
+    QPen minorPen(QColor("#F1F5F9"), 1.0);
+    minorPen.setCosmetic(true);
+    painter->setPen(minorPen);
+    for (double x = left; x <= rect.right(); x += step) {
+        painter->drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()));
+    }
+    for (double y = top; y <= rect.bottom(); y += step) {
+        painter->drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y));
+    }
+
+    // 极淡原点十字参考线
+    QPen axisPen(QColor("#E2E8F0"), 1.0);
+    axisPen.setCosmetic(true);
+    painter->setPen(axisPen);
+    if (rect.left() <= 0 && rect.right() >= 0) {
+        painter->drawLine(QPointF(0.0, rect.top()), QPointF(0.0, rect.bottom()));
+    }
+    if (rect.top() <= 0 && rect.bottom() >= 0) {
+        painter->drawLine(QPointF(rect.left(), 0.0), QPointF(rect.right(), 0.0));
+    }
+}
+
+void NetworkScene::clearTransientPreviews() {
+    const bool wasBranching = branchingFromStation_.has_value();
+    pendingSectionStart_.reset();
+    branchingFromStation_.reset();
+    for (auto* ray : branchGuideRays_) {
+        if (ray) {
+            removeItem(ray);
+            delete ray;
+        }
+    }
+    branchGuideRays_.clear();
+    if (hoveredStationItem_) {
+        hoveredStationItem_->setHoverHighlight(false);
+        hoveredStationItem_ = nullptr;
+    }
+    if (previewLine_) {
+        removeItem(previewLine_);
+        delete previewLine_;
+        previewLine_ = nullptr;
+    }
+    if (previewStationDot_) {
+        removeItem(previewStationDot_);
+        delete previewStationDot_;
+        previewStationDot_ = nullptr;
+    }
+    buildingLineStations_.clear();
+    buildingLineSections_.clear();
+    if (previewLinePath_) {
+        removeItem(previewLinePath_);
+        delete previewLinePath_;
+        previewLinePath_ = nullptr;
+    }
+    if (wasBranching) {
+        emit branchingStateChanged(false);
+    }
+}
+
+StationGraphicsItem* NetworkScene::stationItemAt(const QPointF& pos) const {
+    for (auto* item : items(pos)) {
+        if (item->type() == StationGraphicsItem::Type) {
+            return static_cast<StationGraphicsItem*>(item);
+        }
+    }
+    return nullptr;
+}
+
+SectionGraphicsItem* NetworkScene::sectionItemAt(const QPointF& pos) const {
+    for (auto* item : items(pos)) {
+        if (item->type() == SectionGraphicsItem::Type) {
+            return static_cast<SectionGraphicsItem*>(item);
+        }
+    }
+    return nullptr;
+}
+
+bool NetworkScene::hasInteractiveItemAt(const QPointF& pos) const {
+    for (auto* item : items(pos)) {
+        const int t = item->type();
+        if (t == StationGraphicsItem::Type || t == SectionGraphicsItem::Type ||
+            t == ControlPointHandleItem::Type ||
+            item->flags().testFlag(QGraphicsItem::ItemIsSelectable) ||
+            item->flags().testFlag(QGraphicsItem::ItemIsMovable)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
+    if (!bridge_) {
+        QGraphicsScene::mousePressEvent(event);
+        return;
+    }
+
+    if (branchingFromStation_) {
+        if (event->button() == Qt::RightButton) {
+            clearTransientPreviews();
+            emit reachabilityHintChanged(QString(), false);
+            event->accept();
+            return;
+        }
+        if (event->button() == Qt::LeftButton) {
+            const core::StationID fromId = *branchingFromStation_;
+            const QPointF sp =
+                snapBranchPositionToFixedAngle(stationCurrentPos(fromId), event->scenePos());
+            clearTransientPreviews();
+            emit reachabilityHintChanged(QString(), false);
+            branchNewStationFrom(fromId, sp, true);
+            event->accept();
+            return;
+        }
+    }
+
+    if (event->button() == Qt::RightButton) {
+        QGraphicsScene::mousePressEvent(event);
+        return;
+    }
+
+    if (event->button() == Qt::LeftButton) {
+        const QPointF sp = constrainStationDragPosition(event->scenePos());
+
+        if (toolMode_ != EditorTool::AddStation && toolMode_ != EditorTool::Pan &&
+            toolMode_ != EditorTool::QuickSection && !hasInteractiveItemAt(event->scenePos())) {
+            setHighlightedTrainRoute(std::nullopt);
+            if (toolMode_ != EditorTool::Select) {
+                clearTransientPreviews();
+                setToolMode(EditorTool::Select);
+                clearSelection();
+                emit blankCanvasClicked();
+                event->accept();
+                return;
+            }
+            emit blankCanvasClicked();
+            QGraphicsScene::mousePressEvent(event);
+            return;
+        }
+
+        if (toolMode_ == EditorTool::QuickSection) {
+            if (auto* stItem = stationItemAt(event->scenePos())) {
+                if (!pendingSectionStart_) {
+                    pendingSectionStart_ = stItem->stationId();
+                    const QColor lineCol =
+                        (quickSectionActionMode_ == QuickSectionActionMode::Modify)
+                            ? QColor("#F59E0B")
+                            : QColor("#2563EB");
+                    previewLine_ = addLine(QLineF(stItem->pos(), event->scenePos()),
+                                           QPen(lineCol, 2.2, Qt::DashLine));
+                    previewLine_->setZValue(5.0);
+                    event->accept();
+                    return;
+                }
+
+                const core::StationID fromId = *pendingSectionStart_;
+                const core::StationID toId = stItem->stationId();
+                clearTransientPreviews();
+
+                if (fromId == toId) {
+                    emit reachabilityHintChanged(
+                        QStringLiteral("起点站与终点站不能相同（禁止自环区间）"), true);
+                    event->accept();
+                    return;
+                }
+
+                if (quickSectionActionMode_ == QuickSectionActionMode::Create) {
+                    quickCreateSectionBetween(fromId, toId);
+                } else {
+                    quickModifySectionsBetween(fromId, toId);
+                }
+                event->accept();
+                return;
+            }
+
+            if (pendingSectionStart_) {
+                clearTransientPreviews();
+                if (!hasInteractiveItemAt(event->scenePos())) {
+                    event->accept();
+                    return;
+                }
+            }
+            QGraphicsScene::mousePressEvent(event);
+            return;
+        }
+
+        if (toolMode_ == EditorTool::AddStation) {
+            const std::string newId = bridge_->session().generateId("st");
+            core::Station st;
+            st.id = newId;
+            st.name = "新车站 " + std::to_string(bridge_->document().railwayNetwork.stations().size() + 1);
+            st.level = 0;
+            auto cmd = std::make_unique<app::CreateStationCommand>(
+                std::move(st), bridge_->activeLayoutId(), core::Point2D{sp.x(), sp.y()});
+            if (bridge_->execute(std::move(cmd), false).success) {
+                selectEntities({newId}, {});
+                requestInlineRenameStation(newId);
+            }
+            event->accept();
+            return;
+        }
+
+        if (toolMode_ == EditorTool::AddSection) {
+            auto* stItem = stationItemAt(event->scenePos());
+            if (!stItem) {
+                clearTransientPreviews();
+                event->accept();
+                return;
+            }
+            if (!pendingSectionStart_) {
+                pendingSectionStart_ = stItem->stationId();
+                previewLine_ = addLine(QLineF(stItem->pos(), event->scenePos()),
+                                       QPen(QColor("#2563EB"), 2.0, Qt::DashLine));
+                previewLine_->setZValue(5.0);
+                event->accept();
+                return;
+            }
+
+            const core::StationID fromId = *pendingSectionStart_;
+            const core::StationID toId = stItem->stationId();
+            clearTransientPreviews();
+
+            if (fromId == toId) {
+                QMessageBox::warning(nullptr, QStringLiteral("无效操作"),
+                                     QStringLiteral("起点站与终点站不能相同（禁止自环区间）。"));
+                event->accept();
+                return;
+            }
+
+            CreateSectionDialog dlg(bridge_->document().railwayNetwork, fromId, toId, activeNetId_);
+            if (quickDoubleTrack_) {
+                // 工具栏开启快速复线时仍弹窗确认或可直接创建；使用对话框更清晰且预选对应类型
+            }
+            if (dlg.exec() == QDialog::Accepted) {
+                const auto mode = dlg.selectedMode();
+                const auto netId = dlg.selectedNetId();
+                const auto name = dlg.sectionName();
+                const auto runTime = dlg.baseRunTime();
+
+                if (mode == CreateSectionDialog::Mode::DoubleTrack) {
+                    const auto id1 = bridge_->session().generateId("sec");
+                    const auto id2 = bridge_->session().generateId("sec");
+                    auto macro = app::buildCreateDoubleTrackCommand(
+                        bridge_->document(), fromId, toId, netId, id1, id2, name, runTime,
+                        bridge_->activeLayoutId());
+                    bridge_->execute(std::move(macro), false);
+                } else {
+                    core::Section sec;
+                    sec.id = bridge_->session().generateId("sec");
+                    sec.name = name;
+                    sec.startStationId = fromId;
+                    sec.endStationId = toId;
+                    sec.baseRunTime = runTime;
+                    sec.sectionNetId = netId;
+                    if (mode == CreateSectionDialog::Mode::Bidirectional) {
+                        sec.direction = core::SectionDirection::Bidirectional;
+                    } else if (mode == CreateSectionDialog::Mode::ForwardOnly) {
+                        sec.direction = core::SectionDirection::ForwardOnly;
+                    } else {
+                        sec.direction = core::SectionDirection::BackwardOnly;
+                    }
+                    bridge_->execute(
+                        std::make_unique<app::CreateSectionCommand>(std::move(sec),
+                                                                    bridge_->activeLayoutId()),
+                        false);
+                }
+            }
+            event->accept();
+            return;
+        }
+
+        if (toolMode_ == EditorTool::SplitSection) {
+            auto* secItem = sectionItemAt(event->scenePos());
+            if (secItem) {
+                const std::string stId = bridge_->session().generateId("st");
+                const std::string secL = bridge_->session().generateId("sec");
+                const std::string secR = bridge_->session().generateId("sec");
+                const std::string stName =
+                    "新车站 " +
+                    std::to_string(bridge_->document().railwayNetwork.stations().size() + 1);
+                auto macro = app::buildSplitSectionWithStationCommand(
+                    bridge_->document(), secItem->sectionId(), stId, stName,
+                    core::Point2D{sp.x(), sp.y()}, secL, secR, bridge_->activeLayoutId());
+                if (bridge_->execute(std::move(macro), false).success) {
+                    selectEntities({stId}, {});
+                    requestInlineRenameStation(stId);
+                }
+            }
+            event->accept();
+            return;
+        }
+
+        if (toolMode_ == EditorTool::BuildLine) {
+            auto* stItem = stationItemAt(event->scenePos());
+            if (!stItem) {
+                event->accept();
+                return;
+            }
+            const core::StationID clickedId = stItem->stationId();
+            if (buildingLineStations_.empty()) {
+                buildingLineStations_.push_back(clickedId);
+                QPainterPath p;
+                p.moveTo(stItem->pos());
+                previewLinePath_ = addPath(p, QPen(QColor("#F59E0B"), 4.0, Qt::DashLine));
+                previewLinePath_->setZValue(6.0);
+                event->accept();
+                return;
+            }
+
+            const core::StationID& prevId = buildingLineStations_.back();
+            if (prevId == clickedId) {
+                event->accept();
+                return;
+            }
+
+            // 查找所有合法方向连接的区间
+            std::vector<const core::Section*> validSecs;
+            for (const core::Section* s :
+                 bridge_->document().railwayNetwork.getSectionsBetween(prevId, clickedId)) {
+                if (canTraverse(*s, prevId, clickedId)) {
+                    validSecs.push_back(s);
+                }
+            }
+
+            if (validSecs.empty()) {
+                QMessageBox::warning(nullptr, QStringLiteral("无法连接"),
+                                     QStringLiteral("上一站与所选车站之间没有方向合法的区间。"));
+                event->accept();
+                return;
+            }
+
+            core::SectionID chosenSecId;
+            if (validSecs.size() == 1) {
+                chosenSecId = validSecs.front()->id;
+            } else {
+                QMenu pickMenu;
+                for (const core::Section* s : validSecs) {
+                    const QString label = QStringLiteral("%1 (%2)")
+                                              .arg(QtSessionBridge::toQString(
+                                                       s->name.empty() ? s->id : s->name),
+                                                   QtSessionBridge::toQString(s->sectionNetId));
+                    QAction* act = pickMenu.addAction(label);
+                    act->setData(QtSessionBridge::toQString(s->id));
+                }
+                QAction* chosen = pickMenu.exec(event->screenPos());
+                if (!chosen) {
+                    event->accept();
+                    return;
+                }
+                chosenSecId = QtSessionBridge::fromQString(chosen->data().toString());
+            }
+
+            buildingLineStations_.push_back(clickedId);
+            buildingLineSections_.push_back(chosenSecId);
+
+            if (previewLinePath_) {
+                QPainterPath path;
+                path.moveTo(stationCurrentPos(buildingLineStations_.front()));
+                for (std::size_t i = 1; i < buildingLineStations_.size(); ++i) {
+                    path.lineTo(stationCurrentPos(buildingLineStations_[i]));
+                }
+                previewLinePath_->setPath(path);
+            }
+            event->accept();
+            return;
+        }
+
+        if (toolMode_ == EditorTool::PickRoute) {
+            if (auto* stItem = stationItemAt(event->scenePos())) {
+                emit routePickStationClicked(QtSessionBridge::toQString(stItem->stationId()));
+                event->accept();
+                return;
+            }
+            if (auto* secItem = sectionItemAt(event->scenePos())) {
+                emit routePickSectionClicked(QtSessionBridge::toQString(secItem->sectionId()));
+                event->accept();
+                return;
+            }
+            event->accept();
+            return;
+        }
+    }
+
+    QGraphicsScene::mousePressEvent(event);
+}
+
+void NetworkScene::mouseMoveEvent(QGraphicsSceneMouseEvent* event) {
+    if ((toolMode_ == EditorTool::AddSection || toolMode_ == EditorTool::QuickSection) &&
+        pendingSectionStart_) {
+        if (previewLine_) {
+            previewLine_->setLine(QLineF(stationCurrentPos(*pendingSectionStart_), event->scenePos()));
+        }
+        auto* stItem = stationItemAt(event->scenePos());
+        if (hoveredStationItem_ && hoveredStationItem_ != stItem) {
+            hoveredStationItem_->setHoverHighlight(false);
+            hoveredStationItem_ = nullptr;
+        }
+        if (stItem && stItem->stationId() != *pendingSectionStart_) {
+            hoveredStationItem_ = stItem;
+            hoveredStationItem_->setHoverHighlight(true);
+            if (previewLine_) {
+                previewLine_->setPen(QPen(QColor("#10B981"), 2.4, Qt::DashLine));
+            }
+        } else if (previewLine_) {
+            const QColor baseCol =
+                (toolMode_ == EditorTool::QuickSection &&
+                 quickSectionActionMode_ == QuickSectionActionMode::Modify)
+                    ? QColor("#F59E0B")
+                    : QColor("#2563EB");
+            previewLine_->setPen(QPen(baseCol, 2.0, Qt::DashLine));
+        }
+    } else if (branchingFromStation_) {
+        const QPointF origin = stationCurrentPos(*branchingFromStation_);
+        double angleDeg = 0.0;
+        const QPointF sp = snapBranchPositionToFixedAngle(origin, event->scenePos(), &angleDeg);
+        if (previewLine_) {
+            previewLine_->setLine(QLineF(origin, sp));
+        }
+        if (previewStationDot_) {
+            previewStationDot_->setPos(sp);
+        }
+        const double distPx = std::hypot(sp.x() - origin.x(), sp.y() - origin.y());
+        emit reachabilityHintChanged(
+            QStringLiteral("从此站引出新车站 [%1]：方向 %2° · 距离 %3px（点击放置，右键或 Esc 取消）")
+                .arg(quickSectionTypeLabel(branchSectionType_))
+                .arg(qRound(angleDeg))
+                .arg(qRound(distPx)),
+            false);
+    } else if (toolMode_ == EditorTool::PickRoute && bridge_) {
+        auto* stItem = stationItemAt(event->scenePos());
+        if (hoveredStationItem_ && hoveredStationItem_ != stItem) {
+            hoveredStationItem_->setHoverHighlight(false);
+            hoveredStationItem_ = nullptr;
+        }
+        if (stItem) {
+            hoveredStationItem_ = stItem;
+            hoveredStationItem_->setHoverHighlight(true);
+            const auto* st = bridge_->document().railwayNetwork.getStation(stItem->stationId());
+            const QString targetName =
+                st ? QtSessionBridge::toQString(st->name)
+                   : QtSessionBridge::toQString(stItem->stationId());
+            if (pickAnchorStationId_ && !pickAnchorStationId_->empty() &&
+                *pickAnchorStationId_ != stItem->stationId()) {
+                const auto reach = logic::PathFinder::checkReachability(
+                    bridge_->document().railwayNetwork, *pickAnchorStationId_, stItem->stationId());
+                if (reach.reachable) {
+                    emit reachabilityHintChanged(
+                        QStringLiteral("可达车站: %1").arg(targetName), false);
+                } else {
+                    emit reachabilityHintChanged(
+                        QStringLiteral("不可达 (%1): %2")
+                            .arg(targetName, QtSessionBridge::toQString(reach.reasonMessage)),
+                        true);
+                }
+            } else {
+                emit reachabilityHintChanged(QStringLiteral("点击加入路径: %1").arg(targetName),
+                                             false);
+            }
+        }
+    }
+    QGraphicsScene::mouseMoveEvent(event);
+}
+
+void NetworkScene::mouseDoubleClickEvent(QGraphicsSceneMouseEvent* event) {
+    if (toolMode_ == EditorTool::BuildLine && buildingLineStations_.size() >= 2) {
+        finishBuildLine();
+        event->accept();
+        return;
+    }
+    QGraphicsScene::mouseDoubleClickEvent(event);
+}
+
+void NetworkScene::finishBuildLine() {
+    if (!bridge_ || buildingLineStations_.size() < 2) {
+        clearTransientPreviews();
+        return;
+    }
+    bool ok = false;
+    const QString lineName = QInputDialog::getText(
+        nullptr, QStringLiteral("创建逻辑线路"), QStringLiteral("线路名称:"),
+        QLineEdit::Normal,
+        QStringLiteral("线路 %1").arg(bridge_->document().railwayNetwork.lines().size() + 1), &ok);
+
+    if (ok && !lineName.trimmed().isEmpty()) {
+        core::Line line;
+        line.id = bridge_->session().generateId("line");
+        line.name = QtSessionBridge::fromQString(lineName.trimmed());
+        line.stationIds = buildingLineStations_;
+        line.sectionIds = buildingLineSections_;
+        bridge_->execute(
+            std::make_unique<app::CreateLineCommand>(std::move(line), bridge_->activeLayoutId()),
+            false);
+    }
+    clearTransientPreviews();
+    setToolMode(EditorTool::Select);
+}
+
+void NetworkScene::cycleOverlappingParallelSection() {
+    if (!bridge_) return;
+    const auto selSecs = selectedSectionIds();
+    if (selSecs.size() != 1) return;
+    const core::Section* cur = bridge_->document().railwayNetwork.getSection(selSecs.front());
+    if (!cur) return;
+
+    const auto peers =
+        bridge_->document().railwayNetwork.getSectionsBetween(cur->startStationId, cur->endStationId);
+    if (peers.size() <= 1) return;
+
+    std::vector<core::SectionID> sortedIds;
+    for (const auto* s : peers) {
+        if (findSectionItem(s->id) && findSectionItem(s->id)->isVisible()) {
+            sortedIds.push_back(s->id);
+        }
+    }
+    if (sortedIds.size() <= 1) return;
+    std::sort(sortedIds.begin(), sortedIds.end());
+
+    auto it = std::find(sortedIds.begin(), sortedIds.end(), cur->id);
+    std::size_t nextIdx = (it == sortedIds.end()) ? 0 : (static_cast<std::size_t>(it - sortedIds.begin()) + 1) % sortedIds.size();
+    selectEntities({}, {sortedIds[nextIdx]});
+}
+
+void NetworkScene::keyPressEvent(QKeyEvent* event) {
+    if (event->key() == Qt::Key_Escape) {
+        const bool wasBranching = branchingFromStation_.has_value();
+        if (toolMode_ == EditorTool::BuildLine && buildingLineStations_.size() >= 2) {
+            finishBuildLine();
+        } else {
+            clearTransientPreviews();
+            setToolMode(EditorTool::Select);
+        }
+        if (wasBranching) {
+            emit reachabilityHintChanged(QString(), false);
+        }
+        event->accept();
+        return;
+    }
+
+    if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+        if (toolMode_ == EditorTool::BuildLine && buildingLineStations_.size() >= 2) {
+            finishBuildLine();
+            event->accept();
+            return;
+        }
+    }
+
+    if (event->key() == Qt::Key_Tab) {
+        cycleOverlappingParallelSection();
+        event->accept();
+        return;
+    }
+
+    if (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace) {
+        deleteSelectedEntities();
+        event->accept();
+        return;
+    }
+
+    // 方向键微调选中车站位置
+    if (event->key() == Qt::Key_Left || event->key() == Qt::Key_Right ||
+        event->key() == Qt::Key_Up || event->key() == Qt::Key_Down) {
+        const auto selSt = selectedStationIds();
+        if (!selSt.empty() && bridge_ && bridge_->activeLayout()) {
+            const double baseStep =
+                bridge_->activeLayout()->layoutConfig.snapToGrid
+                    ? bridge_->activeLayout()->layoutConfig.gridSize
+                    : 2.0;
+            const double step = (event->modifiers() & Qt::ShiftModifier) ? baseStep * 5.0 : baseStep;
+            double dx = 0.0, dy = 0.0;
+            if (event->key() == Qt::Key_Left) dx = -step;
+            if (event->key() == Qt::Key_Right) dx = step;
+            if (event->key() == Qt::Key_Up) dy = -step;
+            if (event->key() == Qt::Key_Down) dy = step;
+
+            std::unordered_map<core::StationID, core::Point2D> nextPos;
+            for (const auto& sid : selSt) {
+                const QPointF p = stationCurrentPos(sid);
+                nextPos[sid] = core::Point2D{p.x() + dx, p.y() + dy};
+            }
+            bridge_->execute(
+                std::make_unique<app::MoveStationCommand>(bridge_->activeLayoutId(),
+                                                          std::move(nextPos), "方向键微调车站"),
+                true);
+            event->accept();
+            return;
+        }
+    }
+
+    QGraphicsScene::keyPressEvent(event);
+}
+
+void NetworkScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
+    if (!bridge_) return;
+
+    if (auto* stItem = stationItemAt(event->scenePos())) {
+        if (!stItem->isSelected()) {
+            selectEntities({stItem->stationId()}, {});
+        }
+        const core::StationID sid = stItem->stationId();
+        QMenu menu;
+        menu.addAction(QStringLiteral("重命名车站"), [this, sid]() { requestInlineRenameStation(sid); });
+        menu.addAction(QStringLiteral("重置标签位置"), [this, sid]() {
+            bridge_->execute(std::make_unique<app::MoveStationLabelCommand>(
+                                 bridge_->activeLayoutId(), sid, core::Offset2D{10.0, -28.0}),
+                             false);
+        });
+        menu.addAction(QStringLiteral("从此站创建区间"), [this, sid]() { startAddSectionFrom(sid); });
+        menu.addAction(
+            QStringLiteral("从此站引出新车站 (%1)").arg(quickSectionTypeLabel(branchSectionType_)),
+            [this, sid]() { startBranchNewStationFrom(sid); });
+        QMenu* branchTypeMenu = menu.addMenu(QStringLiteral("引出新车站默认区间类型"));
+        auto* branchTypeGroup = new QActionGroup(branchTypeMenu);
+        branchTypeGroup->setExclusive(true);
+        const QuickSectionType allTypes[] = {
+            QuickSectionType::Bidirectional,
+            QuickSectionType::DoubleTrack,
+            QuickSectionType::ForwardOnly,
+            QuickSectionType::BackwardOnly,
+        };
+        for (QuickSectionType t : allTypes) {
+            QAction* act = branchTypeMenu->addAction(quickSectionTypeLabel(t));
+            act->setCheckable(true);
+            act->setChecked(branchSectionType_ == t);
+            branchTypeGroup->addAction(act);
+            connect(act, &QAction::triggered, this, [this, t]() {
+                setBranchSectionType(t);
+                AppSettings::instance().setDefaultBranchSectionType(t);
+            });
+        }
+        menu.addAction(QStringLiteral("从此站构建线路"), [this, sid]() { startBuildLineWithStation(sid); });
+        menu.addAction(QStringLiteral("查看车站时刻表"), [this, sid]() {
+            emit stationTimetableRequested(QtSessionBridge::toQString(sid));
+        });
+        menu.addSeparator();
+        menu.addAction(QStringLiteral("删除车站..."), [this]() { deleteSelectedEntities(); });
+        menu.exec(event->screenPos());
+        event->accept();
+        return;
+    }
+
+    if (auto* secItem = sectionItemAt(event->scenePos())) {
+        if (!secItem->isSelected()) {
+            selectEntities({}, {secItem->sectionId()});
+        }
+        const core::SectionID secId = secItem->sectionId();
+        const core::Section* sec = bridge_->document().railwayNetwork.getSection(secId);
+
+        QMenu menu;
+        menu.addAction(QStringLiteral("切换曲线控制点 (0/1/2 点)"),
+                       [this, secId]() { addOrCycleControlPoints(secId); });
+        menu.addAction(QStringLiteral("重置为直线"), [this, secId]() { resetSectionCurve(secId); });
+        if (sec && sec->direction != core::SectionDirection::Bidirectional) {
+            menu.addAction(QStringLiteral("反转区间方向"), [this, secId]() {
+                bridge_->execute(std::make_unique<app::FlipSectionDirectionCommand>(secId), false);
+            });
+        }
+        menu.addAction(QStringLiteral("在区间中间插入车站并拆分"), [this, secId, event]() {
+            const std::string stId = bridge_->session().generateId("st");
+            const std::string secL = bridge_->session().generateId("sec");
+            const std::string secR = bridge_->session().generateId("sec");
+            const std::string stName =
+                "新车站 " +
+                std::to_string(bridge_->document().railwayNetwork.stations().size() + 1);
+            const QPointF p = constrainStationDragPosition(event->scenePos());
+            auto macro = app::buildSplitSectionWithStationCommand(
+                bridge_->document(), secId, stId, stName, core::Point2D{p.x(), p.y()}, secL, secR,
+                bridge_->activeLayoutId());
+            if (bridge_->execute(std::move(macro), false).success) {
+                selectEntities({stId}, {});
+                requestInlineRenameStation(stId);
+            }
+        });
+        menu.addSeparator();
+        menu.addAction(QStringLiteral("删除区间..."), [this]() { deleteSelectedEntities(); });
+        menu.exec(event->screenPos());
+        event->accept();
+        return;
+    }
+
+    // 空白处右键菜单
+    QMenu menu;
+    const QPointF sp = constrainStationDragPosition(event->scenePos());
+    menu.addAction(QStringLiteral("在此处添加车站"), [this, sp]() {
+        const std::string newId = bridge_->session().generateId("st");
+        core::Station st;
+        st.id = newId;
+        st.name = "新车站 " + std::to_string(bridge_->document().railwayNetwork.stations().size() + 1);
+        auto cmd = std::make_unique<app::CreateStationCommand>(
+            std::move(st), bridge_->activeLayoutId(), core::Point2D{sp.x(), sp.y()});
+        if (bridge_->execute(std::move(cmd), false).success) {
+            selectEntities({newId}, {});
+            requestInlineRenameStation(newId);
+        }
+    });
+    if (!clipboardStationIds_.empty()) {
+        menu.addAction(QStringLiteral("粘贴副本"), [this]() { duplicatePasteFromClipboard(); });
+    }
+    menu.addAction(QStringLiteral("全选"), [this]() {
+        for (auto* item : items()) {
+            if (item->flags().testFlag(QGraphicsItem::ItemIsSelectable) && item->isVisible()) {
+                item->setSelected(true);
+            }
+        }
+    });
+    menu.exec(event->screenPos());
+    event->accept();
+}
+
+void NetworkScene::deleteSelectedEntities() {
+    if (!bridge_) return;
+    const auto stIds = selectedStationIds();
+    const auto secIds = selectedSectionIds();
+    if (stIds.empty() && secIds.empty()) return;
+
+    const auto& doc = bridge_->document();
+    std::unordered_set<core::SectionID> impactedSections(secIds.begin(), secIds.end());
+    std::unordered_set<core::LineID> impactedLines;
+    std::unordered_set<core::TrainID> impactedTrains;
+
+    for (const auto& sid : stIds) {
+        const auto imp = app::inspectStationDeletionImpact(doc, sid);
+        impactedSections.insert(imp.affectedSectionIds.begin(), imp.affectedSectionIds.end());
+        impactedLines.insert(imp.affectedLineIds.begin(), imp.affectedLineIds.end());
+        impactedTrains.insert(imp.affectedTrainIds.begin(), imp.affectedTrainIds.end());
+    }
+    for (const auto& secId : secIds) {
+        const auto imp = app::inspectSectionDeletionImpact(doc, secId);
+        impactedLines.insert(imp.affectedLineIds.begin(), imp.affectedLineIds.end());
+        impactedTrains.insert(imp.affectedTrainIds.begin(), imp.affectedTrainIds.end());
+    }
+
+    const QString summary = QStringLiteral("已选中 %1 个车站、%2 个区间")
+                                .arg(stIds.size())
+                                .arg(secIds.size());
+    const QString details = QStringLiteral(
+                                "若彻底删除，将级联移除 %1 条相关区间、清理 %2 条受影响逻辑线路，\n"
+                                "并清空 %3 趟受影响列车的路径与时刻表（支持一步撤销恢复）；\n"
+                                "若仅从当前布局隐藏，铁路网络数据与其它布局均保持不变。")
+                                .arg(impactedSections.size())
+                                .arg(impactedLines.size())
+                                .arg(impactedTrains.size());
+
+    DeleteConfirmDialog dlg(QStringLiteral("确认删除或隐藏"), summary, details,
+                            !impactedLines.empty() && stIds.empty());
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    const auto action = dlg.chosenAction();
+    if (action == DeleteConfirmDialog::Action::HideFromLayout) {
+        auto macro = std::make_unique<app::MacroCommand>("从当前布局隐藏元素");
+        for (const auto& sid : stIds) {
+            macro->addCommand(std::make_unique<app::SetStationVisibleCommand>(
+                bridge_->activeLayoutId(), sid, false));
+        }
+        if (const auto* layout = bridge_->activeLayout()) {
+            for (const auto& secId : secIds) {
+                auto it = layout->sectionLayouts.find(secId);
+                if (it != layout->sectionLayouts.end()) {
+                    core::SectionLayout next = it->second;
+                    next.visible = false;
+                    macro->addCommand(std::make_unique<app::ModifySectionLayoutCommand>(
+                        bridge_->activeLayoutId(), secId, std::move(next), "隐藏区间"));
+                }
+            }
+        }
+        bridge_->execute(std::move(macro), false);
+    } else if (action == DeleteConfirmDialog::Action::DeleteEntity) {
+        auto macro = std::make_unique<app::MacroCommand>("彻底删除选中元素");
+        // 单独选中的区间先处理（未包含在选中车站的级联区间中）
+        std::unordered_set<core::StationID> stSet(stIds.begin(), stIds.end());
+        if (stIds.size() <= 1) {
+            for (const auto& secId : secIds) {
+                const core::Section* sec = doc.railwayNetwork.getSection(secId);
+                if (!sec) continue;
+                if (stSet.count(sec->startStationId) == 0 && stSet.count(sec->endStationId) == 0) {
+                    auto sub = app::buildCascadeDeleteSectionCommand(doc, secId,
+                                                                     dlg.deleteAffectedLines());
+                    macro->addCommand(std::move(sub));
+                }
+            }
+            if (stIds.size() == 1) {
+                macro->addCommand(app::buildCascadeDeleteStationCommand(doc, stIds.front()));
+            }
+        } else {
+            for (const auto& trainId : impactedTrains) {
+                macro->addCommand(std::make_unique<app::ClearTrainRouteCommand>(trainId));
+            }
+            for (const auto& secId : secIds) {
+                const core::Section* sec = doc.railwayNetwork.getSection(secId);
+                if (!sec) continue;
+                if (stSet.count(sec->startStationId) == 0 && stSet.count(sec->endStationId) == 0) {
+                    auto sub = app::buildCascadeDeleteSectionCommand(
+                        doc, secId, dlg.deleteAffectedLines(), false);
+                    macro->addCommand(std::move(sub));
+                }
+            }
+            // 多站批量删除：先统一清理去重后的线路与区间，再依次删除车站，确保一步 Undo 完整恢复
+            std::unordered_set<core::SectionID> allSecs(secIds.begin(), secIds.end());
+            for (const auto& sid : stIds) {
+                for (const auto* s : doc.railwayNetwork.getConnectedSections(sid)) {
+                    allSecs.insert(s->id);
+                }
+            }
+            for (const auto& lineId : impactedLines) {
+                const core::Line* orig = doc.railwayNetwork.getLine(lineId);
+                if (!orig) continue;
+                core::Line cleaned = *orig;
+                std::vector<std::vector<core::StationID>> segSt;
+                std::vector<std::vector<core::SectionID>> segSec;
+                std::vector<core::StationID> curSt;
+                std::vector<core::SectionID> curSec;
+                for (std::size_t i = 0; i < orig->sectionIds.size(); ++i) {
+                    const auto& u = orig->stationIds[i];
+                    const auto& v = orig->stationIds[i + 1];
+                    const auto& s = orig->sectionIds[i];
+                    if (stSet.count(u) == 0 && stSet.count(v) == 0 && allSecs.count(s) == 0) {
+                        if (curSt.empty()) curSt.push_back(u);
+                        curSt.push_back(v);
+                        curSec.push_back(s);
+                    } else if (!curSt.empty()) {
+                        segSt.push_back(std::move(curSt));
+                        segSec.push_back(std::move(curSec));
+                        curSt.clear();
+                        curSec.clear();
+                    }
+                }
+                if (!curSt.empty()) {
+                    segSt.push_back(std::move(curSt));
+                    segSec.push_back(std::move(curSec));
+                }
+                if (segSt.empty()) {
+                    macro->addCommand(std::make_unique<app::DeleteLineCommand>(lineId));
+                } else {
+                    std::size_t best = 0;
+                    for (std::size_t k = 1; k < segSt.size(); ++k) {
+                        if (segSt[k].size() > segSt[best].size()) best = k;
+                    }
+                    cleaned.stationIds = std::move(segSt[best]);
+                    cleaned.sectionIds = std::move(segSec[best]);
+                    macro->addCommand(std::make_unique<app::EditLineCommand>(std::move(cleaned)));
+                }
+            }
+            for (const auto& secId : allSecs) {
+                macro->addCommand(std::make_unique<app::DeleteSectionRawCommand>(secId));
+            }
+            for (const auto& sid : stIds) {
+                macro->addCommand(app::buildCascadeDeleteStationCommand(doc, sid, false));
+            }
+        }
+        clearSelection();
+        bridge_->execute(std::move(macro), false);
+    }
+}
+
+void NetworkScene::copySelectedToClipboard() {
+    clipboardStationIds_ = selectedStationIds();
+}
+
+void NetworkScene::duplicatePasteFromClipboard() {
+    if (!bridge_ || clipboardStationIds_.empty()) return;
+    const auto& doc = bridge_->document();
+    std::unordered_set<core::StationID> stSet(clipboardStationIds_.begin(),
+                                              clipboardStationIds_.end());
+
+    std::unordered_map<core::StationID, core::StationID> newStMap;
+    for (const auto& sid : clipboardStationIds_) {
+        newStMap[sid] = bridge_->session().generateId("st");
+    }
+
+    std::unordered_map<core::SectionID, core::SectionID> newSecMap;
+    for (const auto& [secId, sec] : doc.railwayNetwork.sections()) {
+        if (stSet.count(sec.startStationId) > 0 && stSet.count(sec.endStationId) > 0) {
+            newSecMap[secId] = bridge_->session().generateId("sec");
+        }
+    }
+
+    auto macro = app::buildPasteSelectionCommand(doc, bridge_->activeLayoutId(),
+                                                 clipboardStationIds_, newStMap, newSecMap);
+    if (bridge_->execute(std::move(macro), false).success) {
+        std::vector<core::StationID> pastedIds;
+        for (const auto& [_, nid] : newStMap) {
+            pastedIds.push_back(nid);
+        }
+        selectEntities(pastedIds, {});
+    }
+}
+
+void NetworkScene::addOrCycleControlPoints(const core::SectionID& sectionId) {
+    if (!bridge_ || !bridge_->activeLayout()) return;
+    const auto& layout = *bridge_->activeLayout();
+    const core::Section* sec = bridge_->document().railwayNetwork.getSection(sectionId);
+    auto sclIt = layout.sectionLayouts.find(sectionId);
+    if (!sec || sclIt == layout.sectionLayouts.end()) return;
+
+    const QPointF p0 = stationCurrentPos(sec->startStationId);
+    const QPointF p1 = stationCurrentPos(sec->endStationId);
+    const QPointF delta = p1 - p0;
+    const QPointF nrm = unitNormalVec(p0, p1);
+
+    core::SectionLayout next = sclIt->second;
+    if (next.controlPoints.empty()) {
+        // 0 -> 1 个控制点（默认垂直偏移 35 像素）
+        next.controlPoints = {core::Offset2D{nrm.x() * 35.0, nrm.y() * 35.0}};
+    } else if (next.controlPoints.size() == 1) {
+        // 1 -> 2 个控制点（三次贝塞尔 S 型或平滑弧）
+        next.controlPoints = {
+            core::Offset2D{delta.x() * 0.25 + nrm.x() * 35.0,
+                           delta.y() * 0.25 + nrm.y() * 35.0},
+            core::Offset2D{-delta.x() * 0.25 - nrm.x() * 35.0,
+                           -delta.y() * 0.25 - nrm.y() * 35.0},
+        };
+    } else {
+        // 2 -> 0 重置直线
+        next.controlPoints.clear();
+    }
+
+    bridge_->execute(
+        std::make_unique<app::ModifySectionLayoutCommand>(
+            bridge_->activeLayoutId(), sectionId, std::move(next), "切换区间曲线控制点"),
+        false);
+}
+
+void NetworkScene::resetSectionCurve(const core::SectionID& sectionId) {
+    if (!bridge_ || !bridge_->activeLayout()) return;
+    auto sclIt = bridge_->activeLayout()->sectionLayouts.find(sectionId);
+    if (sclIt == bridge_->activeLayout()->sectionLayouts.end()) return;
+    core::SectionLayout next = sclIt->second;
+    next.controlPoints.clear();
+    bridge_->execute(
+        std::make_unique<app::ModifySectionLayoutCommand>(
+            bridge_->activeLayoutId(), sectionId, std::move(next), "重置区间为直线"),
+        false);
+}
+
+void NetworkScene::startAddSectionFrom(const core::StationID& stationId) {
+    setToolMode(EditorTool::AddSection);
+    pendingSectionStart_ = stationId;
+    const QPointF p = stationCurrentPos(stationId);
+    previewLine_ = addLine(QLineF(p, p), QPen(QColor("#2563EB"), 2.0, Qt::DashLine));
+    previewLine_->setZValue(5.0);
+}
+
+QPointF NetworkScene::snapBranchPositionToFixedAngle(const QPointF& origin,
+                                                      const QPointF& rawScenePos,
+                                                      double* outAngleDeg) const {
+    const double dx = rawScenePos.x() - origin.x();
+    const double dy = rawScenePos.y() - origin.y();
+    double dist = std::hypot(dx, dy);
+
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kStep = kPi / 4.0;
+    int sector = 0;
+    if (dist < 1e-3) {
+        dist = 120.0;
+    } else {
+        sector = static_cast<int>(std::llround(std::atan2(dy, dx) / kStep));
+        dist = std::max(dist, 60.0);
+    }
+
+    if (bridge_ && bridge_->activeLayout()) {
+        const auto& cfg = bridge_->activeLayout()->layoutConfig;
+        if (cfg.snapToGrid && cfg.gridSize > 1.0) {
+            dist = std::max(cfg.gridSize, std::round(dist / cfg.gridSize) * cfg.gridSize);
+        }
+    }
+
+    const double snappedRad = static_cast<double>(sector) * kStep;
+    double deg = static_cast<double>(sector) * 45.0;
+    while (deg < 0.0) deg += 360.0;
+    while (deg >= 360.0) deg -= 360.0;
+    if (outAngleDeg) {
+        *outAngleDeg = deg;
+    }
+    return QPointF(origin.x() + dist * std::cos(snappedRad),
+                   origin.y() + dist * std::sin(snappedRad));
+}
+
+void NetworkScene::startBranchNewStationFrom(const core::StationID& stationId) {
+    if (!bridge_ || !bridge_->document().railwayNetwork.getStation(stationId)) return;
+    setToolMode(EditorTool::Select);
+    clearTransientPreviews();
+    branchingFromStation_ = stationId;
+
+    const QPointF p = stationCurrentPos(stationId);
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kRayLen = 2400.0;
+    QPen rayPen(QColor(148, 163, 184, 110), 1.0, Qt::DotLine);
+    rayPen.setCosmetic(true);
+    for (int i = 0; i < 8; ++i) {
+        const double ang = static_cast<double>(i) * (kPi / 4.0);
+        const QPointF endPt(p.x() + kRayLen * std::cos(ang), p.y() + kRayLen * std::sin(ang));
+        auto* ray = addLine(QLineF(p, endPt), rayPen);
+        ray->setZValue(3.5);
+        branchGuideRays_.push_back(ray);
+    }
+
+    const QPointF initialTarget(p.x() + 120.0, p.y());
+    previewLine_ = addLine(QLineF(p, initialTarget), QPen(QColor("#2563EB"), 2.0, Qt::DashLine));
+    previewLine_->setZValue(5.0);
+
+    previewStationDot_ = addEllipse(QRectF(-6.0, -6.0, 12.0, 12.0),
+                                    QPen(QColor("#2563EB"), 2.0),
+                                    QBrush(QColor(255, 255, 255, 220)));
+    previewStationDot_->setPos(initialTarget);
+    previewStationDot_->setZValue(6.0);
+
+    emit branchingStateChanged(true);
+    emit reachabilityHintChanged(
+        QStringLiteral("从此站引出新车站 [%1]：固定 45° 方向，点击放置，右键或 Esc 取消")
+            .arg(quickSectionTypeLabel(branchSectionType_)),
+        false);
+}
+
+core::StationID NetworkScene::branchNewStationFrom(const core::StationID& fromStationId,
+                                                     const QPointF& targetScenePos,
+                                                     bool openInlineRename) {
+    if (!bridge_) return {};
+    const auto& doc = bridge_->document();
+    const auto& net = doc.railwayNetwork;
+    if (!net.getStation(fromStationId)) return {};
+
+    const QPointF origin = stationCurrentPos(fromStationId);
+    const QPointF sp = snapBranchPositionToFixedAngle(origin, targetScenePos);
+    const core::StationID newId = bridge_->session().generateId("st");
+
+    core::SectionNetID netId = activeNetId_;
+    const core::SectionNet* chosenNet = net.getSectionNet(netId);
+    if (!chosenNet) {
+        netId = core::RailwayNetwork::kDefaultNetId;
+        chosenNet = net.getSectionNet(netId);
+    }
+
+    QuickSectionType effectiveType = branchSectionType_;
+    if (quickDoubleTrack_ && effectiveType == QuickSectionType::Bidirectional) {
+        effectiveType = QuickSectionType::DoubleTrack;
+    }
+    if (effectiveType == QuickSectionType::DoubleTrack && (!chosenNet || !chosenNet->isDoubleLine)) {
+        emit reachabilityHintChanged(
+            QStringLiteral("当前区间网为单线网，无法创建对向双线连接"), true);
+        return {};
+    }
+
+    auto macro = std::make_unique<app::MacroCommand>("从此站引出新车站");
+
+    core::Station st;
+    st.id = newId;
+    st.name = "新车站 " + std::to_string(net.stations().size() + 1);
+    st.level = 0;
+    macro->addCommand(std::make_unique<app::CreateStationCommand>(
+        std::move(st), bridge_->activeLayoutId(), core::Point2D{sp.x(), sp.y()}));
+
+    if (effectiveType == QuickSectionType::DoubleTrack) {
+        core::Section fwd;
+        fwd.id = bridge_->session().generateId("sec");
+        fwd.name = "正向线";
+        fwd.startStationId = fromStationId;
+        fwd.endStationId = newId;
+        fwd.direction = core::SectionDirection::ForwardOnly;
+        fwd.sectionNetId = netId;
+
+        core::Section bwd;
+        bwd.id = bridge_->session().generateId("sec");
+        bwd.name = "反向线";
+        bwd.startStationId = fromStationId;
+        bwd.endStationId = newId;
+        bwd.direction = core::SectionDirection::BackwardOnly;
+        bwd.sectionNetId = netId;
+
+        macro->addCommand(std::make_unique<app::CreateSectionCommand>(
+            std::move(fwd), bridge_->activeLayoutId(), 4.0));
+        macro->addCommand(std::make_unique<app::CreateSectionCommand>(
+            std::move(bwd), bridge_->activeLayoutId(), -4.0));
+    } else {
+        core::Section sec;
+        sec.id = bridge_->session().generateId("sec");
+        sec.startStationId = fromStationId;
+        sec.endStationId = newId;
+        if (effectiveType == QuickSectionType::ForwardOnly) {
+            sec.direction = core::SectionDirection::ForwardOnly;
+        } else if (effectiveType == QuickSectionType::BackwardOnly) {
+            sec.direction = core::SectionDirection::BackwardOnly;
+        } else {
+            sec.direction = core::SectionDirection::Bidirectional;
+        }
+        sec.sectionNetId = netId;
+        macro->addCommand(std::make_unique<app::CreateSectionCommand>(
+            std::move(sec), bridge_->activeLayoutId(), 0.0));
+    }
+
+    if (bridge_->execute(std::move(macro), false).success) {
+        selectEntities({newId}, {});
+        if (openInlineRename) {
+            requestInlineRenameStation(newId);
+        }
+        return newId;
+    }
+    return {};
+}
+
+bool NetworkScene::quickCreateSectionBetween(const core::StationID& fromId,
+                                             const core::StationID& toId) {
+    if (!bridge_ || fromId == toId) return false;
+    const auto& doc = bridge_->document();
+    const auto& net = doc.railwayNetwork;
+    const core::Station* stFrom = net.getStation(fromId);
+    const core::Station* stTo = net.getStation(toId);
+    if (!stFrom || !stTo) return false;
+
+    core::SectionNetID netId = quickSectionNetId_;
+    const core::SectionNet* chosenNet = net.getSectionNet(netId);
+    if (!chosenNet) {
+        netId = core::RailwayNetwork::kDefaultNetId;
+        chosenNet = net.getSectionNet(netId);
+    }
+    if (!chosenNet) return false;
+
+    if (quickSectionType_ == QuickSectionType::DoubleTrack && !chosenNet->isDoubleLine) {
+        emit reachabilityHintChanged(
+            QStringLiteral("所选 SectionNet 为单线网，无法快速新建对向双线区间"), true);
+        return false;
+    }
+
+    const std::string baseName = stFrom->name + " - " + stTo->name;
+    core::OperationResult<void> res = core::OperationResult<void>::fail("UNKNOWN", "未执行");
+    if (quickSectionType_ == QuickSectionType::DoubleTrack) {
+        const auto id1 = bridge_->session().generateId("sec");
+        const auto id2 = bridge_->session().generateId("sec");
+        auto macro = app::buildCreateDoubleTrackCommand(
+            doc, fromId, toId, netId, id1, id2, baseName, quickSectionRunTime_,
+            bridge_->activeLayoutId());
+        res = bridge_->execute(std::move(macro), false);
+    } else {
+        core::Section sec;
+        sec.id = bridge_->session().generateId("sec");
+        sec.name = baseName;
+        sec.startStationId = fromId;
+        sec.endStationId = toId;
+        sec.baseRunTime = quickSectionRunTime_;
+        sec.sectionNetId = netId;
+        if (quickSectionType_ == QuickSectionType::ForwardOnly) {
+            sec.direction = core::SectionDirection::ForwardOnly;
+        } else if (quickSectionType_ == QuickSectionType::BackwardOnly) {
+            sec.direction = core::SectionDirection::BackwardOnly;
+        } else {
+            sec.direction = core::SectionDirection::Bidirectional;
+        }
+        res = bridge_->execute(
+            std::make_unique<app::CreateSectionCommand>(std::move(sec), bridge_->activeLayoutId()),
+            false);
+    }
+
+    if (!res.success) {
+        emit reachabilityHintChanged(
+            QStringLiteral("快速创建区间失败: %1").arg(QtSessionBridge::toQString(res.errorMessage)),
+            true);
+        return false;
+    }
+
+    emit reachabilityHintChanged(
+        QStringLiteral("已快速创建%1区间: %2 → %3")
+            .arg(quickSectionTypeLabel(quickSectionType_),
+                 QtSessionBridge::toQString(stFrom->name),
+                 QtSessionBridge::toQString(stTo->name)),
+        false);
+    return true;
+}
+
+bool NetworkScene::quickModifySections(const std::vector<core::SectionID>& sectionIds,
+                                       const std::optional<core::StationID>& preferredStart) {
+    if (!bridge_) return false;
+    const auto& doc = bridge_->document();
+    const auto& net = doc.railwayNetwork;
+
+    core::SectionNetID netId = quickSectionNetId_;
+    const core::SectionNet* targetNet = net.getSectionNet(netId);
+    if (!targetNet) {
+        netId = core::RailwayNetwork::kDefaultNetId;
+        targetNet = net.getSectionNet(netId);
+    }
+    if (!targetNet) return false;
+
+    if (quickSectionType_ == QuickSectionType::DoubleTrack && !targetNet->isDoubleLine) {
+        emit reachabilityHintChanged(
+            QStringLiteral("所选 SectionNet 为单线网，无法批量修改为对向双线"), true);
+        return false;
+    }
+
+    using PairKey = std::pair<core::StationID, core::StationID>;
+    std::vector<PairKey> groupOrder;
+    std::map<PairKey, std::vector<core::SectionID>> groups;
+    std::unordered_set<core::SectionID> seen;
+    for (const auto& secId : sectionIds) {
+        if (!seen.insert(secId).second) continue;
+        const core::Section* sec = net.getSection(secId);
+        if (!sec) continue;
+        const PairKey key = (sec->startStationId <= sec->endStationId)
+                                ? std::make_pair(sec->startStationId, sec->endStationId)
+                                : std::make_pair(sec->endStationId, sec->startStationId);
+        if (groups.find(key) == groups.end()) {
+            groupOrder.push_back(key);
+        }
+        groups[key].push_back(secId);
+    }
+
+    if (groups.empty()) {
+        emit reachabilityHintChanged(QStringLiteral("请先框选区间或选择起终点站以进行批量修改"),
+                                     true);
+        return false;
+    }
+
+    auto macro = std::make_unique<app::MacroCommand>("快速批量修改区间");
+    int modifiedPairCount = 0;
+
+    for (const auto& pairKey : groupOrder) {
+        const auto& group = groups[pairKey];
+        const core::Section* firstSec = net.getSection(group.front());
+        if (!firstSec) continue;
+
+        core::StationID fromId = firstSec->startStationId;
+        core::StationID toId = firstSec->endStationId;
+        if (preferredStart &&
+            (*preferredStart == pairKey.first || *preferredStart == pairKey.second)) {
+            fromId = *preferredStart;
+            toId = (*preferredStart == pairKey.first) ? pairKey.second : pairKey.first;
+        }
+        const std::optional<core::Duration> runTime =
+            quickSectionRunTime_.has_value() ? quickSectionRunTime_ : firstSec->baseRunTime;
+
+        if (quickSectionType_ == QuickSectionType::DoubleTrack) {
+            if (group.size() == 1) {
+                core::Section updated = *firstSec;
+                updated.direction = (updated.startStationId == fromId)
+                                        ? core::SectionDirection::ForwardOnly
+                                        : core::SectionDirection::BackwardOnly;
+                updated.sectionNetId = netId;
+                updated.baseRunTime = runTime;
+                macro->addCommand(std::make_unique<app::ModifySectionCommand>(std::move(updated)));
+
+                core::Section companion;
+                companion.id = bridge_->session().generateId("sec");
+                companion.name =
+                    firstSec->name.empty() ? "反向线" : firstSec->name + " (对向)";
+                companion.startStationId = fromId;
+                companion.endStationId = toId;
+                companion.baseRunTime = runTime;
+                companion.direction = core::SectionDirection::BackwardOnly;
+                companion.sectionNetId = netId;
+                macro->addCommand(std::make_unique<app::CreateSectionCommand>(
+                    std::move(companion), bridge_->activeLayoutId(), -4.0));
+                macro->addCommand(std::make_unique<app::RebalanceParallelSectionsCommand>(
+                    pairKey.first, pairKey.second, 8.0, true));
+            } else {
+                core::Section s0 = *net.getSection(group[0]);
+                s0.direction = (s0.startStationId == fromId)
+                                   ? core::SectionDirection::ForwardOnly
+                                   : core::SectionDirection::BackwardOnly;
+                s0.sectionNetId = netId;
+                s0.baseRunTime = runTime;
+                macro->addCommand(std::make_unique<app::ModifySectionCommand>(std::move(s0)));
+
+                core::Section s1 = *net.getSection(group[1]);
+                s1.direction = (s1.startStationId == fromId)
+                                   ? core::SectionDirection::BackwardOnly
+                                   : core::SectionDirection::ForwardOnly;
+                s1.sectionNetId = netId;
+                s1.baseRunTime = runTime;
+                macro->addCommand(std::make_unique<app::ModifySectionCommand>(std::move(s1)));
+
+                for (std::size_t i = 2; i < group.size(); ++i) {
+                    core::Section extra = *net.getSection(group[i]);
+                    extra.sectionNetId = netId;
+                    extra.baseRunTime = runTime;
+                    macro->addCommand(
+                        std::make_unique<app::ModifySectionCommand>(std::move(extra)));
+                }
+                macro->addCommand(std::make_unique<app::RebalanceParallelSectionsCommand>(
+                    pairKey.first, pairKey.second, 8.0, true));
+            }
+        } else {
+            auto targetDirFor = [&](const core::Section& sec) -> core::SectionDirection {
+                if (quickSectionType_ == QuickSectionType::Bidirectional) {
+                    return core::SectionDirection::Bidirectional;
+                }
+                if (quickSectionType_ == QuickSectionType::ForwardOnly) {
+                    return (sec.startStationId == fromId) ? core::SectionDirection::ForwardOnly
+                                                          : core::SectionDirection::BackwardOnly;
+                }
+                return (sec.startStationId == fromId) ? core::SectionDirection::BackwardOnly
+                                                      : core::SectionDirection::ForwardOnly;
+            };
+
+            // 先删除未被引用的多余平行区间，再修改保留区间方向，避免复线网中间状态触发方向冲突
+            std::vector<core::SectionID> keptExtras;
+            for (std::size_t i = 1; i < group.size(); ++i) {
+                const auto& extraId = group[i];
+                const auto impact = app::inspectSectionDeletionImpact(doc, extraId);
+                if (impact.affectedLineIds.empty() && impact.affectedTrainIds.empty()) {
+                    macro->addCommand(std::make_unique<app::DeleteSectionRawCommand>(extraId));
+                } else if (!targetNet->isDoubleLine) {
+                    emit reachabilityHintChanged(
+                        QStringLiteral("部分平行区间仍被线路或车次引用，无法缩减为单线网区间"),
+                        true);
+                    return false;
+                } else {
+                    keptExtras.push_back(extraId);
+                }
+            }
+
+            core::Section s0 = *firstSec;
+            s0.direction = targetDirFor(s0);
+            s0.sectionNetId = netId;
+            s0.baseRunTime = runTime;
+            macro->addCommand(std::make_unique<app::ModifySectionCommand>(std::move(s0)));
+
+            for (const auto& extraId : keptExtras) {
+                core::Section extra = *net.getSection(extraId);
+                extra.direction = targetDirFor(extra);
+                extra.sectionNetId = netId;
+                extra.baseRunTime = runTime;
+                macro->addCommand(
+                    std::make_unique<app::ModifySectionCommand>(std::move(extra)));
+            }
+            macro->addCommand(std::make_unique<app::RebalanceParallelSectionsCommand>(
+                pairKey.first, pairKey.second, 8.0, true));
+        }
+
+        ++modifiedPairCount;
+    }
+
+    const auto res = bridge_->execute(std::move(macro), false);
+    if (!res.success) {
+        emit reachabilityHintChanged(
+            QStringLiteral("批量修改区间失败: %1").arg(QtSessionBridge::toQString(res.errorMessage)),
+            true);
+        return false;
+    }
+
+    emit reachabilityHintChanged(
+        QStringLiteral("已批量修改 %1 组站间区间为 [%2]")
+            .arg(modifiedPairCount)
+            .arg(quickSectionTypeLabel(quickSectionType_)),
+        false);
+    return true;
+}
+
+bool NetworkScene::quickModifySectionsBetween(const core::StationID& fromId,
+                                              const core::StationID& toId) {
+    if (!bridge_ || fromId == toId) return false;
+    const auto peers = bridge_->document().railwayNetwork.getSectionsBetween(fromId, toId);
+    if (peers.empty()) {
+        emit reachabilityHintChanged(
+            QStringLiteral("起终点站之间暂无区间，可切换至“快速新增”模式创建"), true);
+        return false;
+    }
+    std::vector<core::SectionID> ids;
+    ids.reserve(peers.size());
+    for (const auto* s : peers) {
+        if (s) ids.push_back(s->id);
+    }
+    return quickModifySections(ids, fromId);
+}
+
+void NetworkScene::startBuildLineWithStation(const core::StationID& stationId) {
+    setToolMode(EditorTool::BuildLine);
+    buildingLineStations_.push_back(stationId);
+    QPainterPath p;
+    p.moveTo(stationCurrentPos(stationId));
+    previewLinePath_ = addPath(p, QPen(QColor("#F59E0B"), 4.0, Qt::DashLine));
+    previewLinePath_->setZValue(6.0);
+}
+
+}  // namespace railweave::gui

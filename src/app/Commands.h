@@ -1,0 +1,608 @@
+#pragma once
+
+#include "core/Data.h"
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
+
+namespace railweave::app {
+
+/// 统一命令基类（纯 C++17，不依赖 Qt）。
+class EditorCommand {
+public:
+    virtual ~EditorCommand() = default;
+
+    virtual std::string description() const = 0;
+    virtual int commandId() const { return -1; }
+
+    virtual core::OperationResult<void> execute(core::ProjectDocument& doc) = 0;
+    virtual core::OperationResult<void> undo(core::ProjectDocument& doc) = 0;
+
+    /// 支持连续同类微调（如拖动车站/控制点）合并为单步撤销。
+    virtual bool mergeWith(const EditorCommand* other) {
+        (void)other;
+        return false;
+    }
+
+    const std::vector<core::DataChangedEvent>& events() const { return events_; }
+    const std::vector<core::DataChangedEvent>& undoEvents() const { return undoEvents_; }
+
+protected:
+    std::vector<core::DataChangedEvent> events_;
+    std::vector<core::DataChangedEvent> undoEvents_;
+};
+
+/// 复合命令：正序执行所有子命令，逆序撤回，支持失败回滚。
+class MacroCommand : public EditorCommand {
+public:
+    explicit MacroCommand(std::string desc);
+
+    void addCommand(std::unique_ptr<EditorCommand> cmd);
+    bool isEmpty() const { return children_.empty(); }
+    std::size_t size() const { return children_.size(); }
+
+    std::string description() const override { return description_; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    std::string description_;
+    std::vector<std::unique_ptr<EditorCommand>> children_;
+};
+
+// ============================================================================
+// 车站命令
+// ============================================================================
+
+class CreateStationCommand : public EditorCommand {
+public:
+    CreateStationCommand(core::Station station,
+                         core::LayoutID activeLayoutId,
+                         core::Point2D pos);
+
+    std::string description() const override { return "创建车站: " + station_.name; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::Station station_;
+    core::LayoutID activeLayoutId_;
+    core::Point2D pos_;
+    std::vector<core::LayoutID> modifiedLayoutIds_;
+};
+
+class ModifyStationCommand : public EditorCommand {
+public:
+    explicit ModifyStationCommand(core::Station updated);
+
+    std::string description() const override { return "修改车站属性: " + updated_.name; }
+    int commandId() const override { return 102; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+    bool mergeWith(const EditorCommand* other) override;
+
+private:
+    core::Station updated_;
+    std::optional<core::Station> previous_;
+};
+
+class MoveStationCommand : public EditorCommand {
+public:
+    MoveStationCommand(core::LayoutID layoutId,
+                       std::unordered_map<core::StationID, core::Point2D> newPositions,
+                       std::string customDesc = {});
+
+    std::string description() const override;
+    int commandId() const override { return 103; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+    bool mergeWith(const EditorCommand* other) override;
+
+private:
+    core::LayoutID layoutId_;
+    std::unordered_map<core::StationID, core::Point2D> newPositions_;
+    std::unordered_map<core::StationID, core::Point2D> oldPositions_;
+    std::string customDesc_;
+};
+
+class MoveStationLabelCommand : public EditorCommand {
+public:
+    MoveStationLabelCommand(core::LayoutID layoutId,
+                            core::StationID stationId,
+                            core::Offset2D newOffset);
+
+    std::string description() const override { return "调整车站标签位置"; }
+    int commandId() const override { return 104; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+    bool mergeWith(const EditorCommand* other) override;
+
+private:
+    core::LayoutID layoutId_;
+    core::StationID stationId_;
+    core::Offset2D newOffset_;
+    core::Offset2D oldOffset_;
+};
+
+class SetStationVisibleCommand : public EditorCommand {
+public:
+    SetStationVisibleCommand(core::LayoutID layoutId,
+                             core::StationID stationId,
+                             bool visible);
+
+    std::string description() const override {
+        return visible_ ? "在当前布局显示车站" : "在当前布局隐藏车站";
+    }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::LayoutID layoutId_;
+    core::StationID stationId_;
+    bool visible_ = true;
+    bool oldVisible_ = true;
+};
+
+class ModifyStationLevelConfigCommand : public EditorCommand {
+public:
+    explicit ModifyStationLevelConfigCommand(core::StationLevelConfig newConfig);
+
+    std::string description() const override { return "修改车站规模等级名称"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::StationLevelConfig newConfig_;
+    core::StationLevelConfig oldConfig_;
+};
+
+// ============================================================================
+// 区间命令
+// ============================================================================
+
+class CreateSectionCommand : public EditorCommand {
+public:
+    CreateSectionCommand(core::Section section,
+                         core::LayoutID activeLayoutId,
+                         double parallelOffset = 0.0,
+                         std::string color = "#E60033");
+
+    std::string description() const override { return "创建区间"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::Section section_;
+    core::LayoutID activeLayoutId_;
+    double parallelOffset_ = 0.0;
+    std::string color_;
+    std::vector<core::LayoutID> modifiedLayoutIds_;
+    std::vector<std::tuple<core::LayoutID, core::SectionID, double>> previousPeerOffsets_;
+};
+
+/// 按无向站对自动重排平行区间偏移（消除视觉重叠，单线退化时归零居中）。
+class RebalanceParallelSectionsCommand : public EditorCommand {
+public:
+    RebalanceParallelSectionsCommand(core::StationID stationA,
+                                     core::StationID stationB,
+                                     double spacing = 8.0,
+                                     bool forceRecenterSingle = true);
+
+    std::string description() const override { return "重排平行区间视觉偏移"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::StationID stationA_;
+    core::StationID stationB_;
+    double spacing_ = 8.0;
+    bool forceRecenterSingle_ = true;
+    std::vector<std::tuple<core::LayoutID, core::SectionID, double>> previousOffsets_;
+};
+
+class DeleteSectionRawCommand : public EditorCommand {
+public:
+    explicit DeleteSectionRawCommand(core::SectionID sectionId);
+
+    std::string description() const override { return "删除区间"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::SectionID sectionId_;
+    std::optional<core::Section> previous_;
+    std::unordered_map<core::LayoutID, core::SectionLayout> previousLayouts_;
+};
+
+class ModifySectionCommand : public EditorCommand {
+public:
+    explicit ModifySectionCommand(core::Section updated);
+
+    std::string description() const override { return "修改区间属性"; }
+    int commandId() const override { return 202; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+    bool mergeWith(const EditorCommand* other) override;
+
+private:
+    core::Section updated_;
+    std::optional<core::Section> previous_;
+};
+
+class ChangeSectionNetCommand : public EditorCommand {
+public:
+    ChangeSectionNetCommand(core::SectionID sectionId, core::SectionNetID targetNetId);
+
+    std::string description() const override { return "更改区间所属 SectionNet"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::SectionID sectionId_;
+    core::SectionNetID targetNetId_;
+    core::SectionNetID oldNetId_;
+};
+
+class FlipSectionDirectionCommand : public EditorCommand {
+public:
+    explicit FlipSectionDirectionCommand(core::SectionID sectionId);
+
+    std::string description() const override { return "反转区间方向"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::SectionID sectionId_;
+    core::SectionDirection oldDir_ = core::SectionDirection::Bidirectional;
+};
+
+class ModifySectionLayoutCommand : public EditorCommand {
+public:
+    ModifySectionLayoutCommand(core::LayoutID layoutId,
+                               core::SectionID sectionId,
+                               core::SectionLayout newLayout,
+                               std::string customDesc = {});
+
+    std::string description() const override {
+        return customDesc_.empty() ? "修改区间图形布局" : customDesc_;
+    }
+    int commandId() const override { return 205; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+    bool mergeWith(const EditorCommand* other) override;
+
+private:
+    core::LayoutID layoutId_;
+    core::SectionID sectionId_;
+    core::SectionLayout newLayout_;
+    core::SectionLayout oldLayout_;
+    bool hadOldLayout_ = false;
+    std::string customDesc_;
+};
+
+// ============================================================================
+// SectionNet 命令
+// ============================================================================
+
+class CreateSectionNetCommand : public EditorCommand {
+public:
+    explicit CreateSectionNetCommand(core::SectionNet net);
+
+    std::string description() const override { return "新建 SectionNet: " + net_.name; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::SectionNet net_;
+};
+
+class ModifySectionNetCommand : public EditorCommand {
+public:
+    explicit ModifySectionNetCommand(core::SectionNet updated);
+
+    std::string description() const override { return "修改 SectionNet: " + updated_.name; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::SectionNet updated_;
+    std::optional<core::SectionNet> previous_;
+};
+
+class DeleteSectionNetCommand : public EditorCommand {
+public:
+    explicit DeleteSectionNetCommand(core::SectionNetID netId);
+
+    std::string description() const override { return "删除 SectionNet"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::SectionNetID netId_;
+    std::optional<core::SectionNet> previous_;
+};
+
+// ============================================================================
+// 逻辑线路（Line）命令
+// ============================================================================
+
+class CreateLineCommand : public EditorCommand {
+public:
+    CreateLineCommand(core::Line line,
+                      core::LayoutID activeLayoutId,
+                      std::string color = "#1976D2",
+                      double width = 3.0);
+
+    std::string description() const override { return "创建线路: " + line_.name; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::Line line_;
+    core::LayoutID activeLayoutId_;
+    std::string color_;
+    double width_ = 3.0;
+    std::vector<core::LayoutID> modifiedLayoutIds_;
+};
+
+class EditLineCommand : public EditorCommand {
+public:
+    explicit EditLineCommand(core::Line updated);
+
+    std::string description() const override { return "编辑线路: " + updated_.name; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::Line updated_;
+    std::optional<core::Line> previous_;
+};
+
+class DeleteLineCommand : public EditorCommand {
+public:
+    explicit DeleteLineCommand(core::LineID lineId);
+
+    std::string description() const override { return "删除线路"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::LineID lineId_;
+    std::optional<core::Line> previous_;
+    std::unordered_map<core::LayoutID, core::LineLayout> previousLayouts_;
+    std::unordered_map<core::LineID, std::optional<core::LineID>> clearedChildParents_;
+};
+
+class ModifyLineLayoutCommand : public EditorCommand {
+public:
+    ModifyLineLayoutCommand(core::LayoutID layoutId,
+                            core::LineID lineId,
+                            core::LineLayout updated);
+
+    std::string description() const override { return "修改线路样式"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::LayoutID layoutId_;
+    core::LineID lineId_;
+    core::LineLayout updated_;
+    core::LineLayout oldLayout_;
+    bool hadOld_ = false;
+};
+
+// ============================================================================
+// 多布局（NetworkLayout）命令
+// ============================================================================
+
+class CreateLayoutCommand : public EditorCommand {
+public:
+    explicit CreateLayoutCommand(core::NetworkLayout layout);
+
+    std::string description() const override { return "创建布局: " + layout_.name; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::NetworkLayout layout_;
+};
+
+class ModifyLayoutCommand : public EditorCommand {
+public:
+    ModifyLayoutCommand(core::LayoutID layoutId,
+                        std::string newName,
+                        core::NewEntityPolicy newPolicy,
+                        core::LayoutConfig newConfig);
+
+    std::string description() const override { return "修改布局属性: " + newName_; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::LayoutID layoutId_;
+    std::string newName_;
+    core::NewEntityPolicy newPolicy_ = core::NewEntityPolicy::AutoAdd;
+    core::LayoutConfig newConfig_;
+
+    std::string oldName_;
+    core::NewEntityPolicy oldPolicy_ = core::NewEntityPolicy::AutoAdd;
+    core::LayoutConfig oldConfig_;
+};
+
+class DeleteLayoutCommand : public EditorCommand {
+public:
+    explicit DeleteLayoutCommand(core::LayoutID layoutId);
+
+    std::string description() const override { return "删除布局"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::LayoutID layoutId_;
+    std::optional<core::NetworkLayout> previous_;
+};
+
+class AddStationToLayoutCommand : public EditorCommand {
+public:
+    AddStationToLayoutCommand(core::LayoutID layoutId, core::StationLayout stationLayout);
+
+    std::string description() const override { return "添加车站到当前布局"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::LayoutID layoutId_;
+    core::StationLayout stationLayout_;
+};
+
+class RemoveStationFromLayoutCommand : public EditorCommand {
+public:
+    RemoveStationFromLayoutCommand(core::LayoutID layoutId, core::StationID stationId);
+
+    std::string description() const override { return "从当前布局移除车站"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::LayoutID layoutId_;
+    core::StationID stationId_;
+    std::optional<core::StationLayout> previous_;
+};
+
+class AddSectionToLayoutCommand : public EditorCommand {
+public:
+    AddSectionToLayoutCommand(core::LayoutID layoutId, core::SectionLayout sectionLayout);
+
+    std::string description() const override { return "添加区间到当前布局"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::LayoutID layoutId_;
+    core::SectionLayout sectionLayout_;
+};
+
+class RemoveSectionFromLayoutCommand : public EditorCommand {
+public:
+    RemoveSectionFromLayoutCommand(core::LayoutID layoutId, core::SectionID sectionId);
+
+    std::string description() const override { return "从当前布局移除区间"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::LayoutID layoutId_;
+    core::SectionID sectionId_;
+    std::optional<core::SectionLayout> previous_;
+};
+
+// ============================================================================
+// 运行图视图配置（DiagramConfig）命令
+// ============================================================================
+
+class CreateDiagramConfigCommand : public EditorCommand {
+public:
+    explicit CreateDiagramConfigCommand(core::DiagramConfig config);
+
+    std::string description() const override { return "新建运行图视图: " + config_.name; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::DiagramConfig config_;
+};
+
+class ModifyDiagramConfigCommand : public EditorCommand {
+public:
+    explicit ModifyDiagramConfigCommand(core::DiagramConfig updated);
+
+    std::string description() const override { return "修改运行图视图: " + updated_.name; }
+    int commandId() const override { return 402; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+    bool mergeWith(const EditorCommand* other) override;
+
+private:
+    core::DiagramConfig updated_;
+    std::optional<core::DiagramConfig> previous_;
+};
+
+class DeleteDiagramConfigCommand : public EditorCommand {
+public:
+    explicit DeleteDiagramConfigCommand(core::DiagramID diagramId);
+
+    std::string description() const override { return "删除运行图视图"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::DiagramID diagramId_;
+    std::optional<core::DiagramConfig> previous_;
+};
+
+// ============================================================================
+// 级联删除与便利复合命令构造器
+// ============================================================================
+
+struct DeletionImpact {
+    std::vector<core::SectionID> affectedSectionIds;
+    std::vector<core::LineID> affectedLineIds;
+    std::vector<core::TrainID> affectedTrainIds;
+};
+
+DeletionImpact inspectStationDeletionImpact(const core::ProjectDocument& doc,
+                                            const core::StationID& stationId);
+
+DeletionImpact inspectSectionDeletionImpact(const core::ProjectDocument& doc,
+                                            const core::SectionID& sectionId);
+
+/// 彻底删除车站（级联删除关联区间、清理受影响列车路径、线路引用及全部布局记录）。
+std::unique_ptr<MacroCommand> buildCascadeDeleteStationCommand(
+    const core::ProjectDocument& doc,
+    const core::StationID& stationId,
+    bool clearAffectedTrains = true);
+
+/// 彻底删除区间（清理受影响列车路径、线路引用及全部布局记录）。
+std::unique_ptr<MacroCommand> buildCascadeDeleteSectionCommand(
+    const core::ProjectDocument& doc,
+    const core::SectionID& sectionId,
+    bool deleteAffectedLines = false,
+    bool clearAffectedTrains = true);
+
+/// 一步创建对向双线（ForwardOnly + BackwardOnly，带默认对称平行偏移）。
+std::unique_ptr<MacroCommand> buildCreateDoubleTrackCommand(
+    const core::ProjectDocument& doc,
+    const core::StationID& fromStationId,
+    const core::StationID& toStationId,
+    const core::SectionNetID& sectionNetId,
+    const core::SectionID& forwardSectionId,
+    const core::SectionID& backwardSectionId,
+    const std::string& baseName,
+    std::optional<core::Duration> baseRunTime,
+    const core::LayoutID& activeLayoutId);
+
+/// 在既有区间中间插入新车站并自动拆分该区间及更新关联线路。
+std::unique_ptr<MacroCommand> buildSplitSectionWithStationCommand(
+    const core::ProjectDocument& doc,
+    const core::SectionID& targetSectionId,
+    const core::StationID& newStationId,
+    const std::string& newStationName,
+    const core::Point2D& pos,
+    const core::SectionID& leftSectionId,
+    const core::SectionID& rightSectionId,
+    const core::LayoutID& activeLayoutId);
+
+/// 克隆选中车站及其内部连接区间（复制粘贴便利功能）。
+std::unique_ptr<MacroCommand> buildPasteSelectionCommand(
+    const core::ProjectDocument& doc,
+    const core::LayoutID& activeLayoutId,
+    const std::vector<core::StationID>& sourceStationIds,
+    const std::unordered_map<core::StationID, core::StationID>& newStationIds,
+    const std::unordered_map<core::SectionID, core::SectionID>& newSectionIds,
+    const core::Offset2D& pasteOffset = {40.0, 40.0});
+
+}  // namespace railweave::app

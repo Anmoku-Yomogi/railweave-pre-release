@@ -1,0 +1,57 @@
+#pragma once
+
+#include "core/Data.h"
+
+#include <QDialog>
+#include <QString>
+#include <optional>
+
+class QComboBox;
+class QLineEdit;
+class QSpinBox;
+class QTableWidget;
+
+namespace railweave::gui {
+
+/// 生成带站名、简称与规模等级标签的车站展示文本（便于子串模糊搜索）。
+QString formatStationSearchLabel(const core::Station& st,
+                                 const core::StationLevelConfig* levelConfig = nullptr);
+
+/// 为车站下拉框配置可编辑模糊搜索补全（保留 Qt::UserRole 中的 StationID 与安全回退）。
+void configureSearchableStationCombo(QComboBox* combo,
+                                     const QString& placeholder = QStringLiteral("输入站名/简称搜索..."));
+
+/// 多条件车站筛选与选择对话框（按关键字、所属逻辑线路、车站规模等级与排序筛选）。
+class StationPickerDialog : public QDialog {
+    Q_OBJECT
+
+public:
+    StationPickerDialog(const core::RailwayNetwork& net,
+                        const QString& title,
+                        const core::StationID& initialStationId = {},
+                        QWidget* parent = nullptr);
+
+    std::optional<core::StationID> selectedStationId() const;
+
+    void setFilters(const QString& keyword,
+                    const core::LineID& lineId = {},
+                    int minLevel = 0);
+    int visibleStationCount() const;
+
+private slots:
+    void repopulateTable();
+
+private:
+    void buildUi();
+
+    const core::RailwayNetwork& net_;
+    core::StationID initialStationId_;
+
+    QLineEdit* searchEdit_ = nullptr;
+    QComboBox* lineFilterCombo_ = nullptr;
+    QSpinBox* minLevelSpin_ = nullptr;
+    QComboBox* sortCombo_ = nullptr;
+    QTableWidget* table_ = nullptr;
+};
+
+}  // namespace railweave::gui

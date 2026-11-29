@@ -1,0 +1,273 @@
+#include "gui/NetworkView.h"
+#include "gui/GraphicsItems.h"
+#include "gui/NetworkScene.h"
+#include "gui/QtSessionBridge.h"
+
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QScrollBar>
+#include <QWheelEvent>
+#include <algorithm>
+#include <cmath>
+
+namespace railweave::gui {
+
+namespace {
+
+constexpr double kMinZoom = 0.015;
+constexpr double kMaxZoom = 8.0;
+
+}  // namespace
+
+NetworkView::NetworkView(NetworkScene* scene, QtSessionBridge* bridge, QWidget* parent)
+    : QGraphicsView(scene, parent), networkScene_(scene), bridge_(bridge) {
+    setRenderHint(QPainter::Antialiasing, true);
+    setRenderHint(QPainter::TextAntialiasing, true);
+    setViewportUpdateMode(BoundingRectViewportUpdate);
+    setTransformationAnchor(AnchorUnderMouse);
+    setResizeAnchor(AnchorViewCenter);
+    setDragMode(RubberBandDrag);
+    setMouseTracking(true);
+    setBackgroundBrush(QColor("#FFFFFF"));
+
+    if (networkScene_) {
+        connect(networkScene_, &NetworkScene::toolModeChanged, this, [this](EditorTool tool) {
+            if (!panning_ && !spacePressed_) {
+                setDragMode((tool == EditorTool::Select || tool == EditorTool::QuickSection)
+                                ? RubberBandDrag
+                                : NoDrag);
+                viewport()->setCursor(tool == EditorTool::Pan ? Qt::OpenHandCursor
+                                                              : Qt::ArrowCursor);
+            }
+        });
+    }
+}
+
+double NetworkView::currentZoom() const {
+    return transform().m11();
+}
+
+void NetworkView::zoomBy(double factor) {
+    const double cur = currentZoom();
+    const double next = std::clamp(cur * factor, kMinZoom, kMaxZoom);
+    if (std::abs(next - cur) < 1e-6) return;
+    const double applied = next / cur;
+    scale(applied, applied);
+    emit zoomChanged(currentZoom());
+}
+
+void NetworkView::setZoomFactor(double zoom) {
+    const double clamped = std::clamp(zoom, kMinZoom, kMaxZoom);
+    QTransform t;
+    t.scale(clamped, clamped);
+    setTransform(t);
+    emit zoomChanged(currentZoom());
+}
+
+void NetworkView::resetZoom100() {
+    setZoomFactor(1.0);
+}
+
+void NetworkView::fitToContent() {
+    if (!scene()) return;
+    if (networkScene_) {
+        networkScene_->updateDynamicSceneRect();
+    }
+    QRectF bounds = scene()->itemsBoundingRect();
+    if (bounds.isNull() || bounds.width() < 10.0) {
+        bounds = QRectF(-400, -300, 800, 600);
+    } else {
+        const double padX = std::max(100.0, bounds.width() * 0.04);
+        const double padY = std::max(100.0, bounds.height() * 0.12);
+        bounds.adjust(-padX, -padY, padX, padY);
+    }
+    fitInView(bounds, Qt::KeepAspectRatio);
+    if (currentZoom() > kMaxZoom) setZoomFactor(kMaxZoom);
+    if (currentZoom() < kMinZoom) setZoomFactor(kMinZoom);
+    ensureViewportWithinScene();
+    emit zoomChanged(currentZoom());
+}
+
+void NetworkView::zoomToSelection() {
+    if (!scene()) return;
+    const auto selected = scene()->selectedItems();
+    if (selected.isEmpty()) {
+        fitToContent();
+        return;
+    }
+    QRectF bounds;
+    for (const auto* item : selected) {
+        bounds |= item->sceneBoundingRect();
+    }
+    bounds.adjust(-100, -100, 100, 100);
+    fitInView(bounds, Qt::KeepAspectRatio);
+    if (currentZoom() > 2.5) setZoomFactor(2.5);
+    emit zoomChanged(currentZoom());
+}
+
+void NetworkView::centerOnEntity(const core::StationID& stationId) {
+    if (!networkScene_) return;
+    if (auto* stItem = networkScene_->findStationItem(stationId)) {
+        centerOn(stItem);
+        scene()->clearSelection();
+        stItem->setSelected(true);
+        return;
+    }
+    if (auto* secItem = networkScene_->findSectionItem(stationId)) {
+        centerOn(secItem);
+        scene()->clearSelection();
+        secItem->setSelected(true);
+    }
+}
+
+void NetworkView::saveViewStateToLayout() {
+    if (!bridge_) return;
+    auto& layouts = bridge_->session().mutableDocumentUnchecked().networkLayouts;
+    auto it = layouts.find(bridge_->activeLayoutId());
+    if (it == layouts.end()) return;
+    it->second.layoutConfig.defaultZoom = currentZoom();
+    it->second.layoutConfig.scrollX = horizontalScrollBar()->value();
+    it->second.layoutConfig.scrollY = verticalScrollBar()->value();
+}
+
+void NetworkView::restoreViewStateFromLayout() {
+    if (!bridge_) return;
+    const core::NetworkLayout* nl = bridge_->activeLayout();
+    if (!nl) return;
+    const bool untouchedDefault =
+        std::abs(nl->layoutConfig.defaultZoom - 1.0) < 1e-6 &&
+        std::abs(nl->layoutConfig.scrollX) < 1e-6 &&
+        std::abs(nl->layoutConfig.scrollY) < 1e-6;
+    if (untouchedDefault && scene() && !scene()->itemsBoundingRect().isNull()) {
+        fitToContent();
+        return;
+    }
+    setZoomFactor(nl->layoutConfig.defaultZoom);
+    ensureViewportWithinScene();
+    horizontalScrollBar()->setValue(static_cast<int>(nl->layoutConfig.scrollX));
+    verticalScrollBar()->setValue(static_cast<int>(nl->layoutConfig.scrollY));
+}
+
+void NetworkView::ensureViewportWithinScene() {
+    if (!networkScene_) return;
+    const QPointF oldCenter =
+        0.5 * (mapToScene(QPoint(0, 0)) +
+               mapToScene(QPoint(viewport()->width(), viewport()->height())));
+    const QRectF visibleRect = mapToScene(viewport()->rect()).boundingRect();
+    const QRectF prevSceneRect = networkScene_->sceneRect();
+    networkScene_->ensureSceneCoversRect(visibleRect, 1200.0);
+    if (networkScene_->sceneRect() != prevSceneRect) {
+        centerOn(oldCenter);
+    }
+}
+
+void NetworkView::wheelEvent(QWheelEvent* event) {
+    const double angle = event->angleDelta().y();
+    if (angle != 0.0) {
+        const double factor = angle > 0.0 ? 1.15 : (1.0 / 1.15);
+        zoomBy(factor);
+        ensureViewportWithinScene();
+        event->accept();
+        return;
+    }
+    QGraphicsView::wheelEvent(event);
+}
+
+void NetworkView::mousePressEvent(QMouseEvent* event) {
+    const bool panMode =
+        (event->button() == Qt::MiddleButton) ||
+        (event->button() == Qt::LeftButton &&
+         (spacePressed_ || (networkScene_ && networkScene_->toolMode() == EditorTool::Pan)));
+    if (panMode) {
+        panning_ = true;
+        panStartPos_ = event->pos();
+        panStartHScroll_ = horizontalScrollBar()->value();
+        panStartVScroll_ = verticalScrollBar()->value();
+        panStartCenter_ =
+            0.5 * (mapToScene(QPoint(0, 0)) +
+                   mapToScene(QPoint(viewport()->width(), viewport()->height())));
+        viewport()->setCursor(Qt::ClosedHandCursor);
+        event->accept();
+        return;
+    }
+    QGraphicsView::mousePressEvent(event);
+}
+
+void NetworkView::mouseMoveEvent(QMouseEvent* event) {
+    emit mouseScenePosChanged(mapToScene(event->pos()));
+    if (panning_) {
+        const QPoint totalDelta = event->pos() - panStartPos_;
+        const double z = std::max(0.001, currentZoom());
+        const QPointF nextCenter(panStartCenter_.x() - static_cast<double>(totalDelta.x()) / z,
+                                 panStartCenter_.y() - static_cast<double>(totalDelta.y()) / z);
+        bool sceneExpanded = false;
+        if (networkScene_) {
+            const QRectF prevRect = networkScene_->sceneRect();
+            const QSizeF viewSize(static_cast<double>(viewport()->width()) / z,
+                                  static_cast<double>(viewport()->height()) / z);
+            const QRectF targetRect(nextCenter.x() - viewSize.width() * 0.5,
+                                    nextCenter.y() - viewSize.height() * 0.5,
+                                    viewSize.width(), viewSize.height());
+            networkScene_->ensureSceneCoversRect(targetRect, 1200.0);
+            sceneExpanded = (networkScene_->sceneRect() != prevRect);
+        }
+        if (sceneExpanded) {
+            centerOn(nextCenter);
+            panStartPos_ = event->pos();
+            panStartHScroll_ = horizontalScrollBar()->value();
+            panStartVScroll_ = verticalScrollBar()->value();
+            panStartCenter_ =
+                0.5 * (mapToScene(QPoint(0, 0)) +
+                       mapToScene(QPoint(viewport()->width(), viewport()->height())));
+        } else {
+            horizontalScrollBar()->setValue(panStartHScroll_ - totalDelta.x());
+            verticalScrollBar()->setValue(panStartVScroll_ - totalDelta.y());
+        }
+        event->accept();
+        return;
+    }
+    QGraphicsView::mouseMoveEvent(event);
+}
+
+void NetworkView::mouseReleaseEvent(QMouseEvent* event) {
+    if (panning_ &&
+        (event->button() == Qt::MiddleButton || event->button() == Qt::LeftButton)) {
+        panning_ = false;
+        const bool stillPan =
+            spacePressed_ || (networkScene_ && networkScene_->toolMode() == EditorTool::Pan);
+        viewport()->setCursor(stillPan ? Qt::OpenHandCursor : Qt::ArrowCursor);
+        event->accept();
+        return;
+    }
+    QGraphicsView::mouseReleaseEvent(event);
+}
+
+void NetworkView::keyPressEvent(QKeyEvent* event) {
+    if (event->key() == Qt::Key_Space && !event->isAutoRepeat()) {
+        spacePressed_ = true;
+        setDragMode(NoDrag);
+        viewport()->setCursor(Qt::OpenHandCursor);
+        event->accept();
+        return;
+    }
+    QGraphicsView::keyPressEvent(event);
+}
+
+void NetworkView::keyReleaseEvent(QKeyEvent* event) {
+    if (event->key() == Qt::Key_Space && !event->isAutoRepeat()) {
+        spacePressed_ = false;
+        if (!panning_ && networkScene_) {
+            const EditorTool t = networkScene_->toolMode();
+            setDragMode((t == EditorTool::Select || t == EditorTool::QuickSection)
+                            ? RubberBandDrag
+                            : NoDrag);
+            viewport()->setCursor(t == EditorTool::Pan ? Qt::OpenHandCursor : Qt::ArrowCursor);
+        }
+        event->accept();
+        return;
+    }
+    QGraphicsView::keyReleaseEvent(event);
+}
+
+}  // namespace railweave::gui

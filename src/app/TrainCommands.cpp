@@ -1,0 +1,1359 @@
+#include "app/TrainCommands.h"
+
+#include <algorithm>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace railweave::app {
+
+namespace {
+
+using namespace railweave::core;
+using namespace railweave::logic;
+
+OperationResult<void> validateTrainTypeCandidate(const ProjectDocument& doc,
+                                                 const TrainType& tt) {
+    if (tt.id.empty()) {
+        return OperationResult<void>::fail("INVALID_TRAIN_TYPE_ID",
+                                           "TrainType ID cannot be empty.");
+    }
+    if (tt.name.empty()) {
+        return OperationResult<void>::fail("EMPTY_TRAIN_TYPE_NAME",
+                                           "TrainType name cannot be empty.");
+    }
+    if (tt.runTimeFactor <= 0.0) {
+        return OperationResult<void>::fail("INVALID_RUNTIME_FACTOR",
+                                           "TrainType runTimeFactor must be positive.");
+    }
+    if (tt.parentTypeId) {
+        if (*tt.parentTypeId == tt.id) {
+            return OperationResult<void>::fail("SELF_PARENT_TRAIN_TYPE",
+                                               "TrainType cannot be its own parent.");
+        }
+        auto pIt = doc.trainTypes.find(*tt.parentTypeId);
+        if (pIt == doc.trainTypes.end()) {
+            return OperationResult<void>::fail("MISSING_PARENT_TRAIN_TYPE",
+                                               "Parent TrainType does not exist.");
+        }
+        if (pIt->second.parentTypeId.has_value()) {
+            return OperationResult<void>::fail(
+                "TRAIN_TYPE_DEPTH_EXCEEDED",
+                "TrainType inheritance is limited to 2 levels; parent already has a parent.");
+        }
+        // 若 tt 本身已经有子种别，则 tt 不能再被设为别人的子种别
+        for (const auto& [otherId, other] : doc.trainTypes) {
+            if (otherId != tt.id && other.parentTypeId && *other.parentTypeId == tt.id) {
+                return OperationResult<void>::fail(
+                    "TRAIN_TYPE_DEPTH_EXCEEDED",
+                    "Cannot attach parent to a TrainType that already has child types.");
+            }
+        }
+    }
+    return OperationResult<void>::ok();
+}
+
+bool isAsciiLettersOnly(const std::string& s) {
+    for (unsigned char ch : s) {
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+OperationResult<void> validateNumberRangeCandidate(const TrainNumberRange& r) {
+    if (r.id.empty()) {
+        return OperationResult<void>::fail("INVALID_NUMBER_RANGE_ID",
+                                           "TrainNumberRange ID cannot be empty.");
+    }
+    if (!isAsciiLettersOnly(r.prefix)) {
+        return OperationResult<void>::fail(
+            "INVALID_NUMBER_RANGE_PREFIX",
+            "号段前缀仅允许使用英文字母（或留空表示纯数字）。");
+    }
+    if (r.startNumber < 0 || r.endNumber < r.startNumber) {
+        return OperationResult<void>::fail(
+            "INVALID_NUMBER_RANGE_BOUNDS",
+            "号段起止编号无效（要求 0 <= 起始 <= 结束）。");
+    }
+    if (r.step <= 0) {
+        return OperationResult<void>::fail("INVALID_NUMBER_RANGE_STEP",
+                                           "号段递增步长必须为正整数。");
+    }
+    return OperationResult<void>::ok();
+}
+
+void buildDerivedScheduleFromBase(const Schedule& baseSched,
+                                  const TrainRoute& childRoute,
+                                  int64_t offsetSeconds,
+                                  Schedule& childSchedOut) {
+    const std::size_t n = std::min(baseSched.records.size(), childRoute.occurrences.size());
+    if (childSchedOut.id.empty()) {
+        childSchedOut.id = "sched_derived";
+    }
+    childSchedOut.records.resize(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& bRec = baseSched.records[i];
+        auto& cRec = childSchedOut.records[i];
+        cRec.occurrenceId = childRoute.occurrences[i].occurrenceId;
+        cRec.stationId = childRoute.occurrences[i].stationId;
+        cRec.stopType = bRec.stopType;
+        cRec.platform = bRec.platform;
+        cRec.arrivalTime = bRec.arrivalTime
+                               ? std::optional<ServiceTime>(ServiceTime{
+                                     std::max<int64_t>(0, bRec.arrivalTime->seconds + offsetSeconds)})
+                               : std::nullopt;
+        cRec.departureTime =
+            bRec.departureTime
+                ? std::optional<ServiceTime>(ServiceTime{
+                      std::max<int64_t>(0, bRec.departureTime->seconds + offsetSeconds)})
+                : std::nullopt;
+        TimetableService::normalizeRecord(cRec, i == 0, i + 1 == n);
+    }
+}
+
+void syncDerivedChildrenSchedules(ProjectDocument& doc,
+                                  const TrainID& baseTrainId,
+                                  std::vector<std::pair<TrainID, Schedule>>& savedOldChildren,
+                                  std::vector<DataChangedEvent>& outEvents) {
+    savedOldChildren.clear();
+    auto baseIt = doc.trains.find(baseTrainId);
+    if (baseIt == doc.trains.end()) {
+        return;
+    }
+    const Train& baseTrain = baseIt->second;
+
+    std::vector<TrainID> childIds;
+    for (const auto& [cid, tr] : doc.trains) {
+        if (cid != baseTrainId && tr.baseTrainId && *tr.baseTrainId == baseTrainId &&
+            tr.syncWithBase) {
+            childIds.push_back(cid);
+        }
+    }
+    std::sort(childIds.begin(), childIds.end());
+
+    for (const auto& cid : childIds) {
+        Train& child = doc.trains.at(cid);
+        if (child.route.occurrences.size() != baseTrain.schedule.records.size()) {
+            continue;
+        }
+        savedOldChildren.emplace_back(cid, child.schedule);
+        buildDerivedScheduleFromBase(baseTrain.schedule, child.route,
+                                     child.baseTimeOffsetSeconds, child.schedule);
+        outEvents.push_back({DataChangedEvent::EntityType::Schedule,
+                             DataChangedEvent::ChangeType::Modified, cid});
+        outEvents.push_back({DataChangedEvent::EntityType::Train,
+                             DataChangedEvent::ChangeType::Modified, cid});
+    }
+}
+
+void restoreDerivedChildrenSchedules(
+    ProjectDocument& doc,
+    const std::vector<std::pair<TrainID, Schedule>>& savedOldChildren) {
+    for (const auto& [cid, oldSched] : savedOldChildren) {
+        auto it = doc.trains.find(cid);
+        if (it != doc.trains.end()) {
+            it->second.schedule = oldSched;
+        }
+    }
+}
+
+std::optional<int64_t> findTrainAnchorDepartureSeconds(const Train& train) {
+    for (const auto& rec : train.schedule.records) {
+        if (rec.stopType == StopType::None) {
+            continue;
+        }
+        if (rec.departureTime.has_value()) {
+            return rec.departureTime->seconds;
+        }
+        if (rec.arrivalTime.has_value()) {
+            return rec.arrivalTime->seconds;
+        }
+    }
+    return std::nullopt;
+}
+
+bool splitTrailingDigitsStd(const std::string& src,
+                            std::string& prefixOut,
+                            int& numOut,
+                            int& widthOut) {
+    if (src.empty()) {
+        return false;
+    }
+    std::size_t pos = src.size();
+    while (pos > 0 && src[pos - 1] >= '0' && src[pos - 1] <= '9') {
+        --pos;
+    }
+    if (pos == src.size()) {
+        return false;
+    }
+    prefixOut = src.substr(0, pos);
+    widthOut = static_cast<int>(src.size() - pos);
+    try {
+        numOut = std::stoi(src.substr(pos));
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+// ============================================================================
+// TrainType 命令
+// ============================================================================
+
+CreateTrainTypeCommand::CreateTrainTypeCommand(TrainType trainType)
+    : trainType_(std::move(trainType)) {}
+
+OperationResult<void> CreateTrainTypeCommand::execute(ProjectDocument& doc) {
+    if (doc.trainTypes.count(trainType_.id) > 0) {
+        return OperationResult<void>::fail("DUPLICATE_TRAIN_TYPE_ID",
+                                           "TrainType ID already exists: " + trainType_.id);
+    }
+    auto v = validateTrainTypeCandidate(doc, trainType_);
+    if (!v.success) return v;
+
+    doc.trainTypes.emplace(trainType_.id, trainType_);
+    events_ = {{DataChangedEvent::EntityType::TrainType,
+                DataChangedEvent::ChangeType::Created, trainType_.id}};
+    undoEvents_ = {{DataChangedEvent::EntityType::TrainType,
+                    DataChangedEvent::ChangeType::Deleted, trainType_.id}};
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> CreateTrainTypeCommand::undo(ProjectDocument& doc) {
+    doc.trainTypes.erase(trainType_.id);
+    return OperationResult<void>::ok();
+}
+
+ModifyTrainTypeCommand::ModifyTrainTypeCommand(TrainType updated)
+    : updated_(std::move(updated)) {}
+
+OperationResult<void> ModifyTrainTypeCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trainTypes.find(updated_.id);
+    if (it == doc.trainTypes.end()) {
+        return OperationResult<void>::fail("TRAIN_TYPE_NOT_FOUND",
+                                           "TrainType not found: " + updated_.id);
+    }
+    auto v = validateTrainTypeCandidate(doc, updated_);
+    if (!v.success) return v;
+
+    previous_ = it->second;
+    it->second = updated_;
+    events_ = {{DataChangedEvent::EntityType::TrainType,
+                DataChangedEvent::ChangeType::Modified, updated_.id}};
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> ModifyTrainTypeCommand::undo(ProjectDocument& doc) {
+    if (!previous_) {
+        return OperationResult<void>::fail("CANNOT_UNDO", "Missing TrainType snapshot.");
+    }
+    doc.trainTypes[updated_.id] = *previous_;
+    return OperationResult<void>::ok();
+}
+
+bool ModifyTrainTypeCommand::mergeWith(const EditorCommand* other) {
+    if (other->commandId() != commandId()) return false;
+    const auto* rhs = static_cast<const ModifyTrainTypeCommand*>(other);
+    if (rhs->updated_.id != updated_.id) return false;
+    updated_ = rhs->updated_;
+    return true;
+}
+
+DeleteTrainTypeCommand::DeleteTrainTypeCommand(TrainTypeID targetId,
+                                               std::optional<TrainTypeID> migrateTrainsToId,
+                                               bool promoteChildrenToRoot)
+    : targetId_(std::move(targetId)),
+      migrateTrainsToId_(std::move(migrateTrainsToId)),
+      promoteChildrenToRoot_(promoteChildrenToRoot) {}
+
+OperationResult<void> DeleteTrainTypeCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trainTypes.find(targetId_);
+    if (it == doc.trainTypes.end()) {
+        return OperationResult<void>::fail("TRAIN_TYPE_NOT_FOUND",
+                                           "TrainType not found: " + targetId_);
+    }
+
+    // 检查引用列车
+    std::vector<TrainID> referencingTrains;
+    for (const auto& [tid, tr] : doc.trains) {
+        if (tr.trainTypeId == targetId_) {
+            referencingTrains.push_back(tid);
+        }
+    }
+    if (!referencingTrains.empty()) {
+        if (!migrateTrainsToId_ || *migrateTrainsToId_ == targetId_ ||
+            doc.trainTypes.count(*migrateTrainsToId_) == 0) {
+            return OperationResult<void>::fail(
+                "TRAIN_TYPE_IN_USE",
+                "TrainType is referenced by trains; a valid migration target must be specified.");
+        }
+    }
+
+    // 检查子种别
+    std::vector<TrainTypeID> childIds;
+    for (const auto& [oid, other] : doc.trainTypes) {
+        if (other.parentTypeId && *other.parentTypeId == targetId_) {
+            childIds.push_back(oid);
+        }
+    }
+    if (!childIds.empty() && !promoteChildrenToRoot_) {
+        return OperationResult<void>::fail(
+            "TRAIN_TYPE_HAS_CHILDREN",
+            "TrainType has child types that must be promoted or handled first.");
+    }
+
+    removedType_ = it->second;
+    migratedTrains_.clear();
+    previousChildren_.clear();
+    events_.clear();
+    undoEvents_.clear();
+
+    for (const auto& cid : childIds) {
+        auto& child = doc.trainTypes.at(cid);
+        previousChildren_.push_back(child);
+        child.parentTypeId = std::nullopt;
+        child.level = removedType_->level;
+        events_.push_back({DataChangedEvent::EntityType::TrainType,
+                           DataChangedEvent::ChangeType::Modified, cid});
+        undoEvents_.push_back({DataChangedEvent::EntityType::TrainType,
+                               DataChangedEvent::ChangeType::Modified, cid});
+    }
+
+    for (const auto& tid : referencingTrains) {
+        auto& tr = doc.trains.at(tid);
+        migratedTrains_.emplace_back(tid, tr.trainTypeId);
+        tr.trainTypeId = *migrateTrainsToId_;
+        events_.push_back({DataChangedEvent::EntityType::Train,
+                           DataChangedEvent::ChangeType::Modified, tid});
+        undoEvents_.push_back({DataChangedEvent::EntityType::Train,
+                               DataChangedEvent::ChangeType::Modified, tid});
+    }
+
+    doc.trainTypes.erase(it);
+    events_.push_back({DataChangedEvent::EntityType::TrainType,
+                       DataChangedEvent::ChangeType::Deleted, targetId_});
+    undoEvents_.push_back({DataChangedEvent::EntityType::TrainType,
+                           DataChangedEvent::ChangeType::Created, targetId_});
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> DeleteTrainTypeCommand::undo(ProjectDocument& doc) {
+    if (!removedType_) {
+        return OperationResult<void>::fail("CANNOT_UNDO", "Missing TrainType snapshot.");
+    }
+    doc.trainTypes[targetId_] = *removedType_;
+    for (const auto& child : previousChildren_) {
+        doc.trainTypes[child.id] = child;
+    }
+    for (const auto& [tid, oldTypeId] : migratedTrains_) {
+        auto it = doc.trains.find(tid);
+        if (it != doc.trains.end()) {
+            it->second.trainTypeId = oldTypeId;
+        }
+    }
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> ResetDefaultTrainTypesCommand::execute(ProjectDocument& doc) {
+    // 若有列车引用了将被移除的种别则拒绝直接重置，确保引用完整
+    const auto presets = defaultTrainTypePresets();
+    std::unordered_set<TrainTypeID> presetIds;
+    for (const auto& p : presets) presetIds.insert(p.id);
+    for (const auto& [tid, tr] : doc.trains) {
+        if (!tr.trainTypeId.empty() && presetIds.count(tr.trainTypeId) == 0) {
+            return OperationResult<void>::fail(
+                "TRAIN_TYPE_IN_USE",
+                "Train " + tr.trainNumber + " references custom type " + tr.trainTypeId);
+        }
+    }
+
+    previousTypes_ = doc.trainTypes;
+    doc.trainTypes.clear();
+    for (const auto& p : presets) {
+        doc.trainTypes.emplace(p.id, p);
+    }
+    events_ = {{DataChangedEvent::EntityType::TrainType,
+                DataChangedEvent::ChangeType::Modified, ""}};
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> ResetDefaultTrainTypesCommand::undo(ProjectDocument& doc) {
+    doc.trainTypes = previousTypes_;
+    return OperationResult<void>::ok();
+}
+
+// ============================================================================
+// Train & TrainRoute 命令
+// ============================================================================
+
+CreateTrainCommand::CreateTrainCommand(Train train) : train_(std::move(train)) {}
+
+OperationResult<void> CreateTrainCommand::execute(ProjectDocument& doc) {
+    if (train_.id.empty()) {
+        return OperationResult<void>::fail("INVALID_TRAIN_ID", "Train ID cannot be empty.");
+    }
+    if (train_.trainNumber.empty()) {
+        return OperationResult<void>::fail("EMPTY_TRAIN_NUMBER", "Train number cannot be empty.");
+    }
+    if (doc.trains.count(train_.id) > 0) {
+        return OperationResult<void>::fail("DUPLICATE_TRAIN_ID",
+                                           "Train ID already exists: " + train_.id);
+    }
+    if (!train_.trainTypeId.empty() && doc.trainTypes.count(train_.trainTypeId) == 0) {
+        return OperationResult<void>::fail("TRAIN_MISSING_TYPE",
+                                           "TrainType does not exist: " + train_.trainTypeId);
+    }
+    if (train_.schedule.id.empty()) {
+        train_.schedule.id = "sched_" + train_.id;
+    }
+
+    doc.trains.emplace(train_.id, train_);
+    events_ = {{DataChangedEvent::EntityType::Train,
+                DataChangedEvent::ChangeType::Created, train_.id}};
+    undoEvents_ = {{DataChangedEvent::EntityType::Train,
+                    DataChangedEvent::ChangeType::Deleted, train_.id}};
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> CreateTrainCommand::undo(ProjectDocument& doc) {
+    doc.trains.erase(train_.id);
+    return OperationResult<void>::ok();
+}
+
+ModifyTrainCommand::ModifyTrainCommand(TrainID trainId,
+                                       std::string trainNumber,
+                                       std::string trainName,
+                                       TrainTypeID trainTypeId,
+                                       std::string formation,
+                                       std::string directionLabel)
+    : trainId_(std::move(trainId)),
+      trainNumber_(std::move(trainNumber)),
+      trainName_(std::move(trainName)),
+      trainTypeId_(std::move(trainTypeId)),
+      formation_(std::move(formation)),
+      directionLabel_(std::move(directionLabel)) {}
+
+OperationResult<void> ModifyTrainCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    if (trainNumber_.empty()) {
+        return OperationResult<void>::fail("EMPTY_TRAIN_NUMBER", "Train number cannot be empty.");
+    }
+    if (!trainTypeId_.empty() && doc.trainTypes.count(trainTypeId_) == 0) {
+        return OperationResult<void>::fail("TRAIN_MISSING_TYPE",
+                                           "TrainType does not exist: " + trainTypeId_);
+    }
+
+    oldNumber_ = it->second.trainNumber;
+    oldName_ = it->second.trainName;
+    oldTypeId_ = it->second.trainTypeId;
+    oldFormation_ = it->second.formation;
+    oldDirLabel_ = it->second.directionLabel;
+
+    it->second.trainNumber = trainNumber_;
+    it->second.trainName = trainName_;
+    it->second.trainTypeId = trainTypeId_;
+    it->second.formation = formation_;
+    it->second.directionLabel = directionLabel_;
+
+    events_ = {{DataChangedEvent::EntityType::Train,
+                DataChangedEvent::ChangeType::Modified, trainId_}};
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> ModifyTrainCommand::undo(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    it->second.trainNumber = oldNumber_;
+    it->second.trainName = oldName_;
+    it->second.trainTypeId = oldTypeId_;
+    it->second.formation = oldFormation_;
+    it->second.directionLabel = oldDirLabel_;
+    return OperationResult<void>::ok();
+}
+
+bool ModifyTrainCommand::mergeWith(const EditorCommand* other) {
+    if (other->commandId() != commandId()) return false;
+    const auto* rhs = static_cast<const ModifyTrainCommand*>(other);
+    if (rhs->trainId_ != trainId_) return false;
+    trainNumber_ = rhs->trainNumber_;
+    trainName_ = rhs->trainName_;
+    trainTypeId_ = rhs->trainTypeId_;
+    formation_ = rhs->formation_;
+    directionLabel_ = rhs->directionLabel_;
+    return true;
+}
+
+DeleteTrainCommand::DeleteTrainCommand(TrainID trainId) : trainId_(std::move(trainId)) {}
+
+OperationResult<void> DeleteTrainCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    previous_ = it->second;
+    doc.trains.erase(it);
+
+    detachedChildrenSync_.clear();
+    events_ = {{DataChangedEvent::EntityType::Train,
+                DataChangedEvent::ChangeType::Deleted, trainId_}};
+    undoEvents_ = {{DataChangedEvent::EntityType::Train,
+                    DataChangedEvent::ChangeType::Created, trainId_}};
+
+    for (auto& [cid, child] : doc.trains) {
+        if (child.baseTrainId && *child.baseTrainId == trainId_) {
+            detachedChildrenSync_.emplace_back(cid, child.syncWithBase);
+            child.baseTrainId.reset();
+            child.syncWithBase = false;
+            events_.push_back({DataChangedEvent::EntityType::Train,
+                               DataChangedEvent::ChangeType::Modified, cid});
+            undoEvents_.push_back({DataChangedEvent::EntityType::Train,
+                                   DataChangedEvent::ChangeType::Modified, cid});
+        }
+    }
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> DeleteTrainCommand::undo(ProjectDocument& doc) {
+    if (!previous_) {
+        return OperationResult<void>::fail("CANNOT_UNDO", "Missing Train snapshot.");
+    }
+    doc.trains.emplace(trainId_, *previous_);
+    for (const auto& [cid, oldSync] : detachedChildrenSync_) {
+        if (auto cIt = doc.trains.find(cid); cIt != doc.trains.end()) {
+            cIt->second.baseTrainId = trainId_;
+            cIt->second.syncWithBase = oldSync;
+        }
+    }
+    return OperationResult<void>::ok();
+}
+
+SetTrainTemplateOptionsCommand::SetTrainTemplateOptionsCommand(TrainID trainId,
+                                                               bool isTemplateOnly,
+                                                               std::optional<TrainID> baseTrainId,
+                                                               bool syncWithBase,
+                                                               int64_t baseTimeOffsetSeconds)
+    : trainId_(std::move(trainId)),
+      isTemplateOnly_(isTemplateOnly),
+      baseTrainId_(std::move(baseTrainId)),
+      syncWithBase_(syncWithBase),
+      baseTimeOffsetSeconds_(baseTimeOffsetSeconds) {}
+
+OperationResult<void> SetTrainTemplateOptionsCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    if (baseTrainId_) {
+        if (*baseTrainId_ == trainId_) {
+            return OperationResult<void>::fail("SELF_BASE_TRAIN",
+                                               "Train cannot use itself as base train.");
+        }
+        if (doc.trains.count(*baseTrainId_) == 0) {
+            return OperationResult<void>::fail("BASE_TRAIN_NOT_FOUND",
+                                               "Base train not found: " + *baseTrainId_);
+        }
+    }
+
+    oldTemplateOnly_ = it->second.isTemplateOnly;
+    oldBaseTrainId_ = it->second.baseTrainId;
+    oldSyncWithBase_ = it->second.syncWithBase;
+    oldBaseTimeOffsetSeconds_ = it->second.baseTimeOffsetSeconds;
+    oldScheduleIfResynced_.reset();
+
+    it->second.isTemplateOnly = isTemplateOnly_;
+    it->second.baseTrainId = baseTrainId_;
+    it->second.syncWithBase = baseTrainId_.has_value() && syncWithBase_;
+    it->second.baseTimeOffsetSeconds = baseTimeOffsetSeconds_;
+
+    events_ = {{DataChangedEvent::EntityType::Train,
+                DataChangedEvent::ChangeType::Modified, trainId_}};
+
+    // 若开启随基底同步，立即根据基底车次更新一次停站与偏移时刻
+    if (it->second.syncWithBase && baseTrainId_) {
+        const auto& base = doc.trains.at(*baseTrainId_);
+        if (it->second.route.occurrences.size() == base.schedule.records.size()) {
+            oldScheduleIfResynced_ = it->second.schedule;
+            buildDerivedScheduleFromBase(base.schedule, it->second.route,
+                                         it->second.baseTimeOffsetSeconds, it->second.schedule);
+            events_.push_back({DataChangedEvent::EntityType::Schedule,
+                               DataChangedEvent::ChangeType::Modified, trainId_});
+        }
+    }
+
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> SetTrainTemplateOptionsCommand::undo(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    it->second.isTemplateOnly = oldTemplateOnly_;
+    it->second.baseTrainId = oldBaseTrainId_;
+    it->second.syncWithBase = oldSyncWithBase_;
+    it->second.baseTimeOffsetSeconds = oldBaseTimeOffsetSeconds_;
+    if (oldScheduleIfResynced_) {
+        it->second.schedule = *oldScheduleIfResynced_;
+    }
+    return OperationResult<void>::ok();
+}
+
+SetTrainRouteCommand::SetTrainRouteCommand(TrainID trainId,
+                                           TrainRoute newRoute,
+                                           bool reconcileSchedule,
+                                           std::string customDesc)
+    : trainId_(std::move(trainId)),
+      newRoute_(std::move(newRoute)),
+      reconcileSchedule_(reconcileSchedule),
+      customDesc_(std::move(customDesc)) {}
+
+OperationResult<void> SetTrainRouteCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+
+    if (newRoute_.occurrences.size() == 1) {
+        return OperationResult<void>::fail(
+            "INCOMPLETE_ROUTE",
+            "Cannot save a route with only 1 station; select at least 2 stations or clear route.");
+    }
+
+    if (!newRoute_.occurrences.empty()) {
+        const auto issues = RouteService::validateRoute(doc.railwayNetwork, newRoute_);
+        for (const auto& issue : issues) {
+            if (issue.severity == ValidationSeverity::Basic ||
+                issue.severity == ValidationSeverity::Structural) {
+                return OperationResult<void>::fail(issue.errorCode, issue.message);
+            }
+        }
+    }
+
+    oldRoute_ = it->second.route;
+    oldSchedule_ = it->second.schedule;
+
+    TrainRoute alignedRoute = newRoute_;
+    if (reconcileSchedule_) {
+        const RouteDiff diff = RouteService::alignAndDiff(oldRoute_, alignedRoute);
+        std::unordered_set<OccurrenceID> keptOldIds;
+        for (const auto& [oldId, _] : diff.kept) {
+            keptOldIds.insert(oldId);
+        }
+        it->second.schedule =
+            TimetableService::reconcileSchedule(oldSchedule_, alignedRoute, keptOldIds);
+    } else {
+        it->second.schedule = TimetableService::initializeSchedule(
+            doc, alignedRoute, it->second.trainTypeId, ScheduleInitMode::Blank,
+            oldSchedule_.id.empty() ? ("sched_" + trainId_) : oldSchedule_.id);
+    }
+    it->second.route = std::move(alignedRoute);
+
+    events_ = {
+        {DataChangedEvent::EntityType::Train, DataChangedEvent::ChangeType::Modified, trainId_},
+        {DataChangedEvent::EntityType::Schedule, DataChangedEvent::ChangeType::Modified, trainId_},
+    };
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> SetTrainRouteCommand::undo(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    it->second.route = oldRoute_;
+    it->second.schedule = oldSchedule_;
+    return OperationResult<void>::ok();
+}
+
+ClearTrainRouteCommand::ClearTrainRouteCommand(TrainID trainId) : trainId_(std::move(trainId)) {}
+
+OperationResult<void> ClearTrainRouteCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    oldRoute_ = it->second.route;
+    oldSchedule_ = it->second.schedule;
+
+    it->second.route = TrainRoute{};
+    it->second.schedule.records.clear();
+
+    events_ = {
+        {DataChangedEvent::EntityType::Train, DataChangedEvent::ChangeType::Modified, trainId_},
+        {DataChangedEvent::EntityType::Schedule, DataChangedEvent::ChangeType::Modified, trainId_},
+    };
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> ClearTrainRouteCommand::undo(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    it->second.route = oldRoute_;
+    it->second.schedule = oldSchedule_;
+    return OperationResult<void>::ok();
+}
+
+// ============================================================================
+// Schedule 命令
+// ============================================================================
+
+ModifyScheduleCommand::ModifyScheduleCommand(TrainID trainId,
+                                             Schedule newSchedule,
+                                             std::string customDesc)
+    : trainId_(std::move(trainId)),
+      newSchedule_(std::move(newSchedule)),
+      customDesc_(std::move(customDesc)) {}
+
+OperationResult<void> ModifyScheduleCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    if (newSchedule_.records.size() != it->second.route.occurrences.size()) {
+        return OperationResult<void>::fail(
+            "SCHEDULE_ROUTE_MISMATCH",
+            "Schedule records count must match TrainRoute occurrences count.");
+    }
+    for (std::size_t i = 0; i < newSchedule_.records.size(); ++i) {
+        const auto& rec = newSchedule_.records[i];
+        const auto& occ = it->second.route.occurrences[i];
+        if (rec.occurrenceId != occ.occurrenceId || rec.stationId != occ.stationId) {
+            return OperationResult<void>::fail(
+                "SCHEDULE_OCCURRENCE_MISMATCH",
+                "Schedule record does not match TrainRoute occurrence at index " +
+                    std::to_string(i));
+        }
+        if ((rec.arrivalTime && !rec.arrivalTime->isValid()) ||
+            (rec.departureTime && !rec.departureTime->isValid())) {
+            return OperationResult<void>::fail("NEGATIVE_SERVICE_TIME",
+                                               "Schedule times cannot be negative.");
+        }
+    }
+
+    oldSchedule_ = it->second.schedule;
+    if (newSchedule_.id.empty()) {
+        newSchedule_.id = oldSchedule_.id.empty() ? ("sched_" + trainId_) : oldSchedule_.id;
+    }
+    it->second.schedule = newSchedule_;
+
+    events_ = {
+        {DataChangedEvent::EntityType::Schedule, DataChangedEvent::ChangeType::Modified, trainId_},
+        {DataChangedEvent::EntityType::Train, DataChangedEvent::ChangeType::Modified, trainId_},
+    };
+    syncDerivedChildrenSchedules(doc, trainId_, oldSyncedChildren_, events_);
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> ModifyScheduleCommand::undo(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    it->second.schedule = oldSchedule_;
+    restoreDerivedChildrenSchedules(doc, oldSyncedChildren_);
+    return OperationResult<void>::ok();
+}
+
+bool ModifyScheduleCommand::mergeWith(const EditorCommand* other) {
+    if (other->commandId() != commandId()) return false;
+    const auto* rhs = static_cast<const ModifyScheduleCommand*>(other);
+    if (rhs->trainId_ != trainId_ || rhs->customDesc_ != customDesc_ ||
+        customDesc_.empty()) {
+        return false;
+    }
+    newSchedule_ = rhs->newSchedule_;
+    return true;
+}
+
+InitializeScheduleCommand::InitializeScheduleCommand(TrainID trainId, ScheduleInitMode mode)
+    : trainId_(std::move(trainId)), mode_(mode) {}
+
+OperationResult<void> InitializeScheduleCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    oldSchedule_ = it->second.schedule;
+    const ScheduleID sid = oldSchedule_.id.empty() ? ("sched_" + trainId_) : oldSchedule_.id;
+    it->second.schedule = TimetableService::initializeSchedule(
+        doc, it->second.route, it->second.trainTypeId, mode_, sid);
+
+    events_ = {
+        {DataChangedEvent::EntityType::Schedule, DataChangedEvent::ChangeType::Modified, trainId_},
+        {DataChangedEvent::EntityType::Train, DataChangedEvent::ChangeType::Modified, trainId_},
+    };
+    syncDerivedChildrenSchedules(doc, trainId_, oldSyncedChildren_, events_);
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> InitializeScheduleCommand::undo(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    it->second.schedule = oldSchedule_;
+    restoreDerivedChildrenSchedules(doc, oldSyncedChildren_);
+    return OperationResult<void>::ok();
+}
+
+ShiftScheduleCommand::ShiftScheduleCommand(TrainID trainId,
+                                           int64_t deltaSeconds,
+                                           std::size_t startIdx,
+                                           std::size_t endIdx)
+    : trainId_(std::move(trainId)),
+      deltaSeconds_(deltaSeconds),
+      startIdx_(startIdx),
+      endIdx_(endIdx) {}
+
+OperationResult<void> ShiftScheduleCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    auto shifted = TimetableService::shiftSchedule(it->second.schedule, deltaSeconds_, startIdx_, endIdx_);
+    if (!shifted.success) {
+        return OperationResult<void>::fail(shifted.errorCode, shifted.errorMessage);
+    }
+    oldSchedule_ = it->second.schedule;
+    it->second.schedule = std::move(shifted.value);
+
+    events_ = {
+        {DataChangedEvent::EntityType::Schedule, DataChangedEvent::ChangeType::Modified, trainId_},
+        {DataChangedEvent::EntityType::Train, DataChangedEvent::ChangeType::Modified, trainId_},
+    };
+    syncDerivedChildrenSchedules(doc, trainId_, oldSyncedChildren_, events_);
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> ShiftScheduleCommand::undo(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    it->second.schedule = oldSchedule_;
+    restoreDerivedChildrenSchedules(doc, oldSyncedChildren_);
+    return OperationResult<void>::ok();
+}
+
+FillInterpolationCommand::FillInterpolationCommand(TrainID trainId,
+                                                   std::size_t startIdx,
+                                                   std::size_t endIdx)
+    : trainId_(std::move(trainId)), startIdx_(startIdx), endIdx_(endIdx) {}
+
+OperationResult<void> FillInterpolationCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    auto res = TimetableService::interpolateLinear(it->second.schedule, startIdx_, endIdx_);
+    if (!res.success) {
+        return OperationResult<void>::fail(res.errorCode, res.errorMessage);
+    }
+    oldSchedule_ = it->second.schedule;
+    it->second.schedule = std::move(res.value);
+
+    events_ = {
+        {DataChangedEvent::EntityType::Schedule, DataChangedEvent::ChangeType::Modified, trainId_},
+        {DataChangedEvent::EntityType::Train, DataChangedEvent::ChangeType::Modified, trainId_},
+    };
+    syncDerivedChildrenSchedules(doc, trainId_, oldSyncedChildren_, events_);
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> FillInterpolationCommand::undo(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    it->second.schedule = oldSchedule_;
+    restoreDerivedChildrenSchedules(doc, oldSyncedChildren_);
+    return OperationResult<void>::ok();
+}
+
+// ============================================================================
+// 自定义车次号段（TrainNumberRange）命令
+// ============================================================================
+
+CreateTrainNumberRangeCommand::CreateTrainNumberRangeCommand(TrainNumberRange range)
+    : range_(std::move(range)) {}
+
+OperationResult<void> CreateTrainNumberRangeCommand::execute(ProjectDocument& doc) {
+    auto v = validateNumberRangeCandidate(range_);
+    if (!v.success) return v;
+    if (doc.trainNumberRanges.count(range_.id) > 0) {
+        return OperationResult<void>::fail("DUPLICATE_NUMBER_RANGE_ID",
+                                           "TrainNumberRange ID already exists: " + range_.id);
+    }
+    doc.trainNumberRanges.emplace(range_.id, range_);
+    events_ = {{DataChangedEvent::EntityType::TrainNumberRange,
+                DataChangedEvent::ChangeType::Created, range_.id}};
+    undoEvents_ = {{DataChangedEvent::EntityType::TrainNumberRange,
+                    DataChangedEvent::ChangeType::Deleted, range_.id}};
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> CreateTrainNumberRangeCommand::undo(ProjectDocument& doc) {
+    doc.trainNumberRanges.erase(range_.id);
+    return OperationResult<void>::ok();
+}
+
+ModifyTrainNumberRangeCommand::ModifyTrainNumberRangeCommand(TrainNumberRange updated)
+    : updated_(std::move(updated)) {}
+
+OperationResult<void> ModifyTrainNumberRangeCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trainNumberRanges.find(updated_.id);
+    if (it == doc.trainNumberRanges.end()) {
+        return OperationResult<void>::fail("NUMBER_RANGE_NOT_FOUND",
+                                           "TrainNumberRange not found: " + updated_.id);
+    }
+    auto v = validateNumberRangeCandidate(updated_);
+    if (!v.success) return v;
+
+    previous_ = it->second;
+    it->second = updated_;
+    events_ = {{DataChangedEvent::EntityType::TrainNumberRange,
+                DataChangedEvent::ChangeType::Modified, updated_.id}};
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> ModifyTrainNumberRangeCommand::undo(ProjectDocument& doc) {
+    if (!previous_) {
+        return OperationResult<void>::fail("CANNOT_UNDO", "Missing TrainNumberRange snapshot.");
+    }
+    doc.trainNumberRanges[updated_.id] = *previous_;
+    return OperationResult<void>::ok();
+}
+
+DeleteTrainNumberRangeCommand::DeleteTrainNumberRangeCommand(NumberRangeID rangeId)
+    : rangeId_(std::move(rangeId)) {}
+
+OperationResult<void> DeleteTrainNumberRangeCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trainNumberRanges.find(rangeId_);
+    if (it == doc.trainNumberRanges.end()) {
+        return OperationResult<void>::fail("NUMBER_RANGE_NOT_FOUND",
+                                           "TrainNumberRange not found: " + rangeId_);
+    }
+    previous_ = it->second;
+    doc.trainNumberRanges.erase(it);
+    events_ = {{DataChangedEvent::EntityType::TrainNumberRange,
+                DataChangedEvent::ChangeType::Deleted, rangeId_}};
+    undoEvents_ = {{DataChangedEvent::EntityType::TrainNumberRange,
+                    DataChangedEvent::ChangeType::Created, rangeId_}};
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> DeleteTrainNumberRangeCommand::undo(ProjectDocument& doc) {
+    if (!previous_) {
+        return OperationResult<void>::fail("CANNOT_UNDO", "Missing TrainNumberRange snapshot.");
+    }
+    doc.trainNumberRanges.emplace(rangeId_, *previous_);
+    return OperationResult<void>::ok();
+}
+
+// ============================================================================
+// 便利构建器
+// ============================================================================
+
+std::vector<TrainType> defaultTrainTypePresets() {
+    TrainType local;
+    local.id = "tt_local";
+    local.name = "各停";
+    local.diaName = "各";
+    local.level = 0;
+    local.defaultStopLevel = 0;
+    local.runTimeFactor = 1.0;
+    local.color = "#475569";
+    local.lineStyle = LineStyleEnum::Solid;
+
+    TrainType rapid;
+    rapid.id = "tt_rapid";
+    rapid.name = "快速";
+    rapid.diaName = "快";
+    rapid.level = 3;
+    rapid.defaultStopLevel = 3;
+    rapid.runTimeFactor = 0.85;
+    rapid.color = "#0284C7";
+    rapid.lineStyle = LineStyleEnum::Solid;
+
+    TrainType express;
+    express.id = "tt_express";
+    express.name = "特急";
+    express.diaName = "特";
+    express.level = 6;
+    express.defaultStopLevel = 6;
+    express.runTimeFactor = 0.7;
+    express.color = "#E60033";
+    express.lineStyle = LineStyleEnum::Solid;
+
+    return {local, rapid, express};
+}
+
+std::vector<TrainNumberRange> defaultTrainNumberRanges() {
+    TrainNumberRange g;
+    g.id = "nr_g";
+    g.label = "高铁";
+    g.prefix = "G";
+    g.startNumber = 1;
+    g.endNumber = 999;
+    g.step = 1;
+    g.zeroPadWidth = 0;
+    g.defaultTrainTypeId = std::string("tt_express");
+
+    TrainNumberRange d;
+    d.id = "nr_d";
+    d.label = "动车";
+    d.prefix = "D";
+    d.startNumber = 1;
+    d.endNumber = 999;
+    d.step = 1;
+    d.zeroPadWidth = 0;
+    d.defaultTrainTypeId = std::string("tt_rapid");
+
+    TrainNumberRange c;
+    c.id = "nr_c";
+    c.label = "城际";
+    c.prefix = "C";
+    c.startNumber = 1;
+    c.endNumber = 999;
+    c.step = 1;
+    c.zeroPadWidth = 0;
+    c.defaultTrainTypeId = std::string("tt_local");
+
+    return {g, d, c};
+}
+
+std::string formatTrainNumberInRange(const TrainNumberRange& range, int num) {
+    std::string numStr = std::to_string(std::max(0, num));
+    if (range.zeroPadWidth > 0 &&
+        static_cast<int>(numStr.size()) < range.zeroPadWidth) {
+        numStr = std::string(static_cast<std::size_t>(range.zeroPadWidth - numStr.size()), '0') +
+                 numStr;
+    }
+    return range.prefix + numStr;
+}
+
+std::string formatTrainNumberRangeDisplay(const TrainNumberRange& range) {
+    const std::string span = formatTrainNumberInRange(range, range.startNumber) + "-" +
+                             formatTrainNumberInRange(range, range.endNumber);
+    if (range.label.empty()) {
+        return span;
+    }
+    return span + " / " + range.label;
+}
+
+OperationResult<std::vector<std::string>> allocateUnusedTrainNumbers(
+    const ProjectDocument& doc,
+    const NumberRangeID& rangeId,
+    std::size_t count,
+    std::optional<int> stepOverride) {
+    if (count == 0) {
+        return OperationResult<std::vector<std::string>>::ok({});
+    }
+    auto it = doc.trainNumberRanges.find(rangeId);
+    if (it == doc.trainNumberRanges.end()) {
+        return OperationResult<std::vector<std::string>>::fail(
+            "NUMBER_RANGE_NOT_FOUND", "指定的号段不存在: " + rangeId);
+    }
+    const TrainNumberRange& range = it->second;
+    const int step = std::max(1, stepOverride.value_or(range.step));
+
+    std::unordered_set<std::string> usedNumbers;
+    usedNumbers.reserve(doc.trains.size());
+    for (const auto& [tid, tr] : doc.trains) {
+        (void)tid;
+        if (!tr.trainNumber.empty()) {
+            usedNumbers.insert(tr.trainNumber);
+        }
+    }
+
+    std::vector<std::string> allocated;
+    allocated.reserve(count);
+    for (int num = range.startNumber; num <= range.endNumber && allocated.size() < count;
+         num += step) {
+        const std::string cand = formatTrainNumberInRange(range, num);
+        if (usedNumbers.count(cand) == 0) {
+            allocated.push_back(cand);
+            usedNumbers.insert(cand);
+        }
+    }
+
+    if (allocated.size() < count) {
+        return OperationResult<std::vector<std::string>>::fail(
+            "NUMBER_RANGE_EXHAUSTED",
+            "号段 \"" + formatTrainNumberRangeDisplay(range) + "\" 可用未占用车次号不足（需要 " +
+                std::to_string(count) + " 个，仅找到 " + std::to_string(allocated.size()) +
+                " 个）。");
+    }
+    return OperationResult<std::vector<std::string>>::ok(std::move(allocated));
+}
+
+OperationResult<std::unique_ptr<MacroCommand>> buildBatchGenerateByTimeRangeCommand(
+    const ProjectDocument& doc,
+    const TrainID& baseTrainId,
+    ServiceTime startTime,
+    ServiceTime endTime,
+    int64_t intervalSeconds,
+    BatchNumberingMode numberingMode,
+    const std::vector<TrainID>& generatedTrainIds,
+    const NumberRangeID& numberRangeId,
+    const std::string& customPrefix,
+    int customStartSeq,
+    int seqStep,
+    bool markBaseAsTemplateOnly,
+    bool syncChildrenWithBase) {
+    auto baseIt = doc.trains.find(baseTrainId);
+    if (baseIt == doc.trains.end()) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "BASE_TRAIN_NOT_FOUND", "未找到基底列车: " + baseTrainId);
+    }
+    if (!startTime.isValid() || !endTime.isValid() || endTime < startTime) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "INVALID_TIME_RANGE", "起止时间无效（结束时间不能早于起始时间）。");
+    }
+    if (intervalSeconds <= 0) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "INVALID_INTERVAL", "发车间隔必须大于 0。");
+    }
+
+    const Train& baseTrain = baseIt->second;
+    const auto baseAnchorOpt = findTrainAnchorDepartureSeconds(baseTrain);
+    const int64_t baseAnchorSec = baseAnchorOpt.value_or(startTime.seconds);
+
+    std::vector<int64_t> slots;
+    for (int64_t t = startTime.seconds; t <= endTime.seconds; t += intervalSeconds) {
+        slots.push_back(t);
+    }
+    if (slots.empty()) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "EMPTY_SLOTS", "在指定起止时间与间隔下没有可生成的班次。");
+    }
+    if (generatedTrainIds.size() < slots.size()) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "INSUFFICIENT_GENERATED_IDS", "提供的列车 ID 数量不足以覆盖全部生成班次。");
+    }
+
+    std::unordered_set<std::string> usedNumbers;
+    usedNumbers.reserve(doc.trains.size());
+    for (const auto& [tid, tr] : doc.trains) {
+        (void)tid;
+        if (!tr.trainNumber.empty()) {
+            usedNumbers.insert(tr.trainNumber);
+        }
+    }
+
+    std::vector<std::string> numbers;
+    numbers.reserve(slots.size());
+    const int safeStep = std::max(1, seqStep);
+
+    if (numberingMode == BatchNumberingMode::FromNumberRange) {
+        auto allocRes = allocateUnusedTrainNumbers(doc, numberRangeId, slots.size());
+        if (!allocRes.success) {
+            return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+                allocRes.errorCode, allocRes.errorMessage);
+        }
+        numbers = std::move(allocRes.value);
+    } else if (numberingMode == BatchNumberingMode::SequentialFromBase) {
+        std::string seqPrefix;
+        int seqStart = 0;
+        int seqWidth = 1;
+        if (splitTrailingDigitsStd(baseTrain.trainNumber, seqPrefix, seqStart, seqWidth)) {
+            int curNum = seqStart + safeStep;
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                std::string cand;
+                for (int guard = 0; guard < 100000; ++guard) {
+                    std::string numStr = std::to_string(curNum);
+                    if (static_cast<int>(numStr.size()) < seqWidth) {
+                        numStr = std::string(static_cast<std::size_t>(seqWidth - numStr.size()),
+                                             '0') +
+                                 numStr;
+                    }
+                    cand = seqPrefix + numStr;
+                    curNum += safeStep;
+                    if (usedNumbers.count(cand) == 0) {
+                        break;
+                    }
+                }
+                usedNumbers.insert(cand);
+                numbers.push_back(std::move(cand));
+            }
+        } else {
+            // 基底车次号不以数字结尾时，保持有序后缀避免撞号
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                std::string cand = baseTrain.trainNumber + "-" + std::to_string(i + 1);
+                usedNumbers.insert(cand);
+                numbers.push_back(std::move(cand));
+            }
+        }
+    } else {
+        int curNum = customStartSeq;
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            std::string cand = customPrefix + std::to_string(curNum);
+            curNum += safeStep;
+            numbers.push_back(std::move(cand));
+        }
+    }
+
+    auto macro = std::make_unique<MacroCommand>(
+        "按时段批量生成 " + std::to_string(slots.size()) + " 趟车次");
+
+    if (markBaseAsTemplateOnly && !baseTrain.isTemplateOnly) {
+        macro->addCommand(std::make_unique<SetTrainTemplateOptionsCommand>(
+            baseTrainId, true, baseTrain.baseTrainId, baseTrain.syncWithBase,
+            baseTrain.baseTimeOffsetSeconds));
+    }
+
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        const int64_t offsetSec = slots[i] - baseAnchorSec;
+        auto dupRes = buildDuplicatedTrain(baseTrain, generatedTrainIds[i], numbers[i], offsetSec);
+        if (!dupRes.success) {
+            return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+                dupRes.errorCode, dupRes.errorMessage);
+        }
+        Train child = std::move(dupRes.value);
+        child.isTemplateOnly = false;
+        child.baseTrainId = baseTrainId;
+        child.syncWithBase = syncChildrenWithBase;
+        child.baseTimeOffsetSeconds = offsetSec;
+        macro->addCommand(std::make_unique<CreateTrainCommand>(std::move(child)));
+    }
+
+    return OperationResult<std::unique_ptr<MacroCommand>>::ok(std::move(macro));
+}
+
+OperationResult<Train> buildDuplicatedTrain(const Train& source,
+                                            const TrainID& newTrainId,
+                                            const std::string& newTrainNumber,
+                                            int64_t deltaSeconds) {
+    Train copy = source;
+    copy.id = newTrainId;
+    copy.trainNumber = newTrainNumber;
+    copy.schedule.id = "sched_" + newTrainId;
+
+    std::unordered_map<OccurrenceID, OccurrenceID> occRemap;
+    for (std::size_t i = 0; i < copy.route.occurrences.size(); ++i) {
+        const OccurrenceID oldId = copy.route.occurrences[i].occurrenceId;
+        const OccurrenceID freshId = newTrainId + "_occ_" + std::to_string(i + 1);
+        occRemap[oldId] = freshId;
+        copy.route.occurrences[i].occurrenceId = freshId;
+    }
+
+    std::vector<OccurrenceID> newAnchors;
+    for (const auto& anc : copy.route.anchorOccurrenceIds) {
+        auto it = occRemap.find(anc);
+        if (it != occRemap.end()) {
+            newAnchors.push_back(it->second);
+        }
+    }
+    copy.route.anchorOccurrenceIds = std::move(newAnchors);
+
+    for (auto& rec : copy.schedule.records) {
+        auto it = occRemap.find(rec.occurrenceId);
+        if (it != occRemap.end()) {
+            rec.occurrenceId = it->second;
+        }
+    }
+
+    if (deltaSeconds != 0 && !copy.schedule.records.empty()) {
+        auto shifted = TimetableService::shiftSchedule(copy.schedule, deltaSeconds, 0,
+                                                       copy.schedule.records.size() - 1);
+        if (!shifted.success) {
+            return OperationResult<Train>::fail(shifted.errorCode, shifted.errorMessage);
+        }
+        copy.schedule = std::move(shifted.value);
+    }
+
+    return OperationResult<Train>::ok(std::move(copy));
+}
+
+std::unique_ptr<MacroCommand> buildBatchDuplicateTrainsCommand(
+    const Train& source,
+    const std::vector<TrainID>& newTrainIds,
+    const std::vector<std::string>& newTrainNumbers,
+    int64_t intervalSeconds) {
+    auto macro = std::make_unique<MacroCommand>("批量生成列车");
+    const std::size_t count = std::min(newTrainIds.size(), newTrainNumbers.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        const int64_t delta = intervalSeconds * static_cast<int64_t>(i + 1);
+        auto dup = buildDuplicatedTrain(source, newTrainIds[i], newTrainNumbers[i], delta);
+        if (dup.success) {
+            macro->addCommand(std::make_unique<CreateTrainCommand>(std::move(dup.value)));
+        }
+    }
+    return macro;
+}
+
+OperationResult<std::unique_ptr<EditorCommand>> buildReverseDuplicateTrainCommand(
+    const ProjectDocument& doc,
+    const Train& source,
+    const TrainID& newTrainId,
+    const std::string& newTrainNumber,
+    bool mirrorClearedSchedule) {
+    auto revRoute = RouteService::reverseRoute(doc.railwayNetwork, source.route);
+    if (!revRoute.success) {
+        return OperationResult<std::unique_ptr<EditorCommand>>::fail(revRoute.errorCode,
+                                                                     revRoute.errorMessage);
+    }
+
+    Train copy;
+    copy.id = newTrainId;
+    copy.trainNumber = newTrainNumber;
+    copy.trainName = source.trainName;
+    copy.trainTypeId = source.trainTypeId;
+    copy.formation = source.formation;
+    if (source.directionLabel == "上行") {
+        copy.directionLabel = "下行";
+    } else if (source.directionLabel == "下行") {
+        copy.directionLabel = "上行";
+    } else if (source.directionLabel == "顺向") {
+        copy.directionLabel = "逆向";
+    } else if (source.directionLabel == "逆向") {
+        copy.directionLabel = "顺向";
+    }
+
+    for (std::size_t i = 0; i < revRoute.value.occurrences.size(); ++i) {
+        revRoute.value.occurrences[i].occurrenceId = newTrainId + "_occ_" + std::to_string(i + 1);
+    }
+    copy.route = std::move(revRoute.value);
+    copy.schedule = TimetableService::initializeSchedule(
+        doc, copy.route, copy.trainTypeId,
+        mirrorClearedSchedule ? ScheduleInitMode::Blank : ScheduleInitMode::AllStop,
+        "sched_" + newTrainId);
+
+    // 若选择镜像，保留原各站的 StopType / platform 语义（时刻留空供填报）
+    if (!mirrorClearedSchedule && source.schedule.records.size() == copy.schedule.records.size()) {
+        const std::size_t n = source.schedule.records.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& srcRec = source.schedule.records[n - 1 - i];
+            auto& dstRec = copy.schedule.records[i];
+            dstRec.stopType = srcRec.stopType;
+            dstRec.platform = srcRec.platform;
+            TimetableService::normalizeRecord(dstRec, i == 0, i + 1 == n);
+        }
+    }
+
+    std::unique_ptr<EditorCommand> cmd = std::make_unique<CreateTrainCommand>(std::move(copy));
+    return OperationResult<std::unique_ptr<EditorCommand>>::ok(std::move(cmd));
+}
+
+}  // namespace railweave::app

@@ -1,0 +1,503 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace railweave::core {
+
+// ============================================================================
+// 二、通用基础约定：ID、时间类型与统一返回结果
+// ============================================================================
+
+using StationID = std::string;
+using SectionID = std::string;
+using SectionNetID = std::string;
+using LineID = std::string;
+using TrainTypeID = std::string;
+using TrainID = std::string;
+using OccurrenceID = std::string;
+using ScheduleID = std::string;
+using LayoutID = std::string;
+using DiagramID = std::string;
+using NumberRangeID = std::string;
+
+/// 持续时间（非负秒数）：用于区间基准运行时间、最小追踪间隔、停站时长等。
+struct Duration {
+    int64_t seconds = 0;
+
+    constexpr Duration() = default;
+    constexpr explicit Duration(int64_t sec) : seconds(sec) {}
+
+    constexpr bool isValid() const { return seconds >= 0; }
+
+    constexpr bool operator==(const Duration& other) const { return seconds == other.seconds; }
+    constexpr bool operator!=(const Duration& other) const { return seconds != other.seconds; }
+    constexpr bool operator<(const Duration& other) const { return seconds < other.seconds; }
+    constexpr bool operator<=(const Duration& other) const { return seconds <= other.seconds; }
+    constexpr bool operator>(const Duration& other) const { return seconds > other.seconds; }
+    constexpr bool operator>=(const Duration& other) const { return seconds >= other.seconds; }
+
+    constexpr Duration operator+(const Duration& other) const {
+        return Duration{seconds + other.seconds};
+    }
+    constexpr Duration operator-(const Duration& other) const {
+        return Duration{seconds - other.seconds};
+    }
+};
+
+/// 运营日绝对时刻（以运营日 00:00:00 为基准的秒数，允许 >= 86400 表示跨午夜）。
+struct ServiceTime {
+    int64_t seconds = 0;
+
+    constexpr ServiceTime() = default;
+    constexpr explicit ServiceTime(int64_t sec) : seconds(sec) {}
+
+    constexpr bool isValid() const { return seconds >= 0; }
+
+    constexpr bool operator==(const ServiceTime& other) const { return seconds == other.seconds; }
+    constexpr bool operator!=(const ServiceTime& other) const { return seconds != other.seconds; }
+    constexpr bool operator<(const ServiceTime& other) const { return seconds < other.seconds; }
+    constexpr bool operator<=(const ServiceTime& other) const { return seconds <= other.seconds; }
+    constexpr bool operator>(const ServiceTime& other) const { return seconds > other.seconds; }
+    constexpr bool operator>=(const ServiceTime& other) const { return seconds >= other.seconds; }
+
+    constexpr ServiceTime operator+(const Duration& delta) const {
+        return ServiceTime{seconds + delta.seconds};
+    }
+    constexpr ServiceTime operator-(const Duration& delta) const {
+        return ServiceTime{seconds - delta.seconds};
+    }
+    constexpr Duration operator-(const ServiceTime& other) const {
+        return Duration{seconds - other.seconds};
+    }
+
+    /// 格式化为 HH:mm 或 HH:mm:ss（支持 >= 24:00 的跨午夜时间）。
+    std::string format(bool includeSeconds = false) const;
+};
+
+/// 统一操作结果（替代异常或静默失败）。
+template <typename T>
+struct OperationResult {
+    bool success = false;
+    T value{};
+    std::string errorCode;
+    std::string errorMessage;
+
+    static OperationResult<T> ok(T val) {
+        return OperationResult<T>{true, std::move(val), {}, {}};
+    }
+
+    static OperationResult<T> fail(std::string code, std::string message) {
+        return OperationResult<T>{false, T{}, std::move(code), std::move(message)};
+    }
+};
+
+template <>
+struct OperationResult<void> {
+    bool success = false;
+    std::string errorCode;
+    std::string errorMessage;
+
+    static OperationResult<void> ok() {
+        return OperationResult<void>{true, {}, {}};
+    }
+
+    static OperationResult<void> fail(std::string code, std::string message) {
+        return OperationResult<void>{false, std::move(code), std::move(message)};
+    }
+};
+
+// ============================================================================
+// 核心枚举定义
+// ============================================================================
+
+enum class SectionDirection {
+    Bidirectional,  // 双向通行
+    ForwardOnly,    // 仅 startStationId -> endStationId
+    BackwardOnly    // 仅 endStationId -> startStationId
+};
+
+enum class TraversalDirection {
+    StartToEnd,
+    EndToStart
+};
+
+enum class LineStyleEnum {
+    Solid,
+    Dashed,
+    Dotted,
+    DashDot
+};
+
+enum class StopType {
+    Stop,   // 停车
+    Pass,   // 通过（统一使用 departureTime 记录通过时刻）
+    None    // 无对应时刻
+};
+
+enum class NewEntityPolicy {
+    AutoAdd,    // 新创建的实体自动加入此布局
+    ManualAdd   // 新实体默认不自动加入此布局
+};
+
+// ============================================================================
+// 三、路网拓扑域
+// ============================================================================
+
+/// 车站实体（仅描述自身属性，不保存坐标与全局线路顺序）。
+struct Station {
+    StationID id;
+    std::string name;
+    std::string shortName;
+    int level = 0;  // 车站等级 0–10，0 为最低等级
+    std::string notes;
+};
+
+/// 项目级车站等级名称配置（索引 0–10 对应各等级规模名称）。
+struct StationLevelConfig {
+    static constexpr int kMinLevel = 0;
+    static constexpr int kMaxLevel = 10;
+
+    std::array<std::string, 11> levelNames = {
+        "极小", "微", "较小", "小", "中下", "中等",
+        "中上", "较大", "大", "特大", "枢纽"
+    };
+
+    const std::string& getName(int level) const;
+    bool setName(int level, std::string name);
+};
+
+/// 物理区间（连接两站的一条独立物理通道/股道）。
+struct Section {
+    SectionID id;
+    std::string name;
+    StationID startStationId;
+    StationID endStationId;
+    std::optional<Duration> baseRunTime;  // 基准运行时间（仅用于估算，不参与 PathFinder 寻路）
+    SectionDirection direction = SectionDirection::Bidirectional;
+    SectionNetID sectionNetId;            // 区间归属的唯一权威字段
+    std::optional<Duration> minHeadway;   // 最小追踪间隔（预留）
+};
+
+/// 区间逻辑管理集合（不持久化重复的 sectionIds）。
+struct SectionNet {
+    SectionNetID id;
+    std::string name;
+    bool isDoubleLine = true;  // true=复线网，false=单线网
+    bool isDefault = false;    // 是否为系统默认创建的 DefaultNet
+};
+
+/// 有序逻辑线路。
+struct Line {
+    LineID id;
+    std::string name;
+    std::vector<StationID> stationIds;        // 长度为 N
+    std::vector<SectionID> sectionIds;        // 长度必须为 N - 1（当 N >= 2）
+    std::optional<LineID> parentLineId;       // 可选父线路 ID（用于支线归组）
+};
+
+/// 顶层铁路网络容器：唯一拓扑权威，维护派生运行时索引并提供统一查询接口。
+class RailwayNetwork {
+public:
+    static constexpr const char* kDefaultNetId = "default";
+    static constexpr const char* kDefaultNetName = "DefaultNet";
+
+    RailwayNetwork();
+
+    // --- 只读数据访问 ---
+    const std::unordered_map<StationID, Station>& stations() const { return stations_; }
+    const std::unordered_map<SectionID, Section>& sections() const { return sections_; }
+    const std::unordered_map<SectionNetID, SectionNet>& sectionNets() const { return sectionNets_; }
+    const std::unordered_map<LineID, Line>& lines() const { return lines_; }
+    const StationLevelConfig& stationLevelConfig() const { return stationLevelConfig_; }
+    StationLevelConfig& mutableStationLevelConfig() { return stationLevelConfig_; }
+
+    // --- 统一拓扑查询接口 ---
+    const Station* getStation(const StationID& id) const;
+    const Section* getSection(const SectionID& id) const;
+    const SectionNet* getSectionNet(const SectionNetID& id) const;
+    const Line* getLine(const LineID& id) const;
+
+    std::vector<const Section*> getConnectedSections(const StationID& stationId) const;
+    std::vector<const Station*> getAdjacentStations(const StationID& stationId) const;
+    std::vector<const Section*> getSectionsBetween(const StationID& a, const StationID& b) const;
+    std::vector<const Section*> getSectionsInNet(const SectionNetID& sectionNetId) const;
+
+    // --- 实体增删改接口（同步维护派生索引与基础约束） ---
+    OperationResult<void> addStation(Station station);
+    OperationResult<void> updateStation(const Station& station);
+    OperationResult<void> removeStation(const StationID& id);
+
+    OperationResult<void> addSection(Section section);
+    OperationResult<void> updateSection(const Section& section);
+    OperationResult<void> removeSection(const SectionID& id);
+
+    OperationResult<void> addSectionNet(SectionNet net);
+    OperationResult<void> updateSectionNet(const SectionNet& net);
+    OperationResult<void> removeSectionNet(const SectionNetID& id);
+
+    OperationResult<void> addLine(Line line);
+    OperationResult<void> updateLine(const Line& line);
+    OperationResult<void> removeLine(const LineID& id);
+
+    /// 校验在指定 SectionNet 中放置/更新某 Section 是否符合单复线站间方向规则。
+    OperationResult<void> validateSectionPlacementInNet(
+        const Section& candidate,
+        const SectionID* excludeSectionId = nullptr) const;
+
+    /// 从权威映射表全量重建运行时派生索引（如反序列化加载后调用）。
+    void rebuildIndices();
+
+    /// 供反序列化器恢复原始状态并重建派生索引（随后交由 Validation 统一校验）。
+    void loadRawState(std::unordered_map<StationID, Station> stations,
+                      std::unordered_map<SectionID, Section> sections,
+                      std::unordered_map<SectionNetID, SectionNet> sectionNets,
+                      std::unordered_map<LineID, Line> lines,
+                      StationLevelConfig levelConfig);
+
+private:
+    std::unordered_map<StationID, Station> stations_;
+    std::unordered_map<SectionID, Section> sections_;
+    std::unordered_map<SectionNetID, SectionNet> sectionNets_;
+    std::unordered_map<LineID, Line> lines_;
+    StationLevelConfig stationLevelConfig_;
+
+    // 运行时派生缓存（不持久化）
+    std::unordered_map<StationID, std::vector<SectionID>> stationAdjacency_;
+    std::unordered_map<SectionNetID, std::vector<SectionID>> netSectionsIndex_;
+};
+
+// ============================================================================
+// 四、列车与时刻域
+// ============================================================================
+
+/// 列车种别（支持最多两层继承）。
+struct TrainType {
+    TrainTypeID id;
+    std::string name;
+    std::string diaName;                      // 时刻表简称
+    std::optional<TrainTypeID> parentTypeId;  // 父种别 ID（两层上限）
+    int level = 0;                            // 若有父种别则以父种别为准
+    int defaultStopLevel = 0;                 // 自动排图默认停站等级阈值（预留）
+    double runTimeFactor = 1.0;               // 运行时间缩放系数（预留）
+    std::string color = "#000000";
+    LineStyleEnum lineStyle = LineStyleEnum::Solid;
+};
+
+/// 路径上的单次车站访问节点（解决环线/折返多次过站问题）。
+struct RouteOccurrence {
+    OccurrenceID occurrenceId;
+    StationID stationId;
+};
+
+/// 列车实际运行路径。
+struct TrainRoute {
+    std::vector<RouteOccurrence> occurrences;
+    std::vector<SectionID> sectionIds;
+    std::vector<TraversalDirection> directions;
+    std::vector<OccurrenceID> anchorOccurrenceIds;  // 用户显式锁定的必经/折返节点 ID（可选持久化）
+};
+
+/// 单站时刻记录。
+struct ScheduleRecord {
+    OccurrenceID occurrenceId;  // 绑定到 TrainRoute 中的具体某次访问
+    StationID stationId;
+    std::optional<ServiceTime> arrivalTime;
+    std::optional<ServiceTime> departureTime;
+    StopType stopType = StopType::None;
+    std::string platform;       // 停靠站台/股道文本（纯展示预留）
+};
+
+/// 整趟列车时刻表。
+struct Schedule {
+    ScheduleID id;
+    std::vector<ScheduleRecord> records;
+};
+
+/// 自定义列车车次号段（前缀必须为纯字母，后跟起止数字范围，如 G1-G499 / 高铁）。
+struct TrainNumberRange {
+    NumberRangeID id;
+    std::string label;                              // 用途/名称描述，如 "高铁"
+    std::string prefix;                             // 纯字母前缀（允许为空表示纯数字，如 "G"、"D"）
+    int startNumber = 1;
+    int endNumber = 499;
+    int step = 1;
+    int zeroPadWidth = 0;                           // 0 表示不补零；>0 表示最小数字位宽
+    std::optional<TrainTypeID> defaultTrainTypeId;  // 可选关联默认种别
+};
+
+/// 独立列车实体（已移除 Vehicle 实体，编组信息退化为纯文本备注）。
+struct Train {
+    TrainID id;
+    std::string trainNumber;
+    std::string trainName;
+    TrainTypeID trainTypeId;
+    std::string formation;      // 可选编组/车辆备注
+    TrainRoute route;
+    Schedule schedule;
+    std::string directionLabel; // 仅用于界面筛选或分组展示
+
+    bool isTemplateOnly = false;             // true 时仅作模板基底，不在运行图与车站时刻表绘出
+    std::optional<TrainID> baseTrainId;      // 可选父/基底列车 ID
+    bool syncWithBase = false;               // true 时随基底列车同步更新停站与偏移时刻
+    int64_t baseTimeOffsetSeconds = 0;       // 相对基底列车首站发车时刻的时间偏移（秒）
+};
+
+// ============================================================================
+// 五、图形布局、运行图映射与工程结构
+// ============================================================================
+
+struct Point2D {
+    double x = 0.0;
+    double y = 0.0;
+};
+
+using Offset2D = Point2D;
+
+struct StationLayout {
+    StationID stationId;
+    Point2D pos;           // 场景坐标（Scene Coordinates）
+    Offset2D labelOffset;
+    bool visible = true;
+};
+
+struct SectionLayout {
+    SectionID sectionId;
+    std::vector<Offset2D> controlPoints;  // 相对区间端点的局部偏移
+    double parallelOffset = 0.0;
+    std::string color = "#000000";
+    bool visible = true;
+};
+
+struct LineLayout {
+    LineID lineId;
+    std::string color = "#000000";
+    double width = 2.0;
+    bool visible = true;
+};
+
+struct LayoutConfig {
+    double minX = -1000.0;
+    double minY = -1000.0;
+    double maxX = 1000.0;
+    double maxY = 1000.0;
+    double defaultZoom = 1.0;
+    bool showGrid = true;
+    double gridSize = 40.0;
+    bool snapToGrid = false;
+    double scrollX = 0.0;
+    double scrollY = 0.0;
+};
+
+/// 单个独立线路图布局文档。
+struct NetworkLayout {
+    LayoutID id;
+    std::string name;
+    LayoutConfig layoutConfig;
+    NewEntityPolicy newEntityPolicy = NewEntityPolicy::AutoAdd;
+    std::unordered_map<StationID, StationLayout> stationLayouts;
+    std::unordered_map<SectionID, SectionLayout> sectionLayouts;
+    std::unordered_map<LineID, LineLayout> lineLayouts;
+};
+
+/// 运行图展示路径。
+struct DiagramRoute {
+    std::vector<RouteOccurrence> occurrences;
+    std::vector<SectionID> sectionIds;
+};
+
+/// 列车实际路径与运行图展示轴之间的映射（预留边界）。
+struct DiagramRouteMapping {
+    struct Entry {
+        OccurrenceID trainOccurrenceId;
+        OccurrenceID diagramOccurrenceId;
+        std::size_t diagramIndex = 0;
+    };
+
+    TrainID trainId;
+    std::vector<Entry> entries;
+};
+
+struct DiagramViewState {
+    double zoomX = 1.0;
+    double zoomY = 1.0;
+    double scrollX = 0.0;
+    double scrollY = 0.0;
+};
+
+/// 单个运行图视图配置。
+struct DiagramConfig {
+    DiagramID id;
+    std::string name;
+    DiagramRoute diagramRoute;
+    ServiceTime timeStart{0};
+    ServiceTime timeEnd{86400};
+    DiagramViewState viewState;
+};
+
+/// 工程文件顶层聚合对象。
+struct ProjectDocument {
+    int schemaVersion = 1;
+    RailwayNetwork railwayNetwork;
+    std::unordered_map<TrainTypeID, TrainType> trainTypes;
+    std::unordered_map<TrainID, Train> trains;
+    std::unordered_map<LayoutID, NetworkLayout> networkLayouts;
+    std::unordered_map<DiagramID, DiagramConfig> diagramConfigs;
+    std::unordered_map<NumberRangeID, TrainNumberRange> trainNumberRanges;
+
+    /// 获取列车种别实际生效等级（若存在父种别则返回父种别等级）。
+    std::optional<int> getEffectiveTrainTypeLevel(const TrainTypeID& typeId) const;
+    std::string getEffectiveTrainTypeColor(const TrainTypeID& typeId) const;
+    LineStyleEnum getEffectiveTrainTypeLineStyle(const TrainTypeID& typeId) const;
+};
+
+// ============================================================================
+// 六 & 七、数据变更事件与分级校验结构（纯 C++ 定义）
+// ============================================================================
+
+struct DataChangedEvent {
+    enum class EntityType {
+        Station,
+        StationLevelConfig,
+        Section,
+        SectionNet,
+        Line,
+        TrainType,
+        Train,
+        Schedule,
+        Layout,
+        DiagramConfig,
+        TrainNumberRange
+    };
+
+    enum class ChangeType {
+        Created,
+        Modified,
+        Deleted
+    };
+
+    EntityType entity = EntityType::Station;
+    ChangeType change = ChangeType::Modified;
+    std::string entityId;
+};
+
+enum class ValidationSeverity {
+    Basic,
+    Structural,
+    Global,
+    BusinessWarning
+};
+
+struct ValidationResult {
+    ValidationSeverity severity = ValidationSeverity::Basic;
+    std::string errorCode;
+    std::string message;
+    std::vector<std::string> relatedEntityIds;
+};
+
+}  // namespace railweave::core

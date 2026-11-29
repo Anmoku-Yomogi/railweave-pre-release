@@ -1,0 +1,527 @@
+#include "logic/AssistScheduler.h"
+#include "logic/DiagramService.h"
+#include "logic/TimeUtils.h"
+#include "logic/TimetableService.h"
+
+#include <algorithm>
+#include <cmath>
+#include <optional>
+#include <sstream>
+#include <unordered_map>
+
+namespace railweave::logic {
+
+namespace {
+
+using namespace railweave::core;
+
+int64_t roundUpStep30(int64_t seconds) {
+    if (seconds <= 0) {
+        return 30;
+    }
+    return ((seconds + 29) / 30) * 30;
+}
+
+std::string trainLabel(const ProjectDocument& doc, const TrainID& tid) {
+    auto it = doc.trains.find(tid);
+    if (it != doc.trains.end() && !it->second.trainNumber.empty()) {
+        return it->second.trainNumber;
+    }
+    return tid;
+}
+
+std::string stationLabel(const ProjectDocument& doc, const StationID& sid) {
+    if (const Station* st = doc.railwayNetwork.getStation(sid)) {
+        if (!st->name.empty()) {
+            return st->name;
+        }
+    }
+    return sid;
+}
+
+bool containsConflictKey(const std::vector<GlobalConflict>& conflicts, const std::string& key) {
+    for (const auto& c : conflicts) {
+        if (c.conflictKey == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int64_t computeScheduleDisruption(const Schedule& oldSched, const Schedule& newSched) {
+    std::unordered_map<OccurrenceID, const ScheduleRecord*> oldMap;
+    oldMap.reserve(oldSched.records.size());
+    for (const auto& r : oldSched.records) {
+        oldMap[r.occurrenceId] = &r;
+    }
+
+    int64_t cost = 0;
+    for (const auto& nr : newSched.records) {
+        auto it = oldMap.find(nr.occurrenceId);
+        if (it == oldMap.end()) {
+            continue;
+        }
+        const auto& orRec = *it->second;
+        if (orRec.stopType != nr.stopType) {
+            cost += 60;
+        }
+        if (orRec.arrivalTime && nr.arrivalTime) {
+            cost += std::abs(nr.arrivalTime->seconds - orRec.arrivalTime->seconds);
+        }
+        if (orRec.departureTime && nr.departureTime) {
+            cost += std::abs(nr.departureTime->seconds - orRec.departureTime->seconds);
+        }
+    }
+    return cost;
+}
+
+std::string scheduleFingerprint(const Schedule& sched) {
+    std::ostringstream oss;
+    for (const auto& r : sched.records) {
+        oss << r.occurrenceId << ':' << static_cast<int>(r.stopType) << ':'
+            << (r.arrivalTime ? r.arrivalTime->seconds : -1) << ':'
+            << (r.departureTime ? r.departureTime->seconds : -1) << ';';
+    }
+    return oss.str();
+}
+
+std::optional<std::size_t> findRecordIndexByOcc(const Schedule& sched, const OccurrenceID& occId) {
+    for (std::size_t i = 0; i < sched.records.size(); ++i) {
+        if (sched.records[i].occurrenceId == occId) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+struct ConflictWindow {
+    int64_t yieldEnter = 0;
+    int64_t yieldLeave = 0;
+    int64_t otherEnter = 0;
+    int64_t otherLeave = 0;
+    bool valid = false;
+};
+
+ConflictWindow extractConflictWindow(const ProjectDocument& doc,
+                                     const Train& yieldTrain,
+                                     const OccurrenceID& yieldOcc,
+                                     const Train& otherTrain,
+                                     const OccurrenceID& otherOcc,
+                                     const GlobalConflict& conflict) {
+    ConflictWindow w;
+    if (conflict.type == GlobalConflictType::PlatformOverlap) {
+        auto yIdx = findRecordIndexByOcc(yieldTrain.schedule, yieldOcc);
+        auto oIdx = findRecordIndexByOcc(otherTrain.schedule, otherOcc);
+        if (!yIdx || !oIdx) {
+            return w;
+        }
+        const auto& yr = yieldTrain.schedule.records[*yIdx];
+        const auto& orRec = otherTrain.schedule.records[*oIdx];
+        if ((!yr.arrivalTime && !yr.departureTime) || (!orRec.arrivalTime && !orRec.departureTime)) {
+            return w;
+        }
+        w.yieldEnter = yr.arrivalTime ? yr.arrivalTime->seconds : yr.departureTime->seconds;
+        w.yieldLeave = yr.departureTime ? yr.departureTime->seconds : yr.arrivalTime->seconds;
+        w.otherEnter = orRec.arrivalTime ? orRec.arrivalTime->seconds : orRec.departureTime->seconds;
+        w.otherLeave = orRec.departureTime ? orRec.departureTime->seconds : orRec.arrivalTime->seconds;
+        w.valid = true;
+        return w;
+    }
+
+    const auto yTraversals = ConflictChecker::extractTrainTraversals(doc, yieldTrain);
+    const auto oTraversals = ConflictChecker::extractTrainTraversals(doc, otherTrain);
+
+    const TrainSectionTraversal* yMatch = nullptr;
+    for (const auto& tv : yTraversals) {
+        if (tv.sectionId == conflict.sectionId && tv.fromOccurrenceId == yieldOcc) {
+            yMatch = &tv;
+            break;
+        }
+    }
+    const TrainSectionTraversal* oMatch = nullptr;
+    for (const auto& tv : oTraversals) {
+        if (tv.sectionId == conflict.sectionId && tv.fromOccurrenceId == otherOcc) {
+            oMatch = &tv;
+            break;
+        }
+    }
+    if (!yMatch || !oMatch) {
+        return w;
+    }
+
+    w.yieldEnter = yMatch->enterSeconds;
+    w.yieldLeave = yMatch->leaveSeconds;
+    w.otherEnter = oMatch->enterSeconds;
+    w.otherLeave = oMatch->leaveSeconds;
+    w.valid = true;
+    return w;
+}
+
+struct RankedProposal {
+    FixProposal proposal;
+    int64_t disruptionCost = 0;
+    int priorityRank = 0;
+};
+
+}  // namespace
+
+std::vector<FixProposal> AssistScheduler::generateConflictFixes(
+    const ProjectDocument& doc,
+    const GlobalConflict& targetConflict,
+    const std::unordered_set<TrainID>& lockedTrainIds,
+    const ConflictCheckOptions& opts) {
+    const auto baselineConflicts = ConflictChecker::checkAll(doc, opts);
+    const int conflictsBefore = static_cast<int>(baselineConflicts.size());
+
+    auto itA = doc.trains.find(targetConflict.trainA);
+    auto itB = doc.trains.find(targetConflict.trainB);
+    if (itA == doc.trains.end() || itB == doc.trains.end()) {
+        return {};
+    }
+
+    const bool aLocked = lockedTrainIds.count(targetConflict.trainA) > 0;
+    const bool bLocked = lockedTrainIds.count(targetConflict.trainB) > 0;
+    if (aLocked && bLocked) {
+        return {};
+    }
+
+    const int levelA = doc.getEffectiveTrainTypeLevel(itA->second.trainTypeId).value_or(0);
+    const int levelB = doc.getEffectiveTrainTypeLevel(itB->second.trainTypeId).value_or(0);
+
+    struct MoveTarget {
+        TrainID yieldId;
+        OccurrenceID yieldOcc;
+        TrainID otherId;
+        OccurrenceID otherOcc;
+        int priorityRank;  // 0 = preferred yielding train, 1 = secondary
+    };
+    std::vector<MoveTarget> targets;
+    if (aLocked) {
+        targets.push_back(MoveTarget{targetConflict.trainB, targetConflict.occB,
+                                     targetConflict.trainA, targetConflict.occA, 0});
+    } else if (bLocked) {
+        targets.push_back(MoveTarget{targetConflict.trainA, targetConflict.occA,
+                                     targetConflict.trainB, targetConflict.occB, 0});
+    } else if (levelA <= levelB) {
+        targets.push_back(MoveTarget{targetConflict.trainA, targetConflict.occA,
+                                     targetConflict.trainB, targetConflict.occB, 0});
+        targets.push_back(MoveTarget{targetConflict.trainB, targetConflict.occB,
+                                     targetConflict.trainA, targetConflict.occA, 1});
+    } else {
+        targets.push_back(MoveTarget{targetConflict.trainB, targetConflict.occB,
+                                     targetConflict.trainA, targetConflict.occA, 0});
+        targets.push_back(MoveTarget{targetConflict.trainA, targetConflict.occA,
+                                     targetConflict.trainB, targetConflict.occB, 1});
+    }
+
+    int64_t requiredHeadway = std::max<int64_t>(0, opts.defaultMinHeadwaySeconds);
+    if (!targetConflict.sectionId.empty()) {
+        if (const Section* sec = doc.railwayNetwork.getSection(targetConflict.sectionId)) {
+            if (sec->minHeadway.has_value()) {
+                requiredHeadway = std::max(requiredHeadway, sec->minHeadway->seconds);
+            }
+        }
+    }
+
+    std::vector<RankedProposal> ranked;
+    std::unordered_set<std::string> seenFingerprints;
+
+    auto evaluateCandidate = [&](const MoveTarget& tgt,
+                                 const Train& yieldTrain,
+                                 const Schedule& candidateSched,
+                                 const std::string& title,
+                                 const std::string& rationale,
+                                 const std::string& deltaSummary) {
+        const std::string fp = tgt.yieldId + "|" + scheduleFingerprint(candidateSched);
+        if (!seenFingerprints.insert(fp).second) {
+            return;
+        }
+
+        ProjectDocument sandbox = doc;
+        sandbox.trains[tgt.yieldId].schedule = candidateSched;
+
+        const auto afterConflicts = ConflictChecker::checkAll(sandbox, opts);
+        if (containsConflictKey(afterConflicts, targetConflict.conflictKey)) {
+            return;
+        }
+
+        const int conflictsAfter = static_cast<int>(afterConflicts.size());
+        const int netReduction = conflictsBefore - conflictsAfter;
+
+        FixProposal prop;
+        prop.title = title;
+        prop.rationale = rationale;
+        prop.conflictsBefore = conflictsBefore;
+        prop.conflictsAfter = conflictsAfter;
+        prop.netReduction = netReduction;
+        prop.edits.push_back(ScheduleEditDelta{tgt.yieldId, candidateSched, deltaSummary});
+
+        const int64_t cost = computeScheduleDisruption(yieldTrain.schedule, candidateSched);
+        ranked.push_back(RankedProposal{std::move(prop), cost, tgt.priorityRank});
+    };
+
+    for (const auto& tgt : targets) {
+        const Train& yieldTrain = doc.trains.at(tgt.yieldId);
+        const Train& otherTrain = doc.trains.at(tgt.otherId);
+        const std::size_t nRecs = yieldTrain.schedule.records.size();
+        if (nRecs == 0) {
+            continue;
+        }
+
+        const ConflictWindow win = extractConflictWindow(
+            doc, yieldTrain, tgt.yieldOcc, otherTrain, tgt.otherOcc, targetConflict);
+        if (!win.valid) {
+            continue;
+        }
+
+        int64_t deltaFwd = 30;
+        int64_t deltaBwd = -30;
+        switch (targetConflict.type) {
+            case GlobalConflictType::SingleTrackHeadOn: {
+                deltaFwd = roundUpStep30(win.otherLeave - win.yieldEnter);
+                deltaBwd = -roundUpStep30(win.yieldLeave - win.otherEnter);
+                break;
+            }
+            case GlobalConflictType::HeadwayViolation:
+            case GlobalConflictType::IllegalOvertake: {
+                const int64_t req = std::max<int64_t>(30, requiredHeadway);
+                const int64_t fwdRaw = std::max(win.otherEnter + req - win.yieldEnter,
+                                                win.otherLeave + req - win.yieldLeave);
+                const int64_t bwdRaw = std::max(win.yieldEnter - (win.otherEnter - req),
+                                                win.yieldLeave - (win.otherLeave - req));
+                deltaFwd = roundUpStep30(fwdRaw);
+                deltaBwd = -roundUpStep30(bwdRaw);
+                break;
+            }
+            case GlobalConflictType::PlatformOverlap: {
+                deltaFwd = roundUpStep30(win.otherLeave - win.yieldEnter);
+                deltaBwd = -roundUpStep30(win.yieldLeave - win.otherEnter);
+                break;
+            }
+        }
+
+        const std::string yLabel = trainLabel(doc, tgt.yieldId);
+        const std::string oLabel = trainLabel(doc, tgt.otherId);
+
+        // 策略 1: 整列顺延 (+deltaFwd)
+        {
+            auto res = TimetableService::shiftSchedule(yieldTrain.schedule, deltaFwd, 0, nRecs - 1);
+            if (res.success) {
+                evaluateCandidate(
+                    tgt, yieldTrain, res.value,
+                    "顺延 " + yLabel + " 全程 +" + TimeFormatter::formatDuration(Duration{deltaFwd}),
+                    "将低优先级或待让列车 " + yLabel + " 整体后移以错开与 " + oLabel + " 的冲突时段。",
+                    yLabel + " 全程时刻 +" + std::to_string(deltaFwd) + "s");
+            }
+        }
+
+        // 策略 2: 整列提前 (-deltaBwd)
+        {
+            auto res = TimetableService::shiftSchedule(yieldTrain.schedule, deltaBwd, 0, nRecs - 1);
+            if (res.success) {
+                evaluateCandidate(
+                    tgt, yieldTrain, res.value,
+                    "提前 " + yLabel + " 全程 -" + TimeFormatter::formatDuration(Duration{-deltaBwd}),
+                    "将列车 " + yLabel + " 整体前移，抢先通过冲突区间/站台。",
+                    yLabel + " 全程时刻 " + std::to_string(deltaBwd) + "s");
+            }
+        }
+
+        // 策略 3: 在前置停靠站延长停站并顺延后续站
+        if (auto occIdxOpt = findRecordIndexByOcc(yieldTrain.schedule, tgt.yieldOcc)) {
+            std::size_t holdIdx = *occIdxOpt;
+            if (targetConflict.type == GlobalConflictType::PlatformOverlap && holdIdx > 0) {
+                --holdIdx;
+            }
+            if (holdIdx > 0 && holdIdx + 1 < nRecs) {
+                const auto& rec = yieldTrain.schedule.records[holdIdx];
+                if (rec.stopType == StopType::Stop && rec.arrivalTime.has_value()) {
+                    const int64_t curDwell =
+                        TimetableService::computeDwellTime(rec).value_or(Duration{0}).seconds;
+                    const Duration nextDwell{curDwell + deltaFwd};
+                    auto res = TimetableService::editDwellTime(
+                        yieldTrain.schedule, holdIdx, nextDwell, true);
+                    if (res.success) {
+                        const std::string stName = stationLabel(doc, rec.stationId);
+                        evaluateCandidate(
+                            tgt, yieldTrain, res.value,
+                            yLabel + " 在 " + stName + " 增停避让 " +
+                                TimeFormatter::formatDuration(Duration{deltaFwd}),
+                            "保持 " + yLabel + " 前段不变，在 " + stName + " 站延长停站至 " +
+                                TimeFormatter::formatDuration(nextDwell) + " 待 " + oLabel + " 出清后发车。",
+                            yLabel + " 于 " + stName + " 增停 +" + std::to_string(deltaFwd) + "s 并顺延后续");
+                    }
+                } else if (targetConflict.type == GlobalConflictType::SingleTrackHeadOn &&
+                           rec.stopType == StopType::Pass && rec.departureTime.has_value()) {
+                    // 策略 4a: 单线对向冲突时将前方通过站改为技术停车待避并顺延后续
+                    Schedule mod = yieldTrain.schedule;
+                    auto& modRec = mod.records[holdIdx];
+                    const ServiceTime passT = *modRec.departureTime;
+                    modRec.stopType = StopType::Stop;
+                    modRec.arrivalTime = passT;
+                    modRec.departureTime = ServiceTime{passT.seconds + deltaFwd};
+                    auto shiftTail = TimetableService::shiftSchedule(mod, deltaFwd, holdIdx + 1, nRecs - 1);
+                    if (shiftTail.success) {
+                        const std::string stName = stationLabel(doc, rec.stationId);
+                        evaluateCandidate(
+                            tgt, yieldTrain, shiftTail.value,
+                            yLabel + " 在 " + stName + " 增设会车停车 +" +
+                                TimeFormatter::formatDuration(Duration{deltaFwd}),
+                            "将 " + yLabel + " 在单线交会站 " + stName + " 由通过改为停车待避 " +
+                                oLabel + "，待对向列车到达后再发车。",
+                            yLabel + " 于 " + stName + " 改为停站待避 +" + std::to_string(deltaFwd) + "s");
+                    }
+                }
+            }
+
+            // 策略 4b: 单线对向冲突时回溯至最近前方既有停车站待避（若当前位置为通过站或需要更长避让）
+            if (targetConflict.type == GlobalConflictType::SingleTrackHeadOn && *occIdxOpt > 1) {
+                const auto oTraversals = ConflictChecker::extractTrainTraversals(doc, otherTrain);
+                for (std::size_t backIdx = *occIdxOpt - 1; backIdx > 0; --backIdx) {
+                    const auto& backRec = yieldTrain.schedule.records[backIdx];
+                    if (backRec.stopType != StopType::Stop ||
+                        !backRec.arrivalTime.has_value() ||
+                        !backRec.departureTime.has_value()) {
+                        continue;
+                    }
+                    std::optional<int64_t> otherArrAtBack;
+                    for (const auto& otv : oTraversals) {
+                        if (otv.toStationId == backRec.stationId) {
+                            otherArrAtBack = otv.leaveSeconds;
+                            break;
+                        }
+                    }
+                    if (!otherArrAtBack.has_value()) {
+                        continue;
+                    }
+                    const int64_t holdSec =
+                        roundUpStep30(*otherArrAtBack - backRec.departureTime->seconds);
+                    if (holdSec <= 0) {
+                        continue;
+                    }
+                    const int64_t curDwell =
+                        TimetableService::computeDwellTime(backRec).value_or(Duration{0}).seconds;
+                    const Duration nextDwell{curDwell + holdSec};
+                    auto res = TimetableService::editDwellTime(
+                        yieldTrain.schedule, backIdx, nextDwell, true);
+                    if (res.success) {
+                        const std::string stName = stationLabel(doc, backRec.stationId);
+                        evaluateCandidate(
+                            tgt, yieldTrain, res.value,
+                            yLabel + " 提前在 " + stName + " 会车待避",
+                            "让 " + yLabel + " 在前一既有停站 " + stName + " 多停 " +
+                                TimeFormatter::formatDuration(Duration{holdSec}) +
+                                " 等候 " + oLabel + " 交会通过。",
+                            yLabel + " 于 " + stName + " 待避 +" + std::to_string(holdSec) + "s");
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    std::sort(ranked.begin(), ranked.end(),
+              [](const RankedProposal& a, const RankedProposal& b) {
+                  if (a.proposal.netReduction != b.proposal.netReduction) {
+                      return a.proposal.netReduction > b.proposal.netReduction;
+                  }
+                  if (a.priorityRank != b.priorityRank) {
+                      return a.priorityRank < b.priorityRank;
+                  }
+                  if (a.disruptionCost != b.disruptionCost) {
+                      return a.disruptionCost < b.disruptionCost;
+                  }
+                  return a.proposal.title < b.proposal.title;
+              });
+
+    std::vector<FixProposal> result;
+    const std::size_t limit = std::min<std::size_t>(5, ranked.size());
+    result.reserve(limit);
+    for (std::size_t i = 0; i < limit; ++i) {
+        result.push_back(std::move(ranked[i].proposal));
+    }
+    return result;
+}
+
+std::vector<TimeWindowCandidate> AssistScheduler::findConflictFreeSlots(
+    const ProjectDocument& doc,
+    const TrainRoute& route,
+    const TrainTypeID& trainTypeId,
+    ServiceTime startTime,
+    ServiceTime endTime,
+    int64_t stepSeconds,
+    const ConflictCheckOptions& opts) {
+    std::vector<TimeWindowCandidate> candidates;
+    if (route.occurrences.size() < 2 ||
+        route.sectionIds.size() + 1 != route.occurrences.size() ||
+        !startTime.isValid() ||
+        endTime < startTime ||
+        stepSeconds <= 0) {
+        return candidates;
+    }
+
+    TrainID probeId = "__assist_slot_probe__";
+    int suffix = 0;
+    while (doc.trains.count(probeId) > 0) {
+        probeId = "__assist_slot_probe_" + std::to_string(++suffix) + "__";
+    }
+
+    Train probe;
+    probe.id = probeId;
+    probe.trainNumber = "PROBE";
+    probe.trainTypeId = trainTypeId;
+    probe.route = route;
+    probe.isTemplateOnly = false;
+
+    TrainSchedulePlan plan = DiagramService::buildDefaultSchedulePlan(doc, probe);
+    if (auto ttIt = doc.trainTypes.find(trainTypeId); ttIt != doc.trainTypes.end()) {
+        DiagramService::applyStopPresetToPlan(doc, plan, 2, ttIt->second.defaultStopLevel);
+    }
+
+    std::unordered_set<SectionID> probeSections(route.sectionIds.begin(), route.sectionIds.end());
+    std::unordered_set<StationID> probeStations;
+    for (const auto& occ : route.occurrences) {
+        probeStations.insert(occ.stationId);
+    }
+
+    ProjectDocument sandbox = doc;
+    for (int64_t t = startTime.seconds; t <= endTime.seconds; t += stepSeconds) {
+        plan.anchorTime = ServiceTime{t};
+        auto schedRes = DiagramService::generateScheduleFromPlan(doc, probe, plan);
+        if (!schedRes.success) {
+            continue;
+        }
+        probe.schedule = std::move(schedRes.value);
+        sandbox.trains[probeId] = probe;
+
+        const auto conflicts = ConflictChecker::checkSections(
+            sandbox, probeSections, probeStations, opts);
+        int probeConflictCount = 0;
+        for (const auto& c : conflicts) {
+            if (c.trainA == probeId || c.trainB == probeId) {
+                ++probeConflictCount;
+            }
+        }
+
+        TimeWindowCandidate cand;
+        cand.departureTime = ServiceTime{t};
+        cand.conflictCount = probeConflictCount;
+        cand.summary = TimeFormatter::formatServiceTime(cand.departureTime) +
+                       (probeConflictCount == 0
+                            ? " (无冲突空闲窗口)"
+                            : (" (" + std::to_string(probeConflictCount) + " 处冲突)"));
+        candidates.push_back(std::move(cand));
+    }
+
+    std::sort(candidates.begin(), candidates.end(),
+              [](const TimeWindowCandidate& a, const TimeWindowCandidate& b) {
+                  if (a.conflictCount != b.conflictCount) {
+                      return a.conflictCount < b.conflictCount;
+                  }
+                  return a.departureTime.seconds < b.departureTime.seconds;
+              });
+
+    return candidates;
+}
+
+}  // namespace railweave::logic

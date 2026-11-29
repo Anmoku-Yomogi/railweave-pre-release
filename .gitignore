@@ -1,0 +1,20 @@
+build/
+src/ocr/.venv/
+src/ocr/.venv-gpu/
+src/ocr/.cache-home/
+__pycache__/
+*.pyc
+.vscode/
+.vs/
+
+# Design docs: only ArchitectureDesign.md is tracked
+design/*
+!design/ArchitectureDesign.md
+
+# Local scratch, backups, personal saves & oversized OCR weights
+Changes.txt
+*.bak
+*.rwrecovery
+samples/saves/
+src/ocr/models/**/*.pdiparams
+src/import/nimbySavesParser/test_output/

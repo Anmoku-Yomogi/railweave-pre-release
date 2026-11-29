@@ -1,0 +1,745 @@
+#include "core/Data.h"
+#include "logic/PathFinder.h"
+#include "logic/RouteService.h"
+
+#include <cassert>
+#include <chrono>
+#include <iostream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+using namespace railweave::core;
+using namespace railweave::logic;
+
+namespace {
+
+void addStationChecked(RailwayNetwork& net, const std::string& id, const std::string& name, int level = 5) {
+    auto res = net.addStation(Station{id, name, id, level, ""});
+    assert(res.success);
+}
+
+void addNetChecked(RailwayNetwork& net, const std::string& id, const std::string& name, bool isDoubleLine) {
+    SectionNet sn;
+    sn.id = id;
+    sn.name = name;
+    sn.isDoubleLine = isDoubleLine;
+    sn.isDefault = false;
+    auto res = net.addSectionNet(sn);
+    assert(res.success);
+}
+
+void addSectionChecked(RailwayNetwork& net,
+                       const std::string& id,
+                       const std::string& from,
+                       const std::string& to,
+                       SectionDirection dir,
+                       const std::string& netId = RailwayNetwork::kDefaultNetId) {
+    Section sec;
+    sec.id = id;
+    sec.name = id;
+    sec.startStationId = from;
+    sec.endStationId = to;
+    sec.direction = dir;
+    sec.sectionNetId = netId;
+    sec.baseRunTime = Duration(600);  // Deliberately distinct or uniform; PathFinder must ignore it
+    auto res = net.addSection(sec);
+    assert(res.success);
+}
+
+std::vector<StationID> extractStations(const TrainRoute& route) {
+    std::vector<StationID> out;
+    out.reserve(route.occurrences.size());
+    for (const auto& occ : route.occurrences) {
+        out.push_back(occ.stationId);
+    }
+    return out;
+}
+
+void assertRouteValidNoBlocking(const RailwayNetwork& net,
+                               const TrainRoute& route,
+                               const std::unordered_set<OccurrenceID>& turnbacks = {}) {
+    auto vrs = RouteService::validateRoute(net, route, turnbacks);
+    for (const auto& vr : vrs) {
+        assert(vr.severity != ValidationSeverity::Basic &&
+               vr.severity != ValidationSeverity::Structural);
+    }
+}
+
+void testSingleAndDoubleTrackAndTieBreaking() {
+    RailwayNetwork net;
+    addNetChecked(net, "net_fast", "快线网", true);
+    addNetChecked(net, "net_local", "普线网", true);
+    addNetChecked(net, "net_single", "单线网", false);
+
+    addStationChecked(net, "A", "Station A");
+    addStationChecked(net, "B", "Station B");
+    addStationChecked(net, "C", "Station C");
+    addStationChecked(net, "D", "Station D");
+
+    // Parallel sections A-B: one in net_local, one in net_fast
+    addSectionChecked(net, "sec_ab_local", "A", "B", SectionDirection::Bidirectional, "net_local");
+    addSectionChecked(net, "sec_ab_fast", "A", "B", SectionDirection::Bidirectional, "net_fast");
+
+    // Parallel sections B-C: one in net_local, one in net_fast
+    addSectionChecked(net, "sec_bc_local", "B", "C", SectionDirection::Bidirectional, "net_local");
+    addSectionChecked(net, "sec_bc_fast", "B", "C", SectionDirection::Bidirectional, "net_fast");
+
+    // Single-track section C-D (with huge baseRunTime to prove PathFinder ignores weights)
+    Section secCD;
+    secCD.id = "sec_cd";
+    secCD.name = "CD";
+    secCD.startStationId = "C";
+    secCD.endStationId = "D";
+    secCD.direction = SectionDirection::Bidirectional;
+    secCD.sectionNetId = "net_single";
+    secCD.baseRunTime = Duration(999999);
+    assert(net.addSection(secCD).success);
+
+    // 1) Without preferredNets: lexicographically smallest sectionId wins on hop 0 ("sec_ab_fast"),
+    //    then hop 1 prefers same net as prev ("net_fast" -> "sec_bc_fast").
+    PathFinder::RouteRequest req;
+    req.origin = "A";
+    req.destination = "D";
+    auto res1 = PathFinder::findRoutes(net, req);
+    assert(res1.success);
+    assert(res1.value.size() == 1);  // Parallel edges deduplicated by station sequence!
+    const auto& c1 = res1.value[0];
+    assert((extractStations(c1.route) == std::vector<StationID>{"A", "B", "C", "D"}));
+    assert(c1.totalHops == 3);
+    assert(c1.route.sectionIds[0] == "sec_ab_fast");
+    assert(c1.route.sectionIds[1] == "sec_bc_fast");
+    assert(c1.route.sectionIds[2] == "sec_cd");
+    assert(c1.hopHasAlternatives == (std::vector<bool>{true, true, false}));
+    assert(c1.occurrenceIsAutoFilled == (std::vector<bool>{false, true, true, false}));
+    assertRouteValidNoBlocking(net, c1.route);
+
+    // 2) With preferredNets = {"net_local"}: chooses net_local on both A-B and B-C
+    req.constraints.preferredNets = {"net_local"};
+    auto res2 = PathFinder::findRoutes(net, req);
+    assert(res2.success);
+    assert(res2.value[0].route.sectionIds[0] == "sec_ab_local");
+    assert(res2.value[0].route.sectionIds[1] == "sec_bc_local");
+
+    // 3) Same net continuity: force sec_ab_local via requiredSectionId on via B without preferredNets
+    req.constraints.preferredNets.clear();
+    req.vias = {WaypointItem{"B", ViaKind::Mandatory, std::string("sec_ab_local")}};
+    auto res3 = PathFinder::findRoutes(net, req);
+    assert(res3.success);
+    assert(res3.value[0].route.sectionIds[0] == "sec_ab_local");
+    // Hop 1 should prefer same net ("net_local") over lexicographical ("sec_bc_fast")!
+    assert(res3.value[0].route.sectionIds[1] == "sec_bc_local");
+    assert(res3.value[0].occurrenceIsAutoFilled == (std::vector<bool>{false, false, true, false}));
+
+    // 4) Unweighted BFS vs baseRunTime: add shortcut A->D with baseRunTime=100000, still wins as 1 hop
+    Section shortcut;
+    shortcut.id = "sec_ad_slow";
+    shortcut.name = "AD";
+    shortcut.startStationId = "A";
+    shortcut.endStationId = "D";
+    shortcut.direction = SectionDirection::ForwardOnly;
+    shortcut.sectionNetId = RailwayNetwork::kDefaultNetId;
+    shortcut.baseRunTime = Duration(100000);
+    assert(net.addSection(shortcut).success);
+
+    PathFinder::RouteRequest reqDirect{"A", {}, "D", {}, false, false, 5, 500};
+    auto res4 = PathFinder::findRoutes(net, reqDirect);
+    assert(res4.success);
+    assert(res4.value.size() == 2);  // [A, D] (1 hop) and [A, B, C, D] (3 hops)
+    assert(res4.value[0].totalHops == 1);
+    assert(res4.value[1].totalHops == 3);
+}
+
+void testRoundTripLoopAndTriangleAndBranches() {
+    // Dead-end single-track cannot form a loop
+    {
+        RailwayNetwork deadEnd;
+        addStationChecked(deadEnd, "S0", "S0");
+        addStationChecked(deadEnd, "S1", "S1");
+        addSectionChecked(deadEnd, "e01", "S0", "S1", SectionDirection::Bidirectional);
+
+        PathFinder::RouteRequest req;
+        req.origin = "S0";
+        req.destination = "S0";
+        req.allowRoundTripLoop = true;
+        auto res = PathFinder::findRoutes(deadEnd, req);
+        assert(!res.success);
+    }
+
+    // Double-track 2-hop loop S0 -> S1 -> S0 using distinct parallel tracks
+    {
+        RailwayNetwork dbl;
+        addStationChecked(dbl, "S0", "S0");
+        addStationChecked(dbl, "S1", "S1");
+        addSectionChecked(dbl, "e_down", "S0", "S1", SectionDirection::ForwardOnly);
+        addSectionChecked(dbl, "e_up", "S1", "S0", SectionDirection::ForwardOnly);
+
+        PathFinder::RouteRequest req;
+        req.origin = "S0";
+        req.destination = "S0";
+        req.allowRoundTripLoop = true;
+        auto res = PathFinder::findRoutes(dbl, req);
+        assert(res.success);
+        assert(res.value.size() == 1);
+        assert((extractStations(res.value[0].route) == std::vector<StationID>{"S0", "S1", "S0"}));
+        assert(res.value[0].route.sectionIds[0] == "e_down");
+        assert(res.value[0].route.sectionIds[1] == "e_up");
+        assertRouteValidNoBlocking(dbl, res.value[0].route);
+    }
+
+    // Triangle loop + branch turnback
+    {
+        RailwayNetwork tri;
+        addStationChecked(tri, "A", "A");
+        addStationChecked(tri, "B", "B");
+        addStationChecked(tri, "C", "C");
+        addStationChecked(tri, "D", "D");
+        addSectionChecked(tri, "ab", "A", "B", SectionDirection::Bidirectional);
+        addSectionChecked(tri, "bc", "B", "C", SectionDirection::Bidirectional);
+        addSectionChecked(tri, "ca", "C", "A", SectionDirection::Bidirectional);
+        addSectionChecked(tri, "cd", "C", "D", SectionDirection::Bidirectional);
+
+        // Round-trip loop on triangle
+        PathFinder::RouteRequest loopReq;
+        loopReq.origin = "A";
+        loopReq.destination = "A";
+        loopReq.allowRoundTripLoop = true;
+        auto loopRes = PathFinder::findRoutes(tri, loopReq);
+        assert(loopRes.success);
+        assert(loopRes.value.size() == 2);  // A-B-C-A and A-C-B-A
+        assert(loopRes.value[0].totalHops == 3);
+        assert(loopRes.value[1].totalHops == 3);
+        assertRouteValidNoBlocking(tri, loopRes.value[0].route);
+
+        // Branch reversal with explicit Turnback at D: A -> C -> D(turnback) -> B
+        PathFinder::RouteRequest tbReq;
+        tbReq.origin = "A";
+        tbReq.vias = {WaypointItem{"D", ViaKind::Turnback, std::nullopt}};
+        tbReq.destination = "B";
+        auto tbRes = PathFinder::findRoutes(tri, tbReq);
+        assert(tbRes.success);
+        const auto& cand = tbRes.value[0];
+        assert((extractStations(cand.route) == std::vector<StationID>{"A", "C", "D", "C", "B"}));
+        assert(cand.turnbackIndices == std::vector<std::size_t>{2});
+        std::unordered_set<OccurrenceID> tbOccs{cand.route.occurrences[2].occurrenceId};
+        // With turnbackOccs passed, UNMARKED_TURNBACK warning is suppressed
+        auto vrs = RouteService::validateRoute(tri, cand.route, tbOccs);
+        for (const auto& vr : vrs) {
+            assert(vr.errorCode != "UNMARKED_TURNBACK");
+        }
+        // Without turnbackOccs, C->D->C triggers UNMARKED_TURNBACK warning
+        auto vrsWarn = RouteService::validateRoute(tri, cand.route);
+        bool sawTurnbackWarn = false;
+        for (const auto& vr : vrsWarn) {
+            if (vr.errorCode == "UNMARKED_TURNBACK") {
+                sawTurnbackWarn = true;
+            }
+        }
+        assert(sawTurnbackWarn);
+    }
+}
+
+void testYenDeduplicationAndKWayMerge() {
+    RailwayNetwork net;
+    addNetChecked(net, "net_alt", "ParallelNet", true);
+    for (const char* id : {"S0", "S1", "S2", "S3", "S4", "S5"}) {
+        addStationChecked(net, id, id);
+    }
+    // S0 -> S3 has multiple paths:
+    // 2 hops: S0 - S1 - S3 (with 2 parallel tracks on S0-S1 in distinct SectionNets!)
+    // 2 hops: S0 - S2 - S3
+    // 3 hops: S0 - S1 - S4 - S3
+    // 4 hops: S0 - S2 - S4 - S5 - S3
+    addSectionChecked(net, "e01_a", "S0", "S1", SectionDirection::Bidirectional);
+    addSectionChecked(net, "e01_b", "S0", "S1", SectionDirection::Bidirectional, "net_alt");
+    addSectionChecked(net, "e13", "S1", "S3", SectionDirection::Bidirectional);
+    addSectionChecked(net, "e02", "S0", "S2", SectionDirection::Bidirectional);
+    addSectionChecked(net, "e23", "S2", "S3", SectionDirection::Bidirectional);
+    addSectionChecked(net, "e14", "S1", "S4", SectionDirection::Bidirectional);
+    addSectionChecked(net, "e43", "S4", "S3", SectionDirection::Bidirectional);
+    addSectionChecked(net, "e24", "S2", "S4", SectionDirection::Bidirectional);
+    addSectionChecked(net, "e45", "S4", "S5", SectionDirection::Bidirectional);
+    addSectionChecked(net, "e53", "S5", "S3", SectionDirection::Bidirectional);
+
+    PathFinder::RouteRequest req;
+    req.origin = "S0";
+    req.destination = "S3";
+    req.maxCandidates = 5;
+    auto res = PathFinder::findRoutes(net, req);
+    assert(res.success);
+    assert(res.value.size() == 5);
+
+    // Every candidate must have a distinct station sequence (e01_a/e01_b do not consume slots!)
+    std::unordered_set<std::string> seenSeqs;
+    for (std::size_t i = 0; i < res.value.size(); ++i) {
+        std::string key;
+        for (const auto& st : extractStations(res.value[i].route)) {
+            key += st + ",";
+        }
+        assert(seenSeqs.insert(key).second);
+        if (i > 0) {
+            assert(res.value[i].totalHops >= res.value[i - 1].totalHops);
+        }
+    }
+    assert(res.value[0].totalHops == 2);
+    assert(res.value[1].totalHops == 2);
+    assert(res.value[2].totalHops == 3);
+    assert(res.value[3].totalHops == 3);
+    assert(res.value[4].totalHops == 4);
+
+    // Multi-segment K-way merge test: S0 -> via S3 -> S5
+    PathFinder::RouteRequest multiReq;
+    multiReq.origin = "S0";
+    multiReq.vias = {WaypointItem{"S3", ViaKind::Mandatory, std::nullopt}};
+    multiReq.destination = "S5";
+    multiReq.maxCandidates = 4;
+    auto mRes = PathFinder::findRoutes(net, multiReq);
+    assert(mRes.success);
+    assert(mRes.value.size() == 4);
+    for (std::size_t i = 1; i < mRes.value.size(); ++i) {
+        assert(mRes.value[i].totalHops >= mRes.value[i - 1].totalHops);
+    }
+}
+
+void testUnorderedViasAndValidationRejections() {
+    RailwayNetwork net;
+    for (int i = 0; i < 10; ++i) {
+        addStationChecked(net, "N" + std::to_string(i), "N" + std::to_string(i));
+    }
+    for (int i = 0; i < 9; ++i) {
+        addSectionChecked(net, "s" + std::to_string(i),
+                          "N" + std::to_string(i), "N" + std::to_string(i + 1),
+                          SectionDirection::Bidirectional);
+    }
+
+    // Unordered vias <= 6: origin N0, vias {N5, N2}, dest N7 -> optimal order is N2 then N5 (7 hops)
+    PathFinder::RouteRequest req;
+    req.origin = "N0";
+    req.vias = {
+        WaypointItem{"N5", ViaKind::Mandatory, std::nullopt},
+        WaypointItem{"N2", ViaKind::Mandatory, std::nullopt}};
+    req.destination = "N7";
+    req.unorderedVias = true;
+    auto res = PathFinder::findRoutes(net, req);
+    assert(res.success);
+    assert(res.value[0].totalHops == 7);
+    assert((extractStations(res.value[0].route) ==
+            std::vector<StationID>{"N0", "N1", "N2", "N3", "N4", "N5", "N6", "N7"}));
+
+    // Reject > 6 unordered vias
+    PathFinder::RouteRequest tooManyUnordered = req;
+    tooManyUnordered.vias = {
+        {"N1", ViaKind::Mandatory, std::nullopt},
+        {"N2", ViaKind::Mandatory, std::nullopt},
+        {"N3", ViaKind::Mandatory, std::nullopt},
+        {"N4", ViaKind::Mandatory, std::nullopt},
+        {"N5", ViaKind::Mandatory, std::nullopt},
+        {"N6", ViaKind::Mandatory, std::nullopt},
+        {"N7", ViaKind::Mandatory, std::nullopt}};
+    tooManyUnordered.destination = "N8";
+    auto badUnordered = PathFinder::findRoutes(net, tooManyUnordered);
+    assert(!badUnordered.success && badUnordered.errorCode == "TOO_MANY_UNORDERED_VIAS");
+
+    // Reject > 50 vias
+    PathFinder::RouteRequest tooManyVias;
+    tooManyVias.origin = "N0";
+    tooManyVias.destination = "N9";
+    for (int i = 0; i < 51; ++i) {
+        WaypointItem item;
+        item.stationId = "N" + std::to_string((i % 8) + 1);
+        tooManyVias.vias.push_back(item);
+    }
+    auto bad51 = PathFinder::findRoutes(net, tooManyVias);
+    assert(!bad51.success && bad51.errorCode == "TOO_MANY_VIAS");
+
+    // Reject adjacent duplicate waypoint
+    PathFinder::RouteRequest adjDup;
+    adjDup.origin = "N0";
+    adjDup.vias = {
+        WaypointItem{"N1", ViaKind::Mandatory, std::nullopt},
+        WaypointItem{"N1", ViaKind::Mandatory, std::nullopt}};
+    adjDup.destination = "N2";
+    auto badAdj = PathFinder::findRoutes(net, adjDup);
+    assert(!badAdj.success && badAdj.errorCode == "ADJACENT_DUPLICATE_WAYPOINT");
+
+    // Reject missing station
+    PathFinder::RouteRequest missing;
+    missing.origin = "N0";
+    missing.destination = "NO_SUCH";
+    auto badMissing = PathFinder::findRoutes(net, missing);
+    assert(!badMissing.success && badMissing.errorCode == "STATION_NOT_FOUND");
+
+    // Reject maxTotalHops exceeded
+    PathFinder::RouteRequest maxHopsReq;
+    maxHopsReq.origin = "N0";
+    maxHopsReq.destination = "N5";
+    maxHopsReq.maxTotalHops = 3;
+    auto badHops = PathFinder::findRoutes(net, maxHopsReq);
+    assert(!badHops.success && badHops.errorCode == "MAX_HOPS_EXCEEDED");
+}
+
+void testDiagnosticsAndOptimalViaInsert() {
+    RailwayNetwork net;
+    addNetChecked(net, "net_a", "NetA", true);
+    addNetChecked(net, "net_b", "NetB", true);
+
+    for (const char* id : {"A", "B", "C", "D", "E", "ISO"}) {
+        addStationChecked(net, id, id);
+    }
+    addSectionChecked(net, "ab", "A", "B", SectionDirection::ForwardOnly, "net_a");
+    addSectionChecked(net, "bc_oneway_rev", "C", "B", SectionDirection::ForwardOnly, "net_a");  // only C->B!
+    addSectionChecked(net, "cd", "C", "D", SectionDirection::Bidirectional, "net_b");
+    addSectionChecked(net, "de", "D", "E", SectionDirection::Bidirectional, "net_a");
+
+    // 1) BLOCKED_BY_DIRECTION on segment 1 (B -> C)
+    PathFinder::RouteRequest reqDir;
+    reqDir.origin = "A";
+    reqDir.vias = {WaypointItem{"B", ViaKind::Mandatory, std::nullopt}};
+    reqDir.destination = "C";
+    auto resDir = PathFinder::findRoutes(net, reqDir);
+    assert(!resDir.success);
+    assert(resDir.errorCode == "BLOCKED_BY_DIRECTION");
+    assert(resDir.errorMessage.find("Segment 1") != std::string::npos);
+    assert(resDir.errorMessage.find("B -> C") != std::string::npos);
+
+    auto reachDir = PathFinder::checkReachability(net, "B", "C");
+    assert(!reachDir.reachable && reachDir.reasonCode == "BLOCKED_BY_DIRECTION");
+
+    // With ignoreDirection = true, succeeds
+    reqDir.constraints.ignoreDirection = true;
+    auto resDirIgnored = PathFinder::findRoutes(net, reqDir);
+    assert(resDirIgnored.success);
+
+    // 2) EXCLUDED_BY_CONSTRAINT
+    PathFinder::RouteRequest reqCons;
+    reqCons.origin = "C";
+    reqCons.destination = "E";
+    reqCons.constraints.forbiddenNets.insert("net_b");
+    auto resCons = PathFinder::findRoutes(net, reqCons);
+    assert(!resCons.success);
+    assert(resCons.errorCode == "EXCLUDED_BY_CONSTRAINT");
+
+    auto reachCons = PathFinder::checkReachability(net, "C", "E", reqCons.constraints);
+    assert(!reachCons.reachable && reachCons.reasonCode == "EXCLUDED_BY_CONSTRAINT");
+
+    // 3) DISCONNECTED
+    auto reachDisc = PathFinder::checkReachability(net, "A", "ISO");
+    assert(!reachDisc.reachable && reachDisc.reasonCode == "DISCONNECTED");
+
+    // 4) findOptimalViaInsertIndex
+    // Build chain X0 - X1 - X2 - X3 and side station X1_SIDE attached to X1
+    RailwayNetwork insNet;
+    for (const char* id : {"X0", "X1", "X2", "X3", "X1_SIDE"}) {
+        addStationChecked(insNet, id, id);
+    }
+    addSectionChecked(insNet, "x01", "X0", "X1", SectionDirection::Bidirectional);
+    addSectionChecked(insNet, "x12", "X1", "X2", SectionDirection::Bidirectional);
+    addSectionChecked(insNet, "x23", "X2", "X3", SectionDirection::Bidirectional);
+    addSectionChecked(insNet, "x1s", "X1", "X1_SIDE", SectionDirection::Bidirectional);
+
+    PathFinder::RouteRequest curReq;
+    curReq.origin = "X0";
+    curReq.vias = {
+        WaypointItem{"X1", ViaKind::Mandatory, std::nullopt},
+        WaypointItem{"X2", ViaKind::Mandatory, std::nullopt}};
+    curReq.destination = "X3";
+    // Segments: 0 (X0->X1), 1 (X1->X2), 2 (X2->X3)
+    // Inserting X1_SIDE into segment 0 (X0->X1_SIDE->X1: +2 hops) or segment 1 (X1->X1_SIDE->X2: +2 hops),
+    // earliest minimal detour is index 0! Now remove X1 via so segments are 0: X0->X2, 1: X2->X3.
+    curReq.vias = {WaypointItem{"X2", ViaKind::Mandatory, std::nullopt}};
+    // Segment 0 (X0->X2): old 2 hops, via X1_SIDE = X0->X1->X1_SIDE->X1->X2 = 4 hops (delta = +2)
+    // Segment 1 (X2->X3): old 1 hop, via X1_SIDE = X2->X1->X1_SIDE->X1->X2->X3 = 5 hops (delta = +4)
+    auto optIdx = PathFinder::findOptimalViaInsertIndex(insNet, curReq, "X1_SIDE");
+    assert(optIdx.has_value() && *optIdx == 0);
+}
+
+void testRouteServiceBuildersAlignDiffAndLineOps() {
+    RailwayNetwork net;
+    addNetChecked(net, "main_net", "主线网", true);
+    addNetChecked(net, "branch_net", "支线网", false);
+
+    for (const char* id : {"S1", "S2", "S3", "S4", "B1", "ALT"}) {
+        addStationChecked(net, id, id);
+    }
+    // Main line: S1 -> S2 -> S3 -> S4
+    // S1->S2: double track (one-way down + one-way up)
+    addSectionChecked(net, "m12_down", "S1", "S2", SectionDirection::ForwardOnly, "main_net");
+    addSectionChecked(net, "m12_up", "S2", "S1", SectionDirection::ForwardOnly, "main_net");
+    // S2->S3: bidirectional
+    addSectionChecked(net, "m23", "S2", "S3", SectionDirection::Bidirectional, "main_net");
+    // S3->S4: ONLY one-way ForwardOnly (unmappable in reverse!)
+    addSectionChecked(net, "m34_oneway", "S3", "S4", SectionDirection::ForwardOnly, "main_net");
+    // Bypass for fallback: S4 -> ALT -> S3
+    addSectionChecked(net, "alt4a", "S4", "ALT", SectionDirection::ForwardOnly, "branch_net");
+    addSectionChecked(net, "alta3", "ALT", "S3", SectionDirection::ForwardOnly, "branch_net");
+    // Branch line: S2 - B1
+    addSectionChecked(net, "br2b", "S2", "B1", SectionDirection::Bidirectional, "branch_net");
+
+    Line mainLine;
+    mainLine.id = "L_MAIN";
+    mainLine.name = "主线";
+    mainLine.stationIds = {"S1", "S2", "S3", "S4"};
+    mainLine.sectionIds = {"m12_down", "m23", "m34_oneway"};
+    assert(net.addLine(mainLine).success);
+
+    Line branchLine;
+    branchLine.id = "L_BRANCH";
+    branchLine.name = "支线";
+    branchLine.stationIds = {"S2", "B1"};
+    branchLine.sectionIds = {"br2b"};
+    branchLine.parentLineId = "L_MAIN";
+    assert(net.addLine(branchLine).success);
+
+    // 1) buildFromLineSpan forward
+    auto fwdRes = RouteService::buildFromLineSpan(net, {"L_MAIN", "S1", "S4"});
+    assert(fwdRes.success);
+    assert((extractStations(fwdRes.value.route) == std::vector<StationID>{"S1", "S2", "S3", "S4"}));
+    assert(RouteService::deriveDirectionLabel(net, fwdRes.value.route, "L_MAIN") == "顺向");
+
+    // 2) buildFromLineSpan reverse (S3 -> S1): maps m12_down to m12_up!
+    auto revSpanRes = RouteService::buildFromLineSpan(net, {"L_MAIN", "S3", "S1"});
+    assert(revSpanRes.success);
+    assert((extractStations(revSpanRes.value.route) == std::vector<StationID>{"S3", "S2", "S1"}));
+    assert(revSpanRes.value.route.sectionIds[0] == "m23");
+    assert(revSpanRes.value.route.sectionIds[1] == "m12_up");
+    assert(RouteService::deriveDirectionLabel(net, revSpanRes.value.route, "L_MAIN") == "逆向");
+
+    // 3) buildFromLineSpan reverse failure on unmappable one-way section m34_oneway
+    auto revFail = RouteService::buildFromLineSpan(net, {"L_MAIN", "S4", "S1"}, false);
+    assert(!revFail.success);
+    assert(revFail.errorCode == "UNMAPPABLE_ONE_WAY_SECTION");
+    assert(revFail.errorMessage.find("m34_oneway") != std::string::npos);
+
+    // With fallbackToPathFinder = true, succeeds via ALT!
+    auto revFallback = RouteService::buildFromLineSpan(net, {"L_MAIN", "S4", "S1"}, true);
+    assert(revFallback.success);
+    assert((extractStations(revFallback.value.route) ==
+            std::vector<StationID>{"S4", "ALT", "S3", "S2", "S1"}));
+
+    // 4) buildFromLineSequence splice without duplicating junction S2
+    auto seqRes = RouteService::buildFromLineSequence(
+        net, {{"L_MAIN", "S1", "S2"}, {"L_BRANCH", "S2", "B1"}});
+    assert(seqRes.success);
+    assert((extractStations(seqRes.value.route) == std::vector<StationID>{"S1", "S2", "B1"}));
+    assert(seqRes.value.route.occurrences.size() == 3);
+    assertRouteValidNoBlocking(net, seqRes.value.route);
+
+    // Disconnected line sequence fails
+    auto seqFail = RouteService::buildFromLineSequence(
+        net, {{"L_MAIN", "S1", "S3"}, {"L_BRANCH", "S2", "B1"}});
+    assert(!seqFail.success && seqFail.errorCode == "DISCONNECTED_LINE_SEQUENCE");
+
+    // 5) buildFromStations auto-fill
+    auto stRes = RouteService::buildFromStations(net, {"S1", "S4"});
+    assert(stRes.success);
+    assert((extractStations(stRes.value.route) == std::vector<StationID>{"S1", "S2", "S3", "S4"}));
+    assert(stRes.value.occurrenceIsAutoFilled == (std::vector<bool>{false, true, true, false}));
+
+    // 6) findJunctionStations
+    auto junctions = RouteService::findJunctionStations(net, "L_MAIN", "L_BRANCH");
+    assert((junctions == std::vector<StationID>{"S2"}));
+
+    // 7) describeRoute
+    auto desc = RouteService::describeRoute(net, seqRes.value.route);
+    assert(desc.originStationId == "S1");
+    assert(desc.destinationStationId == "B1");
+    assert(desc.hopCount == 2);
+    assert((desc.usedSectionNets == std::vector<SectionNetID>{"main_net", "branch_net"}));
+    assert(desc.repeatedStations.empty());
+    assert((desc.coveredLineIds == std::vector<LineID>{"L_BRANCH", "L_MAIN"}));
+    assert(desc.visitOrderPerOccurrence.at(seqRes.value.route.occurrences[0].occurrenceId) == 1);
+
+    // 8) buildLineFromRoute: accept simple route, reject repeated station
+    auto newLineRes = RouteService::buildLineFromRoute(seqRes.value.route, "L_NEW", "跨线");
+    assert(newLineRes.success);
+    assert(newLineRes.value.stationIds == (std::vector<StationID>{"S1", "S2", "B1"}));
+    assert(newLineRes.value.sectionIds == seqRes.value.route.sectionIds);
+
+    // 9) alignAndDiff + replaceSegment preserving occurrenceIds (including repeated station!)
+    // Construct oldRoute: S1 -> S2 -> B1 -> S2 -> S3 (visits S2 twice!)
+    TrainRoute oldRoute;
+    oldRoute.occurrences = {
+        {"old_1", "S1"},
+        {"old_2", "S2"},
+        {"old_3", "B1"},
+        {"old_4", "S2"},
+        {"old_5", "S3"}};
+    oldRoute.sectionIds = {"m12_down", "br2b", "br2b", "m23"};
+    oldRoute.directions = {
+        TraversalDirection::StartToEnd,
+        TraversalDirection::StartToEnd,
+        TraversalDirection::EndToStart,
+        TraversalDirection::StartToEnd};
+
+    // Align new route where first S1->S2->B1 loop was removed: S1 -> S2 -> S3
+    TrainRoute prunedRoute;
+    prunedRoute.occurrences = {{"x1", "S1"}, {"x2", "S2"}, {"x3", "S3"}};
+    prunedRoute.sectionIds = {"m12_down", "m23"};
+    prunedRoute.directions = {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd};
+    auto diff = RouteService::alignAndDiff(oldRoute, prunedRoute);
+    assert(prunedRoute.occurrences[0].occurrenceId == "old_1");
+    assert(prunedRoute.occurrences[2].occurrenceId == "old_5");
+    assert(diff.kept.size() == 3);
+    assert(diff.removed.size() == 2);
+    assert(diff.added.empty());
+
+    // Now test replaceSegment on S1->S2->S3->S4 replacing [S2, S3] with S2->B1->S2->S3
+    TrainRoute rep;
+    rep.occurrences = {{"r1", "S2"}, {"r2", "B1"}, {"r3", "S2"}, {"r4", "S3"}};
+    rep.sectionIds = {"br2b", "br2b", "m23"};
+    rep.directions = {
+        TraversalDirection::StartToEnd,
+        TraversalDirection::EndToStart,
+        TraversalDirection::StartToEnd};
+    RouteService::RouteDiff repDiff;
+    auto repRes = RouteService::replaceSegment(
+        net, fwdRes.value.route,
+        fwdRes.value.route.occurrences[1].occurrenceId,
+        fwdRes.value.route.occurrences[2].occurrenceId,
+        rep, repDiff);
+    assert(repRes.success);
+    // S1, S2, S3, S4 kept their original occurrenceIds; B1 + extra S2 got fresh non-colliding IDs
+    assert(repRes.value.occurrences[0].occurrenceId == fwdRes.value.route.occurrences[0].occurrenceId);
+    assert(repRes.value.occurrences.back().occurrenceId == fwdRes.value.route.occurrences.back().occurrenceId);
+    assert(repDiff.kept.size() == 4);
+    assert(repDiff.added.size() == 2);
+    assert(repDiff.removed.empty());
+
+    // Reject repeated-station route in buildLineFromRoute
+    auto badLine = RouteService::buildLineFromRoute(repRes.value, "L_BAD", "Bad");
+    assert(!badLine.success && badLine.errorCode == "REPEATED_STATION_IN_ROUTE");
+
+    // reverseRoute on S1->S2->S3 succeeds, on S1->S2->S3->S4 fails at m34_oneway
+    TrainRoute s123;
+    s123.occurrences = {{"o1", "S1"}, {"o2", "S2"}, {"o3", "S3"}};
+    s123.sectionIds = {"m12_down", "m23"};
+    s123.directions = {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd};
+    auto revOk = RouteService::reverseRoute(net, s123);
+    assert(revOk.success);
+    assert((extractStations(revOk.value) == std::vector<StationID>{"S3", "S2", "S1"}));
+    assert(revOk.value.sectionIds[1] == "m12_up");
+
+    auto revErr = RouteService::reverseRoute(net, fwdRes.value.route);
+    assert(!revErr.success && revErr.errorCode == "UNMAPPABLE_ONE_WAY_SECTION");
+}
+
+void testValidateRouteWarnings() {
+    RailwayNetwork net;
+    addStationChecked(net, "A", "A");
+    addStationChecked(net, "B", "B");
+    addSectionChecked(net, "ab", "A", "B", SectionDirection::Bidirectional);
+
+    // 1) Empty / 1-station incomplete route warning
+    TrainRoute emptyRoute;
+    auto emptyWarn = RouteService::validateRoute(net, emptyRoute);
+    assert(!emptyWarn.empty() && emptyWarn[0].errorCode == "INCOMPLETE_ROUTE");
+
+    // 2) > 4 visits to same station + B->A->B unmarked turnback
+    TrainRoute zigZag;
+    zigZag.occurrences = {
+        {"o1", "A"}, {"o2", "B"}, {"o3", "A"}, {"o4", "B"}, {"o5", "A"},
+        {"o6", "B"}, {"o7", "A"}, {"o8", "B"}, {"o9", "A"}};
+    for (int i = 0; i < 8; ++i) {
+        zigZag.sectionIds.push_back("ab");
+        zigZag.directions.push_back(
+            (i % 2 == 0) ? TraversalDirection::StartToEnd : TraversalDirection::EndToStart);
+    }
+    auto zzWarn = RouteService::validateRoute(net, zigZag);
+    bool sawExcessive = false;
+    bool sawTurnback = false;
+    for (const auto& vr : zzWarn) {
+        assert(vr.severity == ValidationSeverity::BusinessWarning);
+        if (vr.errorCode == "EXCESSIVE_STATION_VISITS" && vr.relatedEntityIds[0] == "A") {
+            sawExcessive = true;
+        }
+        if (vr.errorCode == "UNMARKED_TURNBACK") {
+            sawTurnback = true;
+        }
+    }
+    assert(sawExcessive && sawTurnback);
+
+    // 3) Adjacent duplicate station A -> A warning
+    TrainRoute adjDup;
+    adjDup.occurrences = {{"o1", "A"}, {"o2", "A"}};
+    adjDup.sectionIds = {"ab"};
+    adjDup.directions = {TraversalDirection::StartToEnd};
+    auto adjWarn = RouteService::validateRoute(net, adjDup);
+    bool sawAdj = false;
+    for (const auto& vr : adjWarn) {
+        if (vr.errorCode == "ADJACENT_DUPLICATE_STATION") {
+            sawAdj = true;
+        }
+    }
+    assert(sawAdj);
+}
+
+void test500StationPerformance() {
+    RailwayNetwork net;
+    addNetChecked(net, "net_parallel", "ParallelNet", true);
+    constexpr int kStations = 500;
+    for (int i = 0; i < kStations; ++i) {
+        addStationChecked(net, "ST_" + std::to_string(i), "Station " + std::to_string(i));
+    }
+
+    int secCounter = 0;
+    // Backbone chain 0..499 + cross-links every 10 stations + parallel tracks every 5 hops
+    for (int i = 0; i + 1 < kStations; ++i) {
+        addSectionChecked(net, "sec_" + std::to_string(secCounter++),
+                          "ST_" + std::to_string(i),
+                          "ST_" + std::to_string(i + 1),
+                          SectionDirection::Bidirectional);
+        if (i % 5 == 0) {
+            addSectionChecked(net, "sec_" + std::to_string(secCounter++),
+                              "ST_" + std::to_string(i),
+                              "ST_" + std::to_string(i + 1),
+                              SectionDirection::Bidirectional,
+                              "net_parallel");
+        }
+        if (i + 10 < kStations && i % 5 == 0) {
+            addSectionChecked(net, "sec_" + std::to_string(secCounter++),
+                              "ST_" + std::to_string(i),
+                              "ST_" + std::to_string(i + 10),
+                              SectionDirection::Bidirectional);
+        }
+        if (i + 25 < kStations && i % 25 == 0) {
+            addSectionChecked(net, "sec_" + std::to_string(secCounter++),
+                              "ST_" + std::to_string(i),
+                              "ST_" + std::to_string(i + 25),
+                              SectionDirection::Bidirectional);
+        }
+    }
+
+    PathFinder::RouteRequest req;
+    req.origin = "ST_0";
+    req.vias = {{"ST_247", ViaKind::Mandatory, std::nullopt}};
+    req.destination = "ST_499";
+    req.maxCandidates = 5;
+
+    const auto start = std::chrono::steady_clock::now();
+    auto res = PathFinder::findRoutes(net, req);
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+
+    assert(res.success);
+    assert(res.value.size() == 5);
+    assertRouteValidNoBlocking(net, res.value[0].route);
+    std::cout << "[Perf] 500-station 5-candidate search completed in "
+              << elapsedMs << " ms" << std::endl;
+    assert(elapsedMs < 500);
+}
+
+}  // namespace
+
+int main() {
+    testSingleAndDoubleTrackAndTieBreaking();
+    testRoundTripLoopAndTriangleAndBranches();
+    testYenDeduplicationAndKWayMerge();
+    testUnorderedViasAndValidationRejections();
+    testDiagnosticsAndOptimalViaInsert();
+    testRouteServiceBuildersAlignDiffAndLineOps();
+    testValidateRouteWarnings();
+    test500StationPerformance();
+
+    std::cout << "All Phase3LogicTests passed!" << std::endl;
+    return 0;
+}

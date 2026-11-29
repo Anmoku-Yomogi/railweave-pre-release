@@ -1,0 +1,105 @@
+#pragma once
+
+#include "core/Data.h"
+#include "logic/TimeUtils.h"
+
+#include <QDialog>
+#include <QString>
+
+class QCheckBox;
+class QComboBox;
+class QLabel;
+class QPushButton;
+class QTableWidget;
+class QTableWidgetItem;
+class QToolButton;
+
+namespace railweave::gui {
+
+class QtSessionBridge;
+
+/// 列车时刻表电子表格编辑器对话框：支持停站类型切换、时刻/停站/区间时分联动编辑、批处理、剪贴板与实时校验。
+class TimetableEditorDialog : public QDialog {
+    Q_OBJECT
+
+public:
+    TimetableEditorDialog(QtSessionBridge* bridge,
+                          const core::TrainID& trainId,
+                          QWidget* parent = nullptr);
+
+    const core::TrainID& trainId() const { return trainId_; }
+
+    void refresh();
+    void focusOccurrence(const core::OccurrenceID& occId);
+    QTableWidget* scheduleTable() const { return table_; }
+    const core::Schedule& draftSchedule() const { return draftSchedule_; }
+    bool hasUnsavedChanges() const { return dirty_; }
+    bool saveChanges();
+    void discardUnsavedChanges();
+    bool quickSetArrivalAtRow(int row, const QString& timeText);
+    bool rightClickToggleStopPass(int row);
+
+public slots:
+    void reject() override;
+
+protected:
+    void closeEvent(QCloseEvent* event) override;
+
+signals:
+    void stationFocusRequested(const QString& stationId);
+
+private slots:
+    void onDataChanged(const std::vector<railweave::core::DataChangedEvent>& events);
+    void onDocumentReset();
+    void onCrossMidnightStyleChanged();
+    void onTableItemChanged(QTableWidgetItem* item);
+    void onTableCellClicked(int row, int col);
+    void onTableContextMenuRequested(const QPoint& pos);
+    void onShiftSchedule();
+    void onUniformDwell();
+    void onInterpolateLinear();
+    void onPasteTsv();
+    void onExportCsv();
+
+private:
+    void buildUi();
+    void loadDraftFromDocument();
+    void markDraftDirty(const QString& hintText = {});
+    bool confirmCloseWithUnsavedPrompt();
+    void applyInitializeMode(int modeInt);
+    void onRowStopTypeChanged(int row, int stopTypeInt);
+    logic::CrossMidnightStyle currentTimeStyle() const;
+    QString formatTimeCell(const std::optional<core::ServiceTime>& t, bool includeSeconds) const;
+    void setStatusWarning(const QString& text, bool isError);
+    void updateHeaderAndSummary(const core::ProjectDocument& doc, const core::Train& train);
+    void applyValidationColoring(const core::ProjectDocument& doc, const core::Train& train);
+
+    QtSessionBridge* bridge_ = nullptr;
+    core::TrainID trainId_;
+    core::Schedule draftSchedule_;
+    bool draftLoaded_ = false;
+    bool dirty_ = false;
+    bool populating_ = false;
+
+    QLabel* trainBadgeLabel_ = nullptr;
+    QLabel* trainInfoLabel_ = nullptr;
+    QLabel* summaryLabel_ = nullptr;
+    QLabel* exceed24Badge_ = nullptr;
+    QComboBox* crossMidnightCombo_ = nullptr;
+    QCheckBox* showSecondsCheck_ = nullptr;
+    QToolButton* initSkeletonBtn_ = nullptr;
+
+    QCheckBox* cascadeCheck_ = nullptr;
+    QPushButton* shiftBtn_ = nullptr;
+    QPushButton* uniformDwellBtn_ = nullptr;
+    QPushButton* interpolateBtn_ = nullptr;
+    QPushButton* pasteTsvBtn_ = nullptr;
+    QPushButton* exportCsvBtn_ = nullptr;
+
+    QTableWidget* table_ = nullptr;
+    QLabel* statusLabel_ = nullptr;
+    QPushButton* saveBtn_ = nullptr;
+    QPushButton* closeBtn_ = nullptr;
+};
+
+}  // namespace railweave::gui

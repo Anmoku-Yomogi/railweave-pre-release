@@ -1,0 +1,284 @@
+#pragma once
+
+#include "core/Data.h"
+#include "logic/DiagramService.h"
+#include "logic/TimeUtils.h"
+
+#include <QString>
+#include <QWidget>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <unordered_map>
+#include <vector>
+
+class QCheckBox;
+class QComboBox;
+class QDoubleSpinBox;
+class QLabel;
+class QLineEdit;
+class QPushButton;
+class QSpinBox;
+class QSplitter;
+class QStackedWidget;
+class QTabWidget;
+class QTableWidget;
+class QTableWidgetItem;
+class QToolButton;
+
+namespace railweave::gui {
+
+class DiagramCanvasWidget;
+class GlobalConflictPanel;
+class QtSessionBridge;
+class RoutePanel;
+class StationTimetablePage;
+class TrainTypesPage;
+class TrainsPage;
+
+/// 独立列车排图与运行图工作台：整合纵轴投影、双向单线/复线视图、单站定制排图计划、对齐时刻表矩阵与列车路径/种别管理。
+class SchedulingWorkbench : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit SchedulingWorkbench(QtSessionBridge* bridge, QWidget* parent = nullptr);
+    ~SchedulingWorkbench() override = default;
+
+    void refreshAll();
+    void setAxisMode(logic::DiagramAxisMode mode);
+    void selectLineAxis(const core::LineID& lineId);
+    void selectTrainAxis(const core::TrainID& trainId);
+    void setCustomEndpoints(const core::StationID& origin, const core::StationID& dest);
+
+    void setIncludeOppositeTrack(bool include);
+    bool includeOppositeTrack() const;
+
+    void toggleInvertAxis();
+    bool isAxisInverted() const;
+
+    void selectTrainForScheduling(const core::TrainID& trainId);
+    void setStationStopTypeInPlan(std::size_t row,
+                                  core::StopType stopType,
+                                  std::optional<int64_t> customDwellSec = std::nullopt);
+    bool applyCurrentSchedulePlan();
+    void applyDefaultDwellSetting(int seconds);
+    void setParamSectionExpanded(bool expanded);
+    bool hasUnsavedPlanChanges() const { return planDirty_; }
+    core::TrainID duplicateTrain(const core::TrainID& srcId,
+                                 const std::string& newNumber,
+                                 int64_t shiftSeconds = 0,
+                                 bool copySchedule = true);
+    void filterPlanStations(const QString& keyword, int stopFilterIndex = 0);
+    int visiblePlanRowCount() const;
+
+    DiagramCanvasWidget* diagramCanvas() const { return diagramCanvas_; }
+    QTableWidget* axisTimetableTable() const { return axisTimetableTable_; }
+    QTableWidget* planTable() const { return planTable_; }
+    QTabWidget* bottomTabs() const { return bottomTabs_; }
+    GlobalConflictPanel* globalConflictPanel() const { return globalConflictPanel_; }
+    void showGlobalConflictTab();
+    void jumpToConflict(const QString& trainId,
+                        const QString& sectionId = {},
+                        const QString& occurrenceId = {});
+    QToolButton* paramToggleButton() const { return paramToggleBtn_; }
+    QWidget* paramContentWidget() const { return paramContentWidget_; }
+    QCheckBox* templateOnlyCheck() const { return templateOnlyCheck_; }
+    QCheckBox* syncWithBaseCheck() const { return syncWithBaseCheck_; }
+    QPushButton* numberRangeBtn() const { return numberRangeBtn_; }
+    RoutePanel* routePanel() const { return routePanel_; }
+    QComboBox* customOriginCombo() const { return customOriginCombo_; }
+    QComboBox* customDestCombo() const { return customDestCombo_; }
+
+    bool applyDiagramConfig(const core::DiagramID& diagramId);
+    core::DiagramID saveCurrentAsDiagramConfig(const QString& name);
+    bool renameDiagramConfig(const core::DiagramID& diagramId, const QString& newName);
+    bool deleteDiagramConfig(const core::DiagramID& diagramId);
+    QComboBox* diagramConfigCombo() const { return diagramConfigCombo_; }
+    QPushButton* saveDiagramConfigButton() const { return saveDiagramConfigBtn_; }
+    QPushButton* newDiagramConfigButton() const { return newDiagramConfigBtn_; }
+    QPushButton* renameDiagramConfigButton() const { return renameDiagramConfigBtn_; }
+    QPushButton* deleteDiagramConfigButton() const { return deleteDiagramConfigBtn_; }
+
+signals:
+    void switchToNetworkRequested();
+    void requestPickRouteOnNetwork(const QString& trainId);
+    void openTimetableDialogRequested(const QString& trainId, const QString& occId);
+    void statusHintChanged(const QString& text, bool isError);
+
+private slots:
+    void onDataChanged(const std::vector<railweave::core::DataChangedEvent>& events);
+    void onDocumentReset();
+
+    void onAxisModeComboChanged(int index);
+    void onLineComboChanged(int index);
+    void onAxisTrainComboChanged(int index);
+    void onFindCustomAxis();
+    void onCustomCandidateChanged(int index);
+    void onOppositeTrackToggled(bool checked);
+    void onInvertAxisClicked();
+    void onTimeRangeChanged(int index);
+    void onProportionalYToggled(bool checked);
+    void onMinuteLabelsToggled(bool checked);
+    void onConflictToggled(bool checked);
+    void onExportPng();
+    void onDiagramConfigComboChanged(int index);
+    void onSaveDiagramConfig();
+    void onNewDiagramConfig();
+    void onRenameDiagramConfig();
+    void onDeleteDiagramConfig();
+
+    void onSchedTrainComboChanged(int index);
+    void onQuickNewTrain();
+    void onDuplicateCurrentTrain();
+    void onOpenCurrentTimetable();
+    void onOpenCurrentRouteConfig();
+    void onTemplateOnlyToggled(bool checked);
+    void onSyncWithBaseToggled(bool checked);
+    void onNumberRangeManager();
+    void onPlanParamsChanged();
+    void onPlanTableItemChanged(QTableWidgetItem* item);
+    void onPlanTableContextMenu(const QPoint& pos);
+    void onApplyStopPreset(int presetMode);
+    void onBatchScheduleDialog();
+    void onReverseReturnDialog();
+
+    void onAxisTimetableCellDoubleClicked(int row, int col);
+    void onCanvasTrainClicked(const QString& trainId);
+    void onCanvasTrainDoubleClicked(const QString& trainId);
+    void onCanvasStationClicked(const QString& stationId);
+    void onCanvasNodeTimeDragged(const QString& trainId,
+                                 const QString& occurrenceId,
+                                 bool isArrival,
+                                 qint64 deltaSeconds,
+                                 bool cascadeFollowing);
+
+private:
+    void buildUi();
+    void connectSignals();
+
+    void repopulateAxisSelectors();
+    void repopulateDiagramConfigCombo();
+    void clearActiveDiagramConfigSelection();
+    void repopulateSchedTrainCombo();
+    core::DiagramConfig buildDiagramConfigSnapshot(const core::DiagramID& id,
+                                                   const std::string& name) const;
+    void rebuildAxisAndDisplay(bool fitTimeRangeIfAuto = true);
+    void rebuildDisplayData(bool fitTimeRangeIfAuto = true);
+    void populateAxisTimetableTable();
+
+    void loadPlanForTrain(const core::TrainID& trainId);
+    void syncTemplateControlsFromCurrentTrain();
+    void syncPlanUiFromCurrentPlan();
+    void syncCurrentPlanFromUiParams();
+    void populatePlanTable();
+    void refreshPlanTableTimesOnly();
+    void applyPlanTableFilter();
+    void cacheCurrentPlan();
+    void setPlanDirty(bool dirty);
+    bool confirmDiscardOrSavePlan(const QString& actionLabel);
+    void openCustomStationPicker(QComboBox* targetCombo, const QString& title);
+
+    logic::DiagramRenderOptions buildRenderOptions() const;
+    QString stationDisplayName(const core::StationID& id) const;
+
+    QtSessionBridge* bridge_ = nullptr;
+    bool populating_ = false;
+    bool planDirty_ = false;
+
+    // 当前运行图纵轴与显示数据状态
+    logic::DiagramAxis currentAxis_;
+    bool hasValidAxis_ = false;
+    bool axisInverted_ = false;
+    std::vector<logic::DiagramAxis> customAxes_;
+    logic::DiagramDisplayData displayData_;
+    core::DiagramID currentDiagramConfigId_;
+
+    // 当前排图计划与按列车 ID 缓存的未提交草稿
+    core::TrainID currentTrainId_;
+    logic::TrainSchedulePlan currentPlan_;
+    std::unordered_map<core::TrainID, logic::TrainSchedulePlan> planCache_;
+
+    // 顶部控制栏控件
+    QComboBox* axisModeCombo_ = nullptr;
+    QStackedWidget* modeInputStack_ = nullptr;
+    QComboBox* lineCombo_ = nullptr;
+    QComboBox* axisTrainCombo_ = nullptr;
+    QComboBox* customOriginCombo_ = nullptr;
+    QToolButton* customOriginPickBtn_ = nullptr;
+    QComboBox* customDestCombo_ = nullptr;
+    QToolButton* customDestPickBtn_ = nullptr;
+    QComboBox* customViaCombo_ = nullptr;
+    QPushButton* findCustomAxisBtn_ = nullptr;
+    QComboBox* customCandidateCombo_ = nullptr;
+
+    QCheckBox* oppositeTrackCheck_ = nullptr;
+    QPushButton* invertAxisBtn_ = nullptr;
+    QComboBox* timeRangeCombo_ = nullptr;
+    QCheckBox* proportionalYCheck_ = nullptr;
+    QCheckBox* minuteLabelsCheck_ = nullptr;
+    QCheckBox* conflictCheck_ = nullptr;
+    QToolButton* zoomOutBtn_ = nullptr;
+    QToolButton* zoomInBtn_ = nullptr;
+    QToolButton* zoomYOutBtn_ = nullptr;
+    QToolButton* zoomYInBtn_ = nullptr;
+    QToolButton* fitAllBtn_ = nullptr;
+    QPushButton* exportPngBtn_ = nullptr;
+    QPushButton* backToNetworkBtn_ = nullptr;
+
+    QComboBox* diagramConfigCombo_ = nullptr;
+    QPushButton* saveDiagramConfigBtn_ = nullptr;
+    QPushButton* newDiagramConfigBtn_ = nullptr;
+    QPushButton* renameDiagramConfigBtn_ = nullptr;
+    QPushButton* deleteDiagramConfigBtn_ = nullptr;
+
+    // 主布局与左侧选项卡
+    QSplitter* mainSplitter_ = nullptr;
+    QTabWidget* leftTabs_ = nullptr;
+
+    // Tab 0: 列车排图与单站停站
+    QComboBox* schedTrainCombo_ = nullptr;
+    QPushButton* quickNewTrainBtn_ = nullptr;
+    QPushButton* duplicateTrainBtn_ = nullptr;
+    QPushButton* detailTimetableBtn_ = nullptr;
+    QPushButton* configRouteBtn_ = nullptr;
+    QCheckBox* templateOnlyCheck_ = nullptr;
+    QCheckBox* syncWithBaseCheck_ = nullptr;
+    QPushButton* numberRangeBtn_ = nullptr;
+
+    QToolButton* paramToggleBtn_ = nullptr;
+    QWidget* paramContentWidget_ = nullptr;
+    QComboBox* anchorModeCombo_ = nullptr;
+    QLineEdit* anchorTimeEdit_ = nullptr;
+    QSpinBox* defaultDwellSpin_ = nullptr;
+    QSpinBox* penaltySpin_ = nullptr;
+    QSpinBox* fallbackRunSpin_ = nullptr;
+    QDoubleSpinBox* factorOverrideSpin_ = nullptr;
+    QComboBox* roundingCombo_ = nullptr;
+
+    QSpinBox* minLevelSpin_ = nullptr;
+    QLineEdit* planStationSearchEdit_ = nullptr;
+    QComboBox* planStopFilterCombo_ = nullptr;
+    QTableWidget* planTable_ = nullptr;
+    QLabel* planSummaryLabel_ = nullptr;
+
+    QPushButton* applyPlanBtn_ = nullptr;
+    QPushButton* batchScheduleBtn_ = nullptr;
+    QPushButton* reverseReturnBtn_ = nullptr;
+
+    // 其余嵌入面板
+    TrainsPage* trainsPage_ = nullptr;
+    TrainTypesPage* trainTypesPage_ = nullptr;
+    QWidget* routeTabWidget_ = nullptr;
+    QPushButton* pickRouteOnNetworkBtn_ = nullptr;
+    RoutePanel* routePanel_ = nullptr;
+
+    // 右侧运行图画布与底部时刻表选项卡
+    QSplitter* rightSplitter_ = nullptr;
+    DiagramCanvasWidget* diagramCanvas_ = nullptr;
+    QTabWidget* bottomTabs_ = nullptr;
+    QTableWidget* axisTimetableTable_ = nullptr;
+    StationTimetablePage* stationTimetablePage_ = nullptr;
+    GlobalConflictPanel* globalConflictPanel_ = nullptr;
+};
+
+}  // namespace railweave::gui

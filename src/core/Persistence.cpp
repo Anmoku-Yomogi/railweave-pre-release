@@ -1,0 +1,1064 @@
+#include "Persistence.h"
+#include "Validation.h"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <utility>
+
+namespace railweave::persistence {
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace railweave::core;
+using namespace railweave::json;
+
+fs::path pathFromUtf8(const std::string& utf8Path) {
+    return fs::u8path(utf8Path);
+}
+
+bool copyFileOverwrite(const fs::path& src, const fs::path& dst, std::string& errOut) {
+    std::ifstream in(src, std::ios::binary);
+    if (!in.is_open()) {
+        errOut = "Cannot open source file for backup.";
+        return false;
+    }
+    std::error_code rmEc;
+    fs::remove(dst, rmEc);
+    std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        errOut = "Cannot open destination backup file for writing.";
+        return false;
+    }
+    if (in.peek() != std::ifstream::traits_type::eof()) {
+        out << in.rdbuf();
+    }
+    out.flush();
+    if (in.bad() || !out.good()) {
+        errOut = "I/O error while copying backup file.";
+        return false;
+    }
+    return true;
+}
+
+void rebalanceOverlappingParallelSectionsOnLoad(ProjectDocument& doc,
+                                                double spacing,
+                                                double overlapThreshold) {
+    for (auto& [lid, nl] : doc.networkLayouts) {
+        (void)lid;
+        std::map<std::pair<StationID, StationID>, std::vector<SectionID>> groups;
+        for (const auto& [secId, scl] : nl.sectionLayouts) {
+            if (!scl.visible) continue;
+            const Section* sec = doc.railwayNetwork.getSection(secId);
+            if (!sec) continue;
+            auto pairKey = (sec->startStationId <= sec->endStationId)
+                               ? std::make_pair(sec->startStationId, sec->endStationId)
+                               : std::make_pair(sec->endStationId, sec->startStationId);
+            groups[pairKey].push_back(secId);
+        }
+
+        for (auto& [pairKey, peers] : groups) {
+            if (peers.size() < 2) continue;
+            std::sort(peers.begin(), peers.end());
+            std::vector<double> visualOffsets;
+            visualOffsets.reserve(peers.size());
+            for (const auto& secId : peers) {
+                const Section* sec = doc.railwayNetwork.getSection(secId);
+                const double raw = nl.sectionLayouts.at(secId).parallelOffset;
+                visualOffsets.push_back((sec && sec->startStationId == pairKey.first) ? raw : -raw);
+            }
+            std::sort(visualOffsets.begin(), visualOffsets.end());
+            double minGap = 1e9;
+            for (std::size_t i = 1; i < visualOffsets.size(); ++i) {
+                minGap = std::min(minGap, visualOffsets[i] - visualOffsets[i - 1]);
+            }
+            if (minGap >= overlapThreshold) continue;
+
+            const std::size_t n = peers.size();
+            const double center = static_cast<double>(n - 1) * 0.5;
+            for (std::size_t i = 0; i < n; ++i) {
+                const Section* sec = doc.railwayNetwork.getSection(peers[i]);
+                double desired = (static_cast<double>(i) - center) * spacing;
+                if (sec && sec->startStationId != pairKey.first) {
+                    desired = -desired;
+                }
+                nl.sectionLayouts.at(peers[i]).parallelOffset = desired;
+            }
+        }
+    }
+}
+
+template <typename MapT>
+std::vector<typename MapT::key_type> sortedKeys(const MapT& m) {
+    std::vector<typename MapT::key_type> keys;
+    keys.reserve(m.size());
+    for (const auto& [k, _] : m) {
+        keys.push_back(k);
+    }
+    std::sort(keys.begin(), keys.end());
+    return keys;
+}
+
+const char* directionToString(SectionDirection dir) {
+    switch (dir) {
+        case SectionDirection::Bidirectional: return "Bidirectional";
+        case SectionDirection::ForwardOnly: return "ForwardOnly";
+        case SectionDirection::BackwardOnly: return "BackwardOnly";
+    }
+    return "Bidirectional";
+}
+
+bool stringToDirection(const std::string& s, SectionDirection& out) {
+    if (s == "Bidirectional") { out = SectionDirection::Bidirectional; return true; }
+    if (s == "ForwardOnly") { out = SectionDirection::ForwardOnly; return true; }
+    if (s == "BackwardOnly") { out = SectionDirection::BackwardOnly; return true; }
+    return false;
+}
+
+const char* traversalToString(TraversalDirection dir) {
+    switch (dir) {
+        case TraversalDirection::StartToEnd: return "StartToEnd";
+        case TraversalDirection::EndToStart: return "EndToStart";
+    }
+    return "StartToEnd";
+}
+
+bool stringToTraversal(const std::string& s, TraversalDirection& out) {
+    if (s == "StartToEnd") { out = TraversalDirection::StartToEnd; return true; }
+    if (s == "EndToStart") { out = TraversalDirection::EndToStart; return true; }
+    return false;
+}
+
+const char* lineStyleToString(LineStyleEnum style) {
+    switch (style) {
+        case LineStyleEnum::Solid: return "Solid";
+        case LineStyleEnum::Dashed: return "Dashed";
+        case LineStyleEnum::Dotted: return "Dotted";
+        case LineStyleEnum::DashDot: return "DashDot";
+    }
+    return "Solid";
+}
+
+bool stringToLineStyle(const std::string& s, LineStyleEnum& out) {
+    if (s == "Solid") { out = LineStyleEnum::Solid; return true; }
+    if (s == "Dashed") { out = LineStyleEnum::Dashed; return true; }
+    if (s == "Dotted") { out = LineStyleEnum::Dotted; return true; }
+    if (s == "DashDot") { out = LineStyleEnum::DashDot; return true; }
+    return false;
+}
+
+const char* stopTypeToString(StopType st) {
+    switch (st) {
+        case StopType::Stop: return "Stop";
+        case StopType::Pass: return "Pass";
+        case StopType::None: return "None";
+    }
+    return "None";
+}
+
+bool stringToStopType(const std::string& s, StopType& out) {
+    if (s == "Stop") { out = StopType::Stop; return true; }
+    if (s == "Pass") { out = StopType::Pass; return true; }
+    if (s == "None") { out = StopType::None; return true; }
+    return false;
+}
+
+const char* policyToString(NewEntityPolicy policy) {
+    switch (policy) {
+        case NewEntityPolicy::AutoAdd: return "AutoAdd";
+        case NewEntityPolicy::ManualAdd: return "ManualAdd";
+    }
+    return "AutoAdd";
+}
+
+bool stringToPolicy(const std::string& s, NewEntityPolicy& out) {
+    if (s == "AutoAdd") { out = NewEntityPolicy::AutoAdd; return true; }
+    if (s == "ManualAdd") { out = NewEntityPolicy::ManualAdd; return true; }
+    return false;
+}
+
+JsonValue pointToJson(const Point2D& p) {
+    JsonObject obj;
+    obj["x"] = JsonValue(p.x);
+    obj["y"] = JsonValue(p.y);
+    return JsonValue(std::move(obj));
+}
+
+Point2D jsonToPoint(const JsonValue* v) {
+    Point2D p;
+    if (!v || !v->isObject()) return p;
+    if (const auto* x = v->find("x"); x && x->isNumber()) p.x = x->asDouble();
+    if (const auto* y = v->find("y"); y && y->isNumber()) p.y = y->asDouble();
+    return p;
+}
+
+JsonValue occurrencesToJson(const std::vector<RouteOccurrence>& occs) {
+    JsonArray arr;
+    arr.reserve(occs.size());
+    for (const auto& occ : occs) {
+        JsonObject o;
+        o["occurrenceId"] = JsonValue(occ.occurrenceId);
+        o["stationId"] = JsonValue(occ.stationId);
+        arr.push_back(JsonValue(std::move(o)));
+    }
+    return JsonValue(std::move(arr));
+}
+
+std::vector<RouteOccurrence> jsonToOccurrences(const JsonValue* v) {
+    std::vector<RouteOccurrence> occs;
+    if (!v || !v->isArray()) return occs;
+    for (const auto& item : v->asArray()) {
+        if (!item.isObject()) continue;
+        RouteOccurrence occ;
+        if (const auto* oid = item.find("occurrenceId"); oid && oid->isString()) {
+            occ.occurrenceId = oid->asString();
+        }
+        if (const auto* sid = item.find("stationId"); sid && sid->isString()) {
+            occ.stationId = sid->asString();
+        }
+        occs.push_back(std::move(occ));
+    }
+    return occs;
+}
+
+JsonValue stringVecToJson(const std::vector<std::string>& vec) {
+    JsonArray arr;
+    arr.reserve(vec.size());
+    for (const auto& s : vec) {
+        arr.push_back(JsonValue(s));
+    }
+    return JsonValue(std::move(arr));
+}
+
+std::vector<std::string> jsonToStringVec(const JsonValue* v) {
+    std::vector<std::string> vec;
+    if (!v || !v->isArray()) return vec;
+    for (const auto& item : v->asArray()) {
+        if (item.isString()) {
+            vec.push_back(item.asString());
+        }
+    }
+    return vec;
+}
+
+std::string getString(const JsonValue& obj, const std::string& key, const std::string& fallback = "") {
+    if (const auto* v = obj.find(key); v && v->isString()) {
+        return v->asString();
+    }
+    return fallback;
+}
+
+std::optional<std::string> getOptionalString(const JsonValue& obj, const std::string& key) {
+    const auto* v = obj.find(key);
+    if (!v || v->isNull()) return std::nullopt;
+    if (v->isString()) return v->asString();
+    return std::nullopt;
+}
+
+std::optional<Duration> getOptionalDuration(const JsonValue& obj, const std::string& key) {
+    const auto* v = obj.find(key);
+    if (!v || v->isNull()) return std::nullopt;
+    if (v->isInt()) return Duration{v->asInt()};
+    return std::nullopt;
+}
+
+std::optional<ServiceTime> getOptionalServiceTime(const JsonValue& obj, const std::string& key) {
+    const auto* v = obj.find(key);
+    if (!v || v->isNull()) return std::nullopt;
+    if (v->isInt()) return ServiceTime{v->asInt()};
+    return std::nullopt;
+}
+
+OperationResult<void> writeAtomicFile(const std::string& targetPath,
+                                      const std::string& content,
+                                      bool createBackup) {
+    std::error_code ec;
+    const fs::path target = pathFromUtf8(targetPath);
+    const fs::path parent = target.parent_path();
+    if (!parent.empty() && !fs::exists(parent, ec)) {
+        if (!fs::create_directories(parent, ec)) {
+            return OperationResult<void>::fail("IO_CREATE_DIR_FAILED",
+                                               "Failed to create directory: " + parent.u8string());
+        }
+    }
+
+    const std::string tempPathUtf8 = targetPath + ".tmp";
+    const fs::path tempPath = pathFromUtf8(tempPathUtf8);
+    {
+        std::ofstream ofs(tempPath, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return OperationResult<void>::fail("IO_OPEN_FAILED",
+                                               "Failed to open temp file for writing: " +
+                                                   tempPathUtf8);
+        }
+        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            ofs.close();
+            fs::remove(tempPath, ec);
+            return OperationResult<void>::fail("IO_WRITE_FAILED",
+                                               "Failed while writing temp file: " +
+                                                   tempPathUtf8);
+        }
+    }
+
+    if (createBackup && fs::exists(target, ec)) {
+        const std::string backupPathUtf8 = targetPath + ".bak";
+        const fs::path backupPath = pathFromUtf8(backupPathUtf8);
+        std::string copyErr;
+        if (!copyFileOverwrite(target, backupPath, copyErr)) {
+            fs::remove(tempPath, ec);
+            return OperationResult<void>::fail("IO_BACKUP_FAILED",
+                                               "Failed to create backup file: " +
+                                                   backupPathUtf8 + " (" + copyErr + ")");
+        }
+    }
+
+    fs::rename(tempPath, target, ec);
+    if (ec) {
+        // 部分文件系统下 rename 不直接覆盖已存在目标，尝试移除后重命名
+        std::error_code rmEc;
+        if (fs::exists(target, rmEc)) {
+            fs::remove(target, rmEc);
+            ec.clear();
+            fs::rename(tempPath, target, ec);
+        }
+        if (ec) {
+            return OperationResult<void>::fail("IO_RENAME_FAILED",
+                                               "Failed to finalize saved file: " + ec.message());
+        }
+    }
+
+    return OperationResult<void>::ok();
+}
+
+}  // namespace
+
+// ============================================================================
+// ProjectWriter
+// ============================================================================
+
+JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
+    JsonObject root;
+    root["schemaVersion"] = JsonValue(static_cast<int64_t>(doc.schemaVersion));
+
+    // 1. RailwayNetwork
+    const auto& net = doc.railwayNetwork;
+    JsonObject netObj;
+
+    JsonArray levelNamesArr;
+    for (const auto& name : net.stationLevelConfig().levelNames) {
+        levelNamesArr.push_back(JsonValue(name));
+    }
+    netObj["stationLevelConfig"] = JsonValue(std::move(levelNamesArr));
+
+    JsonArray netsArr;
+    for (const auto& id : sortedKeys(net.sectionNets())) {
+        const auto& sn = net.sectionNets().at(id);
+        JsonObject o;
+        o["id"] = JsonValue(sn.id);
+        o["name"] = JsonValue(sn.name);
+        o["isDoubleLine"] = JsonValue(sn.isDoubleLine);
+        o["isDefault"] = JsonValue(sn.isDefault);
+        netsArr.push_back(JsonValue(std::move(o)));
+    }
+    netObj["sectionNets"] = JsonValue(std::move(netsArr));
+
+    JsonArray stationsArr;
+    for (const auto& id : sortedKeys(net.stations())) {
+        const auto& st = net.stations().at(id);
+        JsonObject o;
+        o["id"] = JsonValue(st.id);
+        o["name"] = JsonValue(st.name);
+        o["shortName"] = JsonValue(st.shortName);
+        o["level"] = JsonValue(static_cast<int64_t>(st.level));
+        o["notes"] = JsonValue(st.notes);
+        stationsArr.push_back(JsonValue(std::move(o)));
+    }
+    netObj["stations"] = JsonValue(std::move(stationsArr));
+
+    JsonArray sectionsArr;
+    for (const auto& id : sortedKeys(net.sections())) {
+        const auto& sec = net.sections().at(id);
+        JsonObject o;
+        o["id"] = JsonValue(sec.id);
+        o["name"] = JsonValue(sec.name);
+        o["startStationId"] = JsonValue(sec.startStationId);
+        o["endStationId"] = JsonValue(sec.endStationId);
+        o["baseRunTime"] = sec.baseRunTime ? JsonValue(sec.baseRunTime->seconds) : JsonValue(nullptr);
+        o["direction"] = JsonValue(directionToString(sec.direction));
+        o["sectionNetId"] = JsonValue(sec.sectionNetId);
+        o["minHeadway"] = sec.minHeadway ? JsonValue(sec.minHeadway->seconds) : JsonValue(nullptr);
+        sectionsArr.push_back(JsonValue(std::move(o)));
+    }
+    netObj["sections"] = JsonValue(std::move(sectionsArr));
+
+    JsonArray linesArr;
+    for (const auto& id : sortedKeys(net.lines())) {
+        const auto& line = net.lines().at(id);
+        JsonObject o;
+        o["id"] = JsonValue(line.id);
+        o["name"] = JsonValue(line.name);
+        o["stationIds"] = stringVecToJson(line.stationIds);
+        o["sectionIds"] = stringVecToJson(line.sectionIds);
+        o["parentLineId"] = line.parentLineId ? JsonValue(*line.parentLineId) : JsonValue(nullptr);
+        linesArr.push_back(JsonValue(std::move(o)));
+    }
+    netObj["lines"] = JsonValue(std::move(linesArr));
+
+    root["railwayNetwork"] = JsonValue(std::move(netObj));
+
+    // 2. TrainTypes
+    JsonArray trainTypesArr;
+    for (const auto& id : sortedKeys(doc.trainTypes)) {
+        const auto& tt = doc.trainTypes.at(id);
+        JsonObject o;
+        o["id"] = JsonValue(tt.id);
+        o["name"] = JsonValue(tt.name);
+        o["diaName"] = JsonValue(tt.diaName);
+        o["parentTypeId"] = tt.parentTypeId ? JsonValue(*tt.parentTypeId) : JsonValue(nullptr);
+        o["level"] = JsonValue(static_cast<int64_t>(tt.level));
+        o["defaultStopLevel"] = JsonValue(static_cast<int64_t>(tt.defaultStopLevel));
+        o["runTimeFactor"] = JsonValue(tt.runTimeFactor);
+        o["color"] = JsonValue(tt.color);
+        o["lineStyle"] = JsonValue(lineStyleToString(tt.lineStyle));
+        trainTypesArr.push_back(JsonValue(std::move(o)));
+    }
+    root["trainTypes"] = JsonValue(std::move(trainTypesArr));
+
+    // 3. Trains
+    JsonArray trainsArr;
+    for (const auto& id : sortedKeys(doc.trains)) {
+        const auto& tr = doc.trains.at(id);
+        JsonObject o;
+        o["id"] = JsonValue(tr.id);
+        o["trainNumber"] = JsonValue(tr.trainNumber);
+        o["trainName"] = JsonValue(tr.trainName);
+        o["trainTypeId"] = JsonValue(tr.trainTypeId);
+        o["formation"] = JsonValue(tr.formation);
+        o["directionLabel"] = JsonValue(tr.directionLabel);
+        if (tr.isTemplateOnly) o["isTemplateOnly"] = JsonValue(true);
+        if (tr.baseTrainId) o["baseTrainId"] = JsonValue(*tr.baseTrainId);
+        if (tr.syncWithBase) o["syncWithBase"] = JsonValue(true);
+        if (tr.baseTimeOffsetSeconds != 0) {
+            o["baseTimeOffsetSeconds"] = JsonValue(tr.baseTimeOffsetSeconds);
+        }
+
+        JsonObject routeObj;
+        routeObj["occurrences"] = occurrencesToJson(tr.route.occurrences);
+        routeObj["sectionIds"] = stringVecToJson(tr.route.sectionIds);
+        JsonArray dirsArr;
+        for (const auto& d : tr.route.directions) {
+            dirsArr.push_back(JsonValue(traversalToString(d)));
+        }
+        routeObj["directions"] = JsonValue(std::move(dirsArr));
+        if (!tr.route.anchorOccurrenceIds.empty()) {
+            routeObj["anchorOccurrenceIds"] = stringVecToJson(tr.route.anchorOccurrenceIds);
+        }
+        o["route"] = JsonValue(std::move(routeObj));
+
+        JsonObject schedObj;
+        schedObj["id"] = JsonValue(tr.schedule.id);
+        JsonArray recsArr;
+        for (const auto& rec : tr.schedule.records) {
+            JsonObject ro;
+            ro["occurrenceId"] = JsonValue(rec.occurrenceId);
+            ro["stationId"] = JsonValue(rec.stationId);
+            ro["arrivalTime"] = rec.arrivalTime ? JsonValue(rec.arrivalTime->seconds) : JsonValue(nullptr);
+            ro["departureTime"] =
+                rec.departureTime ? JsonValue(rec.departureTime->seconds) : JsonValue(nullptr);
+            ro["stopType"] = JsonValue(stopTypeToString(rec.stopType));
+            ro["platform"] = JsonValue(rec.platform);
+            recsArr.push_back(JsonValue(std::move(ro)));
+        }
+        schedObj["records"] = JsonValue(std::move(recsArr));
+        o["schedule"] = JsonValue(std::move(schedObj));
+
+        trainsArr.push_back(JsonValue(std::move(o)));
+    }
+    root["trains"] = JsonValue(std::move(trainsArr));
+
+    // 4. NetworkLayouts
+    JsonArray layoutsArr;
+    for (const auto& id : sortedKeys(doc.networkLayouts)) {
+        const auto& nl = doc.networkLayouts.at(id);
+        JsonObject o;
+        o["id"] = JsonValue(nl.id);
+        o["name"] = JsonValue(nl.name);
+        o["newEntityPolicy"] = JsonValue(policyToString(nl.newEntityPolicy));
+
+        JsonObject cfg;
+        cfg["minX"] = JsonValue(nl.layoutConfig.minX);
+        cfg["minY"] = JsonValue(nl.layoutConfig.minY);
+        cfg["maxX"] = JsonValue(nl.layoutConfig.maxX);
+        cfg["maxY"] = JsonValue(nl.layoutConfig.maxY);
+        cfg["defaultZoom"] = JsonValue(nl.layoutConfig.defaultZoom);
+        cfg["showGrid"] = JsonValue(nl.layoutConfig.showGrid);
+        cfg["gridSize"] = JsonValue(nl.layoutConfig.gridSize);
+        cfg["snapToGrid"] = JsonValue(nl.layoutConfig.snapToGrid);
+        cfg["scrollX"] = JsonValue(nl.layoutConfig.scrollX);
+        cfg["scrollY"] = JsonValue(nl.layoutConfig.scrollY);
+        o["layoutConfig"] = JsonValue(std::move(cfg));
+
+        JsonArray stLayouts;
+        for (const auto& stId : sortedKeys(nl.stationLayouts)) {
+            const auto& sl = nl.stationLayouts.at(stId);
+            JsonObject slo;
+            slo["stationId"] = JsonValue(sl.stationId);
+            slo["pos"] = pointToJson(sl.pos);
+            slo["labelOffset"] = pointToJson(sl.labelOffset);
+            slo["visible"] = JsonValue(sl.visible);
+            stLayouts.push_back(JsonValue(std::move(slo)));
+        }
+        o["stationLayouts"] = JsonValue(std::move(stLayouts));
+
+        JsonArray secLayouts;
+        for (const auto& secId : sortedKeys(nl.sectionLayouts)) {
+            const auto& scl = nl.sectionLayouts.at(secId);
+            JsonObject sclo;
+            sclo["sectionId"] = JsonValue(scl.sectionId);
+            JsonArray cps;
+            for (const auto& cp : scl.controlPoints) {
+                cps.push_back(pointToJson(cp));
+            }
+            sclo["controlPoints"] = JsonValue(std::move(cps));
+            sclo["parallelOffset"] = JsonValue(scl.parallelOffset);
+            sclo["color"] = JsonValue(scl.color);
+            sclo["visible"] = JsonValue(scl.visible);
+            secLayouts.push_back(JsonValue(std::move(sclo)));
+        }
+        o["sectionLayouts"] = JsonValue(std::move(secLayouts));
+
+        JsonArray lineLayouts;
+        for (const auto& lineId : sortedKeys(nl.lineLayouts)) {
+            const auto& ll = nl.lineLayouts.at(lineId);
+            JsonObject llo;
+            llo["lineId"] = JsonValue(ll.lineId);
+            llo["color"] = JsonValue(ll.color);
+            llo["width"] = JsonValue(ll.width);
+            llo["visible"] = JsonValue(ll.visible);
+            lineLayouts.push_back(JsonValue(std::move(llo)));
+        }
+        o["lineLayouts"] = JsonValue(std::move(lineLayouts));
+
+        layoutsArr.push_back(JsonValue(std::move(o)));
+    }
+    root["networkLayouts"] = JsonValue(std::move(layoutsArr));
+
+    // 5. DiagramConfigs
+    JsonArray diagsArr;
+    for (const auto& id : sortedKeys(doc.diagramConfigs)) {
+        const auto& dc = doc.diagramConfigs.at(id);
+        JsonObject o;
+        o["id"] = JsonValue(dc.id);
+        o["name"] = JsonValue(dc.name);
+
+        JsonObject drObj;
+        drObj["occurrences"] = occurrencesToJson(dc.diagramRoute.occurrences);
+        drObj["sectionIds"] = stringVecToJson(dc.diagramRoute.sectionIds);
+        o["diagramRoute"] = JsonValue(std::move(drObj));
+
+        o["timeStart"] = JsonValue(dc.timeStart.seconds);
+        o["timeEnd"] = JsonValue(dc.timeEnd.seconds);
+
+        JsonObject vs;
+        vs["zoomX"] = JsonValue(dc.viewState.zoomX);
+        vs["zoomY"] = JsonValue(dc.viewState.zoomY);
+        vs["scrollX"] = JsonValue(dc.viewState.scrollX);
+        vs["scrollY"] = JsonValue(dc.viewState.scrollY);
+        o["viewState"] = JsonValue(std::move(vs));
+
+        diagsArr.push_back(JsonValue(std::move(o)));
+    }
+    root["diagramConfigs"] = JsonValue(std::move(diagsArr));
+
+    // 6. TrainNumberRanges
+    JsonArray nrArr;
+    for (const auto& id : sortedKeys(doc.trainNumberRanges)) {
+        const auto& nr = doc.trainNumberRanges.at(id);
+        JsonObject o;
+        o["id"] = JsonValue(nr.id);
+        o["label"] = JsonValue(nr.label);
+        o["prefix"] = JsonValue(nr.prefix);
+        o["startNumber"] = JsonValue(static_cast<int64_t>(nr.startNumber));
+        o["endNumber"] = JsonValue(static_cast<int64_t>(nr.endNumber));
+        o["step"] = JsonValue(static_cast<int64_t>(nr.step));
+        o["zeroPadWidth"] = JsonValue(static_cast<int64_t>(nr.zeroPadWidth));
+        o["defaultTrainTypeId"] =
+            nr.defaultTrainTypeId ? JsonValue(*nr.defaultTrainTypeId) : JsonValue(nullptr);
+        nrArr.push_back(JsonValue(std::move(o)));
+    }
+    root["trainNumberRanges"] = JsonValue(std::move(nrArr));
+
+    return JsonValue(std::move(root));
+}
+
+OperationResult<std::string> ProjectWriter::serializeToString(const ProjectDocument& doc, int indent) {
+    return OperationResult<std::string>::ok(toJson(doc).dump(indent));
+}
+
+OperationResult<void> ProjectWriter::saveToFile(const ProjectDocument& doc,
+                                                const std::string& filePath,
+                                                bool createBackup) {
+    if (filePath.empty()) {
+        return OperationResult<void>::fail("INVALID_PATH", "Target file path cannot be empty.");
+    }
+    auto serialized = serializeToString(doc, 2);
+    if (!serialized.success) {
+        return OperationResult<void>::fail(serialized.errorCode, serialized.errorMessage);
+    }
+    return writeAtomicFile(filePath, serialized.value, createBackup);
+}
+
+std::string ProjectWriter::recoveryFilePath(const std::string& projectFilePath) {
+    return projectFilePath + ".rwrecovery";
+}
+
+OperationResult<void> ProjectWriter::saveRecoverySnapshot(const ProjectDocument& doc,
+                                                          const std::string& projectFilePath) {
+    if (projectFilePath.empty()) {
+        return OperationResult<void>::fail("INVALID_PATH", "Project file path cannot be empty.");
+    }
+    auto serialized = serializeToString(doc, 2);
+    if (!serialized.success) {
+        return OperationResult<void>::fail(serialized.errorCode, serialized.errorMessage);
+    }
+    return writeAtomicFile(recoveryFilePath(projectFilePath), serialized.value, false);
+}
+
+bool ProjectWriter::hasRecoverySnapshot(const std::string& projectFilePath) {
+    if (projectFilePath.empty()) return false;
+    std::error_code ec;
+    return fs::exists(pathFromUtf8(recoveryFilePath(projectFilePath)), ec);
+}
+
+OperationResult<void> ProjectWriter::removeRecoverySnapshot(const std::string& projectFilePath) {
+    if (projectFilePath.empty()) {
+        return OperationResult<void>::ok();
+    }
+    std::error_code ec;
+    fs::remove(pathFromUtf8(recoveryFilePath(projectFilePath)), ec);
+    if (ec) {
+        return OperationResult<void>::fail("IO_REMOVE_FAILED",
+                                           "Failed to remove recovery file: " + ec.message());
+    }
+    return OperationResult<void>::ok();
+}
+
+// ============================================================================
+// ProjectParser
+// ============================================================================
+
+OperationResult<int> ProjectParser::migrateJsonIfNeeded(JsonValue& root) {
+    if (!root.isObject()) {
+        return OperationResult<int>::fail("INVALID_ROOT", "Project JSON root must be an object.");
+    }
+    const JsonValue* verVal = root.find("schemaVersion");
+    if (!verVal || !verVal->isInt()) {
+        return OperationResult<int>::fail("MISSING_SCHEMA_VERSION",
+                                          "Missing or non-integer 'schemaVersion' field.");
+    }
+
+    const int version = static_cast<int>(verVal->asInt());
+    if (version < kMinSupportedSchemaVersion) {
+        return OperationResult<int>::fail(
+            "UNSUPPORTED_OLD_SCHEMA",
+            "Schema version " + std::to_string(version) + " is no longer supported.");
+    }
+    if (version > kCurrentSchemaVersion) {
+        return OperationResult<int>::fail(
+            "UNSUPPORTED_FUTURE_SCHEMA",
+            "Schema version " + std::to_string(version) +
+                " was created by a newer version of RailWeave.");
+    }
+
+    // 预留逐级向后兼容迁移入口：
+    // while (curVersion < kCurrentSchemaVersion) { ... }
+    return OperationResult<int>::ok(version);
+}
+
+OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& jsonText,
+                                                           bool runValidation) {
+    JsonValue root;
+    std::string parseErr;
+    if (!JsonValue::parse(jsonText, root, parseErr)) {
+        return OperationResult<LoadResult>::fail("JSON_PARSE_ERROR", parseErr);
+    }
+
+    auto verRes = migrateJsonIfNeeded(root);
+    if (!verRes.success) {
+        return OperationResult<LoadResult>::fail(verRes.errorCode, verRes.errorMessage);
+    }
+
+    LoadResult result;
+    result.originalSchemaVersion = verRes.value;
+    result.migrated = (verRes.value != kCurrentSchemaVersion);
+    result.document.schemaVersion = kCurrentSchemaVersion;
+
+    // 1. 解析 RailwayNetwork
+    const JsonValue* netVal = root.find("railwayNetwork");
+    if (!netVal || !netVal->isObject()) {
+        return OperationResult<LoadResult>::fail("MISSING_RAILWAY_NETWORK",
+                                                 "Missing 'railwayNetwork' object in project file.");
+    }
+
+    StationLevelConfig levelCfg;
+    if (const auto* cfgArr = netVal->find("stationLevelConfig"); cfgArr && cfgArr->isArray()) {
+        const auto& arr = cfgArr->asArray();
+        for (std::size_t i = 0; i < arr.size() && i < levelCfg.levelNames.size(); ++i) {
+            if (arr[i].isString()) {
+                levelCfg.levelNames[i] = arr[i].asString();
+            }
+        }
+    }
+
+    std::unordered_map<SectionNetID, SectionNet> sectionNets;
+    if (const auto* snArr = netVal->find("sectionNets"); snArr && snArr->isArray()) {
+        for (const auto& item : snArr->asArray()) {
+            if (!item.isObject()) continue;
+            SectionNet sn;
+            sn.id = getString(item, "id");
+            sn.name = getString(item, "name");
+            if (const auto* dbl = item.find("isDoubleLine"); dbl && dbl->isBool()) {
+                sn.isDoubleLine = dbl->asBool();
+            }
+            if (const auto* def = item.find("isDefault"); def && def->isBool()) {
+                sn.isDefault = def->asBool();
+            }
+            sectionNets[sn.id] = std::move(sn);
+        }
+    }
+
+    std::unordered_map<StationID, Station> stations;
+    if (const auto* stArr = netVal->find("stations"); stArr && stArr->isArray()) {
+        for (const auto& item : stArr->asArray()) {
+            if (!item.isObject()) continue;
+            Station st;
+            st.id = getString(item, "id");
+            st.name = getString(item, "name");
+            st.shortName = getString(item, "shortName");
+            if (const auto* lvl = item.find("level"); lvl && lvl->isInt()) {
+                st.level = static_cast<int>(lvl->asInt());
+            }
+            st.notes = getString(item, "notes");
+            stations[st.id] = std::move(st);
+        }
+    }
+
+    std::unordered_map<SectionID, Section> sections;
+    if (const auto* secArr = netVal->find("sections"); secArr && secArr->isArray()) {
+        for (const auto& item : secArr->asArray()) {
+            if (!item.isObject()) continue;
+            Section sec;
+            sec.id = getString(item, "id");
+            sec.name = getString(item, "name");
+            sec.startStationId = getString(item, "startStationId");
+            sec.endStationId = getString(item, "endStationId");
+            sec.baseRunTime = getOptionalDuration(item, "baseRunTime");
+            SectionDirection dir = SectionDirection::Bidirectional;
+            if (!stringToDirection(getString(item, "direction", "Bidirectional"), dir)) {
+                return OperationResult<LoadResult>::fail("INVALID_SECTION_DIRECTION",
+                                                         "Invalid SectionDirection in section: " + sec.id);
+            }
+            sec.direction = dir;
+            sec.sectionNetId = getString(item, "sectionNetId");
+            sec.minHeadway = getOptionalDuration(item, "minHeadway");
+            sections[sec.id] = std::move(sec);
+        }
+    }
+
+    std::unordered_map<LineID, Line> lines;
+    if (const auto* linesArr = netVal->find("lines"); linesArr && linesArr->isArray()) {
+        for (const auto& item : linesArr->asArray()) {
+            if (!item.isObject()) continue;
+            Line line;
+            line.id = getString(item, "id");
+            line.name = getString(item, "name");
+            line.stationIds = jsonToStringVec(item.find("stationIds"));
+            line.sectionIds = jsonToStringVec(item.find("sectionIds"));
+            line.parentLineId = getOptionalString(item, "parentLineId");
+            lines[line.id] = std::move(line);
+        }
+    }
+
+    result.document.railwayNetwork.loadRawState(std::move(stations), std::move(sections),
+                                                std::move(sectionNets), std::move(lines),
+                                                std::move(levelCfg));
+
+    // 2. 解析 TrainTypes
+    if (const auto* ttArr = root.find("trainTypes"); ttArr && ttArr->isArray()) {
+        for (const auto& item : ttArr->asArray()) {
+            if (!item.isObject()) continue;
+            TrainType tt;
+            tt.id = getString(item, "id");
+            tt.name = getString(item, "name");
+            tt.diaName = getString(item, "diaName");
+            tt.parentTypeId = getOptionalString(item, "parentTypeId");
+            if (const auto* lvl = item.find("level"); lvl && lvl->isInt()) {
+                tt.level = static_cast<int>(lvl->asInt());
+            }
+            if (const auto* dsl = item.find("defaultStopLevel"); dsl && dsl->isInt()) {
+                tt.defaultStopLevel = static_cast<int>(dsl->asInt());
+            }
+            if (const auto* rtf = item.find("runTimeFactor"); rtf && rtf->isNumber()) {
+                tt.runTimeFactor = rtf->asDouble();
+            }
+            tt.color = getString(item, "color", "#000000");
+            LineStyleEnum ls = LineStyleEnum::Solid;
+            if (!stringToLineStyle(getString(item, "lineStyle", "Solid"), ls)) {
+                return OperationResult<LoadResult>::fail("INVALID_LINE_STYLE",
+                                                         "Invalid LineStyleEnum in TrainType: " + tt.id);
+            }
+            tt.lineStyle = ls;
+            result.document.trainTypes[tt.id] = std::move(tt);
+        }
+    }
+
+    // 3. 解析 Trains
+    if (const auto* trArr = root.find("trains"); trArr && trArr->isArray()) {
+        for (const auto& item : trArr->asArray()) {
+            if (!item.isObject()) continue;
+            Train tr;
+            tr.id = getString(item, "id");
+            tr.trainNumber = getString(item, "trainNumber");
+            tr.trainName = getString(item, "trainName");
+            tr.trainTypeId = getString(item, "trainTypeId");
+            tr.formation = getString(item, "formation");
+            tr.directionLabel = getString(item, "directionLabel");
+            if (const auto* v = item.find("isTemplateOnly"); v && v->isBool()) {
+                tr.isTemplateOnly = v->asBool();
+            }
+            if (const auto* v = item.find("baseTrainId"); v && v->isString() && !v->asString().empty()) {
+                tr.baseTrainId = v->asString();
+            }
+            if (const auto* v = item.find("syncWithBase"); v && v->isBool()) {
+                tr.syncWithBase = v->asBool();
+            }
+            if (const auto* v = item.find("baseTimeOffsetSeconds"); v && v->isInt()) {
+                tr.baseTimeOffsetSeconds = v->asInt();
+            }
+
+            if (const auto* rVal = item.find("route"); rVal && rVal->isObject()) {
+                tr.route.occurrences = jsonToOccurrences(rVal->find("occurrences"));
+                tr.route.sectionIds = jsonToStringVec(rVal->find("sectionIds"));
+                if (const auto* dArr = rVal->find("directions"); dArr && dArr->isArray()) {
+                    for (const auto& dItem : dArr->asArray()) {
+                        TraversalDirection td = TraversalDirection::StartToEnd;
+                        if (!dItem.isString() || !stringToTraversal(dItem.asString(), td)) {
+                            return OperationResult<LoadResult>::fail(
+                                "INVALID_TRAVERSAL_DIRECTION",
+                                "Invalid TraversalDirection in Train: " + tr.id);
+                        }
+                        tr.route.directions.push_back(td);
+                    }
+                }
+                tr.route.anchorOccurrenceIds = jsonToStringVec(rVal->find("anchorOccurrenceIds"));
+            }
+
+            if (const auto* sVal = item.find("schedule"); sVal && sVal->isObject()) {
+                tr.schedule.id = getString(*sVal, "id");
+                if (const auto* recs = sVal->find("records"); recs && recs->isArray()) {
+                    for (const auto& rItem : recs->asArray()) {
+                        if (!rItem.isObject()) continue;
+                        ScheduleRecord rec;
+                        rec.occurrenceId = getString(rItem, "occurrenceId");
+                        rec.stationId = getString(rItem, "stationId");
+                        rec.arrivalTime = getOptionalServiceTime(rItem, "arrivalTime");
+                        rec.departureTime = getOptionalServiceTime(rItem, "departureTime");
+                        StopType st = StopType::None;
+                        if (!stringToStopType(getString(rItem, "stopType", "None"), st)) {
+                            return OperationResult<LoadResult>::fail(
+                                "INVALID_STOP_TYPE",
+                                "Invalid StopType in Train schedule: " + tr.id);
+                        }
+                        rec.stopType = st;
+                        rec.platform = getString(rItem, "platform");
+                        tr.schedule.records.push_back(std::move(rec));
+                    }
+                }
+            }
+
+            result.document.trains[tr.id] = std::move(tr);
+        }
+    }
+
+    // 4. 解析 NetworkLayouts
+    if (const auto* layArr = root.find("networkLayouts"); layArr && layArr->isArray()) {
+        for (const auto& item : layArr->asArray()) {
+            if (!item.isObject()) continue;
+            NetworkLayout nl;
+            nl.id = getString(item, "id");
+            nl.name = getString(item, "name");
+            NewEntityPolicy pol = NewEntityPolicy::AutoAdd;
+            if (!stringToPolicy(getString(item, "newEntityPolicy", "AutoAdd"), pol)) {
+                return OperationResult<LoadResult>::fail(
+                    "INVALID_ENTITY_POLICY",
+                    "Invalid NewEntityPolicy in NetworkLayout: " + nl.id);
+            }
+            nl.newEntityPolicy = pol;
+
+            if (const auto* cfg = item.find("layoutConfig"); cfg && cfg->isObject()) {
+                if (const auto* v = cfg->find("minX"); v && v->isNumber()) nl.layoutConfig.minX = v->asDouble();
+                if (const auto* v = cfg->find("minY"); v && v->isNumber()) nl.layoutConfig.minY = v->asDouble();
+                if (const auto* v = cfg->find("maxX"); v && v->isNumber()) nl.layoutConfig.maxX = v->asDouble();
+                if (const auto* v = cfg->find("maxY"); v && v->isNumber()) nl.layoutConfig.maxY = v->asDouble();
+                if (const auto* v = cfg->find("defaultZoom"); v && v->isNumber()) {
+                    nl.layoutConfig.defaultZoom = v->asDouble();
+                }
+                if (const auto* v = cfg->find("showGrid"); v && v->isBool()) {
+                    nl.layoutConfig.showGrid = v->asBool();
+                }
+                if (const auto* v = cfg->find("gridSize"); v && v->isNumber()) {
+                    nl.layoutConfig.gridSize = v->asDouble();
+                }
+                if (const auto* v = cfg->find("snapToGrid"); v && v->isBool()) {
+                    nl.layoutConfig.snapToGrid = v->asBool();
+                }
+                if (const auto* v = cfg->find("scrollX"); v && v->isNumber()) {
+                    nl.layoutConfig.scrollX = v->asDouble();
+                }
+                if (const auto* v = cfg->find("scrollY"); v && v->isNumber()) {
+                    nl.layoutConfig.scrollY = v->asDouble();
+                }
+            }
+
+            if (const auto* slArr = item.find("stationLayouts"); slArr && slArr->isArray()) {
+                for (const auto& slItem : slArr->asArray()) {
+                    if (!slItem.isObject()) continue;
+                    StationLayout sl;
+                    sl.stationId = getString(slItem, "stationId");
+                    sl.pos = jsonToPoint(slItem.find("pos"));
+                    sl.labelOffset = jsonToPoint(slItem.find("labelOffset"));
+                    if (const auto* v = slItem.find("visible"); v && v->isBool()) sl.visible = v->asBool();
+                    nl.stationLayouts[sl.stationId] = std::move(sl);
+                }
+            }
+
+            if (const auto* sclArr = item.find("sectionLayouts"); sclArr && sclArr->isArray()) {
+                for (const auto& sclItem : sclArr->asArray()) {
+                    if (!sclItem.isObject()) continue;
+                    SectionLayout scl;
+                    scl.sectionId = getString(sclItem, "sectionId");
+                    if (const auto* cps = sclItem.find("controlPoints"); cps && cps->isArray()) {
+                        for (const auto& cp : cps->asArray()) {
+                            scl.controlPoints.push_back(jsonToPoint(&cp));
+                        }
+                    }
+                    if (const auto* v = sclItem.find("parallelOffset"); v && v->isNumber()) {
+                        scl.parallelOffset = v->asDouble();
+                    }
+                    scl.color = getString(sclItem, "color", "#000000");
+                    if (const auto* v = sclItem.find("visible"); v && v->isBool()) scl.visible = v->asBool();
+                    nl.sectionLayouts[scl.sectionId] = std::move(scl);
+                }
+            }
+
+            if (const auto* llArr = item.find("lineLayouts"); llArr && llArr->isArray()) {
+                for (const auto& llItem : llArr->asArray()) {
+                    if (!llItem.isObject()) continue;
+                    LineLayout ll;
+                    ll.lineId = getString(llItem, "lineId");
+                    ll.color = getString(llItem, "color", "#000000");
+                    if (const auto* v = llItem.find("width"); v && v->isNumber()) ll.width = v->asDouble();
+                    if (const auto* v = llItem.find("visible"); v && v->isBool()) ll.visible = v->asBool();
+                    nl.lineLayouts[ll.lineId] = std::move(ll);
+                }
+            }
+
+            result.document.networkLayouts[nl.id] = std::move(nl);
+        }
+    }
+
+    // 5. 解析 DiagramConfigs
+    if (const auto* dcArr = root.find("diagramConfigs"); dcArr && dcArr->isArray()) {
+        for (const auto& item : dcArr->asArray()) {
+            if (!item.isObject()) continue;
+            DiagramConfig dc;
+            dc.id = getString(item, "id");
+            dc.name = getString(item, "name");
+            if (const auto* dr = item.find("diagramRoute"); dr && dr->isObject()) {
+                dc.diagramRoute.occurrences = jsonToOccurrences(dr->find("occurrences"));
+                dc.diagramRoute.sectionIds = jsonToStringVec(dr->find("sectionIds"));
+            }
+            if (const auto* ts = item.find("timeStart"); ts && ts->isInt()) {
+                dc.timeStart = ServiceTime{ts->asInt()};
+            }
+            if (const auto* te = item.find("timeEnd"); te && te->isInt()) {
+                dc.timeEnd = ServiceTime{te->asInt()};
+            }
+            if (const auto* vs = item.find("viewState"); vs && vs->isObject()) {
+                if (const auto* v = vs->find("zoomX"); v && v->isNumber()) dc.viewState.zoomX = v->asDouble();
+                if (const auto* v = vs->find("zoomY"); v && v->isNumber()) dc.viewState.zoomY = v->asDouble();
+                if (const auto* v = vs->find("scrollX"); v && v->isNumber()) dc.viewState.scrollX = v->asDouble();
+                if (const auto* v = vs->find("scrollY"); v && v->isNumber()) dc.viewState.scrollY = v->asDouble();
+            }
+            result.document.diagramConfigs[dc.id] = std::move(dc);
+        }
+    }
+
+    // 6. 解析 TrainNumberRanges
+    if (const auto* nrArr = root.find("trainNumberRanges"); nrArr && nrArr->isArray()) {
+        for (const auto& item : nrArr->asArray()) {
+            if (!item.isObject()) continue;
+            TrainNumberRange nr;
+            nr.id = getString(item, "id");
+            nr.label = getString(item, "label");
+            nr.prefix = getString(item, "prefix");
+            if (const auto* v = item.find("startNumber"); v && v->isInt()) {
+                nr.startNumber = static_cast<int>(v->asInt());
+            }
+            if (const auto* v = item.find("endNumber"); v && v->isInt()) {
+                nr.endNumber = static_cast<int>(v->asInt());
+            }
+            if (const auto* v = item.find("step"); v && v->isInt()) {
+                nr.step = static_cast<int>(v->asInt());
+            }
+            if (const auto* v = item.find("zeroPadWidth"); v && v->isInt()) {
+                nr.zeroPadWidth = static_cast<int>(v->asInt());
+            }
+            if (const auto* v = item.find("defaultTrainTypeId");
+                v && v->isString() && !v->asString().empty()) {
+                nr.defaultTrainTypeId = v->asString();
+            }
+            if (!nr.id.empty()) {
+                result.document.trainNumberRanges[nr.id] = std::move(nr);
+            }
+        }
+    }
+
+    rebalanceOverlappingParallelSectionsOnLoad(result.document, 8.0, 2.0);
+
+    if (runValidation) {
+        result.validationIssues = validation::ProjectValidator::validateAll(result.document, false);
+    }
+
+    return OperationResult<LoadResult>::ok(std::move(result));
+}
+
+OperationResult<LoadResult> ProjectParser::loadFromFile(const std::string& filePath,
+                                                        bool runValidation) {
+    if (filePath.empty()) {
+        return OperationResult<LoadResult>::fail("INVALID_PATH", "File path cannot be empty.");
+    }
+    std::ifstream ifs(pathFromUtf8(filePath), std::ios::binary);
+    if (!ifs.is_open()) {
+        ifs.open(fs::path(filePath), std::ios::binary);
+    }
+    if (!ifs.is_open()) {
+        return OperationResult<LoadResult>::fail("IO_OPEN_FAILED",
+                                                 "Failed to open project file: " + filePath);
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    if (ifs.bad()) {
+        return OperationResult<LoadResult>::fail("IO_READ_FAILED",
+                                                 "Failed while reading project file: " + filePath);
+    }
+    return parseFromString(oss.str(), runValidation);
+}
+
+}  // namespace railweave::persistence

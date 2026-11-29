@@ -1,0 +1,312 @@
+#include "app/Commands.h"
+#include "app/ProjectSession.h"
+#include "app/TrainCommands.h"
+#include "core/Data.h"
+#include "gui/AppSettings.h"
+#include "gui/MainWindow.h"
+#include "gui/NetworkScene.h"
+#include "gui/Panels.h"
+#include "gui/QtSessionBridge.h"
+#include "gui/RouteOverlay.h"
+#include "gui/RoutePanel.h"
+#include "gui/TimetableEditorDialog.h"
+#include "gui/TrainPanels.h"
+#include "logic/PathFinder.h"
+#include "logic/TimetableService.h"
+
+#include <QApplication>
+#include <QListWidget>
+#include <QPushButton>
+#include <QTableWidget>
+#include <QTemporaryDir>
+#include <cassert>
+#include <iostream>
+#include <memory>
+
+using namespace railweave::app;
+using namespace railweave::core;
+using namespace railweave::gui;
+using namespace railweave::logic;
+
+int main(int argc, char* argv[]) {
+    qputenv("QT_QPA_PLATFORM", QByteArray("offscreen"));
+    QApplication app(argc, argv);
+
+    MainWindow win;
+    win.show();
+    QApplication::processEvents();
+
+    // 1. 启动简洁布局与默认列车种别检查
+    assert(!win.secondaryDrawer()->isVisible());
+    assert(!win.propertyDrawer()->isVisible());
+    assert(win.bridge()->document().trainTypes.count("tt_local") == 1);
+    assert(win.bridge()->document().trainTypes.count("tt_rapid") == 1);
+    assert(win.bridge()->document().trainTypes.count("tt_express") == 1);
+
+    // 2. 构建 4 站双线网路基
+    const LayoutID lid = win.bridge()->activeLayoutId();
+    auto makeSt = [&](const std::string& id, const std::string& name, double x) {
+        Station st;
+        st.id = id;
+        st.name = name;
+        st.level = (id == "st_A" || id == "st_D") ? 4 : 2;
+        assert(win.bridge()
+                   ->execute(std::make_unique<CreateStationCommand>(st, lid, Point2D{x, 0.0}),
+                             false)
+                   .success);
+    };
+    makeSt("st_A", "A站", 0.0);
+    makeSt("st_B", "B站", 150.0);
+    makeSt("st_C", "C站", 300.0);
+    makeSt("st_D", "D站", 450.0);
+
+    SectionNet branchNet;
+    branchNet.id = "net_branch";
+    branchNet.name = "复线并行通道";
+    branchNet.isDoubleLine = true;
+    branchNet.isDefault = false;
+    assert(win.bridge()->execute(std::make_unique<CreateSectionNetCommand>(branchNet), false).success);
+
+    auto makeSec = [&](const std::string& id, const std::string& netId,
+                       const std::string& fromId, const std::string& toId,
+                       double offset) {
+        Section sec;
+        sec.id = id;
+        sec.name = id;
+        sec.sectionNetId = netId;
+        sec.startStationId = fromId;
+        sec.endStationId = toId;
+        sec.direction = SectionDirection::Bidirectional;
+        sec.baseRunTime = Duration{180};
+        assert(win.bridge()
+                   ->execute(std::make_unique<CreateSectionCommand>(sec, lid, offset), false)
+                   .success);
+    };
+    makeSec("sec_AB", RailwayNetwork::kDefaultNetId, "st_A", "st_B", 0.0);
+    makeSec("sec_BC1", RailwayNetwork::kDefaultNetId, "st_B", "st_C", 0.0);
+    makeSec("sec_BC2", "net_branch", "st_B", "st_C", 14.0);
+    makeSec("sec_CD", RailwayNetwork::kDefaultNetId, "st_C", "st_D", 0.0);
+
+    const std::size_t layoutStationCountBefore =
+        win.bridge()->activeLayout()->stationLayouts.size();
+    const std::size_t layoutSectionCountBefore =
+        win.bridge()->activeLayout()->sectionLayouts.size();
+
+    // 3. Stage 3 GUI: 打开路径面板 + PickRoute 画布选点 + RouteOverlay 非侵入预览
+    win.openSecondaryDrawer(DrawerPage::Routes);
+    RoutePanel* routePanel = win.secondaryDrawer()->routePanel();
+    assert(routePanel != nullptr);
+
+    win.scene()->setToolMode(EditorTool::PickRoute);
+    assert(win.scene()->toolMode() == EditorTool::PickRoute);
+    emit win.scene()->routePickStationClicked(QStringLiteral("st_A"));
+    emit win.scene()->routePickStationClicked(QStringLiteral("st_D"));
+    QApplication::processEvents();
+
+    assert(win.scene()->routeOverlay() != nullptr);
+    assert(!win.scene()->routeOverlay()->isEmpty());
+    // RouteOverlay 与 PickRoute 不得修改任何 NetworkLayout 数据
+    assert(win.bridge()->activeLayout()->stationLayouts.size() == layoutStationCountBefore);
+    assert(win.bridge()->activeLayout()->sectionLayouts.size() == layoutSectionCountBefore);
+
+    // 4. Stage 4 GUI: 新建子种别、新建列车、绑定路径并打开 TimetableEditorDialog 编辑
+    TrainType childType;
+    childType.id = "tt_sub";
+    childType.name = "直通快车";
+    childType.diaName = "直";
+    childType.parentTypeId = std::string("tt_rapid");
+    childType.color = "";
+    assert(win.bridge()->execute(std::make_unique<CreateTrainTypeCommand>(childType), false).success);
+
+    Train train;
+    train.id = "tr_smoke";
+    train.trainNumber = "G901";
+    train.trainName = "测试特快";
+    train.trainTypeId = "tt_sub";
+    train.directionLabel = "下行";
+    assert(win.bridge()->execute(std::make_unique<CreateTrainCommand>(train), false).success);
+
+    PathFinder::RouteRequest req;
+    req.origin = "st_A";
+    req.destination = "st_D";
+    auto found = PathFinder::findRoutes(win.bridge()->document().railwayNetwork, req);
+    assert(found.success && !found.value.empty());
+    TrainRoute route = found.value.front().route;
+    route.anchorOccurrenceIds = {route.occurrences.front().occurrenceId,
+                                 route.occurrences.back().occurrenceId};
+    assert(win.bridge()
+               ->execute(std::make_unique<SetTrainRouteCommand>("tr_smoke", route, true), false)
+               .success);
+
+    win.openSecondaryDrawer(DrawerPage::Trains);
+    TrainsPage* trainsPage = win.secondaryDrawer()->trainsPage();
+    assert(trainsPage != nullptr);
+    trainsPage->selectTrain("tr_smoke");
+    QApplication::processEvents();
+    assert(!win.scene()->routeOverlay()->isEmpty());
+
+    // 窄面板下验证 TrainsPage 按钮不超出裁剪
+    trainsPage->resize(360, 480);
+    QApplication::processEvents();
+    for (QPushButton* btn : trainsPage->findChildren<QPushButton*>()) {
+        if (btn && btn->isVisible()) {
+            const int textW = btn->fontMetrics().horizontalAdvance(btn->text());
+            assert(btn->width() >= textW + 8);
+        }
+    }
+
+    // 打开时刻表编辑器初始化并插值时刻
+    TimetableEditorDialog editor(win.bridge(), "tr_smoke", &win);
+    editor.show();
+    QApplication::processEvents();
+
+    assert(win.bridge()
+               ->execute(std::make_unique<InitializeScheduleCommand>("tr_smoke",
+                                                                   ScheduleInitMode::AllStop),
+                         false)
+               .success);
+    Schedule sched = win.bridge()->document().trains.at("tr_smoke").schedule;
+    sched.records[0].departureTime = ServiceTime{9 * 3600};
+    sched.records[3].arrivalTime = ServiceTime{9 * 3600 + 30 * 60};
+    assert(win.bridge()
+               ->execute(std::make_unique<ModifyScheduleCommand>("tr_smoke", sched), false)
+               .success);
+    assert(win.bridge()
+               ->execute(std::make_unique<FillInterpolationCommand>("tr_smoke", 0, 3), false)
+               .success);
+    editor.refresh();
+
+    const auto summary = TimetableService::computeSummary(
+        win.bridge()->document().trains.at("tr_smoke").schedule);
+    assert(summary.completeness == TimetableCompleteness::Complete);
+
+    // 5. 车站时刻表页联动刷新与日式时刻表检查
+    win.openSecondaryDrawer(DrawerPage::StationTimetable);
+    StationTimetablePage* stPage = win.secondaryDrawer()->stationTimetablePage();
+    assert(stPage != nullptr);
+    stPage->selectStation("st_B");
+    QApplication::processEvents();
+
+    JapaneseStationTimetableWidget* jpTimetable = stPage->timetableWidget();
+    assert(jpTimetable != nullptr);
+    assert(jpTimetable->hourRowCount() >= 1);
+    assert(jpTimetable->entryCount() >= 1);
+    const auto& jpCells = jpTimetable->cells();
+    assert(jpCells.front().typeShortName == QStringLiteral("直"));
+    const QColor expectedSubColor(
+        QtSessionBridge::toQString(win.bridge()->document().getEffectiveTrainTypeColor("tt_sub")));
+    assert(jpCells.front().typeColor.isValid() && jpCells.front().typeColor == expectedSubColor);
+
+    QString emittedTrainId;
+    QString emittedOccId;
+    QObject::connect(stPage, &StationTimetablePage::openTrainTimetableRequested,
+                     &win, [&](const QString& tid, const QString& oid) {
+                         emittedTrainId = tid;
+                         emittedOccId = oid;
+                     });
+    assert(jpTimetable->triggerDoubleClickFirstEntry());
+    assert(emittedTrainId == QStringLiteral("tr_smoke"));
+    assert(!emittedOccId.isEmpty());
+
+    // 6. 保存与重加载闭环验证
+    QTemporaryDir tmpDir;
+    assert(tmpDir.isValid());
+    const QString savePath = tmpDir.filePath(QStringLiteral("phase34_gui_smoke.rwproj"));
+    assert(win.bridge()->saveAs(savePath).success);
+
+    MainWindow winReloaded;
+    assert(winReloaded.openProjectFile(savePath));
+    assert(winReloaded.bridge()->document().trains.count("tr_smoke") == 1);
+    assert(winReloaded.bridge()->document().trains.at("tr_smoke").route.anchorOccurrenceIds.size() == 2);
+    assert(winReloaded.bridge()->document().trains.at("tr_smoke").schedule.records[1].arrivalTime.has_value());
+
+    // 7. 站间待选栏与时刻表快速录入 / 右键切换 Stop<->Pass 验证
+    win.scene()->selectEntities({}, {"sec_BC1"});
+    QApplication::processEvents();
+    assert(win.propertyDrawer()->isVisible());
+    assert(win.propertyDrawer()->isShowingSectionPicker());
+    QListWidget* secList = win.propertyDrawer()->sectionCandidateList();
+    assert(secList != nullptr && secList->count() == 2);
+
+    // 在待选栏中选中 sec_BC2 并点击进入详情页，再点击返回回到待选栏
+    int bc2Row = -1;
+    for (int i = 0; i < secList->count(); ++i) {
+        if (secList->item(i)->data(Qt::UserRole).toString() == QStringLiteral("sec_BC2")) {
+            bc2Row = i;
+            break;
+        }
+    }
+    assert(bc2Row >= 0);
+    secList->setCurrentRow(bc2Row);
+    emit secList->itemClicked(secList->item(bc2Row));
+    QApplication::processEvents();
+    assert(!win.propertyDrawer()->isShowingSectionPicker());
+
+    assert(win.propertyDrawer()->sectionBackToPickerButton() != nullptr);
+    win.propertyDrawer()->sectionBackToPickerButton()->click();
+    QApplication::processEvents();
+    assert(win.propertyDrawer()->isShowingSectionPicker());
+
+    win.scene()->selectEntities({}, {});
+    QApplication::processEvents();
+    assert(!win.propertyDrawer()->isVisible());
+
+    // 精简制表：直接输入终到时刻 -> 自动转为停车并把两停站之间设为通过；右键直接切换停站/通过
+    Train quickTr;
+    quickTr.id = "tr_quick";
+    quickTr.trainNumber = "G902";
+    quickTr.trainTypeId = "tt_sub";
+    assert(win.bridge()->execute(std::make_unique<CreateTrainCommand>(quickTr), false).success);
+    assert(win.bridge()->execute(std::make_unique<SetTrainRouteCommand>("tr_quick", route, true), false).success);
+    Schedule quickSched;
+    quickSched.id = "sched_quick";
+    quickSched.records = {
+        {route.occurrences[0].occurrenceId, "st_A", std::nullopt, ServiceTime{8 * 3600}, StopType::Stop, ""},
+        {route.occurrences[1].occurrenceId, "st_B", std::nullopt, std::nullopt, StopType::None, ""},
+        {route.occurrences[2].occurrenceId, "st_C", std::nullopt, std::nullopt, StopType::None, ""},
+        {route.occurrences[3].occurrenceId, "st_D", std::nullopt, std::nullopt, StopType::None, ""},
+    };
+    assert(win.bridge()->execute(std::make_unique<ModifyScheduleCommand>("tr_quick", quickSched), false).success);
+
+    TimetableEditorDialog quickDlg(win.bridge(), "tr_quick", &win);
+    quickDlg.show();
+    QApplication::processEvents();
+    assert(quickDlg.scheduleTable() != nullptr && quickDlg.scheduleTable()->columnCount() == 9);
+    assert(quickDlg.scheduleTable()->horizontalHeaderItem(2)->text() == QStringLiteral("等级"));
+    assert(quickDlg.scheduleTable()->item(0, 2) != nullptr &&
+           quickDlg.scheduleTable()->item(0, 2)->text().contains(QStringLiteral("L4")));
+    assert(quickDlg.quickSetArrivalAtRow(3, QStringLiteral("08:30")));
+    assert(quickDlg.hasUnsavedChanges());
+    const auto& draftAfterTerminal = quickDlg.draftSchedule().records;
+    assert(draftAfterTerminal[3].stopType == StopType::Stop);
+    assert(draftAfterTerminal[3].arrivalTime == ServiceTime{8 * 3600 + 30 * 60});
+    assert(!draftAfterTerminal[3].departureTime.has_value());
+    assert(draftAfterTerminal[1].stopType == StopType::Pass);
+    assert(draftAfterTerminal[2].stopType == StopType::Pass);
+    assert(win.bridge()->document().trains.at("tr_quick").schedule.records[3].stopType == StopType::None);
+
+    assert(quickDlg.quickSetArrivalAtRow(1, QStringLiteral("08:10")));
+    const int dwellSec = AppSettings::instance().defaultDwellSeconds();
+    const auto& draftAfterArrival = quickDlg.draftSchedule().records;
+    assert(draftAfterArrival[1].stopType == StopType::Stop);
+    assert(draftAfterArrival[1].arrivalTime == ServiceTime{8 * 3600 + 10 * 60});
+    assert(draftAfterArrival[1].departureTime == ServiceTime{8 * 3600 + 10 * 60 + dwellSec});
+
+    assert(quickDlg.rightClickToggleStopPass(1));
+    assert(quickDlg.draftSchedule().records[1].stopType == StopType::Pass);
+    assert(quickDlg.draftSchedule().records[1].departureTime == ServiceTime{8 * 3600 + 10 * 60});
+    assert(quickDlg.rightClickToggleStopPass(1));
+    assert(quickDlg.draftSchedule().records[1].stopType == StopType::Stop);
+    assert(quickDlg.rightClickToggleStopPass(1));
+    assert(quickDlg.draftSchedule().records[1].stopType == StopType::Pass);
+
+    assert(quickDlg.saveChanges());
+    assert(!quickDlg.hasUnsavedChanges());
+    const auto& afterQuick = win.bridge()->document().trains.at("tr_quick").schedule.records;
+    assert(afterQuick[3].stopType == StopType::Stop);
+    assert(afterQuick[1].stopType == StopType::Pass);
+    assert(afterQuick[1].departureTime == ServiceTime{8 * 3600 + 10 * 60});
+
+    std::cout << "Phase34GuiSmokeTest: ALL PASSED\n";
+    return 0;
+}
