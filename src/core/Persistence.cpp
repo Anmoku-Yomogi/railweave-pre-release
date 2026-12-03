@@ -181,6 +181,20 @@ bool stringToPolicy(const std::string& s, NewEntityPolicy& out) {
     return false;
 }
 
+const char* stationKindToString(StationKind kind) {
+    switch (kind) {
+        case StationKind::Station: return "Station";
+        case StationKind::SignalBox: return "SignalBox";
+    }
+    return "Station";
+}
+
+bool stringToStationKind(const std::string& s, StationKind& out) {
+    if (s == "Station") { out = StationKind::Station; return true; }
+    if (s == "SignalBox") { out = StationKind::SignalBox; return true; }
+    return false;
+}
+
 JsonValue pointToJson(const Point2D& p) {
     JsonObject obj;
     obj["x"] = JsonValue(p.x);
@@ -377,6 +391,26 @@ JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
         o["shortName"] = JsonValue(st.shortName);
         o["level"] = JsonValue(static_cast<int64_t>(st.level));
         o["notes"] = JsonValue(st.notes);
+        o["kind"] = JsonValue(stationKindToString(st.kind));
+        if (!st.forbiddenTransitions.empty()) {
+            std::vector<SectionTransition> sortedTrans = st.forbiddenTransitions;
+            std::sort(sortedTrans.begin(), sortedTrans.end(),
+                      [](const SectionTransition& a, const SectionTransition& b) {
+                          if (a.fromSectionId != b.fromSectionId) {
+                              return a.fromSectionId < b.fromSectionId;
+                          }
+                          return a.toSectionId < b.toSectionId;
+                      });
+            JsonArray ftArr;
+            ftArr.reserve(sortedTrans.size());
+            for (const auto& t : sortedTrans) {
+                JsonObject to;
+                to["from"] = JsonValue(t.fromSectionId);
+                to["to"] = JsonValue(t.toSectionId);
+                ftArr.push_back(JsonValue(std::move(to)));
+            }
+            o["forbiddenTransitions"] = JsonValue(std::move(ftArr));
+        }
         stationsArr.push_back(JsonValue(std::move(o)));
     }
     netObj["stations"] = JsonValue(std::move(stationsArr));
@@ -406,6 +440,14 @@ JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
         o["stationIds"] = stringVecToJson(line.stationIds);
         o["sectionIds"] = stringVecToJson(line.sectionIds);
         o["parentLineId"] = line.parentLineId ? JsonValue(*line.parentLineId) : JsonValue(nullptr);
+        if (!line.reverseSectionIds.empty()) {
+            JsonArray revArr;
+            revArr.reserve(line.reverseSectionIds.size());
+            for (const auto& rs : line.reverseSectionIds) {
+                revArr.push_back(rs ? JsonValue(*rs) : JsonValue(nullptr));
+            }
+            o["reverseSectionIds"] = JsonValue(std::move(revArr));
+        }
         linesArr.push_back(JsonValue(std::move(o)));
     }
     netObj["lines"] = JsonValue(std::move(linesArr));
@@ -512,6 +554,9 @@ JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
             slo["pos"] = pointToJson(sl.pos);
             slo["labelOffset"] = pointToJson(sl.labelOffset);
             slo["visible"] = JsonValue(sl.visible);
+            if (sl.locked) {
+                slo["locked"] = JsonValue(true);
+            }
             stLayouts.push_back(JsonValue(std::move(slo)));
         }
         o["stationLayouts"] = JsonValue(std::move(stLayouts));
@@ -745,6 +790,28 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
                 st.level = static_cast<int>(lvl->asInt());
             }
             st.notes = getString(item, "notes");
+            if (const auto* kVal = item.find("kind"); kVal && kVal->isString()) {
+                StationKind kind = StationKind::Station;
+                if (!stringToStationKind(kVal->asString(), kind)) {
+                    return OperationResult<LoadResult>::fail(
+                        "INVALID_STATION_KIND",
+                        "Invalid StationKind in station: " + st.id);
+                }
+                st.kind = kind;
+            }
+            if (const auto* ftVal = item.find("forbiddenTransitions"); ftVal && ftVal->isArray()) {
+                for (const auto& ftItem : ftVal->asArray()) {
+                    if (!ftItem.isObject()) continue;
+                    SectionTransition tr;
+                    tr.fromSectionId = getString(ftItem, "from");
+                    tr.toSectionId = getString(ftItem, "to");
+                    if (tr.fromSectionId.empty() || tr.toSectionId.empty()) continue;
+                    if (std::find(st.forbiddenTransitions.begin(), st.forbiddenTransitions.end(), tr) ==
+                        st.forbiddenTransitions.end()) {
+                        st.forbiddenTransitions.push_back(std::move(tr));
+                    }
+                }
+            }
             stations[st.id] = std::move(st);
         }
     }
@@ -781,6 +848,16 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
             line.stationIds = jsonToStringVec(item.find("stationIds"));
             line.sectionIds = jsonToStringVec(item.find("sectionIds"));
             line.parentLineId = getOptionalString(item, "parentLineId");
+            if (const auto* revArr = item.find("reverseSectionIds"); revArr && revArr->isArray()) {
+                line.reverseSectionIds.reserve(revArr->asArray().size());
+                for (const auto& rv : revArr->asArray()) {
+                    if (rv.isString() && !rv.asString().empty()) {
+                        line.reverseSectionIds.emplace_back(rv.asString());
+                    } else {
+                        line.reverseSectionIds.emplace_back(std::nullopt);
+                    }
+                }
+            }
             lines[line.id] = std::move(line);
         }
     }
@@ -934,6 +1011,7 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
                     sl.pos = jsonToPoint(slItem.find("pos"));
                     sl.labelOffset = jsonToPoint(slItem.find("labelOffset"));
                     if (const auto* v = slItem.find("visible"); v && v->isBool()) sl.visible = v->asBool();
+                    if (const auto* v = slItem.find("locked"); v && v->isBool()) sl.locked = v->asBool();
                     nl.stationLayouts[sl.stationId] = std::move(sl);
                 }
             }

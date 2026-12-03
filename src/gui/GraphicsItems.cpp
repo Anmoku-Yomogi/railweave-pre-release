@@ -11,6 +11,7 @@
 #include <QPen>
 #include <QStyleOptionGraphicsItem>
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace railweave::gui {
@@ -43,9 +44,16 @@ QPointF unitNormal(const QPointF& a, const QPointF& b) {
     return QPointF(-dy / len, dx / len);
 }
 
-QFont titleFont() {
+QFont titleFont(bool effectiveAdaptive,
+                StationVisualTier tier,
+                double zoom,
+                double midMaxZoom) {
     QFont f;
-    f.setPointSizeF(10.0);
+    if (effectiveAdaptive && tier == StationVisualTier::T1_Hub && zoom < midMaxZoom) {
+        f.setPointSizeF(10.5);
+    } else {
+        f.setPointSizeF(10.0);
+    }
     f.setBold(true);
     return f;
 }
@@ -57,6 +65,40 @@ QFont subtitleFont() {
     return f;
 }
 
+QFont signalBoxTitleFont() {
+    QFont f;
+    f.setPointSizeF(7.5);
+    f.setBold(false);
+    return f;
+}
+
+QFont signalBoxSubtitleFont() {
+    QFont f;
+    f.setPointSizeF(6.5);
+    f.setBold(false);
+    return f;
+}
+
+void drawTextWithHalo(QPainter* painter,
+                      const QPointF& pos,
+                      const QString& text,
+                      const QColor& textColor,
+                      bool enableHalo) {
+    if (enableHalo) {
+        QColor haloCol(255, 255, 255, 238);
+        painter->setPen(haloCol);
+        static constexpr std::array<std::pair<double, double>, 8> kHaloOffsets = {{
+            {-1.4, 0.0}, {1.4, 0.0}, {0.0, -1.4}, {0.0, 1.4},
+            {-1.0, -1.0}, {1.0, -1.0}, {-1.0, 1.0}, {1.0, 1.0},
+        }};
+        for (const auto& [ox, oy] : kHaloOffsets) {
+            painter->drawText(QPointF(pos.x() + ox, pos.y() + oy), text);
+        }
+    }
+    painter->setPen(textColor);
+    painter->drawText(pos, text);
+}
+
 }  // namespace
 
 // ============================================================================
@@ -64,9 +106,10 @@ QFont subtitleFont() {
 // ============================================================================
 
 StationLabelItem::StationLabelItem(StationGraphicsItem* parentStation)
-    : QGraphicsItem(parentStation) {
+    : QGraphicsItem(parentStation), parentStation_(parentStation) {
     setAcceptedMouseButtons(Qt::NoButton);
     setAcceptHoverEvents(false);
+    setFlag(ItemIgnoresTransformations, false);
     setZValue(12.0);
     recomputeBounds();
 }
@@ -80,13 +123,81 @@ void StationLabelItem::setLabels(const QString& title, const QString& subtitle) 
     update();
 }
 
+void StationLabelItem::setSignalBoxStyle(bool isSignalBox) {
+    if (isSignalBox_ == isSignalBox) return;
+    prepareGeometryChange();
+    isSignalBox_ = isSignalBox;
+    recomputeBounds();
+    update();
+}
+
+bool StationLabelItem::isEffectiveAdaptiveLod() const {
+    return isAdaptiveZoomActive(adaptiveLod_, currentZoom_);
+}
+
+void StationLabelItem::syncEffectiveAdaptiveState() {
+    const bool eff = isEffectiveAdaptiveLod();
+    if (flags().testFlag(ItemIgnoresTransformations) != eff) {
+        prepareGeometryChange();
+        setFlag(ItemIgnoresTransformations, eff);
+        recomputeBounds();
+    }
+}
+
+void StationLabelItem::setAdaptiveLod(bool enabled) {
+    if (adaptiveLod_ == enabled) return;
+    adaptiveLod_ = enabled;
+    syncEffectiveAdaptiveState();
+    recomputeBounds();
+    update();
+}
+
+void StationLabelItem::setVisualTier(StationVisualTier tier) {
+    if (visualTier_ == tier) return;
+    prepareGeometryChange();
+    visualTier_ = tier;
+    recomputeBounds();
+    update();
+}
+
+void StationLabelItem::setMidMaxZoom(double midMaxZoom) {
+    const double clamped = std::clamp(midMaxZoom, 0.10, 1.0);
+    if (std::abs(midMaxZoom_ - clamped) > 1e-4) {
+        const bool oldHubBoost = isEffectiveAdaptiveLod() && currentZoom_ < midMaxZoom_;
+        midMaxZoom_ = clamped;
+        const bool newHubBoost = isEffectiveAdaptiveLod() && currentZoom_ < midMaxZoom_;
+        if (oldHubBoost != newHubBoost && visualTier_ == StationVisualTier::T1_Hub) {
+            prepareGeometryChange();
+            recomputeBounds();
+        }
+        update();
+    }
+}
+
+void StationLabelItem::setCurrentZoom(double zoom) {
+    const double z = std::max(0.005, zoom);
+    if (std::abs(currentZoom_ - z) > 1e-4) {
+        const bool oldHubBoost = isEffectiveAdaptiveLod() && currentZoom_ < midMaxZoom_;
+        currentZoom_ = z;
+        syncEffectiveAdaptiveState();
+        const bool newHubBoost = isEffectiveAdaptiveLod() && currentZoom_ < midMaxZoom_;
+        if (oldHubBoost != newHubBoost && visualTier_ == StationVisualTier::T1_Hub) {
+            prepareGeometryChange();
+            recomputeBounds();
+        }
+        update();
+    }
+}
+
 void StationLabelItem::recomputeBounds() {
-    const QFontMetricsF fmTitle(titleFont());
+    const QFontMetricsF fmTitle(
+        isSignalBox_ ? signalBoxTitleFont()
+                     : titleFont(isEffectiveAdaptiveLod(), visualTier_, currentZoom_, midMaxZoom_));
     const QRectF rTitle = fmTitle.boundingRect(title_.isEmpty() ? QStringLiteral(" ") : title_);
     double w = rTitle.width() + 8.0;
     double h = fmTitle.height() + 4.0;
     if (!subtitle_.isEmpty()) {
-        const QFontMetricsF fmSub(subtitleFont());
+        const QFontMetricsF fmSub(isSignalBox_ ? signalBoxSubtitleFont() : subtitleFont());
         const QRectF rSub = fmSub.boundingRect(subtitle_);
         w = std::max(w, rSub.width() + 8.0);
         h += fmSub.height() + 1.0;
@@ -101,20 +212,34 @@ void StationLabelItem::paint(QPainter* painter,
     (void)widget;
     painter->setRenderHint(QPainter::TextAntialiasing, true);
 
-    const QFont tf = titleFont();
+    const bool effAdaptive = isEffectiveAdaptiveLod();
+    QPointF push(0.0, 0.0);
+    if (effAdaptive && parentStation_) {
+        push = computeAdaptiveLabelScreenPush(
+            pos(), currentZoom_, parentStation_->dampedScreenRadius(currentZoom_));
+    }
+
+    const bool parentSelected = parentStation_ && parentStation_->isSelected();
+    const QFont tf = isSignalBox_
+                         ? signalBoxTitleFont()
+                         : titleFont(effAdaptive, visualTier_, currentZoom_, midMaxZoom_);
     const QFontMetricsF fmTitle(tf);
     painter->setFont(tf);
-    painter->setPen(QColor("#111827"));
+    const QColor titleColor =
+        isSignalBox_ ? QColor(parentSelected ? "#475569" : "#94A3B8") : QColor("#111827");
     const double yTitle = fmTitle.ascent();
-    painter->drawText(QPointF(0.0, yTitle), title_);
+    drawTextWithHalo(painter, QPointF(push.x(), push.y() + yTitle), title_, titleColor,
+                     effAdaptive);
 
     if (!subtitle_.isEmpty()) {
-        const QFont sf = subtitleFont();
+        const QFont sf = isSignalBox_ ? signalBoxSubtitleFont() : subtitleFont();
         const QFontMetricsF fmSub(sf);
         painter->setFont(sf);
-        painter->setPen(QColor("#6B7280"));
+        const QColor subColor =
+            isSignalBox_ ? QColor(parentSelected ? "#64748B" : "#CBD5E1") : QColor("#6B7280");
         const double ySub = fmTitle.height() + fmSub.ascent() - 1.0;
-        painter->drawText(QPointF(0.0, ySub), subtitle_);
+        drawTextWithHalo(painter, QPointF(push.x(), push.y() + ySub), subtitle_, subColor,
+                         effAdaptive);
     }
 }
 
@@ -144,7 +269,47 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
 
     const core::StationLayout& sl = layIt->second;
     level_ = st->level;
-    radius_ = options.scaleStationByLevel ? (5.8 + static_cast<double>(level_) * 0.42) : 7.0;
+    isSignalBox_ = st->isSignalBox();
+    hasInterlockingRules_ = st->hasInterlockingRules();
+    locked_ = sl.locked;
+    adaptiveLod_ = options.adaptiveLod;
+    lodConfig_ = options.lodConfig;
+    lodConfig_.normalize();
+    setFlag(ItemIsMovable, !locked_);
+    radius_ = isSignalBox_
+                  ? 4.6
+                  : (options.scaleStationByLevel ? (5.8 + static_cast<double>(level_) * 0.42) : 7.0);
+
+    if (isSignalBox_) {
+        visualTier_ = StationVisualTier::T4_SignalBox;
+    } else {
+        int lineRefs = 0;
+        for (const auto& [_, ln] : doc.railwayNetwork.lines()) {
+            if (std::find(ln.stationIds.begin(), ln.stationIds.end(), stationId_) !=
+                ln.stationIds.end()) {
+                ++lineRefs;
+                if (lineRefs >= 2) break;
+            }
+        }
+        std::vector<core::StationID> uniqueNbs;
+        for (const auto* s : doc.railwayNetwork.getConnectedSections(stationId_)) {
+            if (!s) continue;
+            const auto& nb = (s->startStationId == stationId_) ? s->endStationId : s->startStationId;
+            if (nb != stationId_ &&
+                std::find(uniqueNbs.begin(), uniqueNbs.end(), nb) == uniqueNbs.end()) {
+                uniqueNbs.push_back(nb);
+            }
+        }
+        if (level_ >= lodConfig_.overviewMinLevel ||
+            (lodConfig_.autoPromoteJunctions && lineRefs >= 2)) {
+            visualTier_ = StationVisualTier::T1_Hub;
+        } else if (level_ >= lodConfig_.midMinLevel ||
+                   (lodConfig_.autoPromoteJunctions && uniqueNbs.size() >= 3)) {
+            visualTier_ = StationVisualTier::T2_Backbone;
+        } else {
+            visualTier_ = StationVisualTier::T3_Regular;
+        }
+    }
 
     highlighted_ = false;
     if (options.highlightedLineId) {
@@ -158,13 +323,45 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
     updatingFromModel_ = true;
     prepareGeometryChange();
     setVisible(sl.visible);
+    setZValue(isSignalBox_ ? 8.5 : 10.0);
     setPos(sl.pos.x, sl.pos.y);
 
-    labelItem_->setLabels(QtSessionBridge::toQString(st->name),
-                          QtSessionBridge::toQString(st->shortName));
+    const QString baseName = QtSessionBridge::toQString(st->name);
+    QString displayTitle = baseName;
+    QString displaySub = QtSessionBridge::toQString(st->shortName);
+    if (isSignalBox_) {
+        if (options.abbreviateSignalBoxNames) {
+            displayTitle = QStringLiteral("[信]");
+            displaySub.clear();
+        } else {
+            displayTitle = QStringLiteral("[信] %1").arg(baseName);
+        }
+    }
+    labelItem_->setSignalBoxStyle(isSignalBox_);
+    labelItem_->setVisualTier(visualTier_);
+    labelItem_->setMidMaxZoom(lodConfig_.midMaxZoom);
+    labelItem_->setAdaptiveLod(adaptiveLod_);
+    labelItem_->setLabels(displayTitle, displaySub);
     labelItem_->setPos(sl.labelOffset.x, sl.labelOffset.y);
     updatingFromModel_ = false;
     update();
+}
+
+double StationGraphicsItem::dampedScreenRadius(double zoom) const {
+    if (!isAdaptiveZoomActive(adaptiveLod_, zoom)) return radius_ * std::max(0.005, zoom);
+    switch (visualTier_) {
+        case StationVisualTier::T1_Hub:
+            return computeDampedScreenSize(radius_, zoom, 4.5, std::max(radius_, 11.0));
+        case StationVisualTier::T2_Backbone:
+            if (zoom < lodConfig_.overviewMaxZoom) return 2.6;
+            return computeDampedScreenSize(radius_, zoom, 3.0, std::max(radius_, 9.5));
+        case StationVisualTier::T3_Regular:
+            if (zoom < lodConfig_.midMaxZoom) return 2.2;
+            return computeDampedScreenSize(radius_, zoom, 2.5, std::max(radius_, 8.5));
+        case StationVisualTier::T4_SignalBox:
+            return computeDampedScreenSize(radius_, zoom, 3.2, std::max(radius_, 6.0));
+    }
+    return radius_;
 }
 
 void StationGraphicsItem::setHoverHighlight(bool hover) {
@@ -174,8 +371,17 @@ void StationGraphicsItem::setHoverHighlight(bool hover) {
     }
 }
 
+void StationGraphicsItem::setKeyObject(bool key) {
+    if (keyObject_ != key) {
+        keyObject_ = key;
+        update();
+    }
+}
+
 QRectF StationGraphicsItem::boundingRect() const {
-    const double pad = radius_ + 7.5;
+    const double pad = (isSignalBox_ || hasInterlockingRules_ || locked_ || keyObject_)
+                           ? (radius_ + 12.5)
+                           : (radius_ + 7.5);
     return QRectF(-pad, -pad, pad * 2.0, pad * 2.0);
 }
 
@@ -190,44 +396,123 @@ void StationGraphicsItem::paint(QPainter* painter,
                                 const QStyleOptionGraphicsItem* option,
                                 QWidget* widget) {
     (void)widget;
-    const qreal lod = option ? option->levelOfDetailFromTransform(painter->worldTransform()) : 1.0;
-
-    const bool showLabel =
-        isSelected() || highlighted_ ||
-        !((lod < 0.25 && level_ < 7) || (lod < 0.45 && level_ < 4) || (lod < 0.65 && level_ == 0));
-    if (labelItem_ && labelItem_->isVisible() != showLabel) {
-        labelItem_->setVisible(showLabel);
+    const double z = std::max(0.015, option
+                                         ? static_cast<double>(option->levelOfDetailFromTransform(
+                                               painter->worldTransform()))
+                                         : 1.0);
+    const bool useAdaptive = isAdaptiveZoomActive(adaptiveLod_, z);
+    const bool important = isSelected() || highlighted_ || hoverHighlight_;
+    if (useAdaptive && !important) {
+        if (visualTier_ == StationVisualTier::T3_Regular && z < lodConfig_.overviewMaxZoom) {
+            return;
+        }
+        if (visualTier_ == StationVisualTier::T4_SignalBox &&
+            z < std::min(lodConfig_.midMaxZoom, lodConfig_.signalBoxMinZoom)) {
+            return;
+        }
     }
 
     painter->setRenderHint(QPainter::Antialiasing, true);
 
-    if (isSelected() || highlighted_ || hoverHighlight_) {
-        QColor halo = isSelected() ? QColor("#2563EB")
-                                   : (hoverHighlight_ ? QColor("#10B981") : QColor("#F59E0B"));
-        halo.setAlpha(65);
-        painter->setPen(Qt::NoPen);
-        painter->setBrush(halo);
-        painter->drawEllipse(QPointF(0, 0), radius_ + 5.0, radius_ + 5.0);
+    const double drawR = useAdaptive ? dampedScreenRadius(z) : radius_;
+    const double drawScale = useAdaptive ? (1.0 / z) : 1.0;
+
+    painter->save();
+    if (useAdaptive) {
+        painter->scale(drawScale, drawScale);
     }
 
-    QPen borderPen(isSelected() ? QColor("#2563EB") : QColor("#1F2937"),
-                   level_ >= 7 ? 2.1 : 1.8);
-    painter->setPen(borderPen);
-    painter->setBrush(QColor("#FFFFFF"));
-    painter->drawEllipse(QPointF(0, 0), radius_, radius_);
+    if (isSignalBox_) {
+        const double r = drawR + 0.8;
+        auto makeDiamond = [](double rad) {
+            QPolygonF poly;
+            poly << QPointF(0.0, -rad) << QPointF(rad, 0.0)
+                 << QPointF(0.0, rad) << QPointF(-rad, 0.0);
+            return poly;
+        };
 
-    // 枢纽站（level >= 7）绘制精致内环以示换乘/重要等级
-    if (level_ >= 7) {
-        painter->setPen(QPen(isSelected() ? QColor("#2563EB") : QColor("#64748B"), 1.2));
+        if (important) {
+            QColor halo = isSelected() ? QColor("#2563EB")
+                                       : (hoverHighlight_ ? QColor("#10B981") : QColor("#F59E0B"));
+            halo.setAlpha(60);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(halo);
+            painter->drawPolygon(makeDiamond(r + 3.8));
+        }
+
+        const QColor borderColor = isSelected() ? QColor("#2563EB") : QColor("#94A3B8");
+        painter->setPen(QPen(borderColor, isSelected() ? 1.8 : 1.3, Qt::SolidLine,
+                             Qt::RoundCap, Qt::RoundJoin));
+        painter->setBrush(QColor("#F8FAFC"));
+        painter->drawPolygon(makeDiamond(r));
+
+        painter->setPen(QPen(isSelected() ? QColor("#2563EB") : QColor("#CBD5E1"), 0.9));
+        painter->setBrush(QColor("#F1F5F9"));
+        painter->drawPolygon(makeDiamond(std::max(2.0, r * 0.45)));
+    } else {
+        if (important) {
+            QColor halo = isSelected() ? QColor("#2563EB")
+                                       : (hoverHighlight_ ? QColor("#10B981") : QColor("#F59E0B"));
+            halo.setAlpha(65);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(halo);
+            painter->drawEllipse(QPointF(0, 0), drawR + 5.0, drawR + 5.0);
+        }
+
+        QPen borderPen(isSelected() ? QColor("#2563EB") : QColor("#1F2937"),
+                       visualTier_ == StationVisualTier::T1_Hub ? 2.1 : 1.8);
+        painter->setPen(borderPen);
+        painter->setBrush(QColor("#FFFFFF"));
+        painter->drawEllipse(QPointF(0, 0), drawR, drawR);
+
+        // 枢纽站（T1）在中等及以上视图绘制精致内环以示换乘/重要等级
+        if (visualTier_ == StationVisualTier::T1_Hub && drawR >= 4.2) {
+            painter->setPen(QPen(isSelected() ? QColor("#2563EB") : QColor("#64748B"), 1.2));
+            painter->setBrush(Qt::NoBrush);
+            painter->drawEllipse(QPointF(0, 0), std::max(2.0, drawR - 2.8),
+                                 std::max(2.0, drawR - 2.8));
+        }
+    }
+
+    if (hasInterlockingRules_ && (!useAdaptive || z >= lodConfig_.midMaxZoom || important)) {
+        const double offset = (isSignalBox_ ? drawR * 0.92 : drawR * 0.78);
+        const double badgeR = isSignalBox_ ? 2.8 : 3.6;
+        const QPointF badgeCenter(offset, -offset);
+        painter->setPen(QPen(QColor("#FFFFFF"), 1.1));
+        painter->setBrush(QColor("#F59E0B"));
+        painter->drawEllipse(badgeCenter, badgeR, badgeR);
+        painter->setPen(QPen(QColor("#78350F"), 1.1, Qt::SolidLine, Qt::RoundCap));
+        const double tick = badgeR * 0.42;
+        painter->drawLine(QPointF(badgeCenter.x() - tick, badgeCenter.y() - tick),
+                          QPointF(badgeCenter.x() + tick, badgeCenter.y() + tick));
+    }
+
+    if (keyObject_) {
+        QPen keyPen(QColor("#D97706"), 2.2, Qt::SolidLine);
+        painter->setPen(keyPen);
         painter->setBrush(Qt::NoBrush);
-        painter->drawEllipse(QPointF(0, 0), std::max(2.6, radius_ - 3.2),
-                             std::max(2.6, radius_ - 3.2));
+        painter->drawEllipse(QPointF(0.0, 0.0), drawR + 4.8, drawR + 4.8);
     }
+
+    if (locked_ && (!useAdaptive || z >= lodConfig_.midMaxZoom || important)) {
+        const double offset = (isSignalBox_ ? drawR * 0.92 : drawR * 0.78);
+        const QPointF lockCenter(offset, offset);
+        painter->setPen(QPen(QColor("#FFFFFF"), 1.0));
+        painter->setBrush(QColor("#475569"));
+        painter->drawRoundedRect(QRectF(lockCenter.x() - 3.0, lockCenter.y() - 2.0, 6.0, 5.2),
+                                 1.2, 1.2);
+        painter->setPen(QPen(QColor("#475569"), 1.2));
+        painter->setBrush(Qt::NoBrush);
+        painter->drawArc(QRectF(lockCenter.x() - 2.0, lockCenter.y() - 4.4, 4.0, 3.6),
+                         0, 180 * 16);
+    }
+
+    painter->restore();
 }
 
 QVariant StationGraphicsItem::itemChange(GraphicsItemChange change, const QVariant& value) {
     if (change == ItemPositionChange && !updatingFromModel_ && scene_) {
-        return scene_->constrainStationDragPosition(value.toPointF());
+        return scene_->constrainStationDragPosition(stationId_, value.toPointF());
     }
     if (change == ItemPositionHasChanged && !updatingFromModel_ && scene_) {
         scene_->onStationPreviewMoved(stationId_);
@@ -237,10 +522,11 @@ QVariant StationGraphicsItem::itemChange(GraphicsItemChange change, const QVaria
 
 void StationGraphicsItem::mousePressEvent(QGraphicsSceneMouseEvent* event) {
     dragStartPos_ = pos();
+    // 先交由 Qt 更新选中状态，再启动拖动捕捉（否则直接拖动未选中站时会误纳入旧选中站）
+    QGraphicsItem::mousePressEvent(event);
     if (scene_ && event->button() == Qt::LeftButton) {
         scene_->beginStationDrag(stationId_);
     }
-    QGraphicsItem::mousePressEvent(event);
 }
 
 void StationGraphicsItem::mouseReleaseEvent(QGraphicsSceneMouseEvent* event) {
@@ -252,7 +538,11 @@ void StationGraphicsItem::mouseReleaseEvent(QGraphicsSceneMouseEvent* event) {
 
 void StationGraphicsItem::mouseDoubleClickEvent(QGraphicsSceneMouseEvent* event) {
     if (scene_ && event->button() == Qt::LeftButton) {
-        scene_->requestInlineRenameStation(stationId_);
+        if (isSignalBox_) {
+            scene_->requestOpenSignalBoxEditor(stationId_);
+        } else {
+            scene_->requestInlineRenameStation(stationId_);
+        }
         event->accept();
         return;
     }
@@ -308,8 +598,7 @@ void SectionGraphicsItem::syncFromModel(
         color_ = deterministicNetColor(sec->sectionNetId);
     } else if (options.coloringMode == RenderOptions::ColoringMode::ByLine) {
         for (const auto& [lineId, line] : doc.railwayNetwork.lines()) {
-            if (std::find(line.sectionIds.begin(), line.sectionIds.end(), sectionId_) !=
-                line.sectionIds.end()) {
+            if (line.containsSection(sectionId_)) {
                 auto llIt = layout.lineLayouts.find(lineId);
                 if (llIt != layout.lineLayouts.end() && llIt->second.visible) {
                     QColor c(QtSessionBridge::toQString(llIt->second.color));
@@ -325,8 +614,7 @@ void SectionGraphicsItem::syncFromModel(
 
     if (options.highlightedLineId) {
         if (const core::Line* hlLine = doc.railwayNetwork.getLine(*options.highlightedLineId)) {
-            if (std::find(hlLine->sectionIds.begin(), hlLine->sectionIds.end(), sectionId_) !=
-                hlLine->sectionIds.end()) {
+            if (hlLine->containsSection(sectionId_)) {
                 highlighted_ = true;
             } else {
                 dimmed_ = true;
@@ -347,21 +635,34 @@ void SectionGraphicsItem::syncFromModel(
     const QPointF p1 = endPos + offVec;
 
     const auto& cps = overrideControlPoints ? *overrideControlPoints : scl.controlPoints;
+    adaptiveLod_ = options.adaptiveLod;
+    lodConfig_ = options.lodConfig;
+    lodConfig_.normalize();
+    startPos_ = startPos;
+    endPos_ = endPos;
+    parallelOffset_ = scl.parallelOffset;
+    hasControlPoints_ = !cps.empty();
+
+    auto buildCurve = [&](const QPointF& a, const QPointF& b) {
+        QPainterPath out;
+        out.moveTo(a);
+        if (cps.empty()) {
+            out.lineTo(b);
+        } else if (cps.size() == 1) {
+            const QPointF mid((a.x() + b.x()) * 0.5, (a.y() + b.y()) * 0.5);
+            const QPointF ctrl(mid.x() + cps[0].x, mid.y() + cps[0].y);
+            out.quadTo(ctrl, b);
+        } else {
+            const QPointF c1(a.x() + cps[0].x, a.y() + cps[0].y);
+            const QPointF c2(b.x() + cps[1].x, b.y() + cps[1].y);
+            out.cubicTo(c1, c2, b);
+        }
+        return out;
+    };
 
     prepareGeometryChange();
-    path_ = QPainterPath();
-    path_.moveTo(p0);
-    if (cps.empty()) {
-        path_.lineTo(p1);
-    } else if (cps.size() == 1) {
-        const QPointF mid((p0.x() + p1.x()) * 0.5, (p0.y() + p1.y()) * 0.5);
-        const QPointF ctrl(mid.x() + cps[0].x, mid.y() + cps[0].y);
-        path_.quadTo(ctrl, p1);
-    } else {
-        const QPointF c1(p0.x() + cps[0].x, p0.y() + cps[0].y);
-        const QPointF c2(p1.x() + cps[1].x, p1.y() + cps[1].y);
-        path_.cubicTo(c1, c2, p1);
-    }
+    path_ = buildCurve(p0, p1);
+    centerPath_ = buildCurve(startPos, endPos);
 
     arrows_.clear();
     if (direction_ != core::SectionDirection::Bidirectional && path_.length() > 24.0) {
@@ -395,32 +696,64 @@ QPainterPath SectionGraphicsItem::shape() const {
 void SectionGraphicsItem::paint(QPainter* painter,
                                 const QStyleOptionGraphicsItem* option,
                                 QWidget* widget) {
-    (void)option;
     (void)widget;
     painter->setRenderHint(QPainter::Antialiasing, true);
+
+    const double z = std::max(0.015, option
+                                         ? static_cast<double>(option->levelOfDetailFromTransform(
+                                               painter->worldTransform()))
+                                         : 1.0);
+    const bool useAdaptive = isAdaptiveZoomActive(adaptiveLod_, z);
+    const double baseW = highlighted_ ? (lineWidth_ + 1.2) : lineWidth_;
+    const double drawW =
+        useAdaptive ? computeDampedScreenSize(baseW, z, 1.8, std::max(baseW, 6.5)) : baseW;
 
     QColor drawColor = color_;
     if (dimmed_ && !isSelected()) {
         drawColor.setAlpha(45);
     }
 
+    const QPainterPath* activePath = &path_;
+    QPointF midOffsetShift(0.0, 0.0);
+    if (useAdaptive && std::abs(parallelOffset_) > 0.1) {
+        if (z < lodConfig_.overviewMaxZoom) {
+            // 极小俯瞰态：平行复线收敛为中心干线骨架，避免短区间交叉粘连
+            activePath = &centerPath_;
+        } else if (z < lodConfig_.midMaxZoom && !hasControlPoints_) {
+            // 中景态：平行间距与线宽同步阻尼缩放，并保证最小可见间隙
+            const double dScreen = std::max(
+                computeDampedScreenSize(std::abs(parallelOffset_), z, 2.0, std::abs(parallelOffset_)),
+                drawW * 0.65 + 0.8);
+            const double sign = (parallelOffset_ >= 0.0) ? 1.0 : -1.0;
+            midOffsetShift = unitNormal(startPos_, endPos_) * (sign * dScreen / z);
+            activePath = &centerPath_;
+        }
+    }
+
+    painter->save();
+    if (!midOffsetShift.isNull()) {
+        painter->translate(midOffsetShift);
+    }
+
     if (isSelected() || highlighted_) {
         QColor halo = isSelected() ? QColor("#2563EB") : QColor("#F59E0B");
         halo.setAlpha(90);
-        QPen haloPen(halo, lineWidth_ + 4.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        QPen haloPen(halo, drawW + 4.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        if (useAdaptive) haloPen.setCosmetic(true);
         painter->setPen(haloPen);
         painter->setBrush(Qt::NoBrush);
-        painter->drawPath(path_);
+        painter->drawPath(*activePath);
     }
 
-    QPen linePen(drawColor, highlighted_ ? lineWidth_ + 1.2 : lineWidth_,
-                 Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    QPen linePen(drawColor, drawW, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    if (useAdaptive) linePen.setCosmetic(true);
     painter->setPen(linePen);
     painter->setBrush(Qt::NoBrush);
-    painter->drawPath(path_);
+    painter->drawPath(*activePath);
+    painter->restore();
 
-    // 单向区间在线上绘制灰色方向箭头（带白色描边以便在任何颜色轨道上清晰辨识）
-    if (!arrows_.empty()) {
+    // 单向区间在中景及以上视图（或原比例预览）绘制灰色方向箭头
+    if (!arrows_.empty() && (!useAdaptive || z >= LodThresholds::kArrowMinZoom || isSelected())) {
         QPolygonF arrow;
         arrow << QPointF(5.2, 0.0) << QPointF(-3.6, -3.2) << QPointF(-1.7, 0.0)
               << QPointF(-3.6, 3.2);
@@ -432,9 +765,18 @@ void SectionGraphicsItem::paint(QPainter* painter,
             arrowEdge.setAlpha(80);
         }
 
+        const double arrowScale =
+            useAdaptive ? std::clamp(drawW / std::max(1.0, baseW), 0.72, 1.05) / z : 1.0;
         for (const auto& marker : arrows_) {
             painter->save();
-            painter->translate(marker.pos);
+            const QPointF arrowPos =
+                midOffsetShift.isNull()
+                    ? marker.pos
+                    : (marker.pos - unitNormal(startPos_, endPos_) * parallelOffset_ + midOffsetShift);
+            painter->translate(arrowPos);
+            if (useAdaptive) {
+                painter->scale(arrowScale, arrowScale);
+            }
             painter->rotate(marker.angleDeg);
             painter->setPen(QPen(arrowEdge, 1.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             painter->setBrush(arrowFill);

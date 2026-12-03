@@ -283,6 +283,67 @@ OperationResult<void> RailwayNetwork::validateSectionPlacementInNet(
     return OperationResult<void>::ok();
 }
 
+bool RailwayNetwork::canSectionEnterStation(const Section& sec, const StationID& stationId) const {
+    if (sec.startStationId.empty() || sec.endStationId.empty() ||
+        sec.startStationId == sec.endStationId) {
+        return false;
+    }
+    if (sec.endStationId == stationId) {
+        return sec.direction == SectionDirection::Bidirectional ||
+               sec.direction == SectionDirection::ForwardOnly;
+    }
+    if (sec.startStationId == stationId) {
+        return sec.direction == SectionDirection::Bidirectional ||
+               sec.direction == SectionDirection::BackwardOnly;
+    }
+    return false;
+}
+
+bool RailwayNetwork::canSectionLeaveStation(const Section& sec, const StationID& stationId) const {
+    if (sec.startStationId.empty() || sec.endStationId.empty() ||
+        sec.startStationId == sec.endStationId) {
+        return false;
+    }
+    if (sec.startStationId == stationId) {
+        return sec.direction == SectionDirection::Bidirectional ||
+               sec.direction == SectionDirection::ForwardOnly;
+    }
+    if (sec.endStationId == stationId) {
+        return sec.direction == SectionDirection::Bidirectional ||
+               sec.direction == SectionDirection::BackwardOnly;
+    }
+    return false;
+}
+
+bool RailwayNetwork::isNodeTransitionAllowed(const StationID& nodeId,
+                                             const SectionID& inSecId,
+                                             const SectionID& outSecId,
+                                             bool allowSameSectionTurnback) const {
+    const Station* st = getStation(nodeId);
+    const Section* inSec = getSection(inSecId);
+    const Section* outSec = getSection(outSecId);
+    if (!st || !inSec || !outSec) {
+        return false;
+    }
+    if (!canSectionEnterStation(*inSec, nodeId) || !canSectionLeaveStation(*outSec, nodeId)) {
+        return false;
+    }
+    if (inSecId == outSecId) {
+        if (st->isSignalBox()) {
+            return false;
+        }
+        if (!allowSameSectionTurnback) {
+            return false;
+        }
+    }
+    for (const auto& t : st->forbiddenTransitions) {
+        if (t.fromSectionId == inSecId && t.toSectionId == outSecId) {
+            return false;
+        }
+    }
+    return true;
+}
+
 OperationResult<void> RailwayNetwork::addSection(Section section) {
     if (section.id.empty()) {
         return OperationResult<void>::fail("INVALID_ID", "Section ID cannot be empty.");
@@ -363,7 +424,7 @@ OperationResult<void> RailwayNetwork::removeSection(const SectionID& id) {
         return OperationResult<void>::fail("SECTION_NOT_FOUND", "Section ID not found: " + id);
     }
     for (const auto& [lineId, line] : lines_) {
-        if (std::find(line.sectionIds.begin(), line.sectionIds.end(), id) != line.sectionIds.end()) {
+        if (line.containsSection(id)) {
             return OperationResult<void>::fail("SECTION_REFERENCED_BY_LINE",
                                                "Section is referenced by line: " + lineId);
         }

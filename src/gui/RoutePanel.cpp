@@ -678,7 +678,8 @@ void RoutePanel::onCanvasStationClicked(const QString& stationId) {
     }
     const core::StationID sid = QtSessionBridge::fromQString(stationId);
     const auto& net = bridge_->document().railwayNetwork;
-    if (!net.getStation(sid)) {
+    const core::Station* clickedSt = net.getStation(sid);
+    if (!clickedSt) {
         return;
     }
 
@@ -690,6 +691,12 @@ void RoutePanel::onCanvasStationClicked(const QString& stationId) {
     modeTabs_->setCurrentIndex(1);
 
     if (curOrigin.empty()) {
+        if (clickedSt->isSignalBox()) {
+            searchFeedbackLabel_->setText(
+                QStringLiteral("信号场不能作为始发站，请先在画布点选普通车站作为始发站。"));
+            searchFeedbackLabel_->setVisible(true);
+            return;
+        }
         const int idx = originCombo_->findData(stationId);
         if (idx >= 0) {
             originCombo_->setCurrentIndex(idx);
@@ -699,6 +706,12 @@ void RoutePanel::onCanvasStationClicked(const QString& stationId) {
     }
 
     if (curDest.empty()) {
+        if (clickedSt->isSignalBox()) {
+            searchFeedbackLabel_->setText(
+                QStringLiteral("信号场不能作为终到站，请点选普通车站作为终到站（选定起终点后再点信号场可设为途经）。"));
+            searchFeedbackLabel_->setVisible(true);
+            return;
+        }
         if (sid == curOrigin && !allowRoundTripCheck_->isChecked()) {
             searchFeedbackLabel_->setText(
                 QStringLiteral("起点与终点不能相同（如需环线请勾选“允许同站环线”）。"));
@@ -903,6 +916,9 @@ void RoutePanel::refreshLineStations() {
     }
 
     for (const auto& sid : line->stationIds) {
+        if (const core::Station* st = net.getStation(sid); st && st->isSignalBox()) {
+            continue;
+        }
         const QString name = stationDisplayName(sid);
         const QString qSid = QtSessionBridge::toQString(sid);
         lineStartCombo_->addItem(name, qSid);
@@ -1013,12 +1029,15 @@ void RoutePanel::refreshWaypointTab() {
                   return a->id < b->id;
               });
 
-    auto refillStationCombo = [&](QComboBox* combo, const QString& placeholder) {
+    auto refillStationCombo = [&](QComboBox* combo, const QString& placeholder, bool includeSignalBoxes) {
         QSignalBlocker blocker(combo);
         const QString prev = combo->currentData().toString();
         combo->clear();
         combo->addItem(placeholder, QString());
         for (const core::Station* st : stations) {
+            if (!includeSignalBoxes && st->isSignalBox()) {
+                continue;
+            }
             combo->addItem(formatStationSearchLabel(*st, &net.stationLevelConfig()),
                            QtSessionBridge::toQString(st->id));
         }
@@ -1028,9 +1047,9 @@ void RoutePanel::refreshWaypointTab() {
         }
     };
 
-    refillStationCombo(originCombo_, QStringLiteral("-- 选择起点站 --"));
-    refillStationCombo(destCombo_, QStringLiteral("-- 选择终点站 --"));
-    refillStationCombo(viaAddCombo_, QStringLiteral("-- 选择途经站 --"));
+    refillStationCombo(originCombo_, QStringLiteral("-- 选择起点站 --"), false);
+    refillStationCombo(destCombo_, QStringLiteral("-- 选择终点站 --"), false);
+    refillStationCombo(viaAddCombo_, QStringLiteral("-- 选择途经站 --"), true);
 
     // 避让车站复选列表
     std::unordered_set<core::StationID> prevAvoid;
@@ -1470,8 +1489,11 @@ QString RoutePanel::stationDisplayName(const core::StationID& stationId) const {
         return QtSessionBridge::toQString(stationId);
     }
     const core::Station* st = bridge_->document().railwayNetwork.getStation(stationId);
-    return st ? QtSessionBridge::toQString(st->name)
-              : QtSessionBridge::toQString(stationId);
+    if (!st) {
+        return QtSessionBridge::toQString(stationId);
+    }
+    return st->isSignalBox() ? QStringLiteral("[信] %1").arg(QtSessionBridge::toQString(st->name))
+                             : QtSessionBridge::toQString(st->name);
 }
 
 QString RoutePanel::sectionDisplayName(const core::SectionID& sectionId) const {
@@ -1891,7 +1913,9 @@ void RoutePanel::openStationPickerForCombo(QComboBox* targetCombo, const QString
     }
     const core::StationID initId =
         QtSessionBridge::fromQString(targetCombo->currentData().toString());
-    StationPickerDialog dlg(bridge_->document().railwayNetwork, title, initId, this);
+    const bool includeSignalBoxes = (targetCombo != originCombo_ && targetCombo != destCombo_);
+    StationPickerDialog dlg(bridge_->document().railwayNetwork, title, initId, this,
+                            includeSignalBoxes);
     if (dlg.exec() != QDialog::Accepted) {
         return;
     }

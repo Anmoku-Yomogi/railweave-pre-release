@@ -19,6 +19,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 #include <unordered_map>
 
 namespace railweave::gui {
@@ -28,6 +29,33 @@ namespace {
 QSettings makeAppQSettings() {
     return QSettings(QSettings::defaultFormat(), QSettings::UserScope,
                      QStringLiteral("RailWeave"), QStringLiteral("RailWeave"));
+}
+
+void populateMinLevelCombo(QComboBox* combo) {
+    if (!combo) return;
+    combo->addItem(QStringLiteral("0 级及以上（全部显示）"), 0);
+    for (int lvl = 1; lvl <= 9; ++lvl) {
+        combo->addItem(QStringLiteral("%1 级及以上").arg(lvl), lvl);
+    }
+    combo->addItem(QStringLiteral("仅 10 级"), 10);
+    combo->addItem(QStringLiteral("全部隐藏（不显示站名）"), 11);
+}
+
+void selectComboData(QComboBox* combo, int val) {
+    if (!combo) return;
+    const int idx = combo->findData(val);
+    if (idx >= 0) {
+        combo->setCurrentIndex(idx);
+    }
+}
+
+QSpinBox* makeZoomPctSpinBox(QWidget* parent, int minPct, int maxPct, const QString& tip) {
+    auto* spin = new QSpinBox(parent);
+    spin->setRange(minPct, maxPct);
+    spin->setSingleStep(5);
+    spin->setSuffix(QStringLiteral(" %"));
+    spin->setToolTip(tip);
+    return spin;
 }
 
 }  // namespace
@@ -52,8 +80,10 @@ const std::vector<ShortcutSpec>& AppSettings::defaultShortcutSpecs() {
         {QStringLiteral("workspace.scheduling"), QStringLiteral("工作台"), QStringLiteral("切换到列车排图工作台"), QStringLiteral("Ctrl+2")},
 
         {QStringLiteral("tool.select"), QStringLiteral("工具"), QStringLiteral("选择与移动工具"), QStringLiteral("V")},
+        {QStringLiteral("tool.slideAlongSection"), QStringLiteral("工具"), QStringLiteral("沿区间延长线移动车站工具"), QStringLiteral("M")},
         {QStringLiteral("tool.pan"), QStringLiteral("工具"), QStringLiteral("平移画布工具"), QStringLiteral("H")},
         {QStringLiteral("tool.addStation"), QStringLiteral("工具"), QStringLiteral("添加车站工具"), QStringLiteral("S")},
+        {QStringLiteral("tool.addSignalBox"), QStringLiteral("工具"), QStringLiteral("添加信号场工具"), QStringLiteral("B")},
         {QStringLiteral("tool.addSection"), QStringLiteral("工具"), QStringLiteral("添加区间工具"), QStringLiteral("E")},
         {QStringLiteral("tool.quickSection"), QStringLiteral("工具"), QStringLiteral("快速新增/修改区间工具"), QStringLiteral("Q")},
         {QStringLiteral("tool.buildLine"), QStringLiteral("工具"), QStringLiteral("构建逻辑线路工具"), QStringLiteral("L")},
@@ -64,6 +94,8 @@ const std::vector<ShortcutSpec>& AppSettings::defaultShortcutSpecs() {
         {QStringLiteral("view.zoomOut"), QStringLiteral("视图"), QStringLiteral("缩小画布"), QStringLiteral("Ctrl+-")},
         {QStringLiteral("view.resetZoom"), QStringLiteral("视图"), QStringLiteral("实际大小 (100%)"), QStringLiteral("Ctrl+0")},
         {QStringLiteral("view.fitContent"), QStringLiteral("视图"), QStringLiteral("适应全部内容"), QStringLiteral("Ctrl+F")},
+
+        {QStringLiteral("format.snapToNeighborsLine"), QStringLiteral("排版"), QStringLiteral("单站归位至前后站连线"), QStringLiteral("G")},
 
         {QStringLiteral("manage.validate"), QStringLiteral("管理"), QStringLiteral("运行全局工程校验"), QStringLiteral("F7")},
     };
@@ -103,6 +135,44 @@ void AppSettings::setDefaultBranchSectionType(QuickSectionType type) {
     defaultBranchSectionType_ = type;
     QSettings qs = makeAppQSettings();
     qs.setValue(QStringLiteral("preferences/defaultBranchSectionType"), static_cast<int>(type));
+    qs.sync();
+    emit settingsChanged();
+}
+
+void AppSettings::setDefaultDoubleTrackHandedness(app::DoubleTrackHandedness handedness) {
+    if (defaultDoubleTrackHandedness_ == handedness) return;
+    defaultDoubleTrackHandedness_ = handedness;
+    QSettings qs = makeAppQSettings();
+    qs.setValue(QStringLiteral("preferences/defaultDoubleTrackHandedness"),
+                static_cast<int>(handedness));
+    qs.sync();
+    emit settingsChanged();
+}
+
+void AppSettings::setDefaultSmartSnapDrag(bool enabled) {
+    if (defaultSmartSnapDrag_ == enabled) return;
+    defaultSmartSnapDrag_ = enabled;
+    QSettings qs = makeAppQSettings();
+    qs.setValue(QStringLiteral("preferences/defaultSmartSnapDrag"), enabled);
+    qs.sync();
+    emit settingsChanged();
+}
+
+void AppSettings::setLodDisplayConfig(const LodDisplayConfig& config) {
+    LodDisplayConfig norm = config;
+    norm.normalize();
+    if (lodDisplayConfig_ == norm) return;
+    lodDisplayConfig_ = norm;
+    QSettings qs = makeAppQSettings();
+    qs.setValue(QStringLiteral("displayLod/overviewMinLevel"), lodDisplayConfig_.overviewMinLevel);
+    qs.setValue(QStringLiteral("displayLod/midMinLevel"), lodDisplayConfig_.midMinLevel);
+    qs.setValue(QStringLiteral("displayLod/nearMinLevel"), lodDisplayConfig_.nearMinLevel);
+    qs.setValue(QStringLiteral("displayLod/overviewMaxZoom"), lodDisplayConfig_.overviewMaxZoom);
+    qs.setValue(QStringLiteral("displayLod/midMaxZoom"), lodDisplayConfig_.midMaxZoom);
+    qs.setValue(QStringLiteral("displayLod/nearMaxZoom"), lodDisplayConfig_.nearMaxZoom);
+    qs.setValue(QStringLiteral("displayLod/signalBoxMinZoom"), lodDisplayConfig_.signalBoxMinZoom);
+    qs.setValue(QStringLiteral("displayLod/autoPromoteJunctions"),
+                lodDisplayConfig_.autoPromoteJunctions);
     qs.sync();
     emit settingsChanged();
 }
@@ -189,6 +259,37 @@ void AppSettings::load() {
     defaultBranchSectionType_ = (brInt >= 0 && brInt <= 3)
                                     ? static_cast<QuickSectionType>(brInt)
                                     : QuickSectionType::Bidirectional;
+    const int dthInt = qs.value(QStringLiteral("preferences/defaultDoubleTrackHandedness"),
+                                static_cast<int>(app::DoubleTrackHandedness::Left))
+                           .toInt();
+    defaultDoubleTrackHandedness_ =
+        (dthInt == static_cast<int>(app::DoubleTrackHandedness::Right))
+            ? app::DoubleTrackHandedness::Right
+            : app::DoubleTrackHandedness::Left;
+    defaultSmartSnapDrag_ =
+        qs.value(QStringLiteral("preferences/defaultSmartSnapDrag"), true).toBool();
+
+    LodDisplayConfig lodCfg;
+    lodCfg.overviewMinLevel =
+        qs.value(QStringLiteral("displayLod/overviewMinLevel"), 7).toInt();
+    lodCfg.midMinLevel =
+        qs.value(QStringLiteral("displayLod/midMinLevel"), 4).toInt();
+    lodCfg.nearMinLevel =
+        qs.value(QStringLiteral("displayLod/nearMinLevel"), 0).toInt();
+    lodCfg.overviewMaxZoom =
+        qs.value(QStringLiteral("displayLod/overviewMaxZoom"), LodThresholds::kOverviewMaxZoom)
+            .toDouble();
+    lodCfg.midMaxZoom =
+        qs.value(QStringLiteral("displayLod/midMaxZoom"), LodThresholds::kMidMaxZoom).toDouble();
+    lodCfg.nearMaxZoom =
+        qs.value(QStringLiteral("displayLod/nearMaxZoom"), 1.0).toDouble();
+    lodCfg.signalBoxMinZoom =
+        qs.value(QStringLiteral("displayLod/signalBoxMinZoom"), LodThresholds::kSignalBoxMinZoom)
+            .toDouble();
+    lodCfg.autoPromoteJunctions =
+        qs.value(QStringLiteral("displayLod/autoPromoteJunctions"), true).toBool();
+    lodCfg.normalize();
+    lodDisplayConfig_ = lodCfg;
 
     shortcuts_.clear();
     qs.beginGroup(QStringLiteral("shortcuts"));
@@ -225,6 +326,18 @@ void AppSettings::save() {
     qs.setValue(QStringLiteral("preferences/defaultGridSize"), defaultGridSize_);
     qs.setValue(QStringLiteral("preferences/defaultBranchSectionType"),
                 static_cast<int>(defaultBranchSectionType_));
+    qs.setValue(QStringLiteral("preferences/defaultDoubleTrackHandedness"),
+                static_cast<int>(defaultDoubleTrackHandedness_));
+    qs.setValue(QStringLiteral("preferences/defaultSmartSnapDrag"), defaultSmartSnapDrag_);
+    qs.setValue(QStringLiteral("displayLod/overviewMinLevel"), lodDisplayConfig_.overviewMinLevel);
+    qs.setValue(QStringLiteral("displayLod/midMinLevel"), lodDisplayConfig_.midMinLevel);
+    qs.setValue(QStringLiteral("displayLod/nearMinLevel"), lodDisplayConfig_.nearMinLevel);
+    qs.setValue(QStringLiteral("displayLod/overviewMaxZoom"), lodDisplayConfig_.overviewMaxZoom);
+    qs.setValue(QStringLiteral("displayLod/midMaxZoom"), lodDisplayConfig_.midMaxZoom);
+    qs.setValue(QStringLiteral("displayLod/nearMaxZoom"), lodDisplayConfig_.nearMaxZoom);
+    qs.setValue(QStringLiteral("displayLod/signalBoxMinZoom"), lodDisplayConfig_.signalBoxMinZoom);
+    qs.setValue(QStringLiteral("displayLod/autoPromoteJunctions"),
+                lodDisplayConfig_.autoPromoteJunctions);
 
     qs.beginGroup(QStringLiteral("shortcuts"));
     for (const auto& spec : defaultShortcutSpecs()) {
@@ -246,6 +359,10 @@ void AppSettings::resetToDefaults() {
     defaultSnapToGrid_ = false;
     defaultGridSize_ = 40.0;
     defaultBranchSectionType_ = QuickSectionType::Bidirectional;
+    defaultDoubleTrackHandedness_ = app::DoubleTrackHandedness::Left;
+    defaultSmartSnapDrag_ = true;
+    lodDisplayConfig_ = LodDisplayConfig{};
+    lodDisplayConfig_.normalize();
     resetShortcutsToDefaults();
 }
 
@@ -314,16 +431,101 @@ void SettingsDialog::buildUi() {
     branchSectionTypeCombo_->addItem(quickSectionTypeLabel(QuickSectionType::BackwardOnly),
                                      static_cast<int>(QuickSectionType::BackwardOnly));
 
+    doubleTrackHandednessCombo_ = new QComboBox(generalTab);
+    doubleTrackHandednessCombo_->addItem(
+        doubleTrackHandednessLabel(app::DoubleTrackHandedness::Left),
+        static_cast<int>(app::DoubleTrackHandedness::Left));
+    doubleTrackHandednessCombo_->addItem(
+        doubleTrackHandednessLabel(app::DoubleTrackHandedness::Right),
+        static_cast<int>(app::DoubleTrackHandedness::Right));
+
+    smartSnapDragCheck_ =
+        new QCheckBox(QStringLiteral("默认开启车站智能吸附移动 (关闭则为自由拖动)"), generalTab);
+
     form->addRow(QStringLiteral("默认停站时间:"), defaultDwellSpin_);
     form->addRow(QStringLiteral("跨午夜时刻格式:"), crossMidnightCombo_);
     form->addRow(QString(), showSecondsCheck_);
     form->addRow(QStringLiteral("默认网格间距:"), gridSizeSpin_);
     form->addRow(QStringLiteral("引出新车站默认区间类型:"), branchSectionTypeCombo_);
+    form->addRow(QStringLiteral("复线默认方向:"), doubleTrackHandednessCombo_);
+    form->addRow(QString(), smartSnapDragCheck_);
     form->addRow(QString(), showGridCheck_);
     form->addRow(QString(), snapGridCheck_);
     tabs->addTab(generalTab, QStringLiteral("常规与排图"));
 
-    // --- Tab 1: 快捷键 ---
+    // --- Tab 1: 显示与缩放 ---
+    auto* lodTab = new QWidget(tabs);
+    auto* lodLayout = new QVBoxLayout(lodTab);
+    lodLayout->setContentsMargins(14, 14, 14, 14);
+    lodLayout->setSpacing(10);
+
+    auto* lodHint = new QLabel(
+        QStringLiteral(
+            "以下等级过滤在「自适应缩放显示」开启时生效（支持调至 500%）；达到近景上限及以上将显示全部普通站名。\n"
+            "几何阻尼与碰撞剔除仅在缩小（< 100%）时生效；低于全局俯瞰上限时自动禁用框选，拖空白处直接平移画布。"),
+        lodTab);
+    lodHint->setStyleSheet(QStringLiteral("color: #475569; font-size: 12px;"));
+    lodHint->setWordWrap(true);
+    lodLayout->addWidget(lodHint);
+
+    auto* lodForm = new QFormLayout();
+    lodForm->setSpacing(10);
+
+    lodOverviewMinLevelCombo_ = new QComboBox(lodTab);
+    populateMinLevelCombo(lodOverviewMinLevelCombo_);
+    lodMidMinLevelCombo_ = new QComboBox(lodTab);
+    populateMinLevelCombo(lodMidMinLevelCombo_);
+    lodNearMinLevelCombo_ = new QComboBox(lodTab);
+    populateMinLevelCombo(lodNearMinLevelCombo_);
+
+    lodOverviewMaxZoomSpin_ = makeZoomPctSpinBox(
+        lodTab, 5, 300,
+        QStringLiteral("低于该比例进入「全局俯瞰」阶段（仅显示枢纽站名），并自动禁框选切为平移画布"));
+    lodMidMaxZoomSpin_ = makeZoomPctSpinBox(
+        lodTab, 10, 400, QStringLiteral("介于全局俯瞰与该比例之间为「中景」阶段"));
+    lodNearMaxZoomSpin_ = makeZoomPctSpinBox(
+        lodTab, 15, 500, QStringLiteral("介于中景与该比例之间为「近景」阶段；达到或超过后显示全部站名"));
+    lodSignalBoxMinZoomSpin_ = makeZoomPctSpinBox(
+        lodTab, 5, 500, QStringLiteral("信号场站名开始显示的缩放百分比"));
+
+    connect(lodOverviewMaxZoomSpin_, qOverload<int>(&QSpinBox::valueChanged), this,
+            [this](int overviewPct) {
+                if (!lodMidMaxZoomSpin_) return;
+                const int minMid = std::min(395, overviewPct + 5);
+                lodMidMaxZoomSpin_->setMinimum(minMid);
+                if (lodMidMaxZoomSpin_->value() < minMid) {
+                    lodMidMaxZoomSpin_->setValue(minMid);
+                }
+            });
+    connect(lodMidMaxZoomSpin_, qOverload<int>(&QSpinBox::valueChanged), this,
+            [this](int midPct) {
+                if (!lodNearMaxZoomSpin_) return;
+                const int minNear = std::min(495, midPct + 5);
+                lodNearMaxZoomSpin_->setMinimum(minNear);
+                if (lodNearMaxZoomSpin_->value() < minNear) {
+                    lodNearMaxZoomSpin_->setValue(minNear);
+                }
+            });
+
+    lodAutoPromoteJunctionsCheck_ = new QCheckBox(
+        QStringLiteral("换乘站（≥2条线路）自动视为远景枢纽，分叉站（≥3个邻站）自动视为中景骨干"),
+        lodTab);
+    lodAutoPromoteJunctionsCheck_->setToolTip(
+        QStringLiteral("取消勾选后，所有车站严格仅按自身等级（0–10）决定在各缩放阶段是否显示"));
+
+    lodForm->addRow(QStringLiteral("全局俯瞰最低显示等级:"), lodOverviewMinLevelCombo_);
+    lodForm->addRow(QStringLiteral("中景阶段最低显示等级:"), lodMidMinLevelCombo_);
+    lodForm->addRow(QStringLiteral("近景阶段最低显示等级:"), lodNearMinLevelCombo_);
+    lodForm->addRow(QStringLiteral("全局俯瞰上限缩放 (<):"), lodOverviewMaxZoomSpin_);
+    lodForm->addRow(QStringLiteral("中景阶段上限缩放 (<):"), lodMidMaxZoomSpin_);
+    lodForm->addRow(QStringLiteral("近景阶段上限缩放 (<):"), lodNearMaxZoomSpin_);
+    lodForm->addRow(QStringLiteral("信号场站名显示阈值 (≥):"), lodSignalBoxMinZoomSpin_);
+    lodForm->addRow(QString(), lodAutoPromoteJunctionsCheck_);
+    lodLayout->addLayout(lodForm);
+    lodLayout->addStretch(1);
+    tabs->addTab(lodTab, QStringLiteral("显示与缩放"));
+
+    // --- Tab 2: 快捷键 ---
     auto* shortcutTab = new QWidget(tabs);
     auto* scLayout = new QVBoxLayout(shortcutTab);
     scLayout->setContentsMargins(10, 10, 10, 10);
@@ -397,6 +599,38 @@ void SettingsDialog::loadFromSettings() {
             branchSectionTypeCombo_->setCurrentIndex(brIdx);
         }
     }
+    if (doubleTrackHandednessCombo_) {
+        const int dthIdx = doubleTrackHandednessCombo_->findData(
+            static_cast<int>(s.defaultDoubleTrackHandedness()));
+        if (dthIdx >= 0) {
+            doubleTrackHandednessCombo_->setCurrentIndex(dthIdx);
+        }
+    }
+    if (smartSnapDragCheck_) {
+        smartSnapDragCheck_->setChecked(s.defaultSmartSnapDrag());
+    }
+
+    const LodDisplayConfig& lodCfg = s.lodDisplayConfig();
+    selectComboData(lodOverviewMinLevelCombo_, lodCfg.overviewMinLevel);
+    selectComboData(lodMidMinLevelCombo_, lodCfg.midMinLevel);
+    selectComboData(lodNearMinLevelCombo_, lodCfg.nearMinLevel);
+    if (lodOverviewMaxZoomSpin_) {
+        lodOverviewMaxZoomSpin_->setValue(
+            static_cast<int>(std::lround(lodCfg.overviewMaxZoom * 100.0)));
+    }
+    if (lodMidMaxZoomSpin_) {
+        lodMidMaxZoomSpin_->setValue(static_cast<int>(std::lround(lodCfg.midMaxZoom * 100.0)));
+    }
+    if (lodNearMaxZoomSpin_) {
+        lodNearMaxZoomSpin_->setValue(static_cast<int>(std::lround(lodCfg.nearMaxZoom * 100.0)));
+    }
+    if (lodSignalBoxMinZoomSpin_) {
+        lodSignalBoxMinZoomSpin_->setValue(
+            static_cast<int>(std::lround(lodCfg.signalBoxMinZoom * 100.0)));
+    }
+    if (lodAutoPromoteJunctionsCheck_) {
+        lodAutoPromoteJunctionsCheck_->setChecked(lodCfg.autoPromoteJunctions);
+    }
 
     const auto& specs = AppSettings::defaultShortcutSpecs();
     shortcutTable_->setRowCount(static_cast<int>(specs.size()));
@@ -431,6 +665,33 @@ void SettingsDialog::onResetAllDefaults() {
     gridSizeSpin_->setValue(40.0);
     if (branchSectionTypeCombo_) {
         branchSectionTypeCombo_->setCurrentIndex(0);
+    }
+    if (doubleTrackHandednessCombo_) {
+        doubleTrackHandednessCombo_->setCurrentIndex(0);
+    }
+    if (smartSnapDragCheck_) {
+        smartSnapDragCheck_->setChecked(true);
+    }
+    const LodDisplayConfig defLod;
+    selectComboData(lodOverviewMinLevelCombo_, defLod.overviewMinLevel);
+    selectComboData(lodMidMinLevelCombo_, defLod.midMinLevel);
+    selectComboData(lodNearMinLevelCombo_, defLod.nearMinLevel);
+    if (lodOverviewMaxZoomSpin_) {
+        lodOverviewMaxZoomSpin_->setValue(
+            static_cast<int>(std::lround(defLod.overviewMaxZoom * 100.0)));
+    }
+    if (lodMidMaxZoomSpin_) {
+        lodMidMaxZoomSpin_->setValue(static_cast<int>(std::lround(defLod.midMaxZoom * 100.0)));
+    }
+    if (lodNearMaxZoomSpin_) {
+        lodNearMaxZoomSpin_->setValue(static_cast<int>(std::lround(defLod.nearMaxZoom * 100.0)));
+    }
+    if (lodSignalBoxMinZoomSpin_) {
+        lodSignalBoxMinZoomSpin_->setValue(
+            static_cast<int>(std::lround(defLod.signalBoxMinZoom * 100.0)));
+    }
+    if (lodAutoPromoteJunctionsCheck_) {
+        lodAutoPromoteJunctionsCheck_->setChecked(defLod.autoPromoteJunctions);
     }
     onResetShortcutsOnly();
 }
@@ -477,6 +738,41 @@ void SettingsDialog::onSaveClicked() {
     if (branchSectionTypeCombo_) {
         s.setDefaultBranchSectionType(
             static_cast<QuickSectionType>(branchSectionTypeCombo_->currentData().toInt()));
+    }
+    if (doubleTrackHandednessCombo_) {
+        s.setDefaultDoubleTrackHandedness(static_cast<app::DoubleTrackHandedness>(
+            doubleTrackHandednessCombo_->currentData().toInt()));
+    }
+    if (smartSnapDragCheck_) {
+        s.setDefaultSmartSnapDrag(smartSnapDragCheck_->isChecked());
+    }
+    {
+        LodDisplayConfig lodCfg;
+        if (lodOverviewMinLevelCombo_) {
+            lodCfg.overviewMinLevel = lodOverviewMinLevelCombo_->currentData().toInt();
+        }
+        if (lodMidMinLevelCombo_) {
+            lodCfg.midMinLevel = lodMidMinLevelCombo_->currentData().toInt();
+        }
+        if (lodNearMinLevelCombo_) {
+            lodCfg.nearMinLevel = lodNearMinLevelCombo_->currentData().toInt();
+        }
+        if (lodOverviewMaxZoomSpin_) {
+            lodCfg.overviewMaxZoom = static_cast<double>(lodOverviewMaxZoomSpin_->value()) / 100.0;
+        }
+        if (lodMidMaxZoomSpin_) {
+            lodCfg.midMaxZoom = static_cast<double>(lodMidMaxZoomSpin_->value()) / 100.0;
+        }
+        if (lodNearMaxZoomSpin_) {
+            lodCfg.nearMaxZoom = static_cast<double>(lodNearMaxZoomSpin_->value()) / 100.0;
+        }
+        if (lodSignalBoxMinZoomSpin_) {
+            lodCfg.signalBoxMinZoom = static_cast<double>(lodSignalBoxMinZoomSpin_->value()) / 100.0;
+        }
+        if (lodAutoPromoteJunctionsCheck_) {
+            lodCfg.autoPromoteJunctions = lodAutoPromoteJunctionsCheck_->isChecked();
+        }
+        s.setLodDisplayConfig(lodCfg);
     }
 
     for (int i = 0; i < shortcutTable_->rowCount() && i < static_cast<int>(specs.size()); ++i) {

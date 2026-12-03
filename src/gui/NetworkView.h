@@ -18,6 +18,8 @@ public:
     NetworkView(NetworkScene* scene, QtSessionBridge* bridge, QWidget* parent = nullptr);
 
     double currentZoom() const;
+    bool isOverviewPanZoom() const;
+    void syncDragModeForState();
     void zoomBy(double factor);
     void setZoomFactor(double zoom);
     void resetZoom100();
@@ -33,6 +35,7 @@ public:
 signals:
     void mouseScenePosChanged(const QPointF& scenePos);
     void zoomChanged(double zoom);
+    void viewportChanged();
 
 protected:
     void wheelEvent(QWheelEvent* event) override;
@@ -41,6 +44,7 @@ protected:
     void mouseReleaseEvent(QMouseEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void keyReleaseEvent(QKeyEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
 
 private:
     NetworkScene* networkScene_ = nullptr;

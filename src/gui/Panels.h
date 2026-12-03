@@ -75,11 +75,17 @@ public:
     void runValidation(bool includeBusinessWarnings = false);
     void setValidationResults(const std::vector<core::ValidationResult>& results);
 
+    QPushButton* clearLineHighlightButton() const { return clearLineHighlightBtn_; }
+    QPushButton* clearNetHighlightButton() const { return clearNetHighlightBtn_; }
+
 public slots:
     void refreshAll();
+    void syncRenderOptionsToUi();
+    void clearHighlightSelection();
 
 signals:
     void closeRequested();
+    void renderOptionsUpdated();
     void entitySelected(TreeEntityKind kind, const QString& id);
     void locateEntityRequested(const QString& entityId);
     void highlightLineChanged(const std::optional<core::LineID>& lineId);
@@ -122,15 +128,21 @@ private:
 
     // 3. 线路页
     QTreeWidget* lineTree_ = nullptr;
+    QPushButton* clearLineHighlightBtn_ = nullptr;
+    std::optional<core::LineID> activeHighlightLineId_;
 
     // 4. SectionNet 页
     QListWidget* netList_ = nullptr;
+    QPushButton* clearNetHighlightBtn_ = nullptr;
+    std::optional<core::SectionNetID> activeHighlightNetId_;
 
     // 5. 布局与视图页
     QComboBox* layoutCombo_ = nullptr;
     QComboBox* policyCombo_ = nullptr;
     QComboBox* coloringCombo_ = nullptr;
     QCheckBox* scaleByLevelCheck_ = nullptr;
+    QCheckBox* abbreviateSignalBoxCheck_ = nullptr;
+    QCheckBox* adaptiveLodCheck_ = nullptr;
     QCheckBox* showGridCheck_ = nullptr;
     QCheckBox* snapGridCheck_ = nullptr;
     QDoubleSpinBox* gridSizeSpin_ = nullptr;
@@ -161,6 +173,12 @@ public:
     bool isShowingSectionPicker() const;
     QListWidget* sectionCandidateList() const { return secCandidateList_; }
     QPushButton* sectionBackToPickerButton() const { return secBackToPickerBtn_; }
+    QPushButton* splitAllSignalBoxButton() const { return btnSplitAllSignalBox_; }
+    QPushButton* splitCheckedSignalBoxButton() const { return btnSplitCheckedSignalBox_; }
+    QPushButton* editInterlockingButton() const { return stEditInterlockingBtn_; }
+    QPushButton* singleSectionInsertSignalBoxButton() const {
+        return secInsertSignalBoxBtn_;
+    }
 
 public slots:
     void refreshFromSceneSelection();
@@ -169,6 +187,7 @@ public slots:
 
 signals:
     void visibilityChanged(bool visible);
+    void signalBoxEditorRequested(const QString& stationId);
 
 private:
     void buildStationPage();
@@ -201,9 +220,17 @@ private:
     QLabel* secPickerHintLabel_ = nullptr;
     QListWidget* secCandidateList_ = nullptr;
     QPushButton* secPickerOpenBtn_ = nullptr;
+    QPushButton* secPickerSelectAllBtn_ = nullptr;
+    QPushButton* secPickerSelectNoneBtn_ = nullptr;
+    QPushButton* btnSplitAllSignalBox_ = nullptr;
+    QPushButton* btnSplitCheckedSignalBox_ = nullptr;
+    bool checkStateJustToggled_ = false;
 
     // 单车站表单
     core::StationID currentStationId_;
+    QLabel* stKindBadgeLabel_ = nullptr;
+    QLabel* stInterlockingLabel_ = nullptr;
+    QPushButton* stEditInterlockingBtn_ = nullptr;
     QLineEdit* stNameEdit_ = nullptr;
     QLineEdit* stShortEdit_ = nullptr;
     QComboBox* stLevelCombo_ = nullptr;
@@ -213,6 +240,7 @@ private:
     QDoubleSpinBox* stLabelDx_ = nullptr;
     QDoubleSpinBox* stLabelDy_ = nullptr;
     QCheckBox* stVisibleCheck_ = nullptr;
+    QCheckBox* stLockedCheck_ = nullptr;
 
     // 多选车站批量表单
     std::vector<core::StationID> multiStationIds_;
@@ -232,6 +260,7 @@ private:
     QPushButton* secColorBtn_ = nullptr;
     QCheckBox* secVisibleCheck_ = nullptr;
     QLabel* secCurveInfoLabel_ = nullptr;
+    QPushButton* secInsertSignalBoxBtn_ = nullptr;
 
     // 逻辑线路表单
     core::LineID currentLineId_;
@@ -240,6 +269,7 @@ private:
     QPushButton* lineColorBtn_ = nullptr;
     QDoubleSpinBox* lineWidthSpin_ = nullptr;
     QCheckBox* lineVisibleCheck_ = nullptr;
+    QCheckBox* lineIncludeReverseCheck_ = nullptr;
     QListWidget* lineStationsList_ = nullptr;
 
     // SectionNet 表单

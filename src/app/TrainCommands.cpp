@@ -653,6 +653,14 @@ OperationResult<void> SetTrainRouteCommand::execute(ProjectDocument& doc) {
         }
         it->second.schedule =
             TimetableService::reconcileSchedule(oldSchedule_, alignedRoute, keptOldIds);
+        for (std::size_t i = 0; i < it->second.schedule.records.size(); ++i) {
+            auto& rec = it->second.schedule.records[i];
+            const Station* st = doc.railwayNetwork.getStation(rec.stationId);
+            if (st && st->isSignalBox() && rec.stopType == StopType::Stop) {
+                rec.stopType = StopType::Pass;
+                TimetableService::normalizeRecord(rec, false, false);
+            }
+        }
     } else {
         it->second.schedule = TimetableService::initializeSchedule(
             doc, alignedRoute, it->second.trainTypeId, ScheduleInitMode::Blank,
@@ -709,6 +717,137 @@ OperationResult<void> ClearTrainRouteCommand::undo(ProjectDocument& doc) {
     return OperationResult<void>::ok();
 }
 
+MigrateTrainForSectionSplitCommand::MigrateTrainForSectionSplitCommand(
+    TrainID trainId,
+    StationID insertedNodeId,
+    std::unordered_map<SectionID, std::pair<SectionID, SectionID>> splitMap,
+    StopType insertedStopType)
+    : trainId_(std::move(trainId)),
+      insertedNodeId_(std::move(insertedNodeId)),
+      splitMap_(std::move(splitMap)),
+      insertedStopType_(insertedStopType) {}
+
+OperationResult<void> MigrateTrainForSectionSplitCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    const Station* insSt = doc.railwayNetwork.getStation(insertedNodeId_);
+    if (!insSt) {
+        return OperationResult<void>::fail("STATION_NOT_FOUND",
+                                           "Inserted node not found: " + insertedNodeId_);
+    }
+    if (insSt->isSignalBox() && insertedStopType_ == StopType::Stop) {
+        insertedStopType_ = StopType::Pass;
+    }
+
+    Train& train = it->second;
+    oldRoute_ = train.route;
+    oldSchedule_ = train.schedule;
+
+    if (oldRoute_.occurrences.size() < 2 ||
+        oldRoute_.sectionIds.size() + 1 != oldRoute_.occurrences.size()) {
+        return OperationResult<void>::ok();
+    }
+
+    std::unordered_set<OccurrenceID> usedOccIds;
+    usedOccIds.reserve(oldRoute_.occurrences.size() * 2);
+    for (const auto& occ : oldRoute_.occurrences) {
+        if (!occ.occurrenceId.empty()) {
+            usedOccIds.insert(occ.occurrenceId);
+        }
+    }
+    std::size_t occCounter = 1;
+    auto nextOccId = [&]() -> OccurrenceID {
+        while (true) {
+            OccurrenceID cand = "occ_split_" + std::to_string(occCounter++);
+            if (usedOccIds.insert(cand).second) {
+                return cand;
+            }
+        }
+    };
+
+    std::unordered_map<OccurrenceID, ScheduleRecord> recByOcc;
+    recByOcc.reserve(oldSchedule_.records.size());
+    for (const auto& rec : oldSchedule_.records) {
+        recByOcc[rec.occurrenceId] = rec;
+    }
+
+    TrainRoute nextRoute;
+    nextRoute.anchorOccurrenceIds = oldRoute_.anchorOccurrenceIds;
+    Schedule nextSched;
+    nextSched.id = oldSchedule_.id.empty() ? ("sched_" + trainId_) : oldSchedule_.id;
+
+    auto pushExistingOcc = [&](const RouteOccurrence& occ) {
+        nextRoute.occurrences.push_back(occ);
+        auto rIt = recByOcc.find(occ.occurrenceId);
+        if (rIt != recByOcc.end()) {
+            nextSched.records.push_back(rIt->second);
+        } else {
+            ScheduleRecord rec;
+            rec.occurrenceId = occ.occurrenceId;
+            rec.stationId = occ.stationId;
+            rec.stopType = StopType::None;
+            nextSched.records.push_back(std::move(rec));
+        }
+    };
+
+    pushExistingOcc(oldRoute_.occurrences.front());
+    for (std::size_t h = 0; h < oldRoute_.sectionIds.size(); ++h) {
+        const SectionID& secId = oldRoute_.sectionIds[h];
+        const TraversalDirection dir =
+            (h < oldRoute_.directions.size()) ? oldRoute_.directions[h]
+                                              : TraversalDirection::StartToEnd;
+        auto spIt = splitMap_.find(secId);
+        if (spIt != splitMap_.end()) {
+            const SectionID& leftSec = spIt->second.first;
+            const SectionID& rightSec = spIt->second.second;
+            const OccurrenceID midOccId = nextOccId();
+            nextRoute.occurrences.push_back(RouteOccurrence{midOccId, insertedNodeId_});
+
+            ScheduleRecord midRec;
+            midRec.occurrenceId = midOccId;
+            midRec.stationId = insertedNodeId_;
+            midRec.stopType = insertedStopType_;
+            nextSched.records.push_back(std::move(midRec));
+
+            if (dir == TraversalDirection::StartToEnd) {
+                nextRoute.sectionIds.push_back(leftSec);
+                nextRoute.sectionIds.push_back(rightSec);
+            } else {
+                nextRoute.sectionIds.push_back(rightSec);
+                nextRoute.sectionIds.push_back(leftSec);
+            }
+            nextRoute.directions.push_back(dir);
+            nextRoute.directions.push_back(dir);
+        } else {
+            nextRoute.sectionIds.push_back(secId);
+            nextRoute.directions.push_back(dir);
+        }
+        pushExistingOcc(oldRoute_.occurrences[h + 1]);
+    }
+
+    train.route = std::move(nextRoute);
+    train.schedule = std::move(nextSched);
+
+    events_ = {
+        {DataChangedEvent::EntityType::Train, DataChangedEvent::ChangeType::Modified, trainId_},
+        {DataChangedEvent::EntityType::Schedule, DataChangedEvent::ChangeType::Modified, trainId_},
+    };
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> MigrateTrainForSectionSplitCommand::undo(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
+    }
+    it->second.route = oldRoute_;
+    it->second.schedule = oldSchedule_;
+    return OperationResult<void>::ok();
+}
+
 // ============================================================================
 // Schedule 命令
 // ============================================================================
@@ -743,6 +882,19 @@ OperationResult<void> ModifyScheduleCommand::execute(ProjectDocument& doc) {
             (rec.departureTime && !rec.departureTime->isValid())) {
             return OperationResult<void>::fail("NEGATIVE_SERVICE_TIME",
                                                "Schedule times cannot be negative.");
+        }
+        const Station* st = doc.railwayNetwork.getStation(rec.stationId);
+        if (st && st->isSignalBox()) {
+            if (rec.stopType == StopType::Stop) {
+                return OperationResult<void>::fail(
+                    "SIGNAL_BOX_STOP_FORBIDDEN",
+                    "SignalBox cannot be scheduled with StopType::Stop: " + st->name);
+            }
+            if (rec.stopType == StopType::Pass && rec.arrivalTime.has_value()) {
+                return OperationResult<void>::fail(
+                    "PASS_HAS_ARRIVAL_TIME",
+                    "SignalBox Pass record must not contain arrivalTime.");
+            }
         }
     }
 
@@ -1346,8 +1498,15 @@ OperationResult<std::unique_ptr<EditorCommand>> buildReverseDuplicateTrainComman
         for (std::size_t i = 0; i < n; ++i) {
             const auto& srcRec = source.schedule.records[n - 1 - i];
             auto& dstRec = copy.schedule.records[i];
-            dstRec.stopType = srcRec.stopType;
-            dstRec.platform = srcRec.platform;
+            const Station* st = doc.railwayNetwork.getStation(dstRec.stationId);
+            if (st && st->isSignalBox()) {
+                dstRec.stopType =
+                    (srcRec.stopType == StopType::None) ? StopType::None : StopType::Pass;
+                dstRec.platform.clear();
+            } else {
+                dstRec.stopType = srcRec.stopType;
+                dstRec.platform = srcRec.platform;
+            }
             TimetableService::normalizeRecord(dstRec, i == 0, i + 1 == n);
         }
     }

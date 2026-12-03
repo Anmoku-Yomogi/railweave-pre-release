@@ -309,6 +309,12 @@ NimbyRouteMatchResult NimbyRouteMatcher::match(
                     "OVERRIDE_STATION_NOT_FOUND",
                     "User override stationId not found in network: " + ovIt->second,
                     i});
+            } else if (st->isSignalBox()) {
+                result.issues.push_back(NimbyIssue{
+                    NimbyIssue::Severity::Error,
+                    "OVERRIDE_SIGNAL_BOX_FORBIDDEN",
+                    "SignalBox cannot be assigned as a passenger OCR stop: " + st->name,
+                    i});
             } else {
                 rs.matchedStationId = st->id;
                 rs.matchedStationName = st->name;

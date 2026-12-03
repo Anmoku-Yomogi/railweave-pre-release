@@ -40,6 +40,9 @@ public:
     bool isPickModeActive() const;
     void setPickModeActive(bool active);
     std::optional<core::StationID> currentPickAnchorStation() const;
+    QComboBox* originStationCombo() const { return originCombo_; }
+    QComboBox* destStationCombo() const { return destCombo_; }
+    QComboBox* viaStationCombo() const { return viaAddCombo_; }
 
 public slots:
     void onCanvasStationClicked(const QString& stationId);

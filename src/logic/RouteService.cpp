@@ -77,13 +77,18 @@ const Section* selectBestSectionWithConstraints(
     const StationID& from,
     const StationID& to,
     const PathFinder::RouteConstraints& constraints,
+    const std::optional<SectionID>& prevSecId,
     const std::optional<SectionNetID>& prevNetId,
     bool& hasAlternativesOut) {
     std::vector<const Section*> allowed;
     for (const Section* sec : net.getSectionsBetween(from, to)) {
-        if (sec && isSectionAllowedByConstraints(*sec, from, to, constraints)) {
-            allowed.push_back(sec);
+        if (!sec || !isSectionAllowedByConstraints(*sec, from, to, constraints)) {
+            continue;
         }
+        if (prevSecId.has_value() && !net.isNodeTransitionAllowed(from, *prevSecId, sec->id, false)) {
+            continue;
+        }
+        allowed.push_back(sec);
     }
     hasAlternativesOut = allowed.size() > 1;
     if (allowed.empty()) {
@@ -114,13 +119,18 @@ const Section* findOppositeDirectionSection(
     const StationID& from,
     const StationID& to,
     const SectionNetID& preferredNetId,
+    const std::optional<SectionID>& prevSecId,
     const std::optional<SectionNetID>& prevNetId,
     bool& hasAlternativesOut) {
     std::vector<const Section*> candidates;
     for (const Section* sec : net.getSectionsBetween(from, to)) {
-        if (sec && isSectionDirectionAllowed(*sec, from, to)) {
-            candidates.push_back(sec);
+        if (!sec || !isSectionDirectionAllowed(*sec, from, to)) {
+            continue;
         }
+        if (prevSecId.has_value() && !net.isNodeTransitionAllowed(from, *prevSecId, sec->id, false)) {
+            continue;
+        }
+        candidates.push_back(sec);
     }
     hasAlternativesOut = candidates.size() > 1;
     if (candidates.empty()) {
@@ -186,12 +196,11 @@ std::pair<StationID, StationID> canonicalPair(const StationID& a, const StationI
     return (a <= b) ? std::make_pair(a, b) : std::make_pair(b, a);
 }
 
-}  // namespace
-
-OperationResult<PathFinder::RouteCandidate> RouteService::buildFromLineSpan(
+OperationResult<PathFinder::RouteCandidate> buildFromLineSpanImpl(
     const RailwayNetwork& net,
-    const LineSpan& span,
-    bool fallbackToPathFinder) {
+    const RouteService::LineSpan& span,
+    bool fallbackToPathFinder,
+    bool checkEndpointsNotSignalBox) {
     const Line* line = net.getLine(span.lineId);
     if (!line) {
         return OperationResult<PathFinder::RouteCandidate>::fail(
@@ -219,11 +228,21 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromLineSpan(
             "SAME_STATION",
             "Origin and destination stations on line span must be different: " + span.fromStationId);
     }
+    if (checkEndpointsNotSignalBox) {
+        const Station* fSt = net.getStation(span.fromStationId);
+        const Station* tSt = net.getStation(span.toStationId);
+        if ((fSt && fSt->isSignalBox()) || (tSt && tSt->isSignalBox())) {
+            return OperationResult<PathFinder::RouteCandidate>::fail(
+                "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+                "SignalBox cannot be the origin or destination of a route.");
+        }
+    }
 
     const std::size_t fromIdx = static_cast<std::size_t>(std::distance(line->stationIds.begin(), fromIt));
     const std::size_t toIdx = static_cast<std::size_t>(std::distance(line->stationIds.begin(), toIt));
 
     PathFinder::RouteCandidate cand;
+    std::optional<SectionID> prevSecId;
     std::optional<SectionNetID> prevNetId;
 
     if (fromIdx < toIdx) {
@@ -248,6 +267,15 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromLineSpan(
                     "SECTION_DIRECTION_BLOCKED",
                     "Section " + sec->id + " cannot be traversed from " + u + " to " + v + ".");
             }
+            if (prevSecId.has_value() && !net.isNodeTransitionAllowed(u, *prevSecId, sec->id, false)) {
+                if (fallbackToPathFinder) {
+                    return tryFallbackPathFinder(net, span.fromStationId, span.toStationId);
+                }
+                return OperationResult<PathFinder::RouteCandidate>::fail(
+                    "NODE_TURN_FORBIDDEN",
+                    "Transition through node " + u + " from " + *prevSecId + " to " + sec->id +
+                        " is forbidden.");
+            }
 
             cand.route.occurrences.push_back(RouteOccurrence{"", v});
             cand.route.sectionIds.push_back(sec->id);
@@ -255,6 +283,7 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromLineSpan(
                 sec->startStationId == u ? TraversalDirection::StartToEnd
                                          : TraversalDirection::EndToStart);
             cand.hopHasAlternatives.push_back(countAllowedSections(net, u, v) > 1);
+            prevSecId = sec->id;
             prevNetId = sec->sectionNetId;
         }
     } else {
@@ -274,12 +303,25 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromLineSpan(
 
             const Section* chosen = nullptr;
             bool hasAlt = false;
-            if (isSectionDirectionAllowed(*origSec, u, v)) {
+            if (isSectionDirectionAllowed(*origSec, u, v) &&
+                (!prevSecId.has_value() || net.isNodeTransitionAllowed(u, *prevSecId, origSec->id, false))) {
                 chosen = origSec;
                 hasAlt = countAllowedSections(net, u, v) > 1;
             } else {
-                chosen = findOppositeDirectionSection(
-                    net, u, v, origSec->sectionNetId, prevNetId, hasAlt);
+                if (i - 1 < line->reverseSectionIds.size() &&
+                    line->reverseSectionIds[i - 1].has_value()) {
+                    const Section* explicitRev = net.getSection(*line->reverseSectionIds[i - 1]);
+                    if (explicitRev && isSectionDirectionAllowed(*explicitRev, u, v) &&
+                        (!prevSecId.has_value() ||
+                         net.isNodeTransitionAllowed(u, *prevSecId, explicitRev->id, false))) {
+                        chosen = explicitRev;
+                        hasAlt = countAllowedSections(net, u, v) > 1;
+                    }
+                }
+                if (!chosen) {
+                    chosen = findOppositeDirectionSection(
+                        net, u, v, origSec->sectionNetId, prevSecId, prevNetId, hasAlt);
+                }
                 if (!chosen) {
                     if (fallbackToPathFinder) {
                         return tryFallbackPathFinder(net, span.fromStationId, span.toStationId);
@@ -297,6 +339,7 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromLineSpan(
                 chosen->startStationId == u ? TraversalDirection::StartToEnd
                                             : TraversalDirection::EndToStart);
             cand.hopHasAlternatives.push_back(hasAlt);
+            prevSecId = chosen->id;
             prevNetId = chosen->sectionNetId;
         }
     }
@@ -307,6 +350,15 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromLineSpan(
     return OperationResult<PathFinder::RouteCandidate>::ok(std::move(cand));
 }
 
+}  // namespace
+
+OperationResult<PathFinder::RouteCandidate> RouteService::buildFromLineSpan(
+    const RailwayNetwork& net,
+    const LineSpan& span,
+    bool fallbackToPathFinder) {
+    return buildFromLineSpanImpl(net, span, fallbackToPathFinder, true);
+}
+
 OperationResult<PathFinder::RouteCandidate> RouteService::buildFromLineSequence(
     const RailwayNetwork& net,
     const std::vector<LineSpan>& spans,
@@ -315,10 +367,22 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromLineSequence(
         return OperationResult<PathFinder::RouteCandidate>::fail(
             "EMPTY_LINE_SEQUENCE", "Line sequence cannot be empty.");
     }
+    if (const Station* fSt = net.getStation(spans.front().fromStationId);
+        fSt && fSt->isSignalBox()) {
+        return OperationResult<PathFinder::RouteCandidate>::fail(
+            "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+            "SignalBox cannot be the origin station of a route.");
+    }
+    if (const Station* tSt = net.getStation(spans.back().toStationId);
+        tSt && tSt->isSignalBox()) {
+        return OperationResult<PathFinder::RouteCandidate>::fail(
+            "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+            "SignalBox cannot be the destination station of a route.");
+    }
 
     PathFinder::RouteCandidate combined;
     for (std::size_t idx = 0; idx < spans.size(); ++idx) {
-        auto spanRes = buildFromLineSpan(net, spans[idx], fallbackToPathFinder);
+        auto spanRes = buildFromLineSpanImpl(net, spans[idx], fallbackToPathFinder, false);
         if (!spanRes.success) {
             return OperationResult<PathFinder::RouteCandidate>::fail(
                 spanRes.errorCode,
@@ -338,6 +402,33 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromLineSequence(
                     "Line sequence mismatch at span " + std::to_string(idx) +
                         ": expected junction station " + expectedJunction +
                         ", got " + actualStart + ".");
+            }
+            if (!combined.route.sectionIds.empty() && !seg.route.sectionIds.empty()) {
+                const SectionID& inSec = combined.route.sectionIds.back();
+                const SectionID& outSec = seg.route.sectionIds.front();
+                if (!net.isNodeTransitionAllowed(expectedJunction, inSec, outSec, false)) {
+                    if (fallbackToPathFinder) {
+                        PathFinder::RouteRequest req;
+                        req.origin = spans.front().fromStationId;
+                        req.destination = spans.back().toStationId;
+                        for (std::size_t s = 0; s + 1 < spans.size(); ++s) {
+                            req.vias.push_back(
+                                PathFinder::WaypointItem{spans[s].toStationId,
+                                                         PathFinder::ViaKind::Mandatory,
+                                                         std::nullopt});
+                        }
+                        req.maxCandidates = 1;
+                        auto pf = PathFinder::findRoutes(net, req);
+                        if (pf.success && !pf.value.empty()) {
+                            return OperationResult<PathFinder::RouteCandidate>::ok(
+                                std::move(pf.value.front()));
+                        }
+                    }
+                    return OperationResult<PathFinder::RouteCandidate>::fail(
+                        "NODE_TURN_FORBIDDEN",
+                        "Line sequence transition at junction " + expectedJunction +
+                            " from " + inSec + " to " + outSec + " is forbidden.");
+                }
             }
 
             combined.route.occurrences.insert(
@@ -388,6 +479,18 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromStations(
                 "Station is excluded by avoidStations constraint: " + stId);
         }
     }
+    if (const Station* firstSt = net.getStation(stationIds.front());
+        firstSt && firstSt->isSignalBox()) {
+        return OperationResult<PathFinder::RouteCandidate>::fail(
+            "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+            "SignalBox cannot be the origin station of a route.");
+    }
+    if (const Station* lastSt = net.getStation(stationIds.back());
+        lastSt && lastSt->isSignalBox()) {
+        return OperationResult<PathFinder::RouteCandidate>::fail(
+            "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+            "SignalBox cannot be the destination station of a route.");
+    }
 
     for (std::size_t i = 0; i + 1 < stationIds.size(); ++i) {
         if (stationIds[i] == stationIds[i + 1]) {
@@ -400,6 +503,7 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromStations(
     PathFinder::RouteCandidate result;
     result.route.occurrences.push_back(RouteOccurrence{"", stationIds.front()});
     result.occurrenceIsAutoFilled.push_back(false);
+    std::optional<SectionID> prevSecId;
     std::optional<SectionNetID> prevNetId;
 
     for (std::size_t i = 0; i + 1 < stationIds.size(); ++i) {
@@ -408,7 +512,7 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromStations(
 
         bool hasAlt = false;
         const Section* direct = selectBestSectionWithConstraints(
-            net, u, v, constraints, prevNetId, hasAlt);
+            net, u, v, constraints, prevSecId, prevNetId, hasAlt);
         if (direct) {
             result.route.occurrences.push_back(RouteOccurrence{"", v});
             result.occurrenceIsAutoFilled.push_back(false);
@@ -417,6 +521,7 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromStations(
                 direct->startStationId == u ? TraversalDirection::StartToEnd
                                             : TraversalDirection::EndToStart);
             result.hopHasAlternatives.push_back(hasAlt);
+            prevSecId = direct->id;
             prevNetId = direct->sectionNetId;
             continue;
         }
@@ -440,6 +545,13 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromStations(
         }
 
         const auto& gapCand = gapRes.value.front();
+        if (prevSecId.has_value() && !gapCand.route.sectionIds.empty() &&
+            !net.isNodeTransitionAllowed(u, *prevSecId, gapCand.route.sectionIds.front(), false)) {
+            return OperationResult<PathFinder::RouteCandidate>::fail(
+                "NODE_TURN_FORBIDDEN",
+                "Transition through node " + u + " from " + *prevSecId + " to " +
+                    gapCand.route.sectionIds.front() + " is forbidden.");
+        }
         const std::size_t nGapOcc = gapCand.route.occurrences.size();
         for (std::size_t k = 1; k < nGapOcc; ++k) {
             result.route.occurrences.push_back(RouteOccurrence{"", gapCand.route.occurrences[k].stationId});
@@ -460,7 +572,8 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromStations(
             gapCand.hopHasAlternatives.end());
 
         if (!gapCand.route.sectionIds.empty()) {
-            if (const Section* lastSec = net.getSection(gapCand.route.sectionIds.back())) {
+            prevSecId = gapCand.route.sectionIds.back();
+            if (const Section* lastSec = net.getSection(*prevSecId)) {
                 prevNetId = lastSec->sectionNetId;
             }
         }
@@ -514,41 +627,112 @@ OperationResult<TrainRoute> RouteService::reverseRoute(
     reversed.sectionIds.reserve(expectedHops);
     reversed.directions.reserve(expectedHops);
 
-    reversed.occurrences.push_back(RouteOccurrence{"", route.occurrences.back().stationId});
-    std::optional<SectionNetID> prevNetId;
-
-    for (std::size_t i = expectedHops; i > 0; --i) {
-        const std::size_t hopIdx = i - 1;
-        const StationID& u = route.occurrences[hopIdx + 1].stationId;
-        const StationID& v = route.occurrences[hopIdx].stationId;
-        const Section* origSec = net.getSection(route.sectionIds[hopIdx]);
+    std::vector<std::vector<const Section*>> revHopOptions(expectedHops);
+    std::vector<SectionNetID> revPrefNet(expectedHops);
+    for (std::size_t h = 0; h < expectedHops; ++h) {
+        const std::size_t origHop = expectedHops - 1 - h;
+        const StationID& u = route.occurrences[origHop + 1].stationId;
+        const StationID& v = route.occurrences[origHop].stationId;
+        const Section* origSec = net.getSection(route.sectionIds[origHop]);
         if (!origSec) {
             return OperationResult<TrainRoute>::fail(
                 "SECTION_NOT_FOUND",
-                "Section not found: " + route.sectionIds[hopIdx]);
+                "Section not found: " + route.sectionIds[origHop]);
         }
+        revPrefNet[h] = origSec->sectionNetId;
 
-        const Section* chosen = nullptr;
-        bool dummyAlt = false;
         if (isSectionDirectionAllowed(*origSec, u, v)) {
-            chosen = origSec;
+            revHopOptions[h].push_back(origSec);
         } else {
-            chosen = findOppositeDirectionSection(
-                net, u, v, origSec->sectionNetId, prevNetId, dummyAlt);
-            if (!chosen) {
-                return OperationResult<TrainRoute>::fail(
-                    "UNMAPPABLE_ONE_WAY_SECTION",
-                    "Cannot reverse one-way section " + origSec->id + " from " + u + " to " + v +
-                        ": no opposite valid section found.");
+            for (const Section* cand : net.getSectionsBetween(u, v)) {
+                if (cand && isSectionDirectionAllowed(*cand, u, v)) {
+                    revHopOptions[h].push_back(cand);
+                }
             }
+        }
+        if (revHopOptions[h].empty()) {
+            return OperationResult<TrainRoute>::fail(
+                "UNMAPPABLE_ONE_WAY_SECTION",
+                "Cannot reverse one-way section " + origSec->id + " from " + u + " to " + v +
+                    ": no opposite valid section found.");
+        }
+    }
+
+    std::vector<std::vector<bool>> canReachEnd(expectedHops);
+    for (std::size_t h = 0; h < expectedHops; ++h) {
+        canReachEnd[h].assign(revHopOptions[h].size(), false);
+    }
+    std::fill(canReachEnd[expectedHops - 1].begin(), canReachEnd[expectedHops - 1].end(), true);
+    for (std::size_t h = expectedHops - 1; h > 0; --h) {
+        const std::size_t prevH = h - 1;
+        const std::size_t origHop = expectedHops - 1 - h;
+        const StationID& midSt = route.occurrences[origHop + 1].stationId;
+        for (std::size_t i = 0; i < revHopOptions[prevH].size(); ++i) {
+            for (std::size_t j = 0; j < revHopOptions[h].size(); ++j) {
+                if (!canReachEnd[h][j]) continue;
+                if (net.isNodeTransitionAllowed(
+                        midSt, revHopOptions[prevH][i]->id, revHopOptions[h][j]->id, true)) {
+                    canReachEnd[prevH][i] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    bool anyRevStart = false;
+    for (bool ok : canReachEnd[0]) {
+        if (ok) {
+            anyRevStart = true;
+            break;
+        }
+    }
+    if (!anyRevStart) {
+        return OperationResult<TrainRoute>::fail(
+            "NODE_TURN_FORBIDDEN",
+            "Reversed route is blocked by signal box / station interlocking transition restriction.");
+    }
+
+    reversed.occurrences.push_back(RouteOccurrence{"", route.occurrences.back().stationId});
+    const Section* prevChosen = nullptr;
+    for (std::size_t h = 0; h < expectedHops; ++h) {
+        const std::size_t origHop = expectedHops - 1 - h;
+        const StationID& u = route.occurrences[origHop + 1].stationId;
+        const StationID& v = route.occurrences[origHop].stationId;
+
+        auto score = [&](const Section* sec) {
+            const bool diffOrigNet = (sec->sectionNetId != revPrefNet[h]);
+            const bool diffPrevNet =
+                (prevChosen != nullptr) ? (sec->sectionNetId != prevChosen->sectionNetId) : false;
+            return std::make_tuple(diffOrigNet, diffPrevNet, sec->id);
+        };
+
+        const Section* best = nullptr;
+        auto bestScore = std::make_tuple(true, true, std::string{});
+        for (std::size_t j = 0; j < revHopOptions[h].size(); ++j) {
+            if (!canReachEnd[h][j]) continue;
+            const Section* cand = revHopOptions[h][j];
+            if (prevChosen != nullptr &&
+                !net.isNodeTransitionAllowed(u, prevChosen->id, cand->id, true)) {
+                continue;
+            }
+            auto curScore = score(cand);
+            if (!best || curScore < bestScore) {
+                best = cand;
+                bestScore = std::move(curScore);
+            }
+        }
+        if (!best) {
+            return OperationResult<TrainRoute>::fail(
+                "NODE_TURN_FORBIDDEN",
+                "Reversed route is blocked by signal box / station interlocking transition restriction.");
         }
 
         reversed.occurrences.push_back(RouteOccurrence{"", v});
-        reversed.sectionIds.push_back(chosen->id);
+        reversed.sectionIds.push_back(best->id);
         reversed.directions.push_back(
-            chosen->startStationId == u ? TraversalDirection::StartToEnd
-                                        : TraversalDirection::EndToStart);
-        prevNetId = chosen->sectionNetId;
+            best->startStationId == u ? TraversalDirection::StartToEnd
+                                      : TraversalDirection::EndToStart);
+        prevChosen = best;
     }
 
     assignSequentialOccurrenceIds(reversed);
@@ -867,8 +1051,28 @@ std::vector<ValidationResult> RouteService::validateRoute(
             {}});
     }
 
+    if (const Station* frontSt = net.getStation(route.occurrences.front().stationId);
+        frontSt && frontSt->isSignalBox()) {
+        results.push_back(ValidationResult{
+            ValidationSeverity::Structural,
+            "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+            "SignalBox cannot be the origin station of a TrainRoute: " + frontSt->name,
+            {frontSt->id, route.occurrences.front().occurrenceId}});
+    }
+    if (route.occurrences.back().stationId != route.occurrences.front().stationId) {
+        if (const Station* backSt = net.getStation(route.occurrences.back().stationId);
+            backSt && backSt->isSignalBox()) {
+            results.push_back(ValidationResult{
+                ValidationSeverity::Structural,
+                "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+                "SignalBox cannot be the destination station of a TrainRoute: " + backSt->name,
+                {backSt->id, route.occurrences.back().occurrenceId}});
+        }
+    }
+
     const std::size_t hopsToCheck = std::min(
         {expectedHops, route.sectionIds.size(), route.directions.size()});
+    std::vector<bool> hopValid(hopsToCheck, false);
     for (std::size_t i = 0; i < hopsToCheck; ++i) {
         const StationID& fromSt = route.occurrences[i].stationId;
         const StationID& toSt = route.occurrences[i + 1].stationId;
@@ -908,6 +1112,26 @@ std::vector<ValidationResult> RouteService::validateRoute(
                 "Section " + secId + " endpoints or direction violate Section definition for " +
                     fromSt + " -> " + toSt + ".",
                 {secId, fromSt, toSt}});
+        } else {
+            hopValid[i] = true;
+        }
+    }
+
+    for (std::size_t i = 0; i + 1 < hopsToCheck; ++i) {
+        if (!hopValid[i] || !hopValid[i + 1]) {
+            continue;
+        }
+        const StationID& midSt = route.occurrences[i + 1].stationId;
+        if (!net.getStation(midSt)) {
+            continue;
+        }
+        if (!net.isNodeTransitionAllowed(midSt, route.sectionIds[i], route.sectionIds[i + 1], true)) {
+            results.push_back(ValidationResult{
+                ValidationSeverity::Structural,
+                "NODE_TRANSITION_FORBIDDEN",
+                "Transition through node " + midSt + " from " + route.sectionIds[i] + " to " +
+                    route.sectionIds[i + 1] + " is forbidden.",
+                {midSt, route.sectionIds[i], route.sectionIds[i + 1]}});
         }
     }
 

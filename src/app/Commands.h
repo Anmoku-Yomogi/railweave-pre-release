@@ -2,11 +2,13 @@
 
 #include "core/Data.h"
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace railweave::app {
@@ -147,6 +149,25 @@ private:
     bool oldVisible_ = true;
 };
 
+class SetStationLockedCommand : public EditorCommand {
+public:
+    SetStationLockedCommand(core::LayoutID layoutId,
+                            core::StationID stationId,
+                            bool locked);
+
+    std::string description() const override {
+        return locked_ ? "锁定车站坐标" : "解锁车站坐标";
+    }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::LayoutID layoutId_;
+    core::StationID stationId_;
+    bool locked_ = false;
+    bool oldLocked_ = false;
+};
+
 class ModifyStationLevelConfigCommand : public EditorCommand {
 public:
     explicit ModifyStationLevelConfigCommand(core::StationLevelConfig newConfig);
@@ -216,6 +237,8 @@ private:
     core::SectionID sectionId_;
     std::optional<core::Section> previous_;
     std::unordered_map<core::LayoutID, core::SectionLayout> previousLayouts_;
+    std::vector<std::pair<core::StationID, std::vector<core::SectionTransition>>>
+        prevStationTransitions_;
 };
 
 class ModifySectionCommand : public EditorCommand {
@@ -231,6 +254,8 @@ public:
 private:
     core::Section updated_;
     std::optional<core::Section> previous_;
+    std::vector<std::pair<core::StationID, std::vector<core::SectionTransition>>>
+        prevStationTransitions_;
 };
 
 class ChangeSectionNetCommand : public EditorCommand {
@@ -258,6 +283,8 @@ public:
 private:
     core::SectionID sectionId_;
     core::SectionDirection oldDir_ = core::SectionDirection::Bidirectional;
+    std::vector<std::pair<core::StationID, std::vector<core::SectionTransition>>>
+        prevStationTransitions_;
 };
 
 class ModifySectionLayoutCommand : public EditorCommand {
@@ -560,6 +587,11 @@ DeletionImpact inspectStationDeletionImpact(const core::ProjectDocument& doc,
 DeletionImpact inspectSectionDeletionImpact(const core::ProjectDocument& doc,
                                             const core::SectionID& sectionId);
 
+/// 根据当前路网拓扑为逻辑线路填充或清空逐跳对向复线（reverseSectionIds）。
+void populateLineReverseSections(const core::RailwayNetwork& net,
+                                 core::Line& line,
+                                 bool includeReverse);
+
 /// 彻底删除车站（级联删除关联区间、清理受影响列车路径、线路引用及全部布局记录）。
 std::unique_ptr<MacroCommand> buildCascadeDeleteStationCommand(
     const core::ProjectDocument& doc,
@@ -573,6 +605,21 @@ std::unique_ptr<MacroCommand> buildCascadeDeleteSectionCommand(
     bool deleteAffectedLines = false,
     bool clearAffectedTrains = true);
 
+enum class DoubleTrackHandedness {
+    Left = 0,
+    Right = 1
+};
+
+/// 计算指定单/双向区间在给定复线默认方向（左行/右行）下的标准横向偏移。
+inline double doubleTrackOffsetForDirection(core::SectionDirection dir,
+                                            DoubleTrackHandedness handedness,
+                                            double halfSpacing = 4.0) {
+    const double fwdSign = (handedness == DoubleTrackHandedness::Left) ? -1.0 : 1.0;
+    if (dir == core::SectionDirection::ForwardOnly) return fwdSign * halfSpacing;
+    if (dir == core::SectionDirection::BackwardOnly) return -fwdSign * halfSpacing;
+    return 0.0;
+}
+
 /// 一步创建对向双线（ForwardOnly + BackwardOnly，带默认对称平行偏移）。
 std::unique_ptr<MacroCommand> buildCreateDoubleTrackCommand(
     const core::ProjectDocument& doc,
@@ -583,7 +630,8 @@ std::unique_ptr<MacroCommand> buildCreateDoubleTrackCommand(
     const core::SectionID& backwardSectionId,
     const std::string& baseName,
     std::optional<core::Duration> baseRunTime,
-    const core::LayoutID& activeLayoutId);
+    const core::LayoutID& activeLayoutId,
+    DoubleTrackHandedness handedness = DoubleTrackHandedness::Right);
 
 /// 在既有区间中间插入新车站并自动拆分该区间及更新关联线路。
 std::unique_ptr<MacroCommand> buildSplitSectionWithStationCommand(
@@ -595,6 +643,40 @@ std::unique_ptr<MacroCommand> buildSplitSectionWithStationCommand(
     const core::SectionID& leftSectionId,
     const core::SectionID& rightSectionId,
     const core::LayoutID& activeLayoutId);
+
+struct SplitSectionIdsSpec {
+    core::SectionID targetSectionId;
+    core::SectionID leftSectionId;
+    core::SectionID rightSectionId;
+};
+
+/// 将两站间选中的 1~K 条（或全部）平行区间统一拆入同一座新建独立信号场，自动更新线路、列车路径时刻与端点进路引用。
+core::OperationResult<std::unique_ptr<MacroCommand>> buildSplitSectionsWithSignalBoxCommand(
+    const core::ProjectDocument& doc,
+    const std::vector<SplitSectionIdsSpec>& specs,
+    const core::StationID& signalBoxId,
+    const std::string& signalBoxName,
+    std::optional<core::Point2D> explicitPos,
+    const core::LayoutID& activeLayoutId);
+
+enum class TrackConvertMode {
+    Bidirectional = 0,
+    ForwardOnly = 1,
+    BackwardOnly = 2,
+    DoubleTrack = 3
+};
+
+/// 批量修改/转换选中区间的单复线制式、方向、所属 SectionNet 与运行时间，同步迁移两端节点进路限制。
+core::OperationResult<std::unique_ptr<MacroCommand>> buildConvertSectionGroupCommand(
+    const core::ProjectDocument& doc,
+    const std::vector<core::SectionID>& sectionIds,
+    TrackConvertMode mode,
+    const core::SectionNetID& targetNetId,
+    std::optional<core::Duration> overrideRunTime,
+    const std::optional<core::StationID>& preferredStart,
+    const core::LayoutID& activeLayoutId,
+    const std::function<core::SectionID()>& allocateSectionId,
+    DoubleTrackHandedness handedness = DoubleTrackHandedness::Right);
 
 /// 克隆选中车站及其内部连接区间（复制粘贴便利功能）。
 std::unique_ptr<MacroCommand> buildPasteSelectionCommand(

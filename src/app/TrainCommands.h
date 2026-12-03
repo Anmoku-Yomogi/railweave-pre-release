@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace railweave::app {
@@ -197,6 +199,29 @@ public:
 
 private:
     core::TrainID trainId_;
+    core::TrainRoute oldRoute_;
+    core::Schedule oldSchedule_;
+};
+
+/// 区间拆入中间节点（车站/信号场）时，无损展开受影响列车路径与时刻记录。
+class MigrateTrainForSectionSplitCommand : public EditorCommand {
+public:
+    MigrateTrainForSectionSplitCommand(
+        core::TrainID trainId,
+        core::StationID insertedNodeId,
+        std::unordered_map<core::SectionID, std::pair<core::SectionID, core::SectionID>> splitMap,
+        core::StopType insertedStopType = core::StopType::Pass);
+
+    std::string description() const override { return "同步迁移列车路径与时刻"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::TrainID trainId_;
+    core::StationID insertedNodeId_;
+    std::unordered_map<core::SectionID, std::pair<core::SectionID, core::SectionID>> splitMap_;
+    core::StopType insertedStopType_ = core::StopType::Pass;
+
     core::TrainRoute oldRoute_;
     core::Schedule oldSchedule_;
 };

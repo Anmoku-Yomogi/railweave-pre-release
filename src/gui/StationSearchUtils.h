@@ -29,7 +29,8 @@ public:
     StationPickerDialog(const core::RailwayNetwork& net,
                         const QString& title,
                         const core::StationID& initialStationId = {},
-                        QWidget* parent = nullptr);
+                        QWidget* parent = nullptr,
+                        bool includeSignalBoxes = true);
 
     std::optional<core::StationID> selectedStationId() const;
 
@@ -46,6 +47,7 @@ private:
 
     const core::RailwayNetwork& net_;
     core::StationID initialStationId_;
+    bool includeSignalBoxes_ = true;
 
     QLineEdit* searchEdit_ = nullptr;
     QComboBox* lineFilterCombo_ = nullptr;

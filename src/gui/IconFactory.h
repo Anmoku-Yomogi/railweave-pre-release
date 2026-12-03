@@ -8,8 +8,10 @@ namespace railweave::gui {
 enum class IconId {
     // 编辑工具
     Select,
+    SlideAlongSection,
     Pan,
     AddStation,
+    AddSignalBox,
     AddSection,
     QuickSection,
     BuildLine,
@@ -33,6 +35,7 @@ enum class IconId {
     SnapGrid,
     ParallelOffset,
     ResetStraight,
+    AutoLayoutLabels,
 
     // 二级抽屉与常用操作
     DrawerStations,

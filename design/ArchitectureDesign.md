@@ -1,62 +1,77 @@
 # RailWeave 核心架构与数据模型设计文档
 
-本文档基于 [ProjectPlan.md](file:///d:/CODE/Project/RailWeave/ProjectPlan.md) 的总体定位与设计原则，结合多视图布局、命令系统与数据一致性规范，明确**核心架构分层**、**各核心实体的字段定义与作用**、**图形与业务映射边界**以及**分级校验与持久化规则**，作为后续代码实现的直接依据。
+本文档基于 [ProjectPlan.md](file:///d:/CODE/Project/RailWeave/design/ProjectPlan.md) 的总体定位与设计原则，结合当前代码基线（`preRelease-0.1.0`，`13/13` CTest 全量通过，纯 C++17 核心 + Qt6 GUI）与 [StagePlan.md](file:///d:/CODE/Project/RailWeave/design/StagePlan.md) 的后续演进规划，明确**核心架构分层**、**各核心实体的字段定义与作用**、**图形与业务映射边界**以及**分级校验与持久化规则**，同时清晰标注 **`【Stage 7 演进规划】`** 预留边界。
 
 ---
 
 ## 一、总体分层架构
 
-系统采用严格的分层与关注点分离设计，确保核心数据模型不依赖任何 Qt 图形组件，绘图布局不污染铁路拓扑，同时通过 `Application Layer` 统一协调命令执行与数据变更通知：
+系统采用严格的分层与关注点分离设计（见 [CMakeLists.txt](file:///d:/CODE/Project/RailWeave/CMakeLists.txt)），确保核心数据、业务逻辑、会话命令与 `.oud2` 导入栈均为零 Qt 依赖的纯 C++17 静态库，绘图布局不污染铁路拓扑，并通过 `Application Layer` 统一协调命令执行与数据变更通知：
 
 ```text
-+-----------------------------------------------------------------------+
-|                          GUI / Editor Layer                           |
-|  Qt Widgets · 独立编辑器上下文 (Network Editor / Diagram Editor)       |
-|  QGraphicsView / QGraphicsItem（仅作数据投影，不作为数据源）             |
-+-----------------------------------------------------------------------+
-                                   |  触发 EditorCommand
-                                   v
-+-----------------------------------------------------------------------+
-|                           Application Layer                           |
-|  统一命令执行 (Undo/Redo) · 编辑工作流 · 事务控制 · DataChangedEvent 通知 |
-+-----------------------------------------------------------------------+
-          |                        |                        |
-          v                        v                        v
-+-------------------+   +---------------------+   +---------------------+
-|  Business Logic   |   |    Visualization    |   |  Validation /       |
-|  PathFinder       |   |  ViewModel /        |   |  Persistence        |
-|  RunTimeEstimator |   |  DisplayData        |   |  分级校验           |
-|  TimetableService |   |  NetworkRenderer    |   |  JSON Parser/Writer |
-|  ConflictChecker  |   |  DiagramRenderer    |   |  原子保存与版本迁移  |
-+-------------------+   +---------------------+   +---------------------+
-          |                        |                        |
-          +------------------------+------------------------+
-                                   v
-+-----------------------------------------------------------------------+
-|                            Core Data Layer                            |
-|  纯 C++ 核心数据模型（不依赖 Qt）：                                     |
-|  RailwayNetwork · TrainType · TrainNumberRange · Train · Schedule ·   |
-|  NetworkLayouts · DiagramConfigs                                      |
-+-----------------------------------------------------------------------+
++-----------------------------------------------------------------------------+
+|                         GUI / Editor Layer (railweave_gui)                  |
+|  Qt6 Widgets · 双独立工作台 (MainWindow / NetworkScene / SchedulingWorkbench)|
+|  QtSessionBridge · DiagramCanvasWidget · GraphicsItems · RouteOverlay       |
+|  Oud2ImportDialogs · NimbyOcrDialog / NimbyOcrProcessClient                 |
++-----------------------------------------------------------------------------+
+      |  触发 EditorCommand / MacroCommand               ^  std::cout / QProcess
+      v                                                  |  JSON Lines (stdin/stdout)
++-----------------------------------------+    +------------------------------+
+|   Application Layer (railweave_app)     |    | 外部 OCR 子进程边界            |
+|  纯 C++17（零 Qt 依赖）：                |    | src/ocr/nimby_ocr.py         |
+|  ProjectSession (Undo/Redo 栈, mergeWith|    | (--serve / --window PaddleOCR)|
+|  BatchUpdateGuard, DataChangedEvent)    |    +------------------------------+
+|  Commands / TrainCommands / LayoutFmt   |
++-----------------------------------------+
+      |                        |
+      |                        v
+      |         +-----------------------------------------+
+      |         |      Import Layer (railweave_import)    |
+      |         |  纯 C++17（零 Qt 依赖，链接 app）：      |
+      |         |  Oud2Parser · Oud2TopologyBuilder       |
+      |         |  MultiOud2Stitcher · Oud2TrainExtractor |
+      |         |  CrossFileTrainLinker                   |
+      |         +-----------------------------------------+
+      v                        |
++-----------------------------------------------------------------------------+
+|                        Business Logic Layer (railweave_logic)               |
+|  纯 C++17（零 Qt 依赖）：                                                    |
+|  PathFinder · RouteService · TimeUtils · TimetableService · DiagramService  |
+|  RunTimeCalibrator · ConflictChecker · MeetingAnalyzer · AssistScheduler    |
+|  StationMatcher · NimbyLineParser · NimbyRouteMatcher                       |
++-----------------------------------------------------------------------------+
+                                       |
+                                       v
++-----------------------------------------------------------------------------+
+|                  Core Data / Validation / Persistence (railweave_core)      |
+|  纯 C++17（零 Qt 依赖，无外部三方库）：                                      |
+|  Data (RailwayNetwork, TrainType, Train, NetworkLayout, DiagramConfig, ...) |
+|  Validation (ProjectValidator 四级校验) · Json (railweave::json::JsonValue)  |
+|  Persistence (ProjectParser, ProjectWriter, 原子保存与恢复快照)              |
++-----------------------------------------------------------------------------+
 ```
 
 ### 核心架构边界约束
-1. **Core Data 与 Persistence 保持纯 C++**：不依赖 `QtWidgets` / `QtGui`（建议使用标准库 + `nlohmann/json`），使核心逻辑、校验与单元测试可脱离 Qt 事件循环独立运行。
-2. **拓扑与布局严格分离**：坐标、控制点、颜色等视觉信息保存在独立的多套 `NetworkLayout` 中，不写入 `Station` 或 `Section`。
-3. **单一权威来源**：
+1. **Core / Logic / App / Import 全链路纯 C++17 且零 Qt 依赖**：`railweave_core` 不依赖任何外部库，使用自研轻量 [Json.h](file:///d:/CODE/Project/RailWeave/src/core/Json.h)（`railweave::json::JsonValue`，区分 `int64_t` 与 `double` 以保障时刻与 ID 精度），使核心模型、逻辑算法、命令事务与 13 项 CTest 中的纯核心测试可完全脱离 Qt 事件循环独立运行。
+2. **外部 OCR 子进程隔离**：PaddleOCR 推理位于独立的 [nimby_ocr.py](file:///d:/CODE/Project/RailWeave/src/ocr/nimby_ocr.py)，仅由 GUI 层的 `NimbyOcrProcessClient` 通过 `QProcess` 以 `--serve`（常驻 JSON Lines）或 `--window` 方式调用，核心层与逻辑层不包含 Python 或图像识别库依赖。
+3. **拓扑与布局严格分离**：坐标、控制点、颜色等视觉信息保存在独立的多套 `NetworkLayout` 中，不写入 `Station` 或 `Section`。
+4. **单一权威来源**：
    - `RailwayNetwork` 是拓扑连接关系的唯一权威（运行时邻接表仅为派生缓存）。
    - `Section.sectionNetId` 是区间归属的唯一权威（不在 `SectionNet` 中持久化第二份成员列表）。
-   - `QGraphicsItem` 仅持有对应实体的 ID 并反映 `NetworkLayout` / `ViewModel`，绝不将 `QGraphicsItem::pos()` 作为唯一数据源。
-4. **独立编辑上下文**：`Network Editor`（二维空间编辑器）与 `Diagram Editor`（时间—路径编辑器）各自拥有独立的交互与坐标计算逻辑，仅共用工程管理、核心数据、`EditorCommand` 与属性面板框架。
+   - `QGraphicsItem` 仅持有对应实体的 ID 并反映 `NetworkLayout` / `ProjectDocument`，绝不将 `QGraphicsItem::pos()` 作为唯一数据源。
+5. **独立编辑上下文**：线路图编辑器（`NetworkScene` / `NetworkView`）与排图运行图工作台（`SchedulingWorkbench` / `DiagramCanvasWidget`）各自拥有独立的交互与坐标计算逻辑，仅共用 `QtSessionBridge`、`ProjectSession`、`EditorCommand` 与核心数据模型。
 
 ---
 
 ## 二、Core Data：通用基础约定
 
+所有基础类型定义于 [Data.h](file:///d:/CODE/Project/RailWeave/src/core/Data.h)（`namespace railweave::core`）：
+
 | 约定项 | 设计方案 | 作用与原因 |
 | :--- | :--- | :--- |
 | **实体 ID** | 唯一标识符（`StationID` / `SectionID` / `SectionNetID` / `LineID` / `TrainTypeID` / `TrainID` / `OccurrenceID` / `ScheduleID` / `LayoutID` / `DiagramID` / `NumberRangeID`，均基于 `std::string`） | 所有实体通过 ID 建立关联，避免因创建顺序或数组下标变化导致引用失效，且便于工程合并与导入。 |
-| **绝对时刻 (`ServiceTime`)** | **使用 `int64_t` 秒数**（以运营日 `00:00:00` 为基准，允许 `>= 86400` 即 `24:00` 之后） | 表示运营日内的时间点（如到达、出发、通过时刻）。避免使用会按 24 小时回绕的 `QTime`，原生支持跨午夜运行列车，显示时再格式化为 `HH:mm` 或 `HH:mm:ss`。 |
+| **绝对时刻 (`ServiceTime`)** | **使用 `int64_t` 秒数**（以运营日 `00:00:00` 为基准，允许 `>= 86400` 即 `24:00` 之后） | 表示运营日内的时间点（如到达、出发、通过时刻）。避免使用会按 24 小时回绕的 `QTime`，原生支持跨午夜运行列车，显示时由 `TimeFormatter` 格式化为 `HH:mm` / `HH:mm:ss` 或 `HH:mm(+1)`。 |
 | **持续时间 (`Duration`)** | **使用 `int64_t` 非负秒数** | 表示时间长度（如 `Section.baseRunTime`、`Section.minHeadway`、停站时间）。与 `ServiceTime` 类型隔离，防止误将时间长度当作时钟时刻格式化或将两个时刻相加。 |
 | **空时间/缺失状态** | 使用 `std::optional<ServiceTime>` / `std::optional<Duration>` | 明确区分“始发无到达时间 / 终到无出发时间 / 未设置”与 `00:00:00` 或 `0` 秒。 |
 
@@ -72,15 +87,20 @@
 | `id` | `StationID` | 必填 | 车站全局唯一标识。 |
 | `name` | `std::string` | 必填 | 车站正式名称（如 `"北京南"`）。 |
 | `shortName` | `std::string` | `""` | 车站简称或站码（可选），用于运行图紧凑标注、车站时刻表或 OCR 模糊匹配。 |
-| `level` | `int` | `0` | **车站等级（范围 `0–10`）**。`0` 为最低等级，由用户输入；在 GUI 中显示为“车站规模”，供后续自动化排图规则使用（如“自动通过 0 级车站”）。 |
+| `level` | `int` | `0` | **车站等级（范围 `0–10`）**。`0` 为最低等级，由用户输入；在 GUI 中显示为“车站规模”，供自动排图预设规则使用（如 `ByStationLevel` 按站级决定停靠/通过）。 |
 | `notes` | `std::string` | `""` | 备注信息（可选）。 |
+
+> **`【Stage 7 演进规划】` 节点类型与咽喉进路扩展（未在 `preRelease-0.1.0` 实现）**：
+> 后续阶段（Stage 7A）将直接在 `Station` 上正交扩展以下两项属性，使“独立信号场”与“普通车站的站内信号场”复用同一拓扑容器与编辑体系：
+> - `StationKind kind = StationKind::Station`：区分 `Station`（普通客运车站，不限制连接区间数，可停站/始发/终到/折返）与 `SignalBox`（独立信号场/线路所，禁止客运停站与作为列车首末站）；
+> - `std::vector<SectionTransition> forbiddenTransitions`：按有序区间对 `(fromSectionId -> toSectionId)` 定义的黑名单（默认空表示全部合法区间对放行；第一版采用允许/禁止**二态方案 A**，同时管控独立信号场与普通车站的“站内信号场”，并预留未来扩展 `TurnbackOnly` 三态的空间）。
 
 ### 2. `StationLevelConfig`（车站等级名称配置）
 项目级配置对象（**不存储在单个 `Station` 内**），负责将 `0–10` 的数字等级映射为可读规模名称，确保全网展示统一。
 
 | 字段名 | 类型 | 作用说明 |
 | :--- | :--- | :--- |
-| `levelNames` | `std::array<std::string, 11>` | 索引 `0–10` 对应的规模名称。系统内置默认映射（如 `0:"极小"`, `1:"微"`, `2:"较小"`, `3:"小"`, `4:"中下"`, `5:"中等"`, `6:"中上"`, `7:"较大"`, `8:"大"`, `9:"特大"`, `10:"枢纽"`），允许用户自定义修改。 |
+| `levelNames` | `std::array<std::string, 11>` | 索引 `0–10` 对应的规模名称。系统内置默认映射（`0:"极小"`、`1:"微"`、`2:"较小"`、`3:"小"`、`4:"中下"`、`5:"中等"`、`6:"中上"`、`7:"较大"`、`8:"大"`、`9:"特大"`、`10:"枢纽"`），允许用户自定义修改。 |
 
 ### 3. `Section`（物理区间）
 表示两个车站之间的一条独立物理区间资源（类似站间的一条“股道/通道”）。同一对车站之间允许存在多条 `Section`。
@@ -93,21 +113,21 @@
 | `name` | `std::string` | `""` | 区间名称或股道标识（如 `"上行正线"`、`"快线"`），用于同站间多区间辨识，可为空。 |
 | `startStationId` | `StationID` | 必填 | 区间起始端点车站 ID。 |
 | `endStationId` | `StationID` | 必填 | 区间结束端点车站 ID。 |
-| `baseRunTime` | `std::optional<Duration>` | `nullopt` | **基准运行时间（持续时间，秒）**：仅用于 `RunTimeEstimator` 估算高等级列车通过时间或自动填充缺失时刻（不参与 `PathFinder` 寻路）。可由用户设定，或通过“基准车次（如最低等级各停列车）”显式校准。 |
+| `baseRunTime` | `std::optional<Duration>` | `nullopt` | **基准运行时间（持续时间，秒）**：用于 `DiagramService`（按比例分配运行图站间距、排图计划推算时刻及未填时刻 `Pass` 站线性插值），并可由 `RunTimeCalibrator` 根据既有列车实测运行时分（中位数/最小值）显式校准；不参与 `PathFinder` 寻路。 |
 | `direction` | `SectionDirection` | `Bidirectional` | 通行方向限制枚举：`Bidirectional`（双向）、`ForwardOnly`（仅 `start -> end`）、`BackwardOnly`（仅 `end -> start`）。 |
 | `sectionNetId` | `SectionNetID` | 必填 | **区间归属的唯一权威字段**：指向所属的 `SectionNet` ID（一个 `Section` 只能归属一个 `SectionNet`）。 |
-| `minHeadway` | `std::optional<Duration>` | `nullopt` | 最小追踪间隔（秒，预留字段），供后期冲突检测使用。 |
+| `minHeadway` | `std::optional<Duration>` | `nullopt` | 最小追踪间隔（秒，可选），供 `ProjectValidator::validateBusinessWarnings` 与 `ConflictChecker` 进行同向追踪间隔检测。 |
 
 ### 4. `SectionNet`（区间逻辑管理集合）
 用于对物理区间进行逻辑分组与路网筛选（如区分“默认路网”、“快线网”、“货运外绕线”），**不承担全局路径顺序职责，不持久化重复的 `sectionIds` 列表**。
 
-> **初始化与默认模式**：取消原 `CoreNet` 与 `SubNet` 的初始化设定，新建工程时系统仅默认创建一个 **`DefaultNet`**，且**默认开启复线模式（`isDoubleLine = true`）**。首次在两站之间新建区间时，无论是建双向单线还是建对向双线，都可以直接放入 `DefaultNet` 中，避免语义混乱。
+> **初始化与默认模式**：新建工程时系统默认创建一个 **`DefaultNet`**（`id = "default"`, `isDefault = true`），且**默认开启复线模式（`isDoubleLine = true`）**。首次在两站之间新建区间时，无论是建双向单线还是建对向双线，都可以直接放入 `DefaultNet` 中，避免语义混乱。
 
 | 字段名 | 类型 | 默认值 | 作用说明 |
 | :--- | :--- | :--- | :--- |
 | `id` | `SectionNetID` | 必填 | 集合唯一标识。 |
 | `name` | `std::string` | 必填 | 集合名称（默认集合为 `"DefaultNet"`，用户可新建自定义名称）。 |
-| `isDoubleLine` | `bool` | `true` | **单/复线模式标识**：`false (0)` 表示单线网，`true (1)` 表示复线网。 |
+| `isDoubleLine` | `bool` | `true` | **单/复线模式标识**：`false` 表示单线网，`true` 表示复线网。 |
 | `isDefault` | `bool` | `false` | 标记是否为系统默认创建的 `DefaultNet`。 |
 
 > **`isDoubleLine` 的站间约束说明**：
@@ -121,7 +141,7 @@
 > | **2** | 必须为 **1 条仅允许 `A→B` + 1 条仅允许 `B→A`**（两条独立反向轨道，不允许同向或包含 `Bidirectional`） |
 > | **3 及以上** | 不允许 |
 
-> **后续扩展预留**：当前 `isDoubleLine` 作为 `SectionNet` 级别的全局属性，要求同一集合内所有站间遵循统一的单/复线模式。若未来需要支持同一线路中部分区间单线、部分区间复线的混合场景（如"单改复"过渡段），可将单/复线属性下沉到**站对级别**。当前阶段校验接口应避免将 `isDoubleLine` 硬编码为唯一判断路径，以便后续平滑扩展。
+> **后续扩展预留**：当前 `isDoubleLine` 作为 `SectionNet` 级别的全局属性，通过 `RailwayNetwork::validateSectionPlacementInNet` 统一校验。若未来需要支持同一集合内混合单复线的过渡段，可将单/复线属性下沉到站对级别而不破坏外部接口。
 
 ### 5. `Line`（逻辑线路）
 表示一条有序的逻辑铁路线路，承担“组织车站与区间顺序”的职责。
@@ -131,25 +151,29 @@
 | `id` | `LineID` | 逻辑线路唯一标识。 |
 | `name` | `std::string` | 线路名称（如 `"京沪线"`）。 |
 | `stationIds` | `std::vector<StationID>` | 有序车站 ID 列表（长度为 `N`）。 |
-| `sectionIds` | `std::vector<SectionID>` | 与相邻车站严格对应的有序区间 ID 列表（长度必须为 `N - 1`）。显式指定在多复线情况下该线路实际走哪一条 `Section`。 |
+| `sectionIds` | `std::vector<SectionID>` | 与相邻车站严格对应的有序区间 ID 列表（当 `N >= 2` 时长度必须为 `N - 1`）。显式指定在多复线情况下该线路实际走哪一条 `Section`。 |
 | `parentLineId` | `std::optional<LineID>` | 可选父线路 ID，用于将支线在界面上归组到主线下管理，同时保持每条 `Line` 本身仍是线性有序结构。 |
 
 ### 6. `RailwayNetwork`（顶层路网容器与统一查询接口）
-整个铁路基础数据的唯一权威容器。内部维护**运行时派生索引**（邻接表及 `SectionNet -> SectionID` 反向索引，不持久化，随增删改同步更新），并对外提供统一查询接口，禁止外部模块直接操作内部索引结构：
+整个铁路基础数据的唯一权威容器。内部维护**运行时派生索引**（`stationAdjacency_` 邻接表及 `netSectionsIndex_` 反向索引，不持久化，随增删改与 `rebuildIndices()` 同步更新），并对外提供统一查询接口：
 
 - **数据存储**：`stations`、`sections`、`sectionNets`、`lines`、`stationLevelConfig`。
 - **统一拓扑查询接口**：
-  - `getStation(StationID)` / `getSection(SectionID)` / `getSectionNet(SectionNetID)`
+  - `getStation(StationID)` / `getSection(SectionID)` / `getSectionNet(SectionNetID)` / `getLine(LineID)`
   - `getConnectedSections(StationID)`：获取与指定车站相连的所有区间
   - `getAdjacentStations(StationID)`：获取相邻车站列表
   - `getSectionsBetween(StationID a, StationID b)`：获取两站之间的所有平行区间
   - `getSectionsInNet(SectionNetID)`：通过派生索引快速获取某逻辑集合下的所有区间
+  - `validateSectionPlacementInNet(const Section& candidate, const SectionID* excludeSectionId)`：校验单复线物理方向放置规则
+
+> **`【Stage 7 演进规划】` 节点进路判定查询接口（未在 `preRelease-0.1.0` 实现）**：
+> 后续 Stage 7A 将在 `RailwayNetwork` 新增 `canSectionEnterStation()`、`canSectionLeaveStation()` 与核心统一判定接口 `isNodeTransitionAllowed(nodeId, inSecId, outSecId, allowSameSectionTurnback)`：先核验入/出区间合法性，再按方案 A 拦截独立信号场的同轨折返与任意节点 `forbiddenTransitions` 中被禁止的区间对（普通车站的同轨折返仅在显式 `ViaKind::Turnback` 时放行，复线异轨同站对折返默认放行并受黑名单控制），供 `PathFinder` 状态空间寻路与 `ProjectValidator` 共用。
 
 ---
 
 ## 四、Core Data：列车与时刻域
 
-> **架构精简说明**：已移除 `Vehicle` 实体及车辆性能/动力学相关数据，轻量化聚焦于列车种别、路径与时刻表呈现；编组信息作为 `Train` 上的可选纯文本备注。
+> **架构精简说明**：已移除 `Vehicle` 实体及车辆性能/动力学相关数据，轻量化聚焦于列车种别、路径与时刻表呈现；编组信息作为 `Train.formation` 上的可选纯文本备注。
 
 ### 1. `TrainType`（列车种别）
 管理列车等级、时刻表简称与两层分类继承关系。
@@ -158,13 +182,13 @@
 | :--- | :--- | :--- | :--- |
 | `id` | `TrainTypeID` | 必填 | 种别唯一标识。 |
 | `name` | `std::string` | 必填 | 完整种别名称（如 `"特急"`、`"特急西海"`、`"各停"`）。 |
-| `diaName` | `std::string` | `""` | **时刻表简称**（如 `"特"`、`"西海"`、`"普"`），用于在运行图与“查看车站时刻表”功能中简洁展示。 |
+| `diaName` | `std::string` | `""` | **时刻表简称**（如 `"特"`、`"西海"`、`"普"`），用于在运行图与车站时刻表中简洁展示。 |
 | `parentTypeId` | `std::optional<TrainTypeID>` | `nullopt` | **父种别 ID**。用于分层管理（如 `"特急西海"` 的父种别为 `"特急"`）。严格限制为**最多两层**：拥有 `parentTypeId` 的种别不能再作为其他种别的父种别。 |
-| `level` | `int` | `0` | **种别等级**（如 `各停=0`, `快速=3`, `特急=6`）。若存在 `parentTypeId`，则**与父种别共享同一等级**（以父种别为准）。 |
-| `defaultStopLevel` | `int` | `0` | 自动化排图时的默认停站车站等级阈值（预留）：例如设为 `5` 时，自动排图默认仅停靠 `Station.level >= 5` 的车站，其余自动设为通过。 |
-| `runTimeFactor` | `double` | `1.0` | 运行时间缩放系数（预留）：供 `RunTimeEstimator` 结合 `Section.baseRunTime` 估算不同等级车种的区间运行时间。 |
-| `color` | `std::string` | `"#000000"` | 运行图默认显示颜色（子种别可继承父种别或单独覆盖）。 |
-| `lineStyle` | `LineStyleEnum` | `Solid` | 运行线型（实线/虚线/点划线等）。 |
+| `level` | `int` | `0` | **种别等级**（如 `各停=0`, `快速=3`, `特急=6`）。若存在 `parentTypeId`，`ProjectDocument::getEffectiveTrainTypeLevel()` 以父种别为准。 |
+| `defaultStopLevel` | `int` | `0` | 自动排图时的默认停站车站等级阈值：供 `TimetableService::initializeSchedule(..., ByStationLevel)` 与 `DiagramService::applyStopPresetToPlan` 判定 `Station.level >= defaultStopLevel` 停站、其余通过。 |
+| `runTimeFactor` | `double` | `1.0` | 运行时间缩放系数（需 `> 0`）：供 `DiagramService::generateScheduleFromPlan` 结合 `Section.baseRunTime` 推算不同等级车种的区间运行时间。 |
+| `color` | `std::string` | `"#000000"` | 运行图默认显示颜色（支持子种别继承或覆盖）。 |
+| `lineStyle` | `LineStyleEnum` | `Solid` | 运行线型（`Solid` / `Dashed` / `Dotted` / `DashDot`）。 |
 
 ### 2. `RouteOccurrence` 与 `TrainRoute`（列车实际运行路径）
 用于精确表达环线、折返、三角线等**同一车站被多次经过**的路径。
@@ -174,9 +198,8 @@
   - `stationId` (`StationID`)：对应的车站 ID。
 
 > **`occurrenceId` 生成与稳定性约定**：
-> - 采用 UUID 或单调递增且**从不复用**的序号，保证在工程生命周期内全局唯一。
-> - 路径编辑（插入、删除中间站点）时，**未受影响的站点保持原 `occurrenceId` 不变**，仅为新增站点分配新 ID。
-> - 此稳定性是 `ScheduleRecord.occurrenceId` 引用完整性的基础：只要 `occurrenceId` 不变，对应的时刻绑定即可在路径编辑和 Undo/Redo 过程中安全保留。
+> - 采用工程会话递增且**从不复用**的稳定 ID（`ProjectSession::generateId` 等），保证在工程生命周期内全局唯一。
+> - 路径编辑（插入、删除中间站点）时，**未受影响的站点保持原 `occurrenceId` 不变**（通过 `RouteService::diffAndAlignRoute` / `reconcileSchedule` 对齐），仅为新增站点分配新 ID。
 > - 序列化与反序列化时直接持久化 `occurrenceId`，加载后不重新生成。
 - **`TrainRoute`**（列车完整路径）：
   - `occurrences` (`std::vector<RouteOccurrence>`)：有序的车站访问列表（长度 `N`）。
@@ -192,16 +215,18 @@
 | `occurrenceId` | `OccurrenceID` | **绑定到 `TrainRoute` 中的具体某次访问**，而不是仅绑 `StationID`，从而准确区分同一车站的多次到发。 |
 | `stationId` | `StationID` | 对应的车站 ID（用于快速检索与一致性校验）。 |
 | `arrivalTime` | `std::optional<ServiceTime>` | 到达时刻（秒，可为空）。 |
-| `departureTime` | `std::optional<ServiceTime>` | 出发时刻（秒，可为空）。 |
+| `departureTime` | `std::optional<ServiceTime>` | 出发/通过时刻（秒，可为空）。 |
 | `stopType` | `StopType` | 停站状态枚举：`Stop`（停车）、`Pass`（通过）、`None`（无对应时刻）。 |
-| `platform` | `std::string` | 停靠站台/股道文本（可选预留，如 `"1"`、`"3B"`，纯展示用，供车站时刻表显示）。 |
+| `platform` | `std::string` | 停靠站台/股道文本（可选，如 `"1"`、`"3B"`，用于车站时刻表与股道冲突检查）。 |
 
-> **`StopType` 与到发时刻的明确语义约定**（避免同一状态出现多种数据表达）：
+> **`StopType` 与到发时刻的明确语义约定**（已在 [Validation.cpp](file:///d:/CODE/Project/RailWeave/src/core/Validation.cpp) 与 [DiagramService.cpp](file:///d:/CODE/Project/RailWeave/src/logic/DiagramService.cpp) 中实现）：
 > - **始发站 (`Stop`)**：`arrivalTime` 为空，`departureTime` 有值。
-> - **中间停车站 (`Stop`)**：`arrivalTime` 有值，`departureTime` 有值（允许相等表示零秒技术停车，一般 `arrivalTime <= departureTime`）。
-> - **通过站 (`Pass`)**：统一使用 `departureTime` 记录通过时刻，`arrivalTime` 为空。
+> - **中间停车站 (`Stop`)**：`arrivalTime` 有值，`departureTime` 有值（允许相等表示零秒技术停车，要求 `arrivalTime <= departureTime`）。
+> - **通过站 (`Pass`)**（同时兼容以下两种状态）：
+>   1. **记录通过时刻**：仅 `departureTime` 有值，`arrivalTime` 必须为空（若 `arrivalTime` 非空则触发 `PASS_HAS_ARRIVAL_TIME` 结构错误）；
+>   2. **未填时刻通过**：`arrivalTime` 与 `departureTime` 均为空（常见于 `ByStationLevel` 骨架或快速排图），由 `DiagramService::buildDisplayData` 与 `ConflictChecker::extractTrainTraversals` 在前后有效时刻锚点之间，按区间 `baseRunTime` 权重（无则按回退时长或等距）**运行时线性插值**绘制连续运行线并检测冲突，既不修改原 `ScheduleRecord`，也不在时刻表矩阵中伪造打印数字。
 > - **终到站 (`Stop`)**：`arrivalTime` 有值，`departureTime` 为空。
-> - **无时刻 (`None`)**：`arrivalTime` 与 `departureTime` 均为空。
+> - **无时刻 (`None`)**：`arrivalTime` 与 `departureTime` 均为空（携带时刻则触发 `STOP_TYPE_NONE_HAS_TIME`）。
 
 - **`Schedule`**（整趟列车时刻表）：
   - `id` (`ScheduleID`)：时刻表唯一标识。
@@ -225,7 +250,7 @@
 | `syncWithBase` | `bool` | `false` | `true` 时随基底列车修改停站或时刻表，通过命令系统自动按 `baseTimeOffsetSeconds` 同步更新时刻表（支持原子 Undo/Redo）。 |
 | `baseTimeOffsetSeconds` | `int64_t` | `0` | 相对基底列车首站发车时刻的时间偏移（秒）。 |
 
-> **多时刻表迁移预留说明**：当前 `route` 与 `schedule` 直接作为 `Train` 的内嵌成员，满足"一车一时刻表"的初期需求。若未来需要支持同一列车的多版本时刻表（如平日/周末/节假日班次），可将 `Schedule` 提升为独立实体，以 `TrainID` + 时刻表版本组合索引。当前阶段不需要实现，但在设计 `Schedule` 相关接口时应避免对"一个 Train 恰好有一个 Schedule"做硬性假设。
+> **多时刻表迁移预留说明**：当前 `route` 与 `schedule` 直接作为 `Train` 的内嵌成员，满足“一车一时刻表”的当前需求。若未来需要支持同一列车的多版本时刻表（如平日/周末/节假日班次），可将 `Schedule` 提升为独立实体，以 `TrainID` + 时刻表版本组合索引。
 
 ### 5. `TrainNumberRange`（自定义车次号段）
 用于定义可复用的车次编号规范（如 `G1-G499 / 高铁`），支持新建列车或按时间段批量生成车次时自动扫描并分配尚未占用的车次号（`allocateUnusedTrainNumbers` 会按步长依次尝试区间内编号并跳过已被现有列车占用的车次号）。
@@ -250,55 +275,68 @@
 
 - **`NetworkLayout`**（单个线路图布局文档）：
   - `id` (`LayoutID`)、`name`（布局名称）
-  - `layoutConfig`：画布默认范围、缩放比例、背景网格等视图配置
-  - `stationLayouts` (`map<StationID, StationLayout>`)：保存车站场景坐标 `pos (x, y)`、标签偏移 `(dx, dy)`、显示状态 `visible`
-  - `sectionLayouts` (`map<SectionID, SectionLayout>`)：保存**相对于区间端点的局部偏移控制点**（确保拖动车站时区间曲线自然跟随变形）、平行偏移、线型颜色与显示状态
-  - `lineLayouts` (`map<LineID, LineLayout>`)：保存逻辑线路的显示颜色、线宽与显隐状态
-  - `newEntityPolicy` (`NewEntityPolicy`)：新实体加入策略枚举：`AutoAdd`（新创建的车站/区间自动加入此布局并分配默认位置，适用于"全网总览"视图）、`ManualAdd`（新实体默认不出现在此布局中，用户需手动添加，适用于局部视图）。若未显式设置，默认行为为**仅在当前活动的 Layout 中自动添加新创建实体的视觉记录**，其余 Layout 不受影响。
+  - `layoutConfig`：画布默认范围（`minX/minY/maxX/maxY`）、`defaultZoom`、`showGrid`、`gridSize`、`snapToGrid`、`scrollX/scrollY`
+  - `stationLayouts` (`unordered_map<StationID, StationLayout>`)：保存车站场景坐标 `pos (x, y)`、标签偏移 `labelOffset (dx, dy)`、显示状态 `visible`
+  - `sectionLayouts` (`unordered_map<SectionID, SectionLayout>`)：保存**相对于区间端点的局部偏移控制点** `controlPoints`（确保拖动车站时区间曲线自然跟随变形）、`parallelOffset`、`color` 与 `visible`
+  - `lineLayouts` (`unordered_map<LineID, LineLayout>`)：保存逻辑线路的显示颜色 `color`、线宽 `width` 与 `visible`
+  - `newEntityPolicy` (`NewEntityPolicy`)：新实体加入策略枚举：`AutoAdd`（新创建的车站/区间自动加入此布局并分配默认位置）、`ManualAdd`（新实体默认不自动加入此布局）。默认策略仅主动维护当前活动布局及配置为 `AutoAdd` 的布局，其余局部视图不受影响。
 
-### 2. 统一空间坐标体系与映射层
+### 2. 统一空间坐标体系与图元映射层
 - **坐标体系规范**：
   1. **Scene Coordinates（场景坐标）**：`StationLayout.pos` 持久化在场景坐标系中。
-  2. **View Coordinates（视图坐标）**：用户缩放、平移仅改变 `QGraphicsView` 的变换矩阵，绝不修改布局数据。
+  2. **View Coordinates（视图坐标）**：用户缩放、平移仅改变 `QGraphicsView`（`NetworkView`）的变换矩阵，绝不修改布局数据。
   3. **Local Coordinates（局部坐标）**：图元内部绘制使用局部坐标；区间控制点采用相对于起讫站点的局部偏移。
-- **图形映射原则**：`QGraphicsScene` 中的 `StationGraphicsItem`、`SectionGraphicsItem`、`LineGraphicsItem` 各自持有对应的实体 ID，仅负责渲染与交互转发。拖动车站时生成 `MoveStationCommand` 修改 `StationLayout`，再通知对应视图更新。
+- **实际图形图元映射（[GraphicsItems.h](file:///d:/CODE/Project/RailWeave/src/gui/GraphicsItems.h) 与 [RouteOverlay.h](file:///d:/CODE/Project/RailWeave/src/gui/RouteOverlay.h)）**：
+  - `NetworkScene`（继承 `QGraphicsScene`）中的核心交互图元包括：**`StationGraphicsItem`**（含子图元 **`StationLabelItem`**）、**`SectionGraphicsItem`**、**`ControlPointHandleItem`**（选中区间后显示的贝塞尔曲线控制点手柄），以及纯视觉路径叠加层 **`RouteOverlay`**（绘制列车运行路径、方向箭头与站序徽标，不修改模型）。
+  - 逻辑线路 `Line` **不存在单独的 `LineGraphicsItem` 图元**，而是通过视图参数 `RenderOptions`（`ColoringMode::ByLine` / `BySectionNet` / `Uniform` 及 `highlightedLineId`）动态为各物理区间 `SectionGraphicsItem` 着色与高亮。
+  - 拖动车站或控制点时，图元向 `NetworkScene` 转发回调并生成 `MoveStationCommand` / `ModifySectionLayoutCommand` 修改 `NetworkLayout`，再通过变更事件局部同步图元。
 
-### 3. `DiagramConfig` 与 `DiagramRouteMapping`（运行图展示与路径映射）
+### 3. `DiagramConfig`、运行图坐标方向与运行时派生状态
 严格区分 **`TrainRoute`（列车实际经过什么地方）** 与 **`DiagramRoute`（运行图以什么路径作为展示轴）**。
 
-- **`DiagramConfig`**（单个运行图视图配置）：
+- **`DiagramConfig`**（持久化于工程文件的运行图视图配置）：
   - `id` (`DiagramID`)、`name`（运行图名称）
-  - `diagramRoute`：运行图横轴（或站序轴）所使用的展示路径（有序 `RouteOccurrence` 列表与 `SectionID` 列表）
-  - `timeRange` & `viewState`：时间轴起止范围、缩放比例与滚动状态
-- **`DiagramRouteMapping`**（路径映射结构，P0 预留边界）：
-  - 负责将每趟列车 `TrainRoute` 中的 `RouteOccurrence` 映射到当前 `DiagramRoute` 的站序位置上，用于处理跳站、跨线运行以及同一车站在运行图中出现多次的精确对齐。
+  - `diagramRoute`：运行图展示路径（有序 `occurrences` 列表与 `sectionIds` 列表）
+  - `timeStart` / `timeEnd`（`ServiceTime`）：展示时间窗起止范围（默认 `0` ~ `86400`）
+  - `viewState`（`DiagramViewState`）：保存 `zoomX`、`zoomY`、`scrollX`、`scrollY`
+- **工作台实际坐标映射（[DiagramCanvasWidget.h](file:///d:/CODE/Project/RailWeave/src/gui/DiagramCanvasWidget.h) 与 [DiagramService.h](file:///d:/CODE/Project/RailWeave/src/logic/DiagramService.h)）**：
+  - 运行图工作台采用 **横轴 X = 运营日时间（`ServiceTime`）、纵轴 Y = 站序路径（`diagramRoute` / `DiagramAxis`）**。
+  - `DiagramViewState`（以及画布运行时缩放/平移、`DiagramRenderOptions`）仅表示视图展示状态，绝不污染路网拓扑与时刻数据。
+- **`DiagramRouteMapping` 与运行图派生数据结构（非持久化运行时数据）**：
+  - `DiagramRouteMapping`（`Data.h` 中的结构边界）与 `DiagramService` 生成的 `DiagramAxis`、`DiagramDisplayData`、`DiagramStationRow`、`DiagramTrainRun`、`DiagramTrainSegment`、`AxisTimetableColumn`、`TrainSchedulePlan`、`StationStopRule` 均为运行时派生结构，按需重建而不写入 `.rwproj` 文件。
+  - **`【Stage 7 演进规划】` Stage 7B 不完全车次进/出表起终点标注**：后续将在 `DiagramService.h` 的运行时派生结构中扩充 **`AxisTimetableSpan`**（记录连续在轴区段的 `enterAxisRow`、`exitAxisRow`、`startsOutsideAxis`、`endsOutsideAxis`、`originStationName`、`destinationStationName`）及 `DiagramStationRow::isSignalBox` / `DiagramTrainSegment` 端点标签字段，用于在纵轴时刻表矩阵外延行/邻格和运行图线段首末渲染外线始发/终到站名。该能力完全基于现有 `TrainRoute` 在逻辑投影与 GUI 渲染两层派生，**不改动 `ProjectDocument` 持久化格式**。
 
 ### 4. `ProjectDocument`（工程文件顶层结构）
 ```text
-ProjectDocument
-├── schemaVersion        (文件格式版本号)
+ProjectDocument (src/core/Data.h)
+├── schemaVersion        (文件格式版本号，当前为 1)
 ├── railwayNetwork       (唯一权威拓扑：Station / Section / SectionNet / Line / StationLevelConfig)
 ├── trainTypes           (列车种别集合)
 ├── trains               (列车及时刻表集合)
-├── networkLayouts       (多套独立线路图布局：Layout_Overview, Layout_MainLine, ...)
-├── diagramConfigs       (多套独立运行图配置：Diagram_01, Diagram_02, ...)
-└── trainNumberRanges    (自定义列车车次号段集合：map<NumberRangeID, TrainNumberRange>)
+├── networkLayouts       (多套独立线路图布局：layout_default, ...)
+├── diagramConfigs       (多套独立运行图配置)
+└── trainNumberRanges    (自定义列车车次号段集合：unordered_map<NumberRangeID, TrainNumberRange>)
 ```
 
 ---
 
 ## 六、Application Layer：命令系统与变更通知
 
-### 1. 统一命令系统（`EditorCommand`）
-所有对核心数据或布局数据的修改（创建/删除车站、移动车站、调整区间归属、修改时刻等）统一通过基于命令模式（如 `QUndoStack` / `EditorCommand`）的操作封装，**保证鼠标拖拽与属性面板修改共用同一套逻辑**，并天然支持 Undo/Redo 与工程脏状态（Dirty Flag）追踪：
-- `CreateStationCommand` / `DeleteStationCommand` / `MoveStationCommand`
-- `CreateSectionCommand` / `ChangeSectionNetCommand` / `MoveControlPointCommand`
-- `ModifyScheduleCommand` / `InitializeScheduleCommand` / `ShiftScheduleCommand` / `FillInterpolationCommand` / `CalibrateRunTimeCommand` / `EditLineCommand`
-- `SetTrainTemplateOptionsCommand` / `CreateTrainNumberRangeCommand` / `ModifyTrainNumberRangeCommand` / `DeleteTrainNumberRangeCommand` / `buildBatchGenerateByTimeRangeCommand`（支持基于起止时间与间隔批量生成子车次，并在修改基底列车时刻/停站时通过上述时刻命令自动同步全部 `syncWithBase` 子车次，单次 Undo 可原子还原基底与派生子车次）
-- `MacroCommand`（复合命令）：包含一组有序子命令，作为**单个原子操作**推入 `QUndoStack`。Execute 时正序执行所有子命令，Undo 时逆序撤回。用于封装级联操作（如删除车站时需同步删除关联区间、清理 Line 引用、移除 Layout 记录和相关 ScheduleRecord）和批量操作（如多选车站后批量移动、批量删除或按时间段批量生成子车次），确保用户单次 Undo 即可完整回退。
+### 1. 纯 C++17 会话管理与统一命令系统（`ProjectSession` + `EditorCommand`）
+所有对核心数据或布局数据的修改统一封装为纯 C++17 命令对象 `EditorCommand`（定义于 [Commands.h](file:///d:/CODE/Project/RailWeave/src/app/Commands.h) 与 [TrainCommands.h](file:///d:/CODE/Project/RailWeave/src/app/TrainCommands.h)），由纯 C++ 会话容器 **`app::ProjectSession`**（[ProjectSession.h](file:///d:/CODE/Project/RailWeave/src/app/ProjectSession.h)，**不使用 `QUndoStack`**）直接管理撤销/重做栈（`stack_` 与 `cursor_`）、保存点游标（`savedCursor_` 与 `isDirty()`）、稳定 ID 生成器（`generateId`）、命令合并与批量更新守卫：
 
-### 2. 数据变更通知机制（`DataChangedEvent`）
-命令执行或撤销后，由 Application Layer 发出结构化的变更事件，各独立视图（线路图、运行图、车站时刻表）按需局部刷新，避免全量重绘。事件采用**中等粒度**设计，携带实体类型、变更类型与实体 ID，不携带字段级 diff：
+- **代表性命令与复合命令构造器（均已实现）**：
+  - 车站与布局：`CreateStationCommand`、`ModifyStationCommand`、`MoveStationCommand`、`MoveStationLabelCommand`、`SetStationVisibleCommand`、`ModifyStationLevelConfigCommand`、`CreateLayoutCommand`、`ModifyLayoutCommand`、`DeleteLayoutCommand`、`AddStationToLayoutCommand`、`RemoveStationFromLayoutCommand`、`AddSectionToLayoutCommand`、`RemoveSectionFromLayoutCommand`
+  - 区间与逻辑线：`CreateSectionCommand`、`RebalanceParallelSectionsCommand`、`DeleteSectionRawCommand`、`ModifySectionCommand`、`ChangeSectionNetCommand`、`FlipSectionDirectionCommand`、`ModifySectionLayoutCommand`、`CreateSectionNetCommand`、`ModifySectionNetCommand`、`DeleteSectionNetCommand`、`CreateLineCommand`、`EditLineCommand`、`DeleteLineCommand`、`ModifyLineLayoutCommand`
+  - 级联与拓扑宏命令构造器：`buildCascadeDeleteStationCommand`、`buildCascadeDeleteSectionCommand`、`buildCreateDoubleTrackCommand`、`buildSplitSectionWithStationCommand`、`buildPasteSelectionCommand`
+  - 运行图配置与车次/种别/号段：`CreateDiagramConfigCommand`、`ModifyDiagramConfigCommand`、`DeleteDiagramConfigCommand`、`CreateTrainTypeCommand`、`ModifyTrainTypeCommand`、`DeleteTrainTypeCommand`、`ResetDefaultTrainTypesCommand`、`CreateTrainCommand`、`ModifyTrainCommand`、`DeleteTrainCommand`、`SetTrainTemplateOptionsCommand`、`SetTrainRouteCommand`、`ClearTrainRouteCommand`、`CreateTrainNumberRangeCommand`、`ModifyTrainNumberRangeCommand`、`DeleteTrainNumberRangeCommand`
+  - 时刻表与批量派生：`ModifyScheduleCommand`、`InitializeScheduleCommand`、`ShiftScheduleCommand`、`FillInterpolationCommand`、`buildBatchGenerateByTimeRangeCommand`、`buildBatchDuplicateTrainsCommand`、`buildReverseDuplicateTrainCommand`（其中修改基底列车时刻/停站时，上述时刻命令会按 `baseTimeOffsetSeconds` 自动级联同步所有 `syncWithBase == true` 的子车次，并在单步 `Undo` 中原子还原）
+- **命令合并（`mergeWith`）**：`ProjectSession::execute(cmd, allowMerge)` 在栈顶同 `commandId()` 命令兼容时调用 `EditorCommand::mergeWith()`（如 `MoveStationCommand`、`ModifySectionLayoutCommand`、`ModifyStationCommand`、`ModifySectionCommand`、`ModifyScheduleCommand` 等），将连续拖拽或属性微调合并为单步撤销。
+- **`MacroCommand`（复合命令）**：包含一组有序子命令，作为**单个原子操作**入栈。`execute()` 正序执行所有子命令并在任一步失败时自动回滚；`undo()` 逆序撤回。用于封装级联删除、拆站、批量移动、多车次生成、`.oud2` 导入及 OCR 导入。
+- **`BatchUpdateGuard`（RAII 嵌套批量更新守卫）**：在作用域内通过 `beginBatchUpdate()` / `endBatchUpdate()` 暂存所有 `DataChangedEvent`，最外层守卫析构时去重合并为单次批量通知，避免多步命令引发视图反复重绘。
+
+### 2. 数据变更通知机制（`DataChangedEvent`）与 `QtSessionBridge`
+命令执行或撤销后，由 `ProjectSession` 触发结构化的变更事件回调（核心层不依赖 Qt 信号槽），再由 GUI 层的 **`QtSessionBridge`**（[QtSessionBridge.h](file:///d:/CODE/Project/RailWeave/src/gui/QtSessionBridge.h)）桥接为 Qt Signal（`dataChanged`、`documentReset`、`activeLayoutChanged`、`sessionStateChanged`、`statusMessage`），驱动各独立视图按需局部刷新：
 
 ```cpp
 struct DataChangedEvent {
@@ -322,52 +360,61 @@ struct DataChangedEvent {
 };
 ```
 
-视图收到事件后，根据 `entityId` 仅刷新受影响的图形对象或数据区域。核心数据层保持纯 C++ 事件定义，由 `QtSessionBridge` 转发为 Qt Signal 通知各视图。
-
-### 3. 绘图数据准备层（`ViewModel / DisplayData`）
-在 `Visualization` / `Logic` 层中，Renderer 不直接拼接 `Train`、`TrainType`、`TrainRoute`、`Schedule` 与 `DiagramRouteMapping` 的原始数据，而是由 `DiagramService` 与 `ViewModel`（运行时非持久化结构：`DiagramAxis`、`DiagramDisplayData`、`TrainSchedulePlan`、`StationStopRule`）提前整理好站序坐标、运行线分段、停站状态与冲突标记，交由 `Renderer` 纯粹绘制，便于后续支持 SVG/PDF/图片导出；同时 `DiagramDisplayData` 与 `StationTimetableService` 会自动过滤 `Train::isTemplateOnly == true` 的仅模板车次。
-
-ViewModel 采用**脏标记 + 按需重建**的刷新策略：
-- ViewModel 监听 `DataChangedEvent`，收到事件后仅将受影响的部分标记为 dirty（如某趟列车的 `TrainDiagramDisplayData`），不立即重建。
-- 下次绘制请求到达时，仅重建 dirty 部分的 DisplayData，未标记的部分直接复用缓存。
-- 这比全量重建高效（大量列车时避免不必要的重算），又比完整的增量更新机制简单易维护。
+### 3. 绘图数据准备与业务分析服务（`railweave_logic`）
+在 `Logic` 与 `GUI` 之间，画布与表格不直接拼接 `Train`、`TrainRoute`、`Schedule` 原始数据，而是由纯 C++17 服务预先整理派生投影后交由 Qt 视图渲染：
+- **`DiagramService` & `DiagramDisplayData`**：构建 `DiagramAxis`、运行线分段（自动完成未填时刻 `Pass` 站线性插值）、纵轴对齐时刻矩阵 `AxisTimetableColumn` 与区间冲突高亮，并自动过滤 `Train::isTemplateOnly == true` 的基底模板车次；配合 `TrainSchedulePlan` 与 `StationStopRule` 支持单站定制排图推算。
+- **`StationTimetableService`**：按车站查询停靠/通过列车列表，同样自动过滤 `isTemplateOnly` 车次。
+- **`ConflictChecker` / `MeetingAnalyzer` / `AssistScheduler` / `RunTimeCalibrator`**：提供全网/增量冲突扫描（`SingleTrackHeadOn`、`HeadwayViolation`、`IllegalOvertake`、`PlatformOverlap`）、单线会车与避让站推荐、沙箱冲突消解建议（`FixProposal` / `TimeWindowCandidate`）及区间基准运行时间标定。
+- **按需/局部刷新**：`NetworkScene`、`SchedulingWorkbench`、`MainWindow` 监听 `QtSessionBridge::dataChanged` 与 `documentReset`，按事件类型与 `entityId` 局部更新图元或按需重建运行图投影，避免无关重算。
 
 ### 4. 统一错误传播机制（`OperationResult`）
-各层（校验、持久化、命令执行、业务逻辑）的可失败操作统一返回结构化结果，而非依赖异常或静默失败：
+各层可失败操作统一返回纯 C++ 模板 `OperationResult<T>`（含 `OperationResult<void>` 特化），而非依赖异常或静默失败：
 
 ```cpp
-template<typename T>
+template <typename T>
 struct OperationResult {
-    bool success;
-    T value;                    // 成功时的返回值
-    std::string errorCode;      // 失败时的错误码（如 "SECTION_LIMIT_EXCEEDED"）
-    std::string errorMessage;   // 可读的错误描述
+    bool success = false;
+    T value{};
+    std::string errorCode;
+    std::string errorMessage;
 };
 ```
 
-- `PathFinder` 找不到路径 → 返回 `OperationResult` 附带失败原因（如"起终点不连通"），而非返回空结果或抛异常。
-- `CreateSectionCommand` 违反 `isDoubleLine` 约束 → 命令拒绝执行并返回错误原因，Application Layer 负责将 `errorMessage` 转化为用户可理解的 UI 提示（状态栏消息、弹窗或行内标注）。
-- `ProjectParser` 加载到损坏数据 → 返回部分加载结果与错误列表，由 UI 层决定是否继续。
+- `PathFinder::findRoutes` 找不到路径 → 返回 `OperationResult` 附带结构化错误码与 `ReachabilityInfo` 诊断原因，而非抛异常。
+- `CreateSectionCommand` 违反 `isDoubleLine` 约束 → 命令拒绝执行并返回 `errorMessage`，由 `QtSessionBridge` 转为 `statusMessage` 错误提示或弹窗展示。
+- `ProjectParser` 加载到格式或版本错误 → 返回失败码（如 `JSON_PARSE_ERROR`、`UNSUPPORTED_FUTURE_SCHEMA`）或加载结果与 `validationIssues` 列表。
 
 ---
 
 ## 七、Validation：分级校验与结果结构
 
-校验模块返回结构化的 **`ValidationResult`**（包含 `severity` 级别、关联实体 ID 列表、错误码与可读描述），以便 GUI 直接高亮定位出错对象。校验分为四个级别：
+校验模块（[Validation.cpp](file:///d:/CODE/Project/RailWeave/src/core/Validation.cpp)）返回结构化的 **`ValidationResult`**（包含 `severity`、`errorCode`、`message` 与 `relatedEntityIds`），以便 GUI 直接定位高亮出错对象。`ProjectValidator` 将校验分为四个级别：
 
-| 校验级别 | 触发时机 | 典型校验内容 |
+| 校验级别 | 触发时机 | 已实现典型校验规则与错误码 |
 | :--- | :--- | :--- |
-| **基础校验 (Basic)** | 每次字段/命令修改 | ID 非空、`Station.level` 在 `0–10` 之间、`ServiceTime` 非负、`Duration` 非负、`TrainType` 两层继承无环且子种别不可再被继承、`TrainNumberRange` 校验（ID 非空且与键一致、`prefix` 仅含 ASCII 字母、`startNumber >= 0`、`endNumber >= startNumber`、`step >= 1`）。 |
-| **结构校验 (Structural)** | 实体增删或拓扑修改后 | `Section` 端点存在；`Line.sectionIds` 与相邻车站匹配且符合方向；`SectionNet` 满足 `isDoubleLine` 单/复线站间物理方向合法组合（单线 ≤1 条；复线 0/1 任意或 2 条对向单行、禁止 ≥3 条）；`ScheduleRecord.occurrenceId` 存在于 `TrainRoute` 且符合 `StopType` 到发时间语义。 |
-| **全局校验 (Global)** | 保存、导入、手动全局检查 | 所有外键引用完整；检测孤立车站或未连接区间（作为提示而非阻断编辑）。 |
-| **业务警告 (BusinessWarning)** | 用户主动检查或排图分析 | 单线区段相向占用冲突、同向追踪间隔不足（`minHeadway`）、不合理停站或跨站倒流时刻；标记 `Train::isTemplateOnly == true` 的基底模板车次自动排除在重复车次号（`DUPLICATE_TRAIN_NUMBER`）与区间冲突告警之外。 |
+| **基础校验 (`Basic`)** | 每次字段/命令修改 | `schemaVersion > 0`（`INVALID_SCHEMA_VERSION`）；实体 ID 非空且与容器键一致（`INVALID_*_ID`）；车站/集合/线路/种别名称非空与车次号非空；`Station.level` 在 `0–10`；`Duration` 与 `ServiceTime` 非负（`NEGATIVE_DURATION` / `NEGATIVE_SERVICE_TIME`）；`TrainType` `runTimeFactor > 0` 且两层继承无环（`SELF_PARENT_TRAIN_TYPE` / `MISSING_PARENT_TRAIN_TYPE` / `TRAIN_TYPE_DEPTH_EXCEEDED`）；`DiagramConfig` 时段合法；`TrainNumberRange` 纯 ASCII 字母前缀与起止步长边界（`INVALID_NUMBER_RANGE_PREFIX` / `INVALID_NUMBER_RANGE_BOUNDS`）。 |
+| **结构校验 (`Structural`)** | 实体增删或拓扑修改后 | `Section` 端点存在且非自环（`MISSING_SECTION_ENDPOINT` / `SELF_LOOP_SECTION`），并满足所属 `SectionNet` 的 `isDoubleLine` 单/复线物理方向合法组合；`Line` 站点/区间连续性、遍历方向匹配与支线 `parentLineId` 无环；`Train` 关联种别存在；`TrainRoute` `occurrenceId` 非空不重复且区间端点/方向匹配；`ScheduleRecord` 与 `TrainRoute` 一致且符合 `StopType` 语义（`STOP_TYPE_NONE_HAS_TIME`、`PASS_HAS_ARRIVAL_TIME` 禁止 `Pass` 携带 `arrivalTime`、`ARRIVAL_AFTER_DEPARTURE`）。 |
+| **全局校验 (`Global`)** | 保存、导入、手动全局检查 | 是否包含默认 `SectionNet`（`MISSING_DEFAULT_NET`）；检测无连接区间的孤立车站（`ISOLATED_STATION`——**`ProjectValidator::hasBlockingErrors` 明确将其作为非阻断提醒**，不阻塞保存/校验通过）；`NetworkLayout` 与 `DiagramConfig` 中是否存在悬空实体引用（`LAYOUT_DANGLING_*` / `DIAGRAM_DANGLING_*`）。 |
+| **业务警告 (`BusinessWarning`)** | 用户主动检查或排图分析 | 单站不完整路径（`INCOMPLETE_ROUTE`）；跨站时刻倒流（`SCHEDULE_TIME_INVERSION`）；同区间时空重叠（`SECTION_TIME_CONFLICT`）；同向追踪间隔不足 `minHeadway`（`HEADWAY_VIOLATION`）；重复车次号（`DUPLICATE_TRAIN_NUMBER`）。标记 `Train::isTemplateOnly == true` 的模板基底车次自动排除在重复车次号与区间占用冲突告警之外。 |
+
+> **`【Stage 7 演进规划】` 信号场与节点进路校验增量（未在 `preRelease-0.1.0` 实现）**：
+> Stage 7A 将补充以下 4 项校验规则码：
+> - `Structural`（阻断错误）：`SIGNAL_BOX_STOP_FORBIDDEN`（独立信号场节点禁止 `StopType::Stop`）、`SIGNAL_BOX_ENDPOINT_FORBIDDEN`（独立信号场不得作 `TrainRoute` 首末站）、`NODE_TRANSITION_FORBIDDEN`（经过任意节点的相邻两跳违反 `forbiddenTransitions` 或在 `SignalBox` 上同轨原路返回）；
+> - `Global`（非阻断清理提醒）：`NODE_STALE_TRANSITION`（`forbiddenTransitions` 中引用了不存在或已断开的 `SectionID`）。
 
 ---
 
 ## 八、Data Persistence：文件读写与事务规范
 
-1. **纯 C++ JSON 序列化**：使用独立的 `ProjectParser` 与 `ProjectWriter` 处理 `ProjectDocument`，包含 `schemaVersion` 字段与向后兼容迁移入口（`Migration`）。在 `schemaVersion = 1` 中，针对扩展字段（如 `TrainRoute.anchorOccurrenceIds`、`Train.{isTemplateOnly, baseTrainId, syncWithBase, baseTimeOffsetSeconds}` 以及顶层 `trainNumberRanges` 集合）在旧存档缺省时自动安全回退默认值（如 `false`/`nullopt`/`0`/空集合），确保旧工程文件向后兼容。
-2. **原子保存与自动备份**：写入时先写临时文件并校验完整后再原子替换目标文件，同时保留上一份成功保存的备份文件，防止异常退出损坏工程。
-3. **事务性导入（如 OCR 时刻表导入）**：OCR 识别结果仅生成临时的 `Schedule` / 匹配预览数据，经过用户人工校验并确认后，再通过统一命令一次性写入正式 `ProjectDocument`，严禁识别过程直接篡改现有铁路网络。
-4. **自动恢复（Auto-Recovery）**：程序运行期间周期性（默认间隔可配置，建议 2–5 分钟）将当前 `ProjectDocument` 的完整快照写入独立的恢复文件（如 `<项目名>.rwrecovery`）。程序正常退出或用户手动保存后自动删除恢复文件；程序启动时检测到恢复文件存在则提示用户选择恢复或丢弃。恢复文件与正式工程文件使用相同的 JSON 格式，无需额外的序列化路径。
-5. **大工程分片存储预留**：当前阶段使用单一 JSON 文件存储整个 `ProjectDocument`。当工程规模增长到数百车站、上千列车时，可考虑将 `trains`、`networkLayouts` 等大体积子集拆分为独立的子文件，由主文件通过相对路径引用。此扩展不影响当前实现，仅需在 `schemaVersion` 迁移框架中预留对"单文件 → 多文件"结构变更的兼容处理入口。
+当前持久化实现位于 [Persistence.cpp](file:///d:/CODE/Project/RailWeave/src/core/Persistence.cpp)：
+
+1. **纯 C++17 JSON 序列化与向后兼容**：使用基于自研 `railweave::json::JsonValue` 的 `ProjectParser` 与 `ProjectWriter` 处理 `ProjectDocument`，包含 `schemaVersion` 字段（当前 `kCurrentSchemaVersion = 1`）与逐级迁移入口 `ProjectParser::migrateJsonIfNeeded`。针对扩展字段（如 `TrainRoute.anchorOccurrenceIds`、`Train.{isTemplateOnly, baseTrainId, syncWithBase, baseTimeOffsetSeconds}` 以及顶层 `trainNumberRanges` 集合）在旧存档缺省时自动安全回退默认值，确保旧工程向后兼容。
+2. **Windows UTF-8 路径支持**：`ProjectParser` 与 `ProjectWriter` 统一使用 `std::filesystem::u8path`（`pathFromUtf8`）构造文件系统路径（`loadFromFile` 在打开失败时保留 `fs::path` 回退），原生兼容 Windows 中文及多语种目录与文件名。
+3. **原子保存与二进制流 `.bak` 覆盖写入**：`writeAtomicFile` 写入时先创建父目录并写 `<目标>.tmp` 临时文件且 `flush` 校验完整；若启用备份且目标文件已存在，通过二进制流覆盖工具 **`copyFileOverwrite`**（先移除旧 `.bak` 再以 `std::ios::binary | std::ios::trunc` 拷贝）生成 `<目标>.bak`，随后以 `fs::rename` 原子替换目标文件（跨文件系统或占用场景下移除旧目标后重试 `rename`）。
+4. **加载时平行区间重叠兼容修复**：`ProjectParser::parseFromString` 反序列化完成后自动调用 `rebalanceOverlappingParallelSectionsOnLoad`，对各 `NetworkLayout` 中可见平行区间的 `parallelOffset` 做重叠检测并自动均匀重排，防止历史工程打开后多线视觉重合。
+5. **`.oud2` 与 OCR 的单步 `MacroCommand` 事务导入**：
+   - `.oud2` 多文件导入（`MultiOud2Stitcher::buildImportNetworkCommand` 拼接路网拓扑、`CrossFileTrainLinker::buildImportTrainsCommand` 融合跨文件直通车次）与 NIMBY OCR 导入（`NimbyOcrReviewDialog::acceptImport`）均先在只读预览/校对阶段生成候选数据，经用户确认后再打包为单个 **`app::MacroCommand`** 一次性事务写入 `ProjectDocument`，严禁识别或解析过程中途篡改现有工程，并确保单步 `Undo/Redo` 完整回退。
+6. **自动恢复（Auto-Recovery）**：`QtSessionBridge` 启动 3 分钟周期定时器，在工程已绑定文件路径且 `isDirty()` 时调用 `ProjectWriter::saveRecoverySnapshot` 写出 `<项目名>.rwrecovery`（底层同样走 `writeAtomicFile`）；正常退出或手动保存后由 `removeRecoverySnapshot` 清理；启动打开文件发现残留恢复文件时提示用户恢复或丢弃。
+7. **后续演进与分片预留**：
+   - **`【Stage 7 演进规划】`**：Stage 7A 将在 `Station` JSON 中可选写出 `"kind"` 与 `"forbiddenTransitions"`，解析历史 `.rwproj` 缺省时自动回退 `StationKind::Station` 与空黑名单，保持 100% 向后兼容；Stage 7B 不涉及文件格式变更。
+   - **大工程分片存储预留**：当前使用单一 JSON 文件存储整个 `ProjectDocument`；未来如工程规模扩展至数百车站、上千列车，可在 `migrateJsonIfNeeded` 迁移框架下扩展主文件引用相对路径子文件。

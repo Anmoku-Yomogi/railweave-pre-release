@@ -353,23 +353,26 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
                     }
                 } else if (targetConflict.type == GlobalConflictType::SingleTrackHeadOn &&
                            rec.stopType == StopType::Pass && rec.departureTime.has_value()) {
-                    // 策略 4a: 单线对向冲突时将前方通过站改为技术停车待避并顺延后续
-                    Schedule mod = yieldTrain.schedule;
-                    auto& modRec = mod.records[holdIdx];
-                    const ServiceTime passT = *modRec.departureTime;
-                    modRec.stopType = StopType::Stop;
-                    modRec.arrivalTime = passT;
-                    modRec.departureTime = ServiceTime{passT.seconds + deltaFwd};
-                    auto shiftTail = TimetableService::shiftSchedule(mod, deltaFwd, holdIdx + 1, nRecs - 1);
-                    if (shiftTail.success) {
-                        const std::string stName = stationLabel(doc, rec.stationId);
-                        evaluateCandidate(
-                            tgt, yieldTrain, shiftTail.value,
-                            yLabel + " 在 " + stName + " 增设会车停车 +" +
-                                TimeFormatter::formatDuration(Duration{deltaFwd}),
-                            "将 " + yLabel + " 在单线交会站 " + stName + " 由通过改为停车待避 " +
-                                oLabel + "，待对向列车到达后再发车。",
-                            yLabel + " 于 " + stName + " 改为停站待避 +" + std::to_string(deltaFwd) + "s");
+                    const Station* holdSt = doc.railwayNetwork.getStation(rec.stationId);
+                    if (!holdSt || !holdSt->isSignalBox()) {
+                        // 策略 4a: 单线对向冲突时将前方通过站改为技术停车待避并顺延后续
+                        Schedule mod = yieldTrain.schedule;
+                        auto& modRec = mod.records[holdIdx];
+                        const ServiceTime passT = *modRec.departureTime;
+                        modRec.stopType = StopType::Stop;
+                        modRec.arrivalTime = passT;
+                        modRec.departureTime = ServiceTime{passT.seconds + deltaFwd};
+                        auto shiftTail = TimetableService::shiftSchedule(mod, deltaFwd, holdIdx + 1, nRecs - 1);
+                        if (shiftTail.success) {
+                            const std::string stName = stationLabel(doc, rec.stationId);
+                            evaluateCandidate(
+                                tgt, yieldTrain, shiftTail.value,
+                                yLabel + " 在 " + stName + " 增设会车停车 +" +
+                                    TimeFormatter::formatDuration(Duration{deltaFwd}),
+                                "将 " + yLabel + " 在单线交会站 " + stName + " 由通过改为停车待避 " +
+                                    oLabel + "，待对向列车到达后再发车。",
+                                yLabel + " 于 " + stName + " 改为停站待避 +" + std::to_string(deltaFwd) + "s");
+                        }
                     }
                 }
             }

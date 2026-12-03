@@ -182,6 +182,22 @@ OperationResult<DiagramAxis> DiagramService::buildAxisFromLine(const RailwayNetw
             traversalDirectionFor(*sec, line->stationIds[i], line->stationIds[i + 1]));
     }
     populateAxisMetadata(net, axis);
+    if (!line->reverseSectionIds.empty()) {
+        for (std::size_t k = 0;
+             k < line->reverseSectionIds.size() && k < axis.oppositeSectionIds.size(); ++k) {
+            if (!line->reverseSectionIds[k].has_value()) continue;
+            const SectionID& revId = *line->reverseSectionIds[k];
+            const Section* revSec = net.getSection(revId);
+            if (!revSec ||
+                !canSectionTraverse(*revSec, axis.occurrences[k + 1].stationId,
+                                    axis.occurrences[k].stationId)) {
+                continue;
+            }
+            auto& opp = axis.oppositeSectionIds[k];
+            opp.erase(std::remove(opp.begin(), opp.end(), revId), opp.end());
+            opp.insert(opp.begin(), revId);
+        }
+    }
     return OperationResult<DiagramAxis>::ok(std::move(axis));
 }
 
@@ -331,6 +347,8 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
     }
     const int64_t totalRun = std::max<int64_t>(1, cumRuns.back());
 
+    std::vector<std::size_t> visibleIndices;
+    visibleIndices.reserve(nStations);
     for (std::size_t i = 0; i < nStations; ++i) {
         auto& row = data.stationRows[i];
         row.index = i;
@@ -340,10 +358,14 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
             row.stationName = st->name;
             row.shortName = st->shortName;
             row.level = st->level;
+            row.isSignalBox = st->isSignalBox();
         } else {
             row.stationName = row.stationId;
         }
         row.cumulativeRunSeconds = cumRuns[i];
+        if (opts.showSignalBoxes || !row.isSignalBox) {
+            visibleIndices.push_back(i);
+        }
         if (opts.proportionalY) {
             row.yNormalized = static_cast<double>(cumRuns[i]) / static_cast<double>(totalRun);
         } else {
@@ -356,6 +378,38 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
             row.nextHopHasOppositeTrack =
                 (i < axis.oppositeSectionIds.size()) &&
                 !axis.oppositeSectionIds[i].empty();
+        }
+    }
+
+    if (!opts.proportionalY && !opts.showSignalBoxes && visibleIndices.size() >= 2) {
+        const std::size_t visN = visibleIndices.size();
+        for (std::size_t k = 0; k < visN; ++k) {
+            data.stationRows[visibleIndices[k]].yNormalized =
+                static_cast<double>(k) / static_cast<double>(visN - 1);
+        }
+        for (std::size_t i = 0; i < nStations; ++i) {
+            if (!data.stationRows[i].isSignalBox) {
+                continue;
+            }
+            auto nextIt = std::lower_bound(visibleIndices.begin(), visibleIndices.end(), i);
+            if (nextIt == visibleIndices.begin()) {
+                data.stationRows[i].yNormalized = 0.0;
+            } else if (nextIt == visibleIndices.end()) {
+                data.stationRows[i].yNormalized = 1.0;
+            } else {
+                const std::size_t prevIdx = *(nextIt - 1);
+                const std::size_t nextIdx = *nextIt;
+                const int64_t spanRun = cumRuns[nextIdx] - cumRuns[prevIdx];
+                const double t =
+                    (spanRun > 0)
+                        ? static_cast<double>(cumRuns[i] - cumRuns[prevIdx]) /
+                              static_cast<double>(spanRun)
+                        : static_cast<double>(i - prevIdx) /
+                              static_cast<double>(nextIdx - prevIdx);
+                const double y0 = data.stationRows[prevIdx].yNormalized;
+                const double y1 = data.stationRows[nextIdx].yNormalized;
+                data.stationRows[i].yNormalized = y0 + t * (y1 - y0);
+            }
         }
     }
 
@@ -481,6 +535,67 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
         run.mostlyOpposite = (revCount > fwdCount);
         col.isOppositeDirection = run.mostlyOpposite;
 
+        auto stationDisplayName = [&net](const StationID& sid) -> std::string {
+            if (const Station* st = net.getStation(sid)) {
+                if (!st->name.empty()) return st->name;
+            }
+            return sid;
+        };
+        col.originStationId = tr->route.occurrences.front().stationId;
+        col.originStationName = stationDisplayName(col.originStationId);
+        col.destinationStationId = tr->route.occurrences.back().stationId;
+        col.destinationStationName = stationDisplayName(col.destinationStationId);
+
+        struct TopoSpanRange {
+            std::size_t firstMatchIdx = 0;
+            std::size_t lastMatchIdx = 0;
+            AxisTimetableSpan span;
+        };
+        std::vector<TopoSpanRange> topoSpans;
+        for (std::size_t mi = 0; mi < matched.size(); ++mi) {
+            const auto& mh = matched[mi];
+            const std::size_t curStart = mh.isReverse ? (mh.axisHopIdx + 1) : mh.axisHopIdx;
+            const std::size_t curEnd = mh.isReverse ? mh.axisHopIdx : (mh.axisHopIdx + 1);
+            if (!topoSpans.empty()) {
+                auto& back = topoSpans.back();
+                const auto& prevMh = matched[back.lastMatchIdx];
+                if (prevMh.trainHopIdx + 1 == mh.trainHopIdx &&
+                    back.span.exitAxisRow == curStart &&
+                    prevMh.isReverse == mh.isReverse) {
+                    back.lastMatchIdx = mi;
+                    back.span.exitAxisRow = curEnd;
+                    back.span.endsOutsideAxis = (mh.trainHopIdx + 1 < mTrain);
+                    continue;
+                }
+            }
+            TopoSpanRange sr;
+            sr.firstMatchIdx = mi;
+            sr.lastMatchIdx = mi;
+            sr.span.enterAxisRow = curStart;
+            sr.span.exitAxisRow = curEnd;
+            sr.span.startsOutsideAxis = (mh.trainHopIdx > 0);
+            sr.span.endsOutsideAxis = (mh.trainHopIdx + 1 < mTrain);
+            sr.span.isOppositeDirection = mh.isReverse;
+            sr.span.originStationName = col.originStationName;
+            sr.span.destinationStationName = col.destinationStationName;
+            topoSpans.push_back(std::move(sr));
+        }
+
+        col.spans.reserve(topoSpans.size());
+        for (const auto& ts : topoSpans) {
+            col.spans.push_back(ts.span);
+        }
+        col.isPartialOnAxis = (matched.size() < mAxis) || (matched.size() < mTrain);
+
+        auto findTopoSpanForMatchIdx = [&](std::size_t mi) -> const TopoSpanRange* {
+            for (const auto& ts : topoSpans) {
+                if (mi >= ts.firstMatchIdx && mi <= ts.lastMatchIdx) {
+                    return &ts;
+                }
+            }
+            return nullptr;
+        };
+
         auto fillCell = [&](std::size_t axisStIdx, const ScheduleRecord* rec, const OccurrenceID& occId) {
             if (!rec || axisStIdx >= nStations) return;
             auto& cell = col.cells[axisStIdx];
@@ -574,14 +689,37 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
             a = b - 1;
         }
 
+        std::optional<std::size_t> segFirstMatchIdx;
+        std::optional<std::size_t> segLastMatchIdx;
         auto flushSeg = [&]() {
             if (currentSeg.points.size() >= 2) {
+                if (segFirstMatchIdx && segLastMatchIdx) {
+                    if (const auto* sSpan = findTopoSpanForMatchIdx(*segFirstMatchIdx)) {
+                        currentSeg.startsOutsideAxis =
+                            (*segFirstMatchIdx == sSpan->firstMatchIdx) &&
+                            sSpan->span.startsOutsideAxis;
+                        if (currentSeg.startsOutsideAxis) {
+                            currentSeg.originLabel = col.originStationName;
+                        }
+                    }
+                    if (const auto* eSpan = findTopoSpanForMatchIdx(*segLastMatchIdx)) {
+                        currentSeg.endsOutsideAxis =
+                            (*segLastMatchIdx == eSpan->lastMatchIdx) &&
+                            eSpan->span.endsOutsideAxis;
+                        if (currentSeg.endsOutsideAxis) {
+                            currentSeg.destinationLabel = col.destinationStationName;
+                        }
+                    }
+                }
                 run.segments.push_back(std::move(currentSeg));
             }
             currentSeg = DiagramTrainSegment{};
+            segFirstMatchIdx.reset();
+            segLastMatchIdx.reset();
         };
 
-        for (const auto& mh : matched) {
+        for (std::size_t mi = 0; mi < matched.size(); ++mi) {
+            const auto& mh = matched[mi];
             const std::size_t stFromAxis = mh.isReverse ? (mh.axisHopIdx + 1) : mh.axisHopIdx;
             const std::size_t stToAxis = mh.isReverse ? mh.axisHopIdx : (mh.axisHopIdx + 1);
 
@@ -628,6 +766,7 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
             if (!contiguous) {
                 flushSeg();
                 currentSeg.isOppositeDirection = mh.isReverse;
+                segFirstMatchIdx = mi;
                 // 若起点既有到又有发，从出发时刻起绘
                 if (recFrom && recFrom->arrivalTime && recFrom->departureTime &&
                     recFrom->arrivalTime->seconds < recFrom->departureTime->seconds) {
@@ -664,6 +803,7 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
                 occTo,
                 (recTo && recTo->stopType == StopType::Stop)});
 
+            segLastMatchIdx = mi;
             prevMatchedTrainHop = mh.trainHopIdx;
             prevEndAxisStation = stToAxis;
             prevIsReverse = mh.isReverse;
@@ -768,7 +908,6 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
 
 TrainSchedulePlan DiagramService::buildDefaultSchedulePlan(const ProjectDocument& doc,
                                                            const Train& train) {
-    (void)doc;
     TrainSchedulePlan plan;
     const auto& occs = train.route.occurrences;
     const std::size_t n = occs.size();
@@ -791,8 +930,18 @@ TrainSchedulePlan DiagramService::buildDefaultSchedulePlan(const ProjectDocument
         rule.occurrenceId = occs[i].occurrenceId;
         rule.stationId = occs[i].stationId;
 
+        const Station* st = doc.railwayNetwork.getStation(rule.stationId);
+        const bool isSignalBox = (st != nullptr && st->isSignalBox());
+
         auto it = recByOcc.find(rule.occurrenceId);
-        if (it != recByOcc.end()) {
+        if (isSignalBox) {
+            if (it != recByOcc.end()) {
+                rule.stopType =
+                    (it->second->stopType == StopType::None) ? StopType::None : StopType::Pass;
+            } else {
+                rule.stopType = StopType::Pass;
+            }
+        } else if (it != recByOcc.end()) {
             const ScheduleRecord* r = it->second;
             rule.platform = r->platform;
             if (i == 0 || i + 1 == n) {
@@ -819,6 +968,11 @@ void DiagramService::applyStopPresetToPlan(const ProjectDocument& doc,
     const std::size_t n = plan.stationRules.size();
     for (std::size_t i = 0; i < n; ++i) {
         auto& rule = plan.stationRules[i];
+        const Station* st = doc.railwayNetwork.getStation(rule.stationId);
+        if (st && st->isSignalBox()) {
+            rule.stopType = StopType::Pass;
+            continue;
+        }
         if (i == 0 || i + 1 == n) {
             rule.stopType = StopType::Stop;
             continue;
@@ -828,7 +982,6 @@ void DiagramService::applyStopPresetToPlan(const ProjectDocument& doc,
         } else if (presetMode == 3) {
             rule.stopType = StopType::Pass;
         } else {
-            const Station* st = doc.railwayNetwork.getStation(rule.stationId);
             const int stLv = st ? st->level : 0;
             rule.stopType = (stLv >= minStationLevel) ? StopType::Stop : StopType::Pass;
         }
@@ -870,6 +1023,14 @@ OperationResult<Schedule> DiagramService::generateScheduleFromPlan(const Project
     std::vector<StationStopRule> rules(n);
     for (std::size_t i = 0; i < n; ++i) {
         const auto& occ = train.route.occurrences[i];
+        const Station* st = doc.railwayNetwork.getStation(occ.stationId);
+        const bool isSignalBox = (st != nullptr && st->isSignalBox());
+        if (isSignalBox && (i == 0 || i + 1 == n)) {
+            return OperationResult<Schedule>::fail(
+                "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+                "SignalBox cannot be the origin or destination station of a train.");
+        }
+
         auto rIt = ruleByOcc.find(occ.occurrenceId);
         if (rIt != ruleByOcc.end()) {
             rules[i] = rIt->second;
@@ -880,9 +1041,15 @@ OperationResult<Schedule> DiagramService::generateScheduleFromPlan(const Project
         } else {
             rules[i].occurrenceId = occ.occurrenceId;
             rules[i].stationId = occ.stationId;
-            rules[i].stopType = StopType::Stop;
+            rules[i].stopType = isSignalBox ? StopType::Pass : StopType::Stop;
         }
-        if (i == 0 || i + 1 == n) {
+        if (isSignalBox) {
+            if (rules[i].stopType == StopType::Stop) {
+                rules[i].stopType = StopType::Pass;
+            }
+            rules[i].customDwellSeconds.reset();
+            rules[i].platform.clear();
+        } else if (i == 0 || i + 1 == n) {
             // 首末站强制按 Stop 处理（除非用户设为 None）
             if (rules[i].stopType == StopType::Pass) {
                 rules[i].stopType = StopType::Stop;

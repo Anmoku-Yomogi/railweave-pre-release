@@ -3375,7 +3375,7 @@ void StationTimetablePage::buildUi() {
         const core::StationID curId =
             QtSessionBridge::fromQString(stationCombo_->currentData().toString());
         StationPickerDialog dlg(bridge_->document().railwayNetwork,
-                                QStringLiteral("筛选查询车站"), curId, this);
+                                QStringLiteral("筛选查询车站"), curId, this, false);
         if (dlg.exec() == QDialog::Accepted) {
             if (const auto picked = dlg.selectedStationId()) {
                 selectStation(*picked);
@@ -3438,6 +3438,9 @@ void StationTimetablePage::populateStationAndFilters(const core::ProjectDocument
     std::vector<const core::Station*> stations;
     for (const auto& [sid, st] : doc.railwayNetwork.stations()) {
         (void)sid;
+        if (st.isSignalBox()) {
+            continue;
+        }
         stations.push_back(&st);
     }
     std::sort(stations.begin(), stations.end(),

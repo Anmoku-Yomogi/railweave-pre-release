@@ -24,10 +24,15 @@ namespace railweave::gui {
 QString formatStationSearchLabel(const core::Station& st,
                                  const core::StationLevelConfig* levelConfig) {
     QString label = QtSessionBridge::toQString(st.name);
+    if (st.isSignalBox()) {
+        label = QStringLiteral("[信] ") + label;
+    }
     if (!st.shortName.empty()) {
         label += QStringLiteral(" (%1)").arg(QtSessionBridge::toQString(st.shortName));
     }
-    if (levelConfig) {
+    if (st.isSignalBox()) {
+        label += QStringLiteral(" [信号场]");
+    } else if (levelConfig) {
         label += QStringLiteral(" [Lv%1 %2]")
                      .arg(st.level)
                      .arg(QtSessionBridge::toQString(levelConfig->getName(st.level)));
@@ -108,8 +113,12 @@ void configureSearchableStationCombo(QComboBox* combo, const QString& placeholde
 StationPickerDialog::StationPickerDialog(const core::RailwayNetwork& net,
                                          const QString& title,
                                          const core::StationID& initialStationId,
-                                         QWidget* parent)
-    : QDialog(parent), net_(net), initialStationId_(initialStationId) {
+                                         QWidget* parent,
+                                         bool includeSignalBoxes)
+    : QDialog(parent),
+      net_(net),
+      initialStationId_(initialStationId),
+      includeSignalBoxes_(includeSignalBoxes) {
     setWindowTitle(title);
     resize(560, 440);
     buildUi();
@@ -271,6 +280,9 @@ void StationPickerDialog::repopulateTable() {
     rows.reserve(net_.stations().size());
 
     for (const auto& [sid, st] : net_.stations()) {
+        if (!includeSignalBoxes_ && st.isSignalBox()) {
+            continue;
+        }
         if (st.level < minLevel) {
             continue;
         }
@@ -316,13 +328,18 @@ void StationPickerDialog::repopulateTable() {
         const int r = static_cast<int>(i);
         const QString idQ = QtSessionBridge::toQString(st->id);
 
-        auto* nameItem = new QTableWidgetItem(QtSessionBridge::toQString(st->name));
+        const QString dispName = st->isSignalBox()
+                                     ? QStringLiteral("[信] %1").arg(QtSessionBridge::toQString(st->name))
+                                     : QtSessionBridge::toQString(st->name);
+        auto* nameItem = new QTableWidgetItem(dispName);
         nameItem->setData(Qt::UserRole, idQ);
         auto* shortItem = new QTableWidgetItem(QtSessionBridge::toQString(st->shortName));
-        const QString lvlText = QStringLiteral("Lv%1 (%2)")
-                                    .arg(st->level)
-                                    .arg(QtSessionBridge::toQString(
-                                        net_.stationLevelConfig().getName(st->level)));
+        const QString lvlText = st->isSignalBox()
+                                    ? QStringLiteral("信号场")
+                                    : QStringLiteral("Lv%1 (%2)")
+                                          .arg(st->level)
+                                          .arg(QtSessionBridge::toQString(
+                                              net_.stationLevelConfig().getName(st->level)));
         auto* lvlItem = new QTableWidgetItem(lvlText);
         auto* lineItem = new QTableWidgetItem(
             stationLines.count(st->id) ? stationLines[st->id].join(QStringLiteral(", "))

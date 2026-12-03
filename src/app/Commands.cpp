@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <unordered_set>
 #include <utility>
 
@@ -132,6 +133,11 @@ OperationResult<void> validateLineTopology(const RailwayNetwork& net, const Line
             return OperationResult<void>::fail("LINE_SECTION_COUNT_MISMATCH",
                                                "Line with <2 stations cannot reference sections.");
         }
+        if (!line.reverseSectionIds.empty()) {
+            return OperationResult<void>::fail(
+                "LINE_REVERSE_SECTION_COUNT_MISMATCH",
+                "Line with <2 stations cannot reference reverse sections.");
+        }
     } else {
         if (line.sectionIds.size() != line.stationIds.size() - 1) {
             return OperationResult<void>::fail(
@@ -150,6 +156,29 @@ OperationResult<void> validateLineTopology(const RailwayNetwork& net, const Line
                     "LINE_DISCONTINUOUS_SECTION",
                     "Section " + sec->id + " does not connect " + line.stationIds[i] + " -> " +
                         line.stationIds[i + 1] + " in a valid direction.");
+            }
+        }
+        if (!line.reverseSectionIds.empty()) {
+            if (line.reverseSectionIds.size() != line.sectionIds.size()) {
+                return OperationResult<void>::fail(
+                    "LINE_REVERSE_SECTION_COUNT_MISMATCH",
+                    "Line reverseSectionIds count must equal sectionIds count.");
+            }
+            for (std::size_t i = 0; i < line.reverseSectionIds.size(); ++i) {
+                if (!line.reverseSectionIds[i].has_value()) continue;
+                const Section* revSec = net.getSection(*line.reverseSectionIds[i]);
+                if (!revSec) {
+                    return OperationResult<void>::fail("LINE_MISSING_SECTION",
+                                                       "Reverse section in line does not exist: " +
+                                                           *line.reverseSectionIds[i]);
+                }
+                if (!canTraverseSection(*revSec, line.stationIds[i + 1], line.stationIds[i])) {
+                    return OperationResult<void>::fail(
+                        "LINE_DISCONTINUOUS_SECTION",
+                        "Reverse section " + revSec->id + " does not connect " +
+                            line.stationIds[i + 1] + " -> " + line.stationIds[i] +
+                            " in reverse direction.");
+                }
             }
         }
     }
@@ -249,6 +278,8 @@ Line cleanLineRemovingSectionsAndStation(const Line& orig,
                                          const std::unordered_set<SectionID>& removedSections,
                                          const std::optional<StationID>& removedStation) {
     Line cleaned = orig;
+    const bool hasRev = !orig.reverseSectionIds.empty() &&
+                        orig.reverseSectionIds.size() == orig.sectionIds.size();
     if (orig.stationIds.size() < 2) {
         if (removedStation) {
             cleaned.stationIds.erase(
@@ -256,15 +287,18 @@ Line cleanLineRemovingSectionsAndStation(const Line& orig,
                 cleaned.stationIds.end());
         }
         cleaned.sectionIds.clear();
+        cleaned.reverseSectionIds.clear();
         return cleaned;
     }
 
     // 把原线按被移除的站点/区间拆成若干连续子链，选取站数最多的合法子链
     std::vector<std::vector<StationID>> segStations;
     std::vector<std::vector<SectionID>> segSections;
+    std::vector<std::vector<std::optional<SectionID>>> segRevSections;
 
     std::vector<StationID> curSt;
     std::vector<SectionID> curSec;
+    std::vector<std::optional<SectionID>> curRevSec;
 
     auto isStRemoved = [&](const StationID& sid) {
         return removedStation && *removedStation == sid;
@@ -281,23 +315,34 @@ Line cleanLineRemovingSectionsAndStation(const Line& orig,
             }
             curSt.push_back(v);
             curSec.push_back(s);
+            if (hasRev) {
+                std::optional<SectionID> rev = orig.reverseSectionIds[i];
+                if (rev && removedSections.count(*rev) > 0) {
+                    rev = std::nullopt;
+                }
+                curRevSec.push_back(std::move(rev));
+            }
         } else {
             if (!curSt.empty()) {
                 segStations.push_back(std::move(curSt));
                 segSections.push_back(std::move(curSec));
+                segRevSections.push_back(std::move(curRevSec));
                 curSt.clear();
                 curSec.clear();
+                curRevSec.clear();
             }
         }
     }
     if (!curSt.empty()) {
         segStations.push_back(std::move(curSt));
         segSections.push_back(std::move(curSec));
+        segRevSections.push_back(std::move(curRevSec));
     }
 
     if (segStations.empty()) {
         cleaned.stationIds.clear();
         cleaned.sectionIds.clear();
+        cleaned.reverseSectionIds.clear();
         return cleaned;
     }
 
@@ -309,7 +354,191 @@ Line cleanLineRemovingSectionsAndStation(const Line& orig,
     }
     cleaned.stationIds = std::move(segStations[bestIdx]);
     cleaned.sectionIds = std::move(segSections[bestIdx]);
+    if (hasRev) {
+        cleaned.reverseSectionIds = std::move(segRevSections[bestIdx]);
+        const bool anyRev = std::any_of(cleaned.reverseSectionIds.begin(),
+                                        cleaned.reverseSectionIds.end(),
+                                        [](const auto& opt) { return opt.has_value(); });
+        if (!anyRev) {
+            cleaned.reverseSectionIds.clear();
+        }
+    } else {
+        cleaned.reverseSectionIds.clear();
+    }
     return cleaned;
+}
+
+std::vector<SectionTransition> filterValidTransitionsForStation(
+    const RailwayNetwork& net,
+    const Station& st,
+    const SectionID* deletedSecId = nullptr) {
+    std::vector<SectionTransition> out;
+    out.reserve(st.forbiddenTransitions.size());
+    for (const auto& t : st.forbiddenTransitions) {
+        if (deletedSecId &&
+            (t.fromSectionId == *deletedSecId || t.toSectionId == *deletedSecId)) {
+            continue;
+        }
+        const Section* inSec = net.getSection(t.fromSectionId);
+        const Section* outSec = net.getSection(t.toSectionId);
+        if (!inSec || !outSec) {
+            continue;
+        }
+        if (!net.canSectionEnterStation(*inSec, st.id) ||
+            !net.canSectionLeaveStation(*outSec, st.id)) {
+            continue;
+        }
+        if (st.isSignalBox() && t.fromSectionId == t.toSectionId) {
+            continue;
+        }
+        if (std::find(out.begin(), out.end(), t) == out.end()) {
+            out.push_back(t);
+        }
+    }
+    return out;
+}
+
+std::vector<SectionTransition> remapStationTransitionsMap(
+    const std::vector<SectionTransition>& src,
+    const std::unordered_map<SectionID, SectionID>& mapping,
+    bool forbidSameSection) {
+    std::vector<SectionTransition> out;
+    out.reserve(src.size());
+    for (const auto& t : src) {
+        SectionTransition next = t;
+        if (auto it = mapping.find(t.fromSectionId); it != mapping.end()) {
+            next.fromSectionId = it->second;
+        }
+        if (auto it = mapping.find(t.toSectionId); it != mapping.end()) {
+            next.toSectionId = it->second;
+        }
+        if (forbidSameSection && next.fromSectionId == next.toSectionId) {
+            continue;
+        }
+        if (std::find(out.begin(), out.end(), next) == out.end()) {
+            out.push_back(std::move(next));
+        }
+    }
+    return out;
+}
+
+void pruneEndpointTransitions(
+    ProjectDocument& doc,
+    const std::vector<StationID>& stationIds,
+    const SectionID* deletedSecId,
+    std::vector<std::pair<StationID, std::vector<SectionTransition>>>& savedSnapshots,
+    std::vector<DataChangedEvent>& outEvents,
+    std::vector<DataChangedEvent>& outUndoEvents) {
+    savedSnapshots.clear();
+    std::unordered_set<StationID> seen;
+    for (const auto& stId : stationIds) {
+        if (!seen.insert(stId).second) continue;
+        const Station* st = doc.railwayNetwork.getStation(stId);
+        if (!st || st->forbiddenTransitions.empty()) continue;
+        std::vector<SectionTransition> filtered =
+            filterValidTransitionsForStation(doc.railwayNetwork, *st, deletedSecId);
+        if (filtered != st->forbiddenTransitions) {
+            savedSnapshots.emplace_back(stId, st->forbiddenTransitions);
+            Station updated = *st;
+            updated.forbiddenTransitions = std::move(filtered);
+            doc.railwayNetwork.updateStation(updated);
+            outEvents.push_back({DataChangedEvent::EntityType::Station,
+                                 DataChangedEvent::ChangeType::Modified, stId});
+            outUndoEvents.push_back({DataChangedEvent::EntityType::Station,
+                                     DataChangedEvent::ChangeType::Modified, stId});
+        }
+    }
+}
+
+void restoreEndpointTransitions(
+    ProjectDocument& doc,
+    const std::vector<std::pair<StationID, std::vector<SectionTransition>>>& savedSnapshots) {
+    for (const auto& [stId, oldTrans] : savedSnapshots) {
+        if (const Station* st = doc.railwayNetwork.getStation(stId)) {
+            Station restored = *st;
+            restored.forbiddenTransitions = oldTrans;
+            doc.railwayNetwork.updateStation(restored);
+        }
+    }
+}
+
+Line expandLineForSignalBoxSplits(
+    const RailwayNetwork& net,
+    const Line& origLine,
+    const StationID& signalBoxId,
+    const std::unordered_map<SectionID, std::pair<SectionID, SectionID>>& splitBySection,
+    const std::unordered_map<SectionID, StationID>& secStartMap) {
+    Line updated = origLine;
+    updated.stationIds.clear();
+    updated.sectionIds.clear();
+    updated.reverseSectionIds.clear();
+    if (origLine.stationIds.empty()) {
+        return updated;
+    }
+    const bool hasRev = !origLine.reverseSectionIds.empty() &&
+                        origLine.reverseSectionIds.size() == origLine.sectionIds.size();
+    (void)net;
+
+    updated.stationIds.push_back(origLine.stationIds.front());
+    for (std::size_t i = 0; i < origLine.sectionIds.size(); ++i) {
+        const StationID& u = origLine.stationIds[i];
+        const StationID& v = origLine.stationIds[i + 1];
+        const SectionID& s = origLine.sectionIds[i];
+        auto it = splitBySection.find(s);
+        if (it != splitBySection.end()) {
+            updated.stationIds.push_back(signalBoxId);
+            updated.stationIds.push_back(v);
+            auto stIt = secStartMap.find(s);
+            if (stIt != secStartMap.end() && u == stIt->second) {
+                updated.sectionIds.push_back(it->second.first);
+                updated.sectionIds.push_back(it->second.second);
+            } else {
+                updated.sectionIds.push_back(it->second.second);
+                updated.sectionIds.push_back(it->second.first);
+            }
+            if (hasRev) {
+                std::optional<SectionID> rev1;
+                std::optional<SectionID> rev2;
+                if (origLine.reverseSectionIds[i].has_value()) {
+                    const SectionID& rs = *origLine.reverseSectionIds[i];
+                    if (auto rit = splitBySection.find(rs); rit != splitBySection.end()) {
+                        auto rstIt = secStartMap.find(rs);
+                        // First hop in forward Line is (u -> signalBoxId), so reverse slot 0 is (signalBoxId -> u).
+                        // If rs originally started at u (u -> v), then rit->second.first is (u <-> signalBoxId).
+                        if (rstIt != secStartMap.end() && rstIt->second == u) {
+                            rev1 = rit->second.first;
+                            rev2 = rit->second.second;
+                        } else {
+                            rev1 = rit->second.second;
+                            rev2 = rit->second.first;
+                        }
+                    }
+                }
+                updated.reverseSectionIds.push_back(std::move(rev1));
+                updated.reverseSectionIds.push_back(std::move(rev2));
+            }
+        } else {
+            updated.stationIds.push_back(v);
+            updated.sectionIds.push_back(s);
+            if (hasRev) {
+                std::optional<SectionID> rev = origLine.reverseSectionIds[i];
+                if (rev && splitBySection.count(*rev) > 0) {
+                    // 仅对向轨被单独拆入信号场时，原跳无法直接指向两条新对向段，置空该跳反向引用
+                    rev = std::nullopt;
+                }
+                updated.reverseSectionIds.push_back(std::move(rev));
+            }
+        }
+    }
+    if (hasRev) {
+        const bool anyRev = std::any_of(updated.reverseSectionIds.begin(),
+                                        updated.reverseSectionIds.end(),
+                                        [](const auto& opt) { return opt.has_value(); });
+        if (!anyRev) {
+            updated.reverseSectionIds.clear();
+        }
+    }
+    return updated;
 }
 
 }  // namespace
@@ -614,6 +843,42 @@ OperationResult<void> SetStationVisibleCommand::undo(ProjectDocument& doc) {
     return OperationResult<void>::ok();
 }
 
+SetStationLockedCommand::SetStationLockedCommand(LayoutID layoutId,
+                                                 StationID stationId,
+                                                 bool locked)
+    : layoutId_(std::move(layoutId)),
+      stationId_(std::move(stationId)),
+      locked_(locked) {}
+
+OperationResult<void> SetStationLockedCommand::execute(ProjectDocument& doc) {
+    auto lit = doc.networkLayouts.find(layoutId_);
+    if (lit == doc.networkLayouts.end()) {
+        return OperationResult<void>::fail("LAYOUT_NOT_FOUND", "Layout not found: " + layoutId_);
+    }
+    auto sit = lit->second.stationLayouts.find(stationId_);
+    if (sit == lit->second.stationLayouts.end()) {
+        return OperationResult<void>::fail("STATION_NOT_IN_LAYOUT",
+                                           "Station not in layout: " + stationId_);
+    }
+    oldLocked_ = sit->second.locked;
+    sit->second.locked = locked_;
+    events_ = {{DataChangedEvent::EntityType::Layout,
+                DataChangedEvent::ChangeType::Modified, layoutId_}};
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> SetStationLockedCommand::undo(ProjectDocument& doc) {
+    auto lit = doc.networkLayouts.find(layoutId_);
+    if (lit != doc.networkLayouts.end()) {
+        auto sit = lit->second.stationLayouts.find(stationId_);
+        if (sit != lit->second.stationLayouts.end()) {
+            sit->second.locked = oldLocked_;
+        }
+    }
+    return OperationResult<void>::ok();
+}
+
 ModifyStationLevelConfigCommand::ModifyStationLevelConfigCommand(StationLevelConfig newConfig)
     : newConfig_(std::move(newConfig)) {}
 
@@ -765,6 +1030,7 @@ OperationResult<void> DeleteSectionRawCommand::execute(ProjectDocument& doc) {
     }
     previous_ = *sec;
     previousLayouts_.clear();
+    prevStationTransitions_.clear();
     for (const auto& [lid, nl] : doc.networkLayouts) {
         auto it = nl.sectionLayouts.find(sectionId_);
         if (it != nl.sectionLayouts.end()) {
@@ -772,12 +1038,19 @@ OperationResult<void> DeleteSectionRawCommand::execute(ProjectDocument& doc) {
         }
     }
 
-    auto res = doc.railwayNetwork.removeSection(sectionId_);
-    if (!res.success) {
-        return res;
-    }
     events_.clear();
     undoEvents_.clear();
+    pruneEndpointTransitions(doc, {sec->startStationId, sec->endStationId}, &sectionId_,
+                             prevStationTransitions_, events_, undoEvents_);
+
+    auto res = doc.railwayNetwork.removeSection(sectionId_);
+    if (!res.success) {
+        restoreEndpointTransitions(doc, prevStationTransitions_);
+        prevStationTransitions_.clear();
+        events_.clear();
+        undoEvents_.clear();
+        return res;
+    }
     for (const auto& [lid, _] : previousLayouts_) {
         doc.networkLayouts[lid].sectionLayouts.erase(sectionId_);
         events_.push_back({DataChangedEvent::EntityType::Layout,
@@ -806,6 +1079,7 @@ OperationResult<void> DeleteSectionRawCommand::undo(ProjectDocument& doc) {
             it->second.sectionLayouts[sectionId_] = scl;
         }
     }
+    restoreEndpointTransitions(doc, prevStationTransitions_);
     return OperationResult<void>::ok();
 }
 
@@ -819,6 +1093,7 @@ OperationResult<void> ModifySectionCommand::execute(ProjectDocument& doc) {
                                            "Section not found: " + updated_.id);
     }
     previous_ = *existing;
+    prevStationTransitions_.clear();
     auto res = doc.railwayNetwork.updateSection(updated_);
     if (!res.success) {
         return res;
@@ -826,6 +1101,10 @@ OperationResult<void> ModifySectionCommand::execute(ProjectDocument& doc) {
     events_ = {{DataChangedEvent::EntityType::Section,
                 DataChangedEvent::ChangeType::Modified, updated_.id}};
     undoEvents_ = events_;
+    pruneEndpointTransitions(doc,
+                             {previous_->startStationId, previous_->endStationId,
+                              updated_.startStationId, updated_.endStationId},
+                             nullptr, prevStationTransitions_, events_, undoEvents_);
     return OperationResult<void>::ok();
 }
 
@@ -833,7 +1112,12 @@ OperationResult<void> ModifySectionCommand::undo(ProjectDocument& doc) {
     if (!previous_) {
         return OperationResult<void>::fail("CANNOT_UNDO", "Missing section snapshot.");
     }
-    return doc.railwayNetwork.updateSection(*previous_);
+    auto res = doc.railwayNetwork.updateSection(*previous_);
+    if (!res.success) {
+        return res;
+    }
+    restoreEndpointTransitions(doc, prevStationTransitions_);
+    return OperationResult<void>::ok();
 }
 
 bool ModifySectionCommand::mergeWith(const EditorCommand* other) {
@@ -894,6 +1178,7 @@ OperationResult<void> FlipSectionDirectionCommand::execute(ProjectDocument& doc)
                                            "Bidirectional section does not have a single direction to flip.");
     }
     oldDir_ = sec->direction;
+    prevStationTransitions_.clear();
     Section modified = *sec;
     modified.direction = (oldDir_ == SectionDirection::ForwardOnly)
                              ? SectionDirection::BackwardOnly
@@ -905,6 +1190,8 @@ OperationResult<void> FlipSectionDirectionCommand::execute(ProjectDocument& doc)
     events_ = {{DataChangedEvent::EntityType::Section,
                 DataChangedEvent::ChangeType::Modified, sectionId_}};
     undoEvents_ = events_;
+    pruneEndpointTransitions(doc, {modified.startStationId, modified.endStationId}, nullptr,
+                             prevStationTransitions_, events_, undoEvents_);
     return OperationResult<void>::ok();
 }
 
@@ -916,7 +1203,12 @@ OperationResult<void> FlipSectionDirectionCommand::undo(ProjectDocument& doc) {
     }
     Section restored = *sec;
     restored.direction = oldDir_;
-    return doc.railwayNetwork.updateSection(restored);
+    auto res = doc.railwayNetwork.updateSection(restored);
+    if (!res.success) {
+        return res;
+    }
+    restoreEndpointTransitions(doc, prevStationTransitions_);
+    return OperationResult<void>::ok();
 }
 
 ModifySectionLayoutCommand::ModifySectionLayoutCommand(LayoutID layoutId,
@@ -1649,11 +1941,11 @@ DeletionImpact inspectSectionDeletionImpact(const ProjectDocument& doc,
     DeletionImpact impact;
     impact.affectedSectionIds.push_back(sectionId);
     for (const auto& [lineId, line] : doc.railwayNetwork.lines()) {
-        if (std::find(line.sectionIds.begin(), line.sectionIds.end(), sectionId) !=
-            line.sectionIds.end()) {
+        if (line.containsSection(sectionId)) {
             impact.affectedLineIds.push_back(lineId);
         }
     }
+    std::sort(impact.affectedLineIds.begin(), impact.affectedLineIds.end());
     for (const auto& [trainId, train] : doc.trains) {
         if (std::find(train.route.sectionIds.begin(), train.route.sectionIds.end(), sectionId) !=
             train.route.sectionIds.end()) {
@@ -1662,6 +1954,56 @@ DeletionImpact inspectSectionDeletionImpact(const ProjectDocument& doc,
     }
     std::sort(impact.affectedTrainIds.begin(), impact.affectedTrainIds.end());
     return impact;
+}
+
+void populateLineReverseSections(const RailwayNetwork& net,
+                                 Line& line,
+                                 bool includeReverse) {
+    if (!includeReverse || line.stationIds.size() < 2 ||
+        line.sectionIds.size() + 1 != line.stationIds.size()) {
+        line.reverseSectionIds.clear();
+        return;
+    }
+
+    std::vector<std::optional<SectionID>> rev(line.sectionIds.size(), std::nullopt);
+    bool anyFound = false;
+    for (std::size_t i = 0; i < line.sectionIds.size(); ++i) {
+        const StationID& u = line.stationIds[i];
+        const StationID& v = line.stationIds[i + 1];
+        const Section* fwdSec = net.getSection(line.sectionIds[i]);
+        if (!fwdSec || fwdSec->direction == SectionDirection::Bidirectional) {
+            continue;
+        }
+        std::vector<const Section*> sameNet;
+        std::vector<const Section*> otherNet;
+        for (const Section* cand : net.getSectionsBetween(v, u)) {
+            if (!cand || cand->id == fwdSec->id) continue;
+            if (!canTraverseSection(*cand, v, u)) continue;
+            if (cand->sectionNetId == fwdSec->sectionNetId) {
+                sameNet.push_back(cand);
+            } else {
+                otherNet.push_back(cand);
+            }
+        }
+        auto pickSmallest = [](std::vector<const Section*>& list) -> const Section* {
+            if (list.empty()) return nullptr;
+            return *std::min_element(list.begin(), list.end(),
+                                     [](const Section* a, const Section* b) {
+                                         return a->id < b->id;
+                                     });
+        };
+        const Section* chosen = !sameNet.empty() ? pickSmallest(sameNet) : pickSmallest(otherNet);
+        if (chosen) {
+            rev[i] = chosen->id;
+            anyFound = true;
+        }
+    }
+
+    if (anyFound) {
+        line.reverseSectionIds = std::move(rev);
+    } else {
+        line.reverseSectionIds.clear();
+    }
 }
 
 std::unique_ptr<MacroCommand> buildCascadeDeleteStationCommand(
@@ -1745,7 +2087,8 @@ std::unique_ptr<MacroCommand> buildCreateDoubleTrackCommand(
     const SectionID& backwardSectionId,
     const std::string& baseName,
     std::optional<Duration> baseRunTime,
-    const LayoutID& activeLayoutId) {
+    const LayoutID& activeLayoutId,
+    DoubleTrackHandedness handedness) {
     (void)doc;
     auto macro = std::make_unique<MacroCommand>("创建对向双线区间");
 
@@ -1767,8 +2110,10 @@ std::unique_ptr<MacroCommand> buildCreateDoubleTrackCommand(
     bwd.direction = SectionDirection::BackwardOnly;
     bwd.sectionNetId = sectionNetId;
 
-    macro->addCommand(std::make_unique<CreateSectionCommand>(std::move(fwd), activeLayoutId, 4.0));
-    macro->addCommand(std::make_unique<CreateSectionCommand>(std::move(bwd), activeLayoutId, -4.0));
+    const double fwdOff = doubleTrackOffsetForDirection(SectionDirection::ForwardOnly, handedness, 4.0);
+    const double bwdOff = doubleTrackOffsetForDirection(SectionDirection::BackwardOnly, handedness, 4.0);
+    macro->addCommand(std::make_unique<CreateSectionCommand>(std::move(fwd), activeLayoutId, fwdOff));
+    macro->addCommand(std::make_unique<CreateSectionCommand>(std::move(bwd), activeLayoutId, bwdOff));
     return macro;
 }
 
@@ -1839,18 +2184,29 @@ std::unique_ptr<MacroCommand> buildSplitSectionWithStationCommand(
 
     // 3. 更新引用了原区间的所有 Line
     for (const auto& [lineId, origLine] : doc.railwayNetwork.lines()) {
-        bool touches = false;
-        for (const auto& sid : origLine.sectionIds) {
-            if (sid == targetSectionId) {
-                touches = true;
-                break;
-            }
-        }
-        if (!touches) continue;
+        if (!origLine.containsSection(targetSectionId)) continue;
 
         Line updated = origLine;
+        const bool hasRev = !origLine.reverseSectionIds.empty() &&
+                            origLine.reverseSectionIds.size() == origLine.sectionIds.size();
+        const bool touchesFwd =
+            std::find(origLine.sectionIds.begin(), origLine.sectionIds.end(), targetSectionId) !=
+            origLine.sectionIds.end();
+        if (!touchesFwd) {
+            for (auto& rs : updated.reverseSectionIds) {
+                if (rs && *rs == targetSectionId) rs = std::nullopt;
+            }
+            const bool anyRev = std::any_of(updated.reverseSectionIds.begin(),
+                                            updated.reverseSectionIds.end(),
+                                            [](const auto& opt) { return opt.has_value(); });
+            if (!anyRev) updated.reverseSectionIds.clear();
+            macro->addCommand(std::make_unique<EditLineCommand>(std::move(updated)));
+            continue;
+        }
+
         updated.stationIds.clear();
         updated.sectionIds.clear();
+        updated.reverseSectionIds.clear();
         if (!origLine.stationIds.empty()) {
             updated.stationIds.push_back(origLine.stationIds.front());
             for (std::size_t i = 0; i < origLine.sectionIds.size(); ++i) {
@@ -1867,18 +2223,649 @@ std::unique_ptr<MacroCommand> buildSplitSectionWithStationCommand(
                         updated.sectionIds.push_back(rightSectionId);
                         updated.sectionIds.push_back(leftSectionId);
                     }
+                    if (hasRev) {
+                        updated.reverseSectionIds.push_back(std::nullopt);
+                        updated.reverseSectionIds.push_back(std::nullopt);
+                    }
                 } else {
                     updated.stationIds.push_back(v);
                     updated.sectionIds.push_back(s);
+                    if (hasRev) {
+                        std::optional<SectionID> rs = origLine.reverseSectionIds[i];
+                        if (rs && *rs == targetSectionId) rs = std::nullopt;
+                        updated.reverseSectionIds.push_back(std::move(rs));
+                    }
                 }
+            }
+            if (hasRev) {
+                const bool anyRev = std::any_of(updated.reverseSectionIds.begin(),
+                                                updated.reverseSectionIds.end(),
+                                                [](const auto& opt) { return opt.has_value(); });
+                if (!anyRev) updated.reverseSectionIds.clear();
             }
         }
         macro->addCommand(std::make_unique<EditLineCommand>(std::move(updated)));
     }
 
-    // 4. 删除原区间
+    // 4. 迁移经由该区间的列车路径与时刻表（保持时刻零错位），并重映射两端节点进路引用
+    std::unordered_map<SectionID, std::pair<SectionID, SectionID>> splitMap{
+        {targetSectionId, {leftSectionId, rightSectionId}}};
+    std::vector<TrainID> trainIds;
+    trainIds.reserve(doc.trains.size());
+    for (const auto& [tid, tr] : doc.trains) {
+        if (std::find(tr.route.sectionIds.begin(), tr.route.sectionIds.end(), targetSectionId) !=
+            tr.route.sectionIds.end()) {
+            trainIds.push_back(tid);
+        }
+    }
+    std::sort(trainIds.begin(), trainIds.end());
+    for (const auto& tid : trainIds) {
+        macro->addCommand(std::make_unique<MigrateTrainForSectionSplitCommand>(
+            tid, newStationId, splitMap, StopType::None));
+    }
+
+    if (const Station* startSt = doc.railwayNetwork.getStation(oldSec->startStationId);
+        startSt && !startSt->forbiddenTransitions.empty()) {
+        std::unordered_map<SectionID, SectionID> mapStart{{targetSectionId, leftSectionId}};
+        auto remapped = remapStationTransitionsMap(
+            startSt->forbiddenTransitions, mapStart, startSt->isSignalBox());
+        if (remapped != startSt->forbiddenTransitions) {
+            Station updatedSt = *startSt;
+            updatedSt.forbiddenTransitions = std::move(remapped);
+            macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updatedSt)));
+        }
+    }
+    if (const Station* endSt = doc.railwayNetwork.getStation(oldSec->endStationId);
+        endSt && !endSt->forbiddenTransitions.empty()) {
+        std::unordered_map<SectionID, SectionID> mapEnd{{targetSectionId, rightSectionId}};
+        auto remapped = remapStationTransitionsMap(
+            endSt->forbiddenTransitions, mapEnd, endSt->isSignalBox());
+        if (remapped != endSt->forbiddenTransitions) {
+            Station updatedSt = *endSt;
+            updatedSt.forbiddenTransitions = std::move(remapped);
+            macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updatedSt)));
+        }
+    }
+
+    // 5. 删除原区间
     macro->addCommand(std::make_unique<DeleteSectionRawCommand>(targetSectionId));
     return macro;
+}
+
+OperationResult<std::unique_ptr<MacroCommand>> buildSplitSectionsWithSignalBoxCommand(
+    const ProjectDocument& doc,
+    const std::vector<SplitSectionIdsSpec>& specs,
+    const StationID& signalBoxId,
+    const std::string& signalBoxName,
+    std::optional<Point2D> explicitPos,
+    const LayoutID& activeLayoutId) {
+    if (specs.empty()) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "EMPTY_SPLIT_SPECS", "At least one section must be specified to insert a SignalBox.");
+    }
+    if (signalBoxId.empty() || signalBoxName.empty()) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "INVALID_SIGNAL_BOX", "SignalBox ID and name cannot be empty.");
+    }
+    if (doc.railwayNetwork.getStation(signalBoxId) != nullptr) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "DUPLICATE_STATION_ID", "SignalBox ID already exists: " + signalBoxId);
+    }
+
+    std::unordered_set<SectionID> seenTargetIds;
+    std::vector<const Section*> targetSecs;
+    targetSecs.reserve(specs.size());
+    std::optional<std::pair<StationID, StationID>> commonPair;
+
+    for (const auto& sp : specs) {
+        if (!seenTargetIds.insert(sp.targetSectionId).second) {
+            return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+                "DUPLICATE_SECTION_ID", "Duplicate target section ID: " + sp.targetSectionId);
+        }
+        if (sp.leftSectionId.empty() || sp.rightSectionId.empty() ||
+            sp.leftSectionId == sp.rightSectionId) {
+            return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+                "INVALID_SPLIT_SECTION_ID", "Left and right section IDs must be non-empty and distinct.");
+        }
+        const Section* sec = doc.railwayNetwork.getSection(sp.targetSectionId);
+        if (!sec) {
+            return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+                "SECTION_NOT_FOUND", "Section not found: " + sp.targetSectionId);
+        }
+        const auto pair = canonicalStationPair(sec->startStationId, sec->endStationId);
+        if (!commonPair) {
+            commonPair = pair;
+        } else if (*commonPair != pair) {
+            return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+                "MISMATCHED_SECTION_ENDPOINTS",
+                "All sections split into one SignalBox must connect the same pair of stations.");
+        }
+        targetSecs.push_back(sec);
+    }
+
+    const StationID& canonA = commonPair->first;
+    const StationID& canonB = commonPair->second;
+    const auto allPeers = doc.railwayNetwork.getSectionsBetween(canonA, canonB);
+    const bool isPartialSplit = (specs.size() < allPeers.size());
+
+    const NetworkLayout* activeLay = nullptr;
+    if (auto layIt = doc.networkLayouts.find(activeLayoutId); layIt != doc.networkLayouts.end()) {
+        activeLay = &layIt->second;
+    }
+
+    Point2D posA{0.0, 0.0};
+    Point2D posB{200.0, 0.0};
+    if (activeLay) {
+        if (auto itA = activeLay->stationLayouts.find(canonA); itA != activeLay->stationLayouts.end()) {
+            posA = itA->second.pos;
+        }
+        if (auto itB = activeLay->stationLayouts.find(canonB); itB != activeLay->stationLayouts.end()) {
+            posB = itB->second.pos;
+        }
+    }
+
+    Point2D sbPos{(posA.x + posB.x) * 0.5, (posA.y + posB.y) * 0.5};
+    if (explicitPos) {
+        sbPos = *explicitPos;
+    } else if (isPartialSplit) {
+        const double dx = posB.x - posA.x;
+        const double dy = posB.y - posA.y;
+        const double len = std::hypot(dx, dy);
+        Point2D nrm{0.0, -1.0};
+        if (len > 1e-6) {
+            nrm = {-dy / len, dx / len};
+        }
+        double sumVisualOff = 0.0;
+        int offCount = 0;
+        if (activeLay) {
+            for (const Section* sec : targetSecs) {
+                if (auto sclIt = activeLay->sectionLayouts.find(sec->id);
+                    sclIt != activeLay->sectionLayouts.end()) {
+                    sumVisualOff += canonicalVisualOffset(*sec, sclIt->second.parallelOffset, *commonPair);
+                    ++offCount;
+                }
+            }
+        }
+        const double avgOff = (offCount > 0) ? (sumVisualOff / static_cast<double>(offCount)) : 0.0;
+        const double sign = (avgOff >= 0.0) ? 1.0 : -1.0;
+        sbPos.x += nrm.x * sign * 28.0;
+        sbPos.y += nrm.y * sign * 28.0;
+    }
+
+    auto macro = std::make_unique<MacroCommand>("插入信号场并拆分区间: " + signalBoxName);
+
+    // 1. 创建独立信号场
+    Station sb;
+    sb.id = signalBoxId;
+    sb.name = signalBoxName;
+    sb.level = 0;
+    sb.kind = StationKind::SignalBox;
+    macro->addCommand(std::make_unique<CreateStationCommand>(std::move(sb), activeLayoutId, sbPos));
+
+    // 2. 创建各组左/右半段区间（保留 SectionNetID、方向、基准运行时间按投影比例分摊）
+    std::unordered_map<SectionID, std::pair<SectionID, SectionID>> splitMap;
+    std::unordered_map<SectionID, StationID> secStartMap;
+    std::unordered_map<SectionID, SectionID> mapA;
+    std::unordered_map<SectionID, SectionID> mapB;
+
+    for (std::size_t idx = 0; idx < specs.size(); ++idx) {
+        const auto& sp = specs[idx];
+        const Section* oldSec = targetSecs[idx];
+
+        Point2D pStart = (oldSec->startStationId == canonA) ? posA : posB;
+        Point2D pEnd = (oldSec->endStationId == canonB) ? posB : posA;
+        const double d1 = std::hypot(sbPos.x - pStart.x, sbPos.y - pStart.y);
+        const double d2 = std::hypot(pEnd.x - sbPos.x, pEnd.y - sbPos.y);
+        double ratio = (d1 + d2 > 1e-6) ? (d1 / (d1 + d2)) : 0.5;
+        ratio = std::clamp(ratio, 0.1, 0.9);
+
+        std::optional<Duration> leftTime;
+        std::optional<Duration> rightTime;
+        if (oldSec->baseRunTime) {
+            const int64_t total = oldSec->baseRunTime->seconds;
+            const int64_t lSec = static_cast<int64_t>(std::llround(static_cast<double>(total) * ratio));
+            leftTime = Duration(std::clamp<int64_t>(lSec, 0, total));
+            rightTime = Duration(total - leftTime->seconds);
+        }
+
+        double offset = 0.0;
+        std::string color = "#E60033";
+        if (activeLay) {
+            if (auto slIt = activeLay->sectionLayouts.find(sp.targetSectionId);
+                slIt != activeLay->sectionLayouts.end()) {
+                offset = slIt->second.parallelOffset;
+                color = slIt->second.color;
+            }
+        }
+
+        Section leftSec;
+        leftSec.id = sp.leftSectionId;
+        leftSec.name = oldSec->name;
+        leftSec.startStationId = oldSec->startStationId;
+        leftSec.endStationId = signalBoxId;
+        leftSec.baseRunTime = leftTime;
+        leftSec.direction = oldSec->direction;
+        leftSec.sectionNetId = oldSec->sectionNetId;
+        leftSec.minHeadway = oldSec->minHeadway;
+
+        Section rightSec;
+        rightSec.id = sp.rightSectionId;
+        rightSec.name = oldSec->name;
+        rightSec.startStationId = signalBoxId;
+        rightSec.endStationId = oldSec->endStationId;
+        rightSec.baseRunTime = rightTime;
+        rightSec.direction = oldSec->direction;
+        rightSec.sectionNetId = oldSec->sectionNetId;
+        rightSec.minHeadway = oldSec->minHeadway;
+
+        macro->addCommand(std::make_unique<CreateSectionCommand>(std::move(leftSec), activeLayoutId, offset, color));
+        macro->addCommand(std::make_unique<CreateSectionCommand>(std::move(rightSec), activeLayoutId, offset, color));
+
+        splitMap.emplace(sp.targetSectionId, std::make_pair(sp.leftSectionId, sp.rightSectionId));
+        secStartMap.emplace(sp.targetSectionId, oldSec->startStationId);
+        if (oldSec->startStationId == canonA) {
+            mapA[sp.targetSectionId] = sp.leftSectionId;
+            mapB[sp.targetSectionId] = sp.rightSectionId;
+        } else {
+            mapB[sp.targetSectionId] = sp.leftSectionId;
+            mapA[sp.targetSectionId] = sp.rightSectionId;
+        }
+    }
+
+    // 3. 更新所有触及被拆区间的 Line（包含正向或对向引用）
+    std::vector<LineID> lineIds;
+    for (const auto& [lineId, line] : doc.railwayNetwork.lines()) {
+        bool touches = false;
+        for (const auto& sid : line.sectionIds) {
+            if (seenTargetIds.count(sid) > 0) {
+                touches = true;
+                break;
+            }
+        }
+        if (!touches) {
+            for (const auto& rsid : line.reverseSectionIds) {
+                if (rsid && seenTargetIds.count(*rsid) > 0) {
+                    touches = true;
+                    break;
+                }
+            }
+        }
+        if (touches) {
+            lineIds.push_back(lineId);
+        }
+    }
+    std::sort(lineIds.begin(), lineIds.end());
+    for (const auto& lineId : lineIds) {
+        const Line* orig = doc.railwayNetwork.getLine(lineId);
+        if (!orig) continue;
+        macro->addCommand(std::make_unique<EditLineCommand>(
+            expandLineForSignalBoxSplits(doc.railwayNetwork, *orig, signalBoxId, splitMap,
+                                         secStartMap)));
+    }
+
+    // 4. 迁移所有经由被拆区间的列车（自动插入 SignalBox Pass 记录）
+    std::vector<TrainID> trainIds;
+    for (const auto& [tid, tr] : doc.trains) {
+        for (const auto& sid : tr.route.sectionIds) {
+            if (seenTargetIds.count(sid) > 0) {
+                trainIds.push_back(tid);
+                break;
+            }
+        }
+    }
+    std::sort(trainIds.begin(), trainIds.end());
+    for (const auto& tid : trainIds) {
+        macro->addCommand(std::make_unique<MigrateTrainForSectionSplitCommand>(
+            tid, signalBoxId, splitMap, StopType::Pass));
+    }
+
+    // 5. 重映射两端节点原有的 forbiddenTransitions 引用
+    if (const Station* stA = doc.railwayNetwork.getStation(canonA);
+        stA && !stA->forbiddenTransitions.empty()) {
+        auto remappedA = remapStationTransitionsMap(
+            stA->forbiddenTransitions, mapA, stA->isSignalBox());
+        if (remappedA != stA->forbiddenTransitions) {
+            Station updatedA = *stA;
+            updatedA.forbiddenTransitions = std::move(remappedA);
+            macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updatedA)));
+        }
+    }
+    if (const Station* stB = doc.railwayNetwork.getStation(canonB);
+        stB && !stB->forbiddenTransitions.empty()) {
+        auto remappedB = remapStationTransitionsMap(
+            stB->forbiddenTransitions, mapB, stB->isSignalBox());
+        if (remappedB != stB->forbiddenTransitions) {
+            Station updatedB = *stB;
+            updatedB.forbiddenTransitions = std::move(remappedB);
+            macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updatedB)));
+        }
+    }
+
+    // 6. 删除原区间并重排平行视觉偏移
+    for (const auto& sp : specs) {
+        macro->addCommand(std::make_unique<DeleteSectionRawCommand>(sp.targetSectionId));
+    }
+    macro->addCommand(std::make_unique<RebalanceParallelSectionsCommand>(canonA, signalBoxId, 8.0, true));
+    macro->addCommand(std::make_unique<RebalanceParallelSectionsCommand>(signalBoxId, canonB, 8.0, true));
+    if (isPartialSplit) {
+        macro->addCommand(std::make_unique<RebalanceParallelSectionsCommand>(canonA, canonB, 8.0, true));
+    }
+
+    return OperationResult<std::unique_ptr<MacroCommand>>::ok(std::move(macro));
+}
+
+OperationResult<std::unique_ptr<MacroCommand>> buildConvertSectionGroupCommand(
+    const ProjectDocument& doc,
+    const std::vector<SectionID>& sectionIds,
+    TrackConvertMode mode,
+    const SectionNetID& targetNetId,
+    std::optional<Duration> overrideRunTime,
+    const std::optional<StationID>& preferredStart,
+    const LayoutID& activeLayoutId,
+    const std::function<SectionID()>& allocateSectionId,
+    DoubleTrackHandedness handedness) {
+    const auto& net = doc.railwayNetwork;
+    SectionNetID netId = targetNetId;
+    const SectionNet* targetNet = net.getSectionNet(netId);
+    if (!targetNet) {
+        netId = RailwayNetwork::kDefaultNetId;
+        targetNet = net.getSectionNet(netId);
+    }
+    if (!targetNet) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "SECTION_NET_NOT_FOUND", "Target SectionNet does not exist.");
+    }
+    if (mode == TrackConvertMode::DoubleTrack && !targetNet->isDoubleLine) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "SINGLE_LINE_NET_DOUBLE_FORBIDDEN",
+            "所选 SectionNet 为单线网，无法批量修改为对向双线");
+    }
+
+    using PairKey = std::pair<StationID, StationID>;
+    std::vector<PairKey> groupOrder;
+    std::map<PairKey, std::vector<SectionID>> groups;
+    std::unordered_set<SectionID> seen;
+    for (const auto& secId : sectionIds) {
+        if (!seen.insert(secId).second) continue;
+        const Section* sec = net.getSection(secId);
+        if (!sec) continue;
+        const PairKey key = canonicalStationPair(sec->startStationId, sec->endStationId);
+        if (groups.find(key) == groups.end()) {
+            groupOrder.push_back(key);
+        }
+        groups[key].push_back(secId);
+    }
+
+    if (groups.empty()) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "EMPTY_SELECTION", "请先框选区间或选择起终点站以进行批量修改");
+    }
+
+    auto macro = std::make_unique<MacroCommand>("快速批量修改区间");
+    std::unordered_map<StationID, std::vector<SectionTransition>> pendingStationTransitions;
+    auto currentTransitionsFor = [&](const StationID& stId) -> std::vector<SectionTransition> {
+        auto it = pendingStationTransitions.find(stId);
+        if (it != pendingStationTransitions.end()) {
+            return it->second;
+        }
+        const Station* st = net.getStation(stId);
+        return st ? st->forbiddenTransitions : std::vector<SectionTransition>{};
+    };
+
+    std::unordered_map<LineID, Line> pendingLineEdits;
+    auto clearReverseRefInLines = [&](const SectionID& extraId) {
+        std::vector<LineID> sortedLids;
+        for (const auto& [lid, ln] : net.lines()) {
+            sortedLids.push_back(lid);
+        }
+        std::sort(sortedLids.begin(), sortedLids.end());
+        for (const auto& lid : sortedLids) {
+            auto pit = pendingLineEdits.find(lid);
+            const Line* cur = (pit != pendingLineEdits.end()) ? &pit->second : net.getLine(lid);
+            if (!cur || cur->reverseSectionIds.empty()) continue;
+            bool touched = false;
+            Line next = *cur;
+            for (auto& rs : next.reverseSectionIds) {
+                if (rs && *rs == extraId) {
+                    rs = std::nullopt;
+                    touched = true;
+                }
+            }
+            if (!touched) continue;
+            const bool anyRev = std::any_of(next.reverseSectionIds.begin(),
+                                            next.reverseSectionIds.end(),
+                                            [](const auto& opt) { return opt.has_value(); });
+            if (!anyRev) {
+                next.reverseSectionIds.clear();
+            }
+            pendingLineEdits[lid] = next;
+            macro->addCommand(std::make_unique<EditLineCommand>(std::move(next)));
+        }
+    };
+
+    for (const auto& pairKey : groupOrder) {
+        const auto& group = groups[pairKey];
+        const Section* firstSec = net.getSection(group.front());
+        if (!firstSec) continue;
+
+        StationID fromId = firstSec->startStationId;
+        StationID toId = firstSec->endStationId;
+        if (preferredStart &&
+            (*preferredStart == pairKey.first || *preferredStart == pairKey.second)) {
+            fromId = *preferredStart;
+            toId = (*preferredStart == pairKey.first) ? pairKey.second : pairKey.first;
+        }
+        const std::optional<Duration> runTime =
+            overrideRunTime.has_value() ? overrideRunTime : firstSec->baseRunTime;
+
+        if (mode == TrackConvertMode::DoubleTrack) {
+            if (group.size() == 1) {
+                Section updated = *firstSec;
+                updated.direction = (updated.startStationId == fromId)
+                                        ? SectionDirection::ForwardOnly
+                                        : SectionDirection::BackwardOnly;
+                updated.sectionNetId = netId;
+                updated.baseRunTime = runTime;
+
+                Section companion;
+                companion.id = allocateSectionId();
+                companion.name =
+                    firstSec->name.empty() ? "反向线" : firstSec->name + " (对向)";
+                companion.startStationId = fromId;
+                companion.endStationId = toId;
+                companion.baseRunTime = runTime;
+                companion.direction = SectionDirection::BackwardOnly;
+                companion.sectionNetId = netId;
+
+                // 计算单改双后两端节点进路限制的迁移（firstSec 负责 fromId->toId，companion 负责 toId->fromId）
+                auto migrateSingleToDouble = [&](const StationID& stId, bool isFrom) {
+                    const Station* st = net.getStation(stId);
+                    if (!st) return;
+                    const auto curTrans = currentTransitionsFor(stId);
+                    if (curTrans.empty()) return;
+                    std::vector<SectionTransition> nextTrans;
+                    nextTrans.reserve(curTrans.size());
+                    for (const auto& t : curTrans) {
+                        SectionTransition nt = t;
+                        if (isFrom) {
+                            if (nt.fromSectionId == firstSec->id) nt.fromSectionId = companion.id;
+                        } else {
+                            if (nt.toSectionId == firstSec->id) nt.toSectionId = companion.id;
+                        }
+                        if (st->isSignalBox() && nt.fromSectionId == nt.toSectionId) continue;
+                        if (std::find(nextTrans.begin(), nextTrans.end(), nt) == nextTrans.end()) {
+                            nextTrans.push_back(std::move(nt));
+                        }
+                    }
+                    if (nextTrans != curTrans) {
+                        pendingStationTransitions[stId] = nextTrans;
+                    }
+                };
+                migrateSingleToDouble(fromId, true);
+                migrateSingleToDouble(toId, false);
+
+                const double updatedOff =
+                    doubleTrackOffsetForDirection(updated.direction, handedness, 4.0);
+                const double companionOff =
+                    doubleTrackOffsetForDirection(companion.direction, handedness, 4.0);
+                const SectionID existingSecId = updated.id;
+
+                macro->addCommand(std::make_unique<ModifySectionCommand>(std::move(updated)));
+                for (const auto& [lid, nl] : doc.networkLayouts) {
+                    auto it = nl.sectionLayouts.find(existingSecId);
+                    if (it != nl.sectionLayouts.end()) {
+                        SectionLayout updatedScl = it->second;
+                        updatedScl.parallelOffset = updatedOff;
+                        macro->addCommand(std::make_unique<ModifySectionLayoutCommand>(
+                            lid, existingSecId, std::move(updatedScl)));
+                    }
+                }
+                macro->addCommand(std::make_unique<CreateSectionCommand>(
+                    std::move(companion), activeLayoutId, companionOff));
+                macro->addCommand(std::make_unique<RebalanceParallelSectionsCommand>(
+                    pairKey.first, pairKey.second, 8.0, true));
+            } else {
+                Section s0 = *net.getSection(group[0]);
+                s0.direction = (s0.startStationId == fromId)
+                                   ? SectionDirection::ForwardOnly
+                                   : SectionDirection::BackwardOnly;
+                s0.sectionNetId = netId;
+                s0.baseRunTime = runTime;
+                const double off0 = doubleTrackOffsetForDirection(s0.direction, handedness, 4.0);
+                const SectionID id0 = s0.id;
+                macro->addCommand(std::make_unique<ModifySectionCommand>(std::move(s0)));
+
+                Section s1 = *net.getSection(group[1]);
+                s1.direction = (s1.startStationId == fromId)
+                                   ? SectionDirection::BackwardOnly
+                                   : SectionDirection::ForwardOnly;
+                s1.sectionNetId = netId;
+                s1.baseRunTime = runTime;
+                const double off1 = doubleTrackOffsetForDirection(s1.direction, handedness, 4.0);
+                const SectionID id1 = s1.id;
+                macro->addCommand(std::make_unique<ModifySectionCommand>(std::move(s1)));
+
+                for (const auto& [lid, nl] : doc.networkLayouts) {
+                    if (auto it0 = nl.sectionLayouts.find(id0); it0 != nl.sectionLayouts.end()) {
+                        SectionLayout scl0 = it0->second;
+                        scl0.parallelOffset = off0;
+                        macro->addCommand(std::make_unique<ModifySectionLayoutCommand>(
+                            lid, id0, std::move(scl0)));
+                    }
+                    if (auto it1 = nl.sectionLayouts.find(id1); it1 != nl.sectionLayouts.end()) {
+                        SectionLayout scl1 = it1->second;
+                        scl1.parallelOffset = off1;
+                        macro->addCommand(std::make_unique<ModifySectionLayoutCommand>(
+                            lid, id1, std::move(scl1)));
+                    }
+                }
+
+                for (std::size_t i = 2; i < group.size(); ++i) {
+                    Section extra = *net.getSection(group[i]);
+                    extra.sectionNetId = netId;
+                    extra.baseRunTime = runTime;
+                    macro->addCommand(
+                        std::make_unique<ModifySectionCommand>(std::move(extra)));
+                }
+                macro->addCommand(std::make_unique<RebalanceParallelSectionsCommand>(
+                    pairKey.first, pairKey.second, 8.0, true));
+            }
+        } else {
+            auto targetDirFor = [&](const Section& sec) -> SectionDirection {
+                if (mode == TrackConvertMode::Bidirectional) {
+                    return SectionDirection::Bidirectional;
+                }
+                if (mode == TrackConvertMode::ForwardOnly) {
+                    return (sec.startStationId == fromId) ? SectionDirection::ForwardOnly
+                                                          : SectionDirection::BackwardOnly;
+                }
+                return (sec.startStationId == fromId) ? SectionDirection::BackwardOnly
+                                                      : SectionDirection::ForwardOnly;
+            };
+
+            std::vector<SectionID> deletedExtras;
+            std::vector<SectionID> keptExtras;
+            for (std::size_t i = 1; i < group.size(); ++i) {
+                const auto& extraId = group[i];
+                const auto impact = inspectSectionDeletionImpact(doc, extraId);
+                bool usedInPrimaryLineSectionIds = false;
+                for (const auto& lid : impact.affectedLineIds) {
+                    if (const Line* ln = net.getLine(lid)) {
+                        if (std::find(ln->sectionIds.begin(), ln->sectionIds.end(), extraId) !=
+                            ln->sectionIds.end()) {
+                            usedInPrimaryLineSectionIds = true;
+                            break;
+                        }
+                    }
+                }
+                if (!usedInPrimaryLineSectionIds && impact.affectedTrainIds.empty()) {
+                    deletedExtras.push_back(extraId);
+                } else if (!targetNet->isDoubleLine) {
+                    return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+                        "SECTIONS_REFERENCED_IN_SINGLE_NET",
+                        "部分平行区间仍被线路或车次引用，无法缩减为单线网区间");
+                } else {
+                    keptExtras.push_back(extraId);
+                }
+            }
+
+            if (mode == TrackConvertMode::Bidirectional && !deletedExtras.empty()) {
+                std::unordered_map<SectionID, SectionID> mapToPrimary;
+                for (const auto& extraId : deletedExtras) {
+                    mapToPrimary[extraId] = firstSec->id;
+                }
+                for (const StationID& stId : {fromId, toId}) {
+                    const Station* st = net.getStation(stId);
+                    if (!st) continue;
+                    const auto curTrans = currentTransitionsFor(stId);
+                    if (curTrans.empty()) continue;
+                    auto migrated = remapStationTransitionsMap(
+                        curTrans, mapToPrimary, st->isSignalBox());
+                    if (migrated != curTrans) {
+                        pendingStationTransitions[stId] = std::move(migrated);
+                    }
+                }
+            }
+
+            for (const auto& extraId : deletedExtras) {
+                clearReverseRefInLines(extraId);
+                macro->addCommand(std::make_unique<DeleteSectionRawCommand>(extraId));
+            }
+
+            Section s0 = *firstSec;
+            s0.direction = targetDirFor(s0);
+            s0.sectionNetId = netId;
+            s0.baseRunTime = runTime;
+            macro->addCommand(std::make_unique<ModifySectionCommand>(std::move(s0)));
+
+            for (const auto& extraId : keptExtras) {
+                Section extra = *net.getSection(extraId);
+                extra.direction = targetDirFor(extra);
+                extra.sectionNetId = netId;
+                extra.baseRunTime = runTime;
+                macro->addCommand(
+                    std::make_unique<ModifySectionCommand>(std::move(extra)));
+            }
+            macro->addCommand(std::make_unique<RebalanceParallelSectionsCommand>(
+                pairKey.first, pairKey.second, 8.0, true));
+        }
+    }
+
+    std::vector<StationID> modifiedStIds;
+    modifiedStIds.reserve(pendingStationTransitions.size());
+    for (const auto& [stId, _] : pendingStationTransitions) {
+        modifiedStIds.push_back(stId);
+    }
+    std::sort(modifiedStIds.begin(), modifiedStIds.end());
+    for (const auto& stId : modifiedStIds) {
+        if (const Station* st = net.getStation(stId)) {
+            Station updated = *st;
+            updated.forbiddenTransitions = pendingStationTransitions[stId];
+            macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updated)));
+        }
+    }
+
+    return OperationResult<std::unique_ptr<MacroCommand>>::ok(std::move(macro));
 }
 
 std::unique_ptr<MacroCommand> buildPasteSelectionCommand(
@@ -1904,6 +2891,31 @@ std::unique_ptr<MacroCommand> buildPasteSelectionCommand(
         Station clone = *orig;
         clone.id = newIdIt->second;
         clone.name = orig->name + " 副本";
+        if (!clone.forbiddenTransitions.empty()) {
+            std::vector<SectionTransition> remapped;
+            remapped.reserve(clone.forbiddenTransitions.size());
+            for (const auto& t : clone.forbiddenTransitions) {
+                auto fIt = newSectionIds.find(t.fromSectionId);
+                auto tIt = newSectionIds.find(t.toSectionId);
+                if (fIt == newSectionIds.end() || tIt == newSectionIds.end()) {
+                    continue;
+                }
+                const Section* fOrig = doc.railwayNetwork.getSection(t.fromSectionId);
+                const Section* tOrig = doc.railwayNetwork.getSection(t.toSectionId);
+                if (!fOrig || !tOrig ||
+                    selectedSet.count(fOrig->startStationId) == 0 ||
+                    selectedSet.count(fOrig->endStationId) == 0 ||
+                    selectedSet.count(tOrig->startStationId) == 0 ||
+                    selectedSet.count(tOrig->endStationId) == 0) {
+                    continue;
+                }
+                SectionTransition nt{fIt->second, tIt->second};
+                if (std::find(remapped.begin(), remapped.end(), nt) == remapped.end()) {
+                    remapped.push_back(std::move(nt));
+                }
+            }
+            clone.forbiddenTransitions = std::move(remapped);
+        }
 
         Point2D pos{0.0, 0.0};
         if (activeLay) {

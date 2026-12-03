@@ -386,7 +386,8 @@ double StationMatcher::normalizedSimilarity(const std::string& a, const std::str
 std::vector<StationMatchCandidate> StationMatcher::match(const core::RailwayNetwork& net,
                                                          const std::string& rawPrimaryName,
                                                          const std::string& rawEnglishName,
-                                                         std::size_t maxCandidates) {
+                                                         std::size_t maxCandidates,
+                                                         bool includeSignalBoxes) {
     if (maxCandidates == 0) {
         return {};
     }
@@ -404,6 +405,9 @@ std::vector<StationMatchCandidate> StationMatcher::match(const core::RailwayNetw
     candidates.reserve(net.stations().size());
 
     for (const auto& [stationId, st] : net.stations()) {
+        if (!includeSignalBoxes && st.isSignalBox()) {
+            continue;
+        }
         const std::string stNormName = normalizeStationName(st.name);
         const std::string stNormShort = normalizeStationName(st.shortName);
         const std::string stAsciiName = normalizeAsciiName(st.name);

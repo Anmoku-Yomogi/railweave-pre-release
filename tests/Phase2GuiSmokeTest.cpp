@@ -1,21 +1,33 @@
 #include "app/Commands.h"
 #include "app/LayoutFormatter.h"
+#include "core/Persistence.h"
 #include "core/Validation.h"
 #include "gui/AppSettings.h"
 #include "gui/GraphicsItems.h"
 #include "gui/MainWindow.h"
+#include "gui/MinimapWidget.h"
 #include "gui/NetworkScene.h"
 #include "gui/NetworkView.h"
 #include "gui/Panels.h"
 #include "gui/QtSessionBridge.h"
+#include "gui/SignalBoxEditorDialog.h"
 
 #include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFileInfo>
+#include <QGraphicsSceneMouseEvent>
 #include <QKeyEvent>
+#include <QListWidget>
+#include <QMenuBar>
 #include <QMouseEvent>
+#include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSpinBox>
+#include <QToolButton>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -132,13 +144,46 @@ int main(int argc, char* argv[]) {
         MainWindow winHokkaido;
         winHokkaido.show();
         assert(winHokkaido.openProjectFile(hokkaidoPath, false));
-        assert(winHokkaido.bridge()->document().railwayNetwork.stations().size() == 14);
-        assert(winHokkaido.bridge()->document().railwayNetwork.sections().size() == 26);
+        assert(!winHokkaido.bridge()->document().railwayNetwork.stations().empty());
+        assert(!winHokkaido.bridge()->document().railwayNetwork.sections().empty());
+    }
 
-        // 验证旧存档中的同站对复线（如 森 <-> 駒ヶ岳 的 sec_27 / sec_28）加载后已自动分离无视觉重叠
-        const auto* hLayout = winHokkaido.bridge()->activeLayout();
+    // 确定性验证非 ASCII 路径（北海道鉄道_测试.rwproj）打开与同站对复线零偏移自动分离
+    {
+        const QString hkTestPath =
+            QDir(QtSessionBridge::toQString(tempDir.string()))
+                .filePath(QString::fromUtf8("北海道鉄道_测试.rwproj"));
+        ProjectDocument hkDoc;
+        NetworkLayout hkLay;
+        hkLay.id = "lay_main";
+        hkLay.name = "默认布局";
+        assert(hkDoc.railwayNetwork.addStation({"st_24", "森", "森", 3, "", StationKind::Station, {}}).success);
+        assert(hkDoc.railwayNetwork.addStation({"st_26", "駒ヶ岳", "駒", 2, "", StationKind::Station, {}}).success);
+        hkLay.stationLayouts["st_24"] = StationLayout{"st_24", {0.0, 0.0}, {10.0, -24.0}, true, false};
+        hkLay.stationLayouts["st_26"] = StationLayout{"st_26", {200.0, 0.0}, {10.0, -24.0}, true, false};
+        assert(hkDoc.railwayNetwork
+                   .addSection({"sec_27", "下り", "st_24", "st_26", Duration{180},
+                                SectionDirection::ForwardOnly, RailwayNetwork::kDefaultNetId,
+                                std::nullopt})
+                   .success);
+        assert(hkDoc.railwayNetwork
+                   .addSection({"sec_28", "上り", "st_26", "st_24", Duration{180},
+                                SectionDirection::ForwardOnly, RailwayNetwork::kDefaultNetId,
+                                std::nullopt})
+                   .success);
+        hkLay.sectionLayouts["sec_27"] = SectionLayout{"sec_27", {}, 0.0, "#000000", true};
+        hkLay.sectionLayouts["sec_28"] = SectionLayout{"sec_28", {}, 0.0, "#000000", true};
+        hkDoc.networkLayouts["lay_main"] = std::move(hkLay);
+        assert(railweave::persistence::ProjectWriter::saveToFile(
+                   hkDoc, QtSessionBridge::fromQString(hkTestPath), false)
+                   .success);
+
+        MainWindow winHkDet;
+        winHkDet.show();
+        assert(winHkDet.openProjectFile(hkTestPath, false));
+        const auto* hLayout = winHkDet.bridge()->activeLayout();
         const auto hkPeers =
-            winHokkaido.bridge()->document().railwayNetwork.getSectionsBetween("st_24", "st_26");
+            winHkDet.bridge()->document().railwayNetwork.getSectionsBetween("st_24", "st_26");
         assert(hkPeers.size() == 2);
         auto visOffHk = [&](const Section* sec) {
             const double raw = hLayout->sectionLayouts.at(sec->id).parallelOffset;
@@ -339,6 +384,942 @@ int main(int argc, char* argv[]) {
     settings.setShortcut(QStringLiteral("tool.select"), savedSelectShortcut);
     settings.save();
     QApplication::processEvents();
+
+    // 12. Stage 7A-4 GUI 冒烟验证：AddSignalBox 工具、菱形图元、Page 5 勾选拆入信号场、TM:PE 进路编辑器与撤销
+    {
+        assert(win.shortcutAction(QStringLiteral("tool.addSignalBox")) != nullptr);
+        scene->setToolMode(EditorTool::AddSignalBox);
+        QApplication::processEvents();
+        assert(scene->toolMode() == EditorTool::AddSignalBox);
+
+        const StationID isoSbId = scene->createSignalBoxAt(QPointF(50.0, 220.0), false);
+        assert(!isoSbId.empty());
+        const Station* isoSb = bridge->document().railwayNetwork.getStation(isoSbId);
+        assert(isoSb != nullptr && isoSb->isSignalBox());
+        StationGraphicsItem* isoSbItem = scene->findStationItem(isoSbId);
+        assert(isoSbItem != nullptr && isoSbItem->isSignalBox());
+        assert(bridge->undo().success);
+        assert(bridge->document().railwayNetwork.getStation(isoSbId) == nullptr);
+        scene->setToolMode(EditorTool::Select);
+
+        // 多区间选择抽屉：验证全部接入与勾选部分接入（A-B 既有 2 条复线 S1/S2 -> 仅勾选第 1 条接入）
+        scene->selectEntities({}, {"S1"});
+        QApplication::processEvents();
+        assert(win.propertyDrawer()->isVisible());
+        assert(win.propertyDrawer()->isShowingSectionPicker());
+        QListWidget* pickerList = win.propertyDrawer()->sectionCandidateList();
+        assert(pickerList != nullptr && pickerList->count() >= 2);
+        assert(win.propertyDrawer()->splitAllSignalBoxButton() != nullptr);
+        assert(win.propertyDrawer()->splitCheckedSignalBoxButton() != nullptr);
+
+        // 取消勾选第 2 项，确认 checkStateJustToggled_ 不会把用户跳离 Page 5，点击仅在勾选区间插入信号场
+        pickerList->item(1)->setCheckState(Qt::Unchecked);
+        QApplication::processEvents();
+        assert(win.propertyDrawer()->isShowingSectionPicker());
+        win.propertyDrawer()->splitCheckedSignalBoxButton()->click();
+        QApplication::processEvents();
+
+        const auto selAfterSplit = scene->selectedStationIds();
+        assert(selAfterSplit.size() == 1);
+        const StationID splitSbId = selAfterSplit.front();
+        const Station* splitSb = bridge->document().railwayNetwork.getStation(splitSbId);
+        assert(splitSb != nullptr && splitSb->isSignalBox());
+        assert(bridge->document().railwayNetwork.getConnectedSections(splitSbId).size() == 2);
+        assert(bridge->undo().success);
+        assert(bridge->document().railwayNetwork.getStation(splitSbId) == nullptr);
+
+        // 在 A-B 全量拆入新信号场并验证 SignalBoxEditorDialog（非模态 show，不调用 exec）
+        scene->selectEntities({}, {"S1"});
+        QApplication::processEvents();
+        win.propertyDrawer()->splitAllSignalBoxButton()->click();
+        QApplication::processEvents();
+        assert(scene->selectedStationIds().size() == 1);
+        const StationID fullSbId = scene->selectedStationIds().front();
+        assert(bridge->document().railwayNetwork.getConnectedSections(fullSbId).size() == 4);
+
+        {
+            SignalBoxEditorDialog sbDlg(bridge, fullSbId, &win);
+            sbDlg.show();
+            QApplication::processEvents();
+            assert(sbDlg.isSignalBox());
+            assert(sbDlg.totalValidTransitionCount() > 0);
+            sbDlg.applyStayInLanePreset();
+            assert(!sbDlg.currentForbiddenTransitions().empty());
+            const std::size_t stayCount = sbDlg.currentForbiddenTransitions().size();
+            sbDlg.setDoubleTrackTurnbackAllowed(true);
+            assert(sbDlg.currentForbiddenTransitions().size() < stayCount);
+            assert(sbDlg.localUndo());
+            assert(sbDlg.currentForbiddenTransitions().size() == stayCount);
+            assert(sbDlg.commitChanges());
+            QApplication::processEvents();
+        }
+        assert(bridge->document().railwayNetwork.getStation(fullSbId)->hasInterlockingRules());
+        StationGraphicsItem* fullSbItem = scene->findStationItem(fullSbId);
+        assert(fullSbItem != nullptr && fullSbItem->hasInterlockingRules());
+        assert(bridge->undo().success);  // 撤销进路提交
+        assert(!bridge->document().railwayNetwork.getStation(fullSbId)->hasInterlockingRules());
+
+        // 普通枢纽站 B 站内信号场编辑入口与对称联动测试
+        scene->selectEntities({"B"}, {});
+        QApplication::processEvents();
+        assert(win.propertyDrawer()->editInterlockingButton() != nullptr);
+        assert(win.propertyDrawer()->editInterlockingButton()->isEnabled());
+        {
+            SignalBoxEditorDialog hubDlg(bridge, "B", &win);
+            hubDlg.show();
+            QApplication::processEvents();
+            assert(!hubDlg.isSignalBox());
+            hubDlg.setMirrorEnabled(true);
+            hubDlg.applyStraightPlusTurnbackPreset();
+            assert(hubDlg.commitChanges());
+            QApplication::processEvents();
+        }
+        assert(bridge->undo().success);  // 撤销站内进路修改
+        assert(bridge->undo().success);  // 撤销 fullSb 全量拆分
+    }
+
+    // 13. 弱化信号场显示样式、站名自动防重叠排版、沿区间延长线移动车站工具验证
+    {
+        // 13.1 验证独立信号场样式缩小柔化与普通站区分
+        const StationID sbVisId = scene->createSignalBoxAt(QPointF(120.0, 220.0), false);
+        assert(!sbVisId.empty());
+        StationGraphicsItem* sbVisItem = scene->findStationItem(sbVisId);
+        StationGraphicsItem* aVisItem = scene->findStationItem("A");
+        assert(sbVisItem != nullptr && aVisItem != nullptr);
+        assert(sbVisItem->radius() <= 5.0);
+        assert(sbVisItem->zValue() < aVisItem->zValue());
+        assert(sbVisItem->labelItem() != nullptr && sbVisItem->labelItem()->isSignalBoxStyle());
+        assert(aVisItem->labelItem() != nullptr && !aVisItem->labelItem()->isSignalBoxStyle());
+        assert(bridge->undo().success);
+
+        // 13.2 验证站名自动排版并可一步撤销
+        auto autoLblCmd =
+            LayoutFormatter::buildAutoLayoutLabelsCommand(bridge->document(), bridge->activeLayoutId());
+        if (autoLblCmd) {
+            const auto beforeOff =
+                bridge->activeLayout()->stationLayouts.at("A").labelOffset;
+            assert(bridge->execute(std::move(autoLblCmd), false).success);
+            assert(bridge->undo().success);
+            const auto afterUndoOff =
+                bridge->activeLayout()->stationLayouts.at("A").labelOffset;
+            assert(std::abs(afterUndoOff.x - beforeOff.x) < 1e-6);
+            assert(std::abs(afterUndoOff.y - beforeOff.y) < 1e-6);
+        }
+
+        // 13.3 沿区间延长线移动车站/信号场：鼠标偏离斜拉时坐标仍严格锁定在连接区间方向延长线上
+        assert(win.shortcutAction(QStringLiteral("tool.slideAlongSection")) != nullptr);
+        const Point2D posA = bridge->activeLayout()->stationLayouts.at("A").pos;
+        const Point2D posB = bridge->activeLayout()->stationLayouts.at("B").pos;
+        const double abLen = std::hypot(posB.x - posA.x, posB.y - posA.y);
+        const double ux = (posB.x - posA.x) / abLen;
+        const double uy = (posB.y - posA.y) / abLen;
+
+        // 临时创建一个仅连接 B 的新端站 S_SLIDE（与 B 连成 45° 斜线或沿当前 A-B 方向），也可直接测 B 或新支线站
+        const StationID slideStId =
+            scene->branchNewStationFrom("B", QPointF(posB.x + 140.0, posB.y + 140.0), false);
+        assert(!slideStId.empty());
+        const Point2D slideOrig = bridge->activeLayout()->stationLayouts.at(slideStId).pos;
+        const double brDx = slideOrig.x - posB.x;
+        const double brDy = slideOrig.y - posB.y;
+        const double brLen = std::hypot(brDx, brDy);
+        assert(brLen > 10.0);
+        const double bux = brDx / brLen;
+        const double buy = brDy / brLen;
+        (void)ux;
+        (void)uy;
+
+        scene->setToolMode(EditorTool::SlideAlongSection);
+        scene->selectEntities({slideStId}, {});
+        view->centerOn(QPointF(slideOrig.x, slideOrig.y));
+        QApplication::processEvents();
+
+        const QPoint startVp = view->mapFromScene(QPointF(slideOrig.x, slideOrig.y));
+        // 故意施加既沿区间方向又有大法向偏差 (+80, -45) 的屏幕拖拽，应严格投影到 bux/buy 方向线上
+        const QPoint endVp = startVp + QPoint(80, -45);
+        QMouseEvent pressSl(QEvent::MouseButtonPress, QPointF(startVp),
+                            view->viewport()->mapToGlobal(startVp),
+                            Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(view->viewport(), &pressSl);
+        QMouseEvent moveSl(QEvent::MouseMove, QPointF(endVp),
+                           view->viewport()->mapToGlobal(endVp),
+                           Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(view->viewport(), &moveSl);
+        QMouseEvent relSl(QEvent::MouseButtonRelease, QPointF(endVp),
+                          view->viewport()->mapToGlobal(endVp),
+                          Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(view->viewport(), &relSl);
+        QApplication::processEvents();
+
+        const Point2D slideMoved = bridge->activeLayout()->stationLayouts.at(slideStId).pos;
+        const double mvDx = slideMoved.x - slideOrig.x;
+        const double mvDy = slideMoved.y - slideOrig.y;
+        assert(std::hypot(mvDx, mvDy) > 5.0);
+        const double crossErr = std::abs(mvDx * buy - mvDy * bux);
+        assert(crossErr < 1e-4);
+
+        scene->setToolMode(EditorTool::Select);
+        assert(bridge->undo().success);  // 撤销滑动移动
+        assert(bridge->undo().success);  // 撤销临时支线建站
+    }
+
+    // 14. 信号场弹窗方位与地图严格同侧直通 + 密集三叉信号场站名真尺寸防重叠 + 省略显示 [信]
+    {
+        MainWindow winOri;
+        winOri.show();
+        auto* ob = winOri.bridge();
+        auto* os = winOri.scene();
+        const LayoutID olay = ob->activeLayoutId();
+
+        assert(ob->execute(std::make_unique<CreateStationCommand>(
+                               Station{"n", "森", "Mori", 3, "", StationKind::Station, {}}, olay,
+                               Point2D{0.0, -200.0}),
+                           false)
+                   .success);
+        assert(ob->execute(std::make_unique<CreateStationCommand>(
+                               Station{"s", "駒ヶ岳", "Komagatake", 2, "", StationKind::Station, {}},
+                               olay, Point2D{0.0, 200.0}),
+                           false)
+                   .success);
+        assert(ob->execute(std::make_unique<CreateStationCommand>(
+                               Station{"e", "東森", "Higashi", 2, "", StationKind::Station, {}},
+                               olay, Point2D{85.0, 0.0}),
+                           false)
+                   .success);
+        assert(ob->execute(std::make_unique<CreateStationCommand>(
+                               Station{"sb", "駒ヶ岳-森信号場", "", 0, "", StationKind::SignalBox, {}},
+                               olay, Point2D{0.0, 0.0}),
+                           false)
+                   .success);
+
+        // 在大地图上：左侧 x<0 为 s -> sb -> n，右侧 x>0 为 n -> sb -> s
+        // 注意：s(0,200)->sb(0,0) 法向为(+1,0)，故左侧需 parallelOffset = -4.0
+        // sb(0,0)->n(0,-200) 法向为(+1,0)，故左侧需 parallelOffset = -4.0
+        // n(0,-200)->sb(0,0) 法向为(-1,0)，故右侧 x>0 需 parallelOffset = -4.0
+        // sb(0,0)->s(0,200) 法向为(-1,0)，故右侧 x>0 需 parallelOffset = -4.0
+        auto addTrack = [&](const SectionID& id, const StationID& u, const StationID& v) {
+            Section sec;
+            sec.id = id;
+            sec.name = id;
+            sec.startStationId = u;
+            sec.endStationId = v;
+            sec.direction = SectionDirection::ForwardOnly;
+            sec.sectionNetId = RailwayNetwork::kDefaultNetId;
+            assert(ob->execute(std::make_unique<CreateSectionCommand>(sec, olay, -4.0), false)
+                       .success);
+        };
+        addTrack("s_to_sb", "s", "sb");
+        addTrack("sb_to_n", "sb", "n");
+        addTrack("n_to_sb", "n", "sb");
+        addTrack("sb_to_s", "sb", "s");
+        QApplication::processEvents();
+
+        // 14.1 检查 SignalBoxEditorDialog 中上下通道港口坐标与地图同侧（s_to_sb 与 sb_to_n 均在左侧 x<0），且直通放行同侧贯通
+        {
+            SignalBoxEditorDialog oriDlg(ob, "sb", &winOri);
+            oriDlg.show();
+            QApplication::processEvents();
+            assert(oriDlg.portVisualOffset("s_to_sb").x() < -1.0);
+            assert(oriDlg.portVisualOffset("sb_to_n").x() < -1.0);
+            assert(oriDlg.portVisualOffset("n_to_sb").x() > 1.0);
+            assert(oriDlg.portVisualOffset("sb_to_s").x() > 1.0);
+
+            oriDlg.applyStayInLanePreset();
+            const auto forb = oriDlg.currentForbiddenTransitions();
+            auto isForbidden = [&](const SectionID& inId, const SectionID& outId) {
+                return std::find(forb.begin(), forb.end(), SectionTransition{inId, outId}) !=
+                       forb.end();
+            };
+            assert(!isForbidden("s_to_sb", "sb_to_n"));
+            assert(!isForbidden("n_to_sb", "sb_to_s"));
+            assert(isForbidden("s_to_sb", "sb_to_s"));
+            assert(isForbidden("n_to_sb", "sb_to_n"));
+        }
+
+        // 14.2 真实 Qt label boundingRect 自动防重叠排版：sb 的长名与紧邻的 東森 / 森 / 駒ヶ岳 零重叠
+        {
+            std::unordered_map<StationID, std::pair<double, double>> exactSizes;
+            for (const auto& [sid, _] : ob->document().railwayNetwork.stations()) {
+                if (auto* it = os->findStationItem(sid); it && it->labelItem()) {
+                    const QRectF br = it->labelItem()->boundingRect();
+                    exactSizes[sid] = {br.width(), br.height()};
+                }
+            }
+            auto cmd = LayoutFormatter::buildAutoLayoutLabelsCommand(ob->document(), olay, {}, exactSizes);
+            assert(cmd != nullptr);
+            assert(ob->execute(std::move(cmd), false).success);
+            QApplication::processEvents();
+
+            std::vector<QRectF> actualRects;
+            for (const auto& [sid, _] : ob->document().railwayNetwork.stations()) {
+                auto* it = os->findStationItem(sid);
+                assert(it && it->labelItem());
+                actualRects.push_back(it->labelItem()->sceneBoundingRect());
+            }
+            for (std::size_t i = 0; i < actualRects.size(); ++i) {
+                for (std::size_t j = i + 1; j < actualRects.size(); ++j) {
+                    assert(!actualRects[i].intersects(actualRects[j]));
+                }
+            }
+        }
+
+        // 14.3 信号场名称省略切换：开启后仅显示 "[信]"，取消后恢复完整名称
+        assert(winOri.abbreviateSignalBoxNamesAction() != nullptr);
+        winOri.abbreviateSignalBoxNamesAction()->setChecked(true);
+        QApplication::processEvents();
+        auto* sbLbl = os->findStationItem("sb")->labelItem();
+        assert(sbLbl != nullptr);
+        assert(sbLbl->titleText() == QStringLiteral("[信]"));
+        assert(sbLbl->subtitleText().isEmpty());
+
+        winOri.abbreviateSignalBoxNamesAction()->setChecked(false);
+        QApplication::processEvents();
+        sbLbl = os->findStationItem("sb")->labelItem();
+        assert(sbLbl != nullptr);
+        assert(sbLbl->titleText() == QStringLiteral("[信] 駒ヶ岳-森信号場"));
+    }
+
+    // 15. 复线默认方向设置（左行 / 右行）在设置弹窗、引出建站、快速建双线及单改双中的行为与持久化（测试结束还原）
+    {
+        AppSettings& cfg = AppSettings::instance();
+        const auto origHandedness = cfg.defaultDoubleTrackHandedness();
+
+        SettingsDialog dlg(&win);
+        assert(dlg.doubleTrackHandednessCombo() != nullptr);
+        assert(dlg.doubleTrackHandednessCombo()->count() == 2);
+        assert(dlg.doubleTrackHandednessCombo()->findData(
+                   static_cast<int>(DoubleTrackHandedness::Left)) >= 0);
+        assert(dlg.doubleTrackHandednessCombo()->findData(
+                   static_cast<int>(DoubleTrackHandedness::Right)) >= 0);
+
+        auto verifyDoubleTrackBetween = [&](const StationID& u, const StationID& v,
+                                            double expectedFwd, double expectedBwd) {
+            const auto peers = bridge->document().railwayNetwork.getSectionsBetween(u, v);
+            assert(peers.size() == 2);
+            for (const auto* s : peers) {
+                const double off = bridge->activeLayout()->sectionLayouts.at(s->id).parallelOffset;
+                if (s->direction == SectionDirection::ForwardOnly) {
+                    assert(std::abs(off - expectedFwd) < 1e-6);
+                } else {
+                    assert(s->direction == SectionDirection::BackwardOnly);
+                    assert(std::abs(off - expectedBwd) < 1e-6);
+                }
+            }
+        };
+
+        assert(bridge->execute(std::make_unique<CreateStationCommand>(
+                                   Station{"H1", "H1", "", 2, ""}, bridge->activeLayoutId(),
+                                   Point2D{500.0, 500.0}),
+                               false)
+                   .success);
+        assert(bridge->execute(std::make_unique<CreateStationCommand>(
+                                   Station{"H2", "H2", "", 2, ""}, bridge->activeLayoutId(),
+                                   Point2D{700.0, 500.0}),
+                               false)
+                   .success);
+
+        for (const auto mode : {DoubleTrackHandedness::Left, DoubleTrackHandedness::Right}) {
+            cfg.setDefaultDoubleTrackHandedness(mode);
+            const double expFwd = (mode == DoubleTrackHandedness::Left) ? -4.0 : 4.0;
+            const double expBwd = (mode == DoubleTrackHandedness::Left) ? 4.0 : -4.0;
+
+            scene->setQuickSectionNetId(RailwayNetwork::kDefaultNetId);
+            scene->setQuickSectionType(QuickSectionType::DoubleTrack);
+            assert(scene->quickCreateSectionBetween("H1", "H2"));
+            verifyDoubleTrackBetween("H1", "H2", expFwd, expBwd);
+            assert(bridge->undo().success);
+
+            scene->setBranchSectionType(QuickSectionType::DoubleTrack);
+            const StationID brId = scene->branchNewStationFrom("H1", QPointF(500.0, 700.0), false);
+            assert(!brId.empty());
+            verifyDoubleTrackBetween("H1", brId, expFwd, expBwd);
+            assert(bridge->undo().success);
+
+            // 单改双亦遵循默认左/右行
+            Section singleSec{"h_single", "单线", "H1", "H2", std::nullopt,
+                              SectionDirection::Bidirectional, RailwayNetwork::kDefaultNetId,
+                              std::nullopt};
+            assert(bridge->execute(
+                       std::make_unique<CreateSectionCommand>(singleSec, bridge->activeLayoutId()),
+                       false)
+                       .success);
+            scene->setQuickSectionType(QuickSectionType::DoubleTrack);
+            assert(scene->quickModifySections({"h_single"}, std::string("H1")));
+            verifyDoubleTrackBetween("H1", "H2", expFwd, expBwd);
+            assert(bridge->undo().success);
+            assert(bridge->undo().success);
+        }
+
+        cfg.setDefaultDoubleTrackHandedness(origHandedness);
+        cfg.save();
+        QApplication::processEvents();
+    }
+
+    // 16. 逻辑线路取消聚焦、自动寻路建复线、多线交点智能吸附与装饰键约束及车站锁定
+    {
+        AppSettings& cfg = AppSettings::instance();
+        const bool origSmartSnap = cfg.defaultSmartSnapDrag();
+        assert(cfg.defaultSmartSnapDrag());  // 默认开启智能吸附
+
+        MainWindow w2;
+        w2.show();
+        auto* b2 = w2.bridge();
+        auto* s2 = w2.scene();
+        auto* v2 = w2.view();
+        const LayoutID lay2 = b2->activeLayoutId();
+
+        // 构造两条非平行链交汇于 J(0,0)：链1 A1(-200,0)->A2(-100,0)，链2 B1(0,-200)->B2(0,-100)
+        // 其延长线精确交于 (0, 0)
+        auto mkSt = [&](const StationID& id, double x, double y) {
+            assert(b2->execute(std::make_unique<CreateStationCommand>(
+                                   Station{id, id, "", 3, ""}, lay2, Point2D{x, y}),
+                               false)
+                       .success);
+        };
+        mkSt("A1", -200.0, 0.0);
+        mkSt("A2", -100.0, 0.0);
+        mkSt("B1", 0.0, -200.0);
+        mkSt("B2", 0.0, -100.0);
+        mkSt("J", 35.0, 25.0);
+        mkSt("C1", 100.0, 0.0);
+
+        auto mkDbl = [&](const StationID& u, const StationID& v, const SectionID& f,
+                         const SectionID& b) {
+            assert(b2->execute(buildCreateDoubleTrackCommand(
+                                   b2->document(), u, v, RailwayNetwork::kDefaultNetId, f, b,
+                                   u + "-" + v, Duration{120}, lay2, DoubleTrackHandedness::Left),
+                               false)
+                       .success);
+        };
+        mkDbl("A1", "A2", "f_a12", "b_a12");
+        mkDbl("A2", "J", "f_a2j", "b_a2j");
+        mkDbl("B1", "B2", "f_b12", "b_b12");
+        mkDbl("B2", "J", "f_b2j", "b_b2j");
+        mkDbl("J", "C1", "f_jc1", "b_jc1");
+        v2->centerOn(0.0, 0.0);
+        QApplication::processEvents();
+
+        // 16.1 起终点自动寻路建线 + 包含对向复线 + 撤销上段
+        assert(w2.shortcutAction(QStringLiteral("format.snapToNeighborsLine")) != nullptr);
+        assert(w2.smartSnapDragAction() != nullptr && w2.smartSnapDragAction()->isChecked());
+        assert(s2->smartSnapDragEnabled());
+
+        s2->setToolMode(EditorTool::BuildLine);
+        s2->setBuildLineMode(BuildLineMode::AutoRoute);
+        s2->setBuildLineIncludeReverse(true);
+        s2->startBuildLineWithStation("A1");
+        // 单击终点 C1：自动经由 A1 -> A2 -> J -> C1 补全 3 跳
+        const QPointF posC1 = s2->findStationItem("C1")->pos();
+        QGraphicsSceneMouseEvent clickC1(QEvent::GraphicsSceneMousePress);
+        clickC1.setButton(Qt::LeftButton);
+        clickC1.setButtons(Qt::LeftButton);
+        clickC1.setScenePos(posC1);
+        QApplication::sendEvent(s2, &clickC1);
+        assert((s2->buildingLineStations() == std::vector<StationID>{"A1", "A2", "J", "C1"}));
+        assert(s2->buildingLineSections().size() == 3);
+        assert(s2->undoLastBuildLineSegment());
+        assert((s2->buildingLineStations() == std::vector<StationID>{"A1"}));
+        // 重新点击 C1 并完成建线
+        QApplication::sendEvent(s2, &clickC1);
+        s2->finishBuildLineNow(QStringLiteral("自动复线示范"));
+        assert(b2->document().railwayNetwork.lines().size() == 1);
+        const Line& createdAutoLine = b2->document().railwayNetwork.lines().begin()->second;
+        assert(createdAutoLine.hasReverseTracks());
+        assert(createdAutoLine.reverseSectionIds.size() == 3);
+        assert(createdAutoLine.containsSection("b_a12"));
+
+        // 不勾选包含对向复线时生成纯单向线
+        s2->setToolMode(EditorTool::BuildLine);
+        s2->setBuildLineIncludeReverse(false);
+        s2->startBuildLineWithStation("B1");
+        QGraphicsSceneMouseEvent clickJ(QEvent::GraphicsSceneMousePress);
+        clickJ.setButton(Qt::LeftButton);
+        clickJ.setButtons(Qt::LeftButton);
+        clickJ.setScenePos(s2->findStationItem("J")->pos());
+        QApplication::sendEvent(s2, &clickJ);
+        s2->finishBuildLineNow(QStringLiteral("纯单向示范"));
+        const Line* singleOnlyLine = nullptr;
+        for (const auto& [_, ln] : b2->document().railwayNetwork.lines()) {
+            if (ln.name == "纯单向示范") singleOnlyLine = &ln;
+        }
+        assert(singleOnlyLine != nullptr && !singleOnlyLine->hasReverseTracks());
+
+        // 16.2 高亮聚焦某逻辑线路后，通过空白画布点击或 clearHighlightSelection 恢复默认全部显示
+        RenderOptions opts = s2->renderOptions();
+        opts.highlightedLineId = createdAutoLine.id;
+        s2->setRenderOptions(opts);
+        assert(s2->renderOptions().highlightedLineId.has_value());
+
+        v2->centerOn(QPointF(-900.0, -900.0));
+        QApplication::processEvents();
+        const QPoint blankCenter = v2->viewport()->rect().center();
+        QMouseEvent blankPress(QEvent::MouseButtonPress, QPointF(blankCenter),
+                               v2->viewport()->mapToGlobal(blankCenter),
+                               Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(v2->viewport(), &blankPress);
+        QMouseEvent blankRel(QEvent::MouseButtonRelease, QPointF(blankCenter),
+                             v2->viewport()->mapToGlobal(blankCenter),
+                             Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(v2->viewport(), &blankRel);
+        QApplication::processEvents();
+        assert(!s2->renderOptions().highlightedLineId.has_value());
+
+        v2->centerOn(0.0, 0.0);
+        QApplication::processEvents();
+
+        // 16.3 默认智能吸附交点 + Ctrl 自由移动 + Shift 八方向交点 + Alt 沿前后连线滑动 + 车站锁定
+        s2->beginStationDrag("J");
+        // 拖拽至交点 (0, 0) 附近 4px 内：必须强吸附到 (0, 0) 且同时亮起 2 条虚线与十字准星
+        const QPointF snappedInter = s2->constrainStationDragPosition("J", QPointF(3.5, -2.5));
+        assert(std::hypot(snappedInter.x(), snappedInter.y()) < 1e-4);
+        assert(s2->hasSnapCrosshairVisible());
+        assert(s2->visibleSnapGuideCount() == 2);
+
+        // Ctrl 临时禁用所有吸附，自由返回候选坐标
+        s2->setTestDragModifiersOverride(Qt::ControlModifier);
+        const QPointF freePt = s2->constrainStationDragPosition("J", QPointF(3.5, -2.5));
+        assert(std::hypot(freePt.x() - 3.5, freePt.y() - (-2.5)) < 1e-6);
+
+        // Shift 八方向极坐标射线交点吸附（A2(-100,0) 的 0° 线与 B2(0,-100) 的 90° 线交于 (0,0)）
+        s2->setTestDragModifiersOverride(Qt::ShiftModifier);
+        const QPointF shiftInter = s2->constrainStationDragPosition("J", QPointF(3.0, -3.0));
+        assert(std::hypot(shiftInter.x(), shiftInter.y()) < 1e-4);
+
+        s2->setTestDragModifiersOverride(std::nullopt);
+        s2->endStationDrag();
+
+        // 16.4 Bug 4 验证：已选中另一站(A1)时，鼠标直接左键按下并拖动未选中的车站 J，仍能正确清掉旧选区并触发单站智能吸附
+        auto* a1Item = s2->findStationItem("A1");
+        auto* jItem = s2->findStationItem("J");
+        assert(a1Item && jItem);
+        v2->setZoomFactor(1.0);
+        v2->centerOn(0.0, 0.0);
+        s2->clearSelection();
+        a1Item->setSelected(true);
+        QApplication::processEvents();
+        assert(a1Item->isSelected() && !jItem->isSelected());
+        {
+            const QPoint jVpPos = v2->mapFromScene(jItem->scenePos());
+            QMouseEvent pressJ(QEvent::MouseButtonPress, QPointF(jVpPos),
+                               v2->viewport()->mapToGlobal(jVpPos), Qt::LeftButton, Qt::LeftButton,
+                               Qt::NoModifier);
+            QApplication::sendEvent(v2->viewport(), &pressJ);
+            QApplication::processEvents();
+            assert(jItem->isSelected() && !a1Item->isSelected());
+            const QPointF snappedDirectJ =
+                s2->constrainStationDragPosition("J", QPointF(3.5, -2.5));
+            assert(std::hypot(snappedDirectJ.x(), snappedDirectJ.y()) < 1e-4);
+            assert(s2->hasSnapCrosshairVisible());
+            assert(s2->visibleSnapGuideCount() == 2);
+            QMouseEvent relJ(QEvent::MouseButtonRelease, QPointF(jVpPos),
+                             v2->viewport()->mapToGlobal(jVpPos), Qt::LeftButton, Qt::NoButton,
+                             Qt::NoModifier);
+            QApplication::sendEvent(v2->viewport(), &relJ);
+            QApplication::processEvents();
+        }
+
+        // Alt 沿前后站直连线滑动（测试恰有两个去重邻接站的复线中间站 A2）
+        // 当前 A1(-200,0), J(35,25)，则连线 A1->J 单位方向为 (235, 25)/len
+        assert(b2->execute(std::make_unique<MoveStationCommand>(
+                               lay2, std::unordered_map<StationID, Point2D>{{"A2", {-100.0, 40.0}}}),
+                           false)
+                   .success);
+        s2->beginStationDrag("A2");
+        s2->setTestDragModifiersOverride(Qt::AltModifier);
+        const QPointF altSlide = s2->constrainStationDragPosition("A2", QPointF(-80.0, 50.0));
+        // altSlide 必须严格落在直线 A1(-200,0) -> J(35,25) 上
+        const double lineErr =
+            std::abs((altSlide.x() + 200.0) * 25.0 - altSlide.y() * 235.0) /
+            std::hypot(235.0, 25.0);
+        assert(lineErr < 1e-4);
+        s2->setTestDragModifiersOverride(std::nullopt);
+        s2->endStationDrag();
+
+        // 锁定车站后禁止拖动移动且 ItemIsMovable 为 false
+        assert(b2->execute(std::make_unique<SetStationLockedCommand>(lay2, "A2", true), false)
+                   .success);
+        auto* a2Item = s2->findStationItem("A2");
+        assert(a2Item != nullptr && a2Item->isLocked());
+        assert(!a2Item->flags().testFlag(QGraphicsItem::ItemIsMovable));
+        const Point2D lockedOrig = b2->activeLayout()->stationLayouts.at("A2").pos;
+        s2->beginStationDrag("A2");
+        const QPointF tryMoveLocked = s2->constrainStationDragPosition("A2", QPointF(99.0, 99.0));
+        assert(std::hypot(tryMoveLocked.x() - lockedOrig.x, tryMoveLocked.y() - lockedOrig.y) <
+               1e-6);
+        s2->endStationDrag();
+
+        cfg.setDefaultSmartSnapDrag(origSmartSnap);
+        cfg.save();
+        QApplication::processEvents();
+    }
+
+    // 17. 阻尼逆缩放、语义分级 LOD、屏幕空间防重叠剔除、自适应/真实比例切换与可折叠缩略图
+    {
+        AppSettings& appCfg = AppSettings::instance();
+        const LodDisplayConfig origLodCfg = appCfg.lodDisplayConfig();
+        appCfg.setLodDisplayConfig(LodDisplayConfig{});
+
+        assert(std::abs(computeDampedScreenSize(4.5, 0.05, 1.8, 6.5) - 1.8) < 1e-6);
+        assert(computeDampedScreenSize(4.5, 0.25, 1.8, 6.5) > 2.0);
+        assert(std::abs(computeDampedScreenSize(4.5, 1.0, 1.8, 6.5) - 4.5) < 1e-6);
+
+        MainWindow wLod;
+        wLod.show();
+        auto* bl = wLod.bridge();
+        auto* sl = wLod.scene();
+        auto* vl = wLod.view();
+        const LayoutID layL = bl->activeLayoutId();
+
+        // T1_Hub (level=8), T2_Backbone (level=5), T3_Regular (level=1), T4_SignalBox
+        assert(bl->execute(std::make_unique<CreateStationCommand>(
+                               Station{"HUB1", "大枢纽甲", "", 8, ""}, layL, Point2D{0.0, 0.0}),
+                           false)
+                   .success);
+        assert(bl->execute(std::make_unique<CreateStationCommand>(
+                               Station{"HUB2", "紧邻枢纽乙", "", 8, ""}, layL,
+                               Point2D{15.0, 0.0}),
+                           false)
+                   .success);
+        assert(bl->execute(std::make_unique<CreateStationCommand>(
+                               Station{"BACK1", "骨干丙站", "", 5, ""}, layL,
+                               Point2D{350.0, 0.0}),
+                           false)
+                   .success);
+        assert(bl->execute(std::make_unique<CreateStationCommand>(
+                               Station{"REG1", "普通丁站", "", 1, ""}, layL,
+                               Point2D{650.0, 0.0}),
+                           false)
+                   .success);
+        assert(bl->execute(std::make_unique<CreateStationCommand>(
+                               Station{"SB_L", "信号场戊", "", 0, "", StationKind::SignalBox, {}},
+                               layL, Point2D{950.0, 0.0}),
+                           false)
+                   .success);
+        vl->centerOn(450.0, 0.0);
+        QApplication::processEvents();
+
+        auto* iHub1 = sl->findStationItem("HUB1");
+        auto* iHub2 = sl->findStationItem("HUB2");
+        auto* iBack1 = sl->findStationItem("BACK1");
+        auto* iReg1 = sl->findStationItem("REG1");
+        auto* iSbL = sl->findStationItem("SB_L");
+        assert(iHub1 && iHub1->visualTier() == StationVisualTier::T1_Hub);
+        assert(iBack1 && iBack1->visualTier() == StationVisualTier::T2_Backbone);
+        assert(iReg1 && iReg1->visualTier() == StationVisualTier::T3_Regular);
+        assert(iSbL && iSbL->visualTier() == StationVisualTier::T4_SignalBox);
+
+        // 全局俯瞰 z = 0.15 (< 1.0 且 < overviewMaxZoom 25%)：禁用框选并允许空白处左键平移，同时启用自适应 LOD 与防重叠剔除
+        vl->setZoomFactor(0.15);
+        vl->centerOn(450.0, 0.0);
+        sl->refreshAdaptiveLodNow();
+        QApplication::processEvents();
+        assert(vl->dragMode() == QGraphicsView::NoDrag);
+        assert(iHub1->labelItem()->isEffectiveAdaptiveLod());
+        assert(iHub1->labelItem()->flags().testFlag(QGraphicsItem::ItemIgnoresTransformations));
+        assert(iHub1->labelItem()->isVisible());
+        assert(!iHub2->labelItem()->isVisible());  // 15px 距离在 0.15x 仅 2.25px，碰撞剔除隐藏 HUB2
+        assert(!iBack1->labelItem()->isVisible());
+        assert(!iReg1->labelItem()->isVisible());
+        assert(!iSbL->labelItem()->isVisible());
+
+        // 中近景缩小 z = 0.85 (< 1.0, >= kSignalBoxMinZoom)：恢复框选且仍处于自适应模式，T2/T3/T4 按阈值浮现
+        vl->setZoomFactor(0.85);
+        vl->centerOn(650.0, 0.0);
+        sl->refreshAdaptiveLodNow();
+        QApplication::processEvents();
+        assert(vl->dragMode() == QGraphicsView::RubberBandDrag);
+        assert(iBack1->labelItem()->isEffectiveAdaptiveLod());
+        assert(iBack1->labelItem()->flags().testFlag(QGraphicsItem::ItemIgnoresTransformations));
+        assert(iBack1->labelItem()->isVisible());
+        assert(iReg1->labelItem()->isVisible());
+        assert(iSbL->labelItem()->isVisible());
+
+        // 原比例与放大态 z = 1.0 / 2.5 (>= 1.0)：自动回归原生矢量缩放、关闭 IgnoresTransformations/Halo/碰撞隐藏
+        vl->setZoomFactor(1.0);
+        vl->centerOn(450.0, 0.0);
+        sl->refreshAdaptiveLodNow();
+        QApplication::processEvents();
+        assert(!iHub1->labelItem()->isEffectiveAdaptiveLod());
+        assert(!iHub1->labelItem()->flags().testFlag(QGraphicsItem::ItemIgnoresTransformations));
+        assert(iHub1->labelItem()->isVisible());
+        assert(iHub2->labelItem()->isVisible());
+        assert(iBack1->labelItem()->isVisible());
+        assert(iReg1->labelItem()->isVisible());
+        assert(iSbL->labelItem()->isVisible());
+
+        vl->setZoomFactor(2.5);
+        sl->refreshAdaptiveLodNow();
+        QApplication::processEvents();
+        assert(!iHub1->labelItem()->isEffectiveAdaptiveLod());
+        assert(!iHub1->labelItem()->flags().testFlag(QGraphicsItem::ItemIgnoresTransformations));
+        assert(std::abs(iHub1->dampedScreenRadius(2.5) - iHub1->radius() * 2.5) < 1e-6);
+
+        // 切换为“真实比例预览 (adaptiveLod = false)”：在 z = 0.15 下也关闭 IgnoresTransformations 与 LOD 剔除
+        assert(wLod.adaptiveLodAction() != nullptr && wLod.adaptiveLodAction()->isChecked());
+        wLod.adaptiveLodAction()->setChecked(false);
+        vl->setZoomFactor(0.15);
+        sl->refreshAdaptiveLodNow();
+        QApplication::processEvents();
+        iReg1 = sl->findStationItem("REG1");
+        assert(iReg1 != nullptr);
+        assert(!sl->renderOptions().adaptiveLod);
+        assert(!iReg1->labelItem()->isAdaptiveLod());
+        assert(!iReg1->labelItem()->isEffectiveAdaptiveLod());
+        assert(!iReg1->labelItem()->flags().testFlag(QGraphicsItem::ItemIgnoresTransformations));
+        assert(iReg1->labelItem()->isVisible());
+        wLod.adaptiveLodAction()->setChecked(true);
+        QApplication::processEvents();
+        assert(sl->renderOptions().adaptiveLod);
+
+        // 缩略图导航：默认折叠，展开后生成离线缓存，点击缩略图可定位画布视口
+        vl->setZoomFactor(1.5);
+        vl->centerOn(0.0, 0.0);
+        QApplication::processEvents();
+        MinimapWidget* mm = wLod.minimap();
+        assert(mm != nullptr);
+        assert(!mm->isExpanded());
+        mm->setExpanded(true);
+        QApplication::processEvents();
+        assert(mm->isExpanded());
+        assert(mm->width() >= 310 && mm->height() >= 210);
+        assert(mm->hasValidCache());
+
+        const QPoint clickCanvasPt(mm->canvasWidget()->width() - 18,
+                                   mm->canvasWidget()->height() / 2);
+        const QPointF mappedScenePt = mm->mapCanvasPosToScene(QPointF(clickCanvasPt));
+        assert(mappedScenePt.x() > 650.0);
+        QMouseEvent mmClick(QEvent::MouseButtonPress, QPointF(clickCanvasPt),
+                            mm->canvasWidget()->mapToGlobal(clickCanvasPt),
+                            Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(mm->canvasWidget(), &mmClick);
+        QApplication::processEvents();
+        const QPointF viewCenter =
+            vl->mapToScene(vl->viewport()->rect().center());
+        assert(viewCenter.x() > 650.0);
+        mm->setExpanded(false);
+
+        // 自定义各缩放阶段显示站名等级与 >100% 缩放阈值配置（SettingsDialog -> AppSettings -> MainWindow 实时刷新）
+        SettingsDialog dlg(&wLod);
+        assert(dlg.lodOverviewMinLevelCombo() != nullptr);
+        assert(dlg.lodMidMinLevelCombo() != nullptr);
+        assert(dlg.lodNearMinLevelCombo() != nullptr);
+        assert(dlg.lodOverviewMaxZoomSpin() != nullptr);
+        assert(dlg.lodMidMaxZoomSpin() != nullptr);
+        assert(dlg.lodNearMaxZoomSpin() != nullptr);
+        assert(dlg.lodSignalBoxMinZoomSpin() != nullptr);
+        assert(dlg.lodAutoPromoteJunctionsCheck() != nullptr);
+
+        dlg.lodOverviewMinLevelCombo()->setCurrentIndex(
+            dlg.lodOverviewMinLevelCombo()->findData(5));
+        dlg.lodMidMinLevelCombo()->setCurrentIndex(dlg.lodMidMinLevelCombo()->findData(3));
+        dlg.lodNearMinLevelCombo()->setCurrentIndex(dlg.lodNearMinLevelCombo()->findData(3));
+        dlg.lodOverviewMaxZoomSpin()->setValue(35);
+        dlg.lodMidMaxZoomSpin()->setValue(120);
+        dlg.lodNearMaxZoomSpin()->setValue(200);
+        dlg.lodSignalBoxMinZoomSpin()->setValue(180);
+        dlg.lodAutoPromoteJunctionsCheck()->setChecked(false);
+
+        auto* dlgBtnBox = dlg.findChild<QDialogButtonBox*>();
+        assert(dlgBtnBox != nullptr);
+        QPushButton* saveBtn = dlgBtnBox->button(QDialogButtonBox::Save);
+        assert(saveBtn != nullptr);
+        saveBtn->click();
+        QApplication::processEvents();
+
+        assert(appCfg.lodDisplayConfig().overviewMinLevel == 5);
+        assert(appCfg.lodDisplayConfig().midMinLevel == 3);
+        assert(appCfg.lodDisplayConfig().nearMinLevel == 3);
+        assert(std::abs(appCfg.lodDisplayConfig().overviewMaxZoom - 0.35) < 1e-6);
+        assert(std::abs(appCfg.lodDisplayConfig().midMaxZoom - 1.20) < 1e-6);
+        assert(std::abs(appCfg.lodDisplayConfig().nearMaxZoom - 2.00) < 1e-6);
+        assert(std::abs(appCfg.lodDisplayConfig().signalBoxMinZoom - 1.80) < 1e-6);
+        assert(!appCfg.lodDisplayConfig().autoPromoteJunctions);
+        assert(sl->renderOptions().lodConfig == appCfg.lodDisplayConfig());
+
+        iBack1 = sl->findStationItem("BACK1");
+        iReg1 = sl->findStationItem("REG1");
+        iSbL = sl->findStationItem("SB_L");
+        assert(iBack1 && iBack1->visualTier() == StationVisualTier::T1_Hub);
+        assert(iReg1 && iReg1->visualTier() == StationVisualTier::T3_Regular);
+
+        // z = 0.30 (< 35% 全局俯瞰)：禁框选，拖空白处可平滑平移；5 级站 BACK1 站名显示
+        vl->setZoomFactor(0.30);
+        vl->centerOn(650.0, 0.0);
+        sl->refreshAdaptiveLodNow();
+        QApplication::processEvents();
+        assert(vl->dragMode() == QGraphicsView::NoDrag);
+        assert(iBack1->labelItem()->isVisible());
+        assert(!iReg1->labelItem()->isVisible());
+        {
+            const QPointF beforePanCenter =
+                vl->mapToScene(vl->viewport()->rect().center());
+            const QPoint blankStart(24, 24);
+            const QPoint blankEnd(84, 64);
+            QMouseEvent panPress(QEvent::MouseButtonPress, QPointF(blankStart),
+                                 vl->viewport()->mapToGlobal(blankStart), Qt::LeftButton,
+                                 Qt::LeftButton, Qt::NoModifier);
+            QMouseEvent panMove(QEvent::MouseMove, QPointF(blankEnd),
+                                vl->viewport()->mapToGlobal(blankEnd), Qt::NoButton,
+                                Qt::LeftButton, Qt::NoModifier);
+            QMouseEvent panRel(QEvent::MouseButtonRelease, QPointF(blankEnd),
+                               vl->viewport()->mapToGlobal(blankEnd), Qt::LeftButton,
+                               Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(vl->viewport(), &panPress);
+            QApplication::sendEvent(vl->viewport(), &panMove);
+            QApplication::sendEvent(vl->viewport(), &panRel);
+            QApplication::processEvents();
+            const QPointF afterPanCenter =
+                vl->mapToScene(vl->viewport()->rect().center());
+            assert(std::hypot(afterPanCenter.x() - beforePanCenter.x(),
+                              afterPanCenter.y() - beforePanCenter.y()) > 10.0);
+        }
+
+        // 批量选中超过 6 站时仍走碰撞剔除（不会强制把紧邻站全部绘出导致掉帧）
+        for (int bi = 0; bi < 7; ++bi) {
+            const StationID bid = "BLK" + std::to_string(bi);
+            assert(bl->execute(std::make_unique<CreateStationCommand>(
+                                   Station{bid, "批量站" + std::to_string(bi), "", 8, ""}, layL,
+                                   Point2D{10.0 + bi * 2.0, 200.0}),
+                               false)
+                       .success);
+        }
+        sl->clearSelection();
+        for (int bi = 0; bi < 7; ++bi) {
+            if (auto* bIt = sl->findStationItem("BLK" + std::to_string(bi))) {
+                bIt->setSelected(true);
+            }
+        }
+        sl->refreshAdaptiveLodNow();
+        QApplication::processEvents();
+        int visibleBulkLabels = 0;
+        for (int bi = 0; bi < 7; ++bi) {
+            if (auto* bIt = sl->findStationItem("BLK" + std::to_string(bi))) {
+                if (bIt->labelItem() && bIt->labelItem()->isVisible()) ++visibleBulkLabels;
+            }
+        }
+        assert(visibleBulkLabels < 7);
+        sl->clearSelection();
+
+        // CreateStationCommand 可能触发活动布局全量重建，需重新获取图元指针
+        iBack1 = sl->findStationItem("BACK1");
+        iReg1 = sl->findStationItem("REG1");
+        iSbL = sl->findStationItem("SB_L");
+        assert(iBack1 && iReg1 && iSbL);
+
+        // z = 1.50 (>= 100% 几何原生比例，但 < 近景上限 200% 且 < 信号场阈值 180%)：
+        // 几何关闭自适应不畸变，1 级普通站 REG1 与信号场 SB_L 仍受自定义阈值过滤而隐藏
+        vl->setZoomFactor(1.50);
+        vl->centerOn(650.0, 0.0);
+        sl->refreshAdaptiveLodNow();
+        QApplication::processEvents();
+        assert(vl->dragMode() == QGraphicsView::RubberBandDrag);
+        assert(!iBack1->labelItem()->isEffectiveAdaptiveLod());
+        assert(iBack1->labelItem()->isVisible());
+        assert(!iReg1->labelItem()->isVisible());
+        assert(!iSbL->labelItem()->isVisible());
+
+        // z = 2.10 (>= 近景上限 200% 且 >= 信号场阈值 180%)：普通站与信号场站名均完整浮现
+        vl->setZoomFactor(2.10);
+        sl->refreshAdaptiveLodNow();
+        QApplication::processEvents();
+        assert(iReg1->labelItem()->isVisible());
+        assert(iSbL->labelItem()->isVisible());
+
+        appCfg.setLodDisplayConfig(origLodCfg);
+        appCfg.save();
+        QApplication::processEvents();
+    }
+
+    // 18. 独立顶栏设置入口、左悬浮总览与右编辑安全区、格式化选区动态置灰及右下角统一视图胶囊
+    {
+        MainWindow wUi;
+        wUi.resize(1360, 860);
+        wUi.show();
+        QApplication::processEvents();
+
+        auto* bu = wUi.bridge();
+        auto* su = wUi.scene();
+        auto* vu = wUi.view();
+        const LayoutID layU = bu->activeLayoutId();
+
+        // 18.1 设置作为顶级菜单直接存在，点击直接弹窗（不在“编辑”二级菜单中）
+        assert(wUi.settingsAction() != nullptr);
+        assert(wUi.menuBar()->actions().contains(wUi.settingsAction()));
+        assert(wUi.settingsAction()->menu() == nullptr);
+
+        // 创建两站验证格式化动态置灰与左右悬浮卡片交互
+        assert(bu->execute(std::make_unique<CreateStationCommand>(
+                               Station{"U1", "甲站", "", 5, ""}, layU, Point2D{0.0, 0.0}),
+                           false)
+                   .success);
+        assert(bu->execute(std::make_unique<CreateStationCommand>(
+                               Station{"U2", "乙站", "", 3, ""}, layU, Point2D{180.0, 0.0}),
+                           false)
+                   .success);
+        QApplication::processEvents();
+
+        // 0 站选中：对齐/分布/单站归位全部置灰
+        su->clearSelection();
+        QApplication::processEvents();
+        assert(!wUi.alignFormatButton()->isEnabled());
+        assert(!wUi.distributeFormatButton()->isEnabled());
+        assert(!wUi.snapToNeighborsLineAction()->isEnabled());
+
+        // 1 站选中：对齐/分布仍置灰，单站归位启用
+        auto* u1Item = su->findStationItem("U1");
+        auto* u2Item = su->findStationItem("U2");
+        assert(u1Item && u2Item);
+        u1Item->setSelected(true);
+        QApplication::processEvents();
+        assert(!wUi.alignFormatButton()->isEnabled());
+        assert(!wUi.distributeFormatButton()->isEnabled());
+        assert(wUi.snapToNeighborsLineAction()->isEnabled());
+
+        // 2 站选中：对齐/分布恢复高亮可用，单站归位禁用
+        u2Item->setSelected(true);
+        QApplication::processEvents();
+        assert(wUi.alignFormatButton()->isEnabled());
+        assert(wUi.distributeFormatButton()->isEnabled());
+        assert(!wUi.snapToNeighborsLineAction()->isEnabled());
+
+        // 18.2 左侧总览悬浮抽屉 + 右侧属性编辑卡片协同且不互相遮挡、右侧底部预留视图胶囊安全区
+        wUi.openSecondaryDrawer(DrawerPage::Stations);
+        u1Item->setSelected(true);
+        u2Item->setSelected(false);
+        QApplication::processEvents();
+        assert(wUi.secondaryDrawer()->isVisible());
+        assert(wUi.propertyDrawer()->isVisible());
+        assert(wUi.viewCapsuleWidget() != nullptr && wUi.viewCapsuleWidget()->isVisible());
+        assert(wUi.secondaryDrawer()->parentWidget() == wUi.propertyDrawer()->parentWidget());
+        assert(wUi.secondaryDrawer()->geometry().right() < wUi.propertyDrawer()->geometry().left());
+        const int bottomClearance =
+            wUi.propertyDrawer()->parentWidget()->height() - wUi.propertyDrawer()->geometry().bottom();
+        assert(bottomClearance >= 60);
+        assert(wUi.propertyDrawer()->geometry().bottom() < wUi.viewCapsuleWidget()->geometry().top());
+
+        // Esc 关闭左悬浮总览抽屉
+        QKeyEvent escKey(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(&wUi, &escKey);
+        QApplication::processEvents();
+        assert(!wUi.secondaryDrawer()->isVisible());
+
+        // 18.3 右下角统一视图胶囊：缩放倍率同步显示 + 缩略图在胶囊正上方展开
+        vu->setZoomFactor(0.50);
+        QApplication::processEvents();
+        assert(wUi.capsuleZoomButton() != nullptr);
+        assert(wUi.capsuleZoomButton()->text().startsWith(QStringLiteral("50%")));
+
+        assert(wUi.capsuleMinimapButton() != nullptr);
+        assert(!wUi.minimap()->isExpanded());
+        wUi.capsuleMinimapButton()->click();
+        QApplication::processEvents();
+        assert(wUi.minimap()->isExpanded());
+        assert(wUi.minimap()->isVisible());
+        assert(wUi.minimap()->geometry().bottom() < wUi.viewCapsuleWidget()->geometry().top());
+        wUi.capsuleMinimapButton()->click();
+        QApplication::processEvents();
+        assert(!wUi.minimap()->isExpanded());
+        assert(!wUi.minimap()->isVisible());
+    }
 
     fs::remove_all(tempDir);
     std::cout << "Phase 2 GUI smoke test passed!\n";

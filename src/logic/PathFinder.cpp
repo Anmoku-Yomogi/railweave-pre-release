@@ -62,6 +62,45 @@ bool isSectionAllowedByConstraints(const Section& sec,
     return true;
 }
 
+bool isTransitionAllowedWithConstraints(const RailwayNetwork& net,
+                                        const StationID& nodeId,
+                                        const SectionID& inSecId,
+                                        const SectionID& outSecId,
+                                        const RouteConstraints& constraints,
+                                        bool allowSameSectionTurnback,
+                                        bool ignoreNodeTransitions) {
+    if (ignoreNodeTransitions) {
+        return true;
+    }
+    if (!constraints.ignoreDirection) {
+        return net.isNodeTransitionAllowed(nodeId, inSecId, outSecId, allowSameSectionTurnback);
+    }
+    const Station* st = net.getStation(nodeId);
+    const Section* inSec = net.getSection(inSecId);
+    const Section* outSec = net.getSection(outSecId);
+    if (!st || !inSec || !outSec) {
+        return false;
+    }
+    const bool inTouches = (inSec->startStationId == nodeId || inSec->endStationId == nodeId) &&
+                           inSec->startStationId != inSec->endStationId;
+    const bool outTouches = (outSec->startStationId == nodeId || outSec->endStationId == nodeId) &&
+                            outSec->startStationId != outSec->endStationId;
+    if (!inTouches || !outTouches) {
+        return false;
+    }
+    if (inSecId == outSecId) {
+        if (st->isSignalBox() || !allowSameSectionTurnback) {
+            return false;
+        }
+    }
+    for (const auto& t : st->forbiddenTransitions) {
+        if (t.fromSectionId == inSecId && t.toSectionId == outSecId) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::size_t preferredNetRank(const SectionNetID& netId,
                              const std::vector<SectionNetID>& preferredNets) {
     for (std::size_t i = 0; i < preferredNets.size(); ++i) {
@@ -72,69 +111,23 @@ std::size_t preferredNetRank(const SectionNetID& netId,
     return std::numeric_limits<std::size_t>::max();
 }
 
-const Section* selectBestSection(const RailwayNetwork& net,
-                                 const StationID& from,
-                                 const StationID& to,
-                                 const RouteConstraints& constraints,
-                                 const std::optional<SectionNetID>& prevNetId,
-                                 const std::optional<SectionID>& requiredSectionId,
-                                 const std::optional<SectionID>& forbiddenSectionId,
-                                 bool& hopHasAlternativesOut) {
-    std::vector<const Section*> allowedAll;
-    for (const Section* sec : net.getSectionsBetween(from, to)) {
-        if (sec && isSectionAllowedByConstraints(*sec, from, to, constraints)) {
-            allowedAll.push_back(sec);
-        }
-    }
-    hopHasAlternativesOut = allowedAll.size() > 1;
-
-    std::vector<const Section*> pool;
-    pool.reserve(allowedAll.size());
-    for (const Section* sec : allowedAll) {
-        if (forbiddenSectionId && sec->id == *forbiddenSectionId) {
-            continue;
-        }
-        pool.push_back(sec);
-    }
-
-    if (pool.empty()) {
-        return nullptr;
-    }
-
-    if (requiredSectionId) {
-        for (const Section* sec : pool) {
-            if (sec->id == *requiredSectionId) {
-                return sec;
-            }
-        }
-        return nullptr;
-    }
-
-    auto score = [&](const Section* sec) {
-        const bool dirBlocked = !isSectionDirectionAllowed(*sec, from, to);
-        const std::size_t prefRank = preferredNetRank(sec->sectionNetId, constraints.preferredNets);
-        const bool diffFromPrev = prevNetId.has_value() ? (sec->sectionNetId != *prevNetId) : false;
-        return std::make_tuple(dirBlocked, prefRank, diffFromPrev, sec->id);
-    };
-
-    const Section* best = pool.front();
-    auto bestScore = score(best);
-    for (std::size_t i = 1; i < pool.size(); ++i) {
-        auto curScore = score(pool[i]);
-        if (curScore < bestScore) {
-            best = pool[i];
-            bestScore = std::move(curScore);
-        }
-    }
-    return best;
-}
-
 std::string makeDirectedEdgeKey(const StationID& u, const StationID& v) {
     std::string key;
     key.reserve(u.size() + 1 + v.size());
     key.append(u);
     key.push_back('\0');
     key.append(v);
+    return key;
+}
+
+std::string makeEdgeStateKey(const StationID& nodeId, const std::optional<SectionID>& inSecId) {
+    std::string key;
+    key.reserve(nodeId.size() + 1 + (inSecId ? inSecId->size() : 0));
+    key.append(nodeId);
+    key.push_back('\0');
+    if (inSecId) {
+        key.append(*inSecId);
+    }
     return key;
 }
 
@@ -149,13 +142,25 @@ std::string makeStationSeqKey(const std::vector<StationID>& stations) {
     return key;
 }
 
-std::vector<StationID> bfsShortestStationPath(
+struct EdgePath {
+    std::vector<StationID> stations;
+    std::vector<SectionID> sections;
+
+    bool empty() const { return stations.empty(); }
+};
+
+EdgePath bfsShortestEdgePath(
     const RailwayNetwork& net,
     const StationID& from,
     const StationID& to,
     const RouteConstraints& constraints,
-    const std::unordered_set<StationID>& extraAvoidStations,
-    const std::unordered_set<std::string>& forbiddenDirectedEdges) {
+    const std::unordered_set<StationID>& extraAvoidStations = {},
+    const std::unordered_set<std::string>& forbiddenDirectedEdges = {},
+    const std::optional<SectionID>& initialIncomingSection = std::nullopt,
+    bool allowEntryTurnback = false,
+    bool ignoreNodeTransitions = false,
+    const std::optional<SectionID>& requiredNextSectionAtTarget = std::nullopt,
+    const std::unordered_set<SectionID>& forbiddenFirstSections = {}) {
     if (!net.getStation(from) || !net.getStation(to)) {
         return {};
     }
@@ -166,175 +171,244 @@ std::vector<StationID> bfsShortestStationPath(
         return {};
     }
     if (from == to) {
-        return {from};
+        if (requiredNextSectionAtTarget && initialIncomingSection) {
+            if (!isTransitionAllowedWithConstraints(
+                    net, to, *initialIncomingSection, *requiredNextSectionAtTarget,
+                    constraints, allowEntryTurnback, ignoreNodeTransitions)) {
+                return {};
+            }
+        }
+        return EdgePath{{from}, {}};
     }
 
-    std::queue<StationID> q;
-    std::unordered_map<StationID, StationID> parent;
-    std::unordered_set<StationID> visited;
+    struct QueueNode {
+        int nodeIdx = 0;
+        StationID stationId;
+        std::optional<SectionID> inSecId;
+    };
+    struct ParentEntry {
+        int prevIdx = -1;
+        StationID prevStation;
+        SectionID viaSectionId;
+    };
 
-    q.push(from);
-    visited.insert(from);
+    std::vector<ParentEntry> tree;
+    tree.reserve(256);
+    tree.push_back(ParentEntry{-1, "", ""});
 
-    bool found = false;
-    while (!q.empty() && !found) {
-        StationID u = q.front();
+    std::queue<QueueNode> q;
+    std::unordered_set<std::string> visited;
+
+    const std::string rootKey = makeEdgeStateKey(from, initialIncomingSection);
+    visited.insert(rootKey);
+    q.push(QueueNode{0, from, initialIncomingSection});
+
+    std::optional<int> targetNodeIdx;
+    while (!q.empty() && !targetNodeIdx.has_value()) {
+        QueueNode cur = std::move(q.front());
         q.pop();
 
-        struct NeighborChoice {
+        const Section* inSecObj =
+            cur.inSecId ? net.getSection(*cur.inSecId) : nullptr;
+        const bool isStartNode = (cur.nodeIdx == 0);
+
+        struct TransitionChoice {
             bool dirBlocked = false;
             std::size_t prefRank = std::numeric_limits<std::size_t>::max();
+            bool diffNet = false;
             StationID neighborId;
+            SectionID sectionId;
         };
-        std::unordered_map<StationID, NeighborChoice> neighborMap;
+        std::vector<TransitionChoice> choices;
 
-        for (const Section* sec : net.getConnectedSections(u)) {
+        for (const Section* sec : net.getConnectedSections(cur.stationId)) {
             if (!sec) {
                 continue;
             }
             const StationID& v =
-                (sec->startStationId == u) ? sec->endStationId : sec->startStationId;
-            if (v == u) {
+                (sec->startStationId == cur.stationId) ? sec->endStationId : sec->startStationId;
+            if (v == cur.stationId) {
                 continue;
             }
-            if (!isSectionAllowedByConstraints(*sec, u, v, constraints)) {
+            if (!isSectionAllowedByConstraints(*sec, cur.stationId, v, constraints)) {
                 continue;
             }
             if (constraints.avoidStations.count(v) > 0 || extraAvoidStations.count(v) > 0) {
                 continue;
             }
-            if (forbiddenDirectedEdges.count(makeDirectedEdgeKey(u, v)) > 0) {
+            if (forbiddenDirectedEdges.count(makeDirectedEdgeKey(cur.stationId, v)) > 0) {
                 continue;
             }
-            const bool dirBlocked = !isSectionDirectionAllowed(*sec, u, v);
-            const std::size_t rank = preferredNetRank(sec->sectionNetId, constraints.preferredNets);
-            auto it = neighborMap.find(v);
-            if (it == neighborMap.end()) {
-                neighborMap.emplace(v, NeighborChoice{dirBlocked, rank, v});
-            } else {
-                if (std::tie(dirBlocked, rank) < std::tie(it->second.dirBlocked, it->second.prefRank)) {
-                    it->second.dirBlocked = dirBlocked;
-                    it->second.prefRank = rank;
+            if (isStartNode && forbiddenFirstSections.count(sec->id) > 0) {
+                continue;
+            }
+            if (cur.inSecId.has_value()) {
+                const bool allowTb = isStartNode && allowEntryTurnback;
+                if (!isTransitionAllowedWithConstraints(
+                        net, cur.stationId, *cur.inSecId, sec->id,
+                        constraints, allowTb, ignoreNodeTransitions)) {
+                    continue;
                 }
             }
+            if (v == to && requiredNextSectionAtTarget.has_value()) {
+                if (!isTransitionAllowedWithConstraints(
+                        net, to, sec->id, *requiredNextSectionAtTarget,
+                        constraints, false, ignoreNodeTransitions)) {
+                    continue;
+                }
+            }
+
+            const bool dirBlocked = !isSectionDirectionAllowed(*sec, cur.stationId, v);
+            const std::size_t rank = preferredNetRank(sec->sectionNetId, constraints.preferredNets);
+            const bool diffNet = (inSecObj != nullptr) ? (sec->sectionNetId != inSecObj->sectionNetId) : false;
+            choices.push_back(TransitionChoice{dirBlocked, rank, diffNet, v, sec->id});
         }
 
-        std::vector<NeighborChoice> neighbors;
-        neighbors.reserve(neighborMap.size());
-        for (auto& kv : neighborMap) {
-            neighbors.push_back(std::move(kv.second));
-        }
-        std::sort(neighbors.begin(), neighbors.end(),
-                  [](const NeighborChoice& a, const NeighborChoice& b) {
-                      return std::tie(a.dirBlocked, a.prefRank, a.neighborId) <
-                             std::tie(b.dirBlocked, b.prefRank, b.neighborId);
+        std::sort(choices.begin(), choices.end(),
+                  [](const TransitionChoice& a, const TransitionChoice& b) {
+                      return std::tie(a.dirBlocked, a.prefRank, a.diffNet, a.neighborId, a.sectionId) <
+                             std::tie(b.dirBlocked, b.prefRank, b.diffNet, b.neighborId, b.sectionId);
                   });
 
-        for (const auto& nb : neighbors) {
-            if (visited.count(nb.neighborId) > 0) {
+        for (const auto& ch : choices) {
+            const Station* vst = net.getStation(ch.neighborId);
+            const bool needEdgeState =
+                (vst != nullptr && (vst->hasInterlockingRules() || vst->isSignalBox()));
+            const std::string nextKey =
+                needEdgeState ? makeEdgeStateKey(ch.neighborId, ch.sectionId) : ch.neighborId;
+            if (!visited.insert(nextKey).second) {
                 continue;
             }
-            visited.insert(nb.neighborId);
-            parent.emplace(nb.neighborId, u);
-            if (nb.neighborId == to) {
-                found = true;
+            const int childIdx = static_cast<int>(tree.size());
+            tree.push_back(ParentEntry{cur.nodeIdx, cur.stationId, ch.sectionId});
+            if (ch.neighborId == to) {
+                targetNodeIdx = childIdx;
                 break;
             }
-            q.push(nb.neighborId);
+            q.push(QueueNode{childIdx, ch.neighborId, ch.sectionId});
         }
     }
 
-    if (!found) {
+    if (!targetNodeIdx.has_value()) {
         return {};
     }
 
-    std::vector<StationID> path;
-    StationID cur = to;
-    while (true) {
-        path.push_back(cur);
-        if (cur == from) {
-            break;
-        }
-        auto it = parent.find(cur);
-        if (it == parent.end()) {
-            return {};
-        }
-        cur = it->second;
+    EdgePath path;
+    path.stations.push_back(to);
+    int walkIdx = *targetNodeIdx;
+    while (walkIdx > 0) {
+        const auto& entry = tree[static_cast<std::size_t>(walkIdx)];
+        path.sections.push_back(entry.viaSectionId);
+        path.stations.push_back(entry.prevStation);
+        walkIdx = entry.prevIdx;
     }
-    std::reverse(path.begin(), path.end());
+    std::reverse(path.stations.begin(), path.stations.end());
+    std::reverse(path.sections.begin(), path.sections.end());
     return path;
 }
 
-struct StationPathComparator {
-    bool operator()(const std::vector<StationID>& a, const std::vector<StationID>& b) const {
-        if (a.size() != b.size()) {
-            return a.size() < b.size();
+struct EdgePathComparator {
+    bool operator()(const EdgePath& a, const EdgePath& b) const {
+        if (a.stations.size() != b.stations.size()) {
+            return a.stations.size() < b.stations.size();
         }
-        return a < b;
+        if (a.stations != b.stations) {
+            return a.stations < b.stations;
+        }
+        return a.sections < b.sections;
     }
 };
 
-std::vector<std::vector<StationID>> yenKShortestStationPaths(
+std::vector<EdgePath> yenKShortestEdgePaths(
     const RailwayNetwork& net,
     const StationID& from,
     const StationID& to,
     const RouteConstraints& constraints,
     std::size_t maxK,
     const std::unordered_set<StationID>& initialAvoidStations = {},
-    const std::unordered_set<std::string>& initialForbiddenEdges = {}) {
+    const std::unordered_set<std::string>& initialForbiddenEdges = {},
+    const std::optional<SectionID>& initialIncomingSection = std::nullopt,
+    bool allowEntryTurnback = false,
+    bool ignoreNodeTransitions = false,
+    const std::optional<SectionID>& requiredNextSectionAtTarget = std::nullopt) {
     if (maxK == 0) {
         return {};
     }
 
-    std::vector<std::vector<StationID>> accepted;
-    std::vector<StationID> firstPath = bfsShortestStationPath(
-        net, from, to, constraints, initialAvoidStations, initialForbiddenEdges);
+    std::vector<EdgePath> accepted;
+    EdgePath firstPath = bfsShortestEdgePath(
+        net, from, to, constraints, initialAvoidStations, initialForbiddenEdges,
+        initialIncomingSection, allowEntryTurnback, ignoreNodeTransitions,
+        requiredNextSectionAtTarget);
     if (firstPath.empty()) {
         return accepted;
     }
     accepted.push_back(std::move(firstPath));
 
-    std::set<std::vector<StationID>, StationPathComparator> candidates;
+    std::set<EdgePath, EdgePathComparator> candidates;
     std::unordered_set<std::string> acceptedKeys;
-    acceptedKeys.insert(makeStationSeqKey(accepted.front()));
+    acceptedKeys.insert(makeStationSeqKey(accepted.front().stations));
 
     for (std::size_t k = 1; k < maxK; ++k) {
         const auto& prevPath = accepted[k - 1];
-        if (prevPath.size() < 2) {
+        if (prevPath.stations.size() < 2) {
             break;
         }
 
-        for (std::size_t spurIdx = 0; spurIdx + 1 < prevPath.size(); ++spurIdx) {
-            const StationID& spurNode = prevPath[spurIdx];
+        for (std::size_t spurIdx = 0; spurIdx + 1 < prevPath.stations.size(); ++spurIdx) {
+            const StationID& spurNode = prevPath.stations[spurIdx];
 
             std::unordered_set<std::string> forbiddenEdges = initialForbiddenEdges;
             for (const auto& p : accepted) {
-                if (p.size() > spurIdx + 1 &&
-                    std::equal(prevPath.begin(), prevPath.begin() + static_cast<std::ptrdiff_t>(spurIdx + 1),
-                               p.begin())) {
-                    forbiddenEdges.insert(makeDirectedEdgeKey(p[spurIdx], p[spurIdx + 1]));
+                if (p.stations.size() > spurIdx + 1 &&
+                    std::equal(prevPath.stations.begin(),
+                               prevPath.stations.begin() + static_cast<std::ptrdiff_t>(spurIdx + 1),
+                               p.stations.begin())) {
+                    forbiddenEdges.insert(
+                        makeDirectedEdgeKey(p.stations[spurIdx], p.stations[spurIdx + 1]));
                 }
             }
 
             std::unordered_set<StationID> avoidStations = initialAvoidStations;
             for (std::size_t r = 0; r < spurIdx; ++r) {
-                avoidStations.insert(prevPath[r]);
+                avoidStations.insert(prevPath.stations[r]);
             }
 
-            std::vector<StationID> spurPath = bfsShortestStationPath(
-                net, spurNode, to, constraints, avoidStations, forbiddenEdges);
+            const std::optional<SectionID> spurInSec =
+                (spurIdx > 0) ? std::optional<SectionID>(prevPath.sections[spurIdx - 1])
+                              : initialIncomingSection;
+            const bool spurAllowTurnback = (spurIdx == 0) && allowEntryTurnback;
+
+            EdgePath spurPath = bfsShortestEdgePath(
+                net, spurNode, to, constraints, avoidStations, forbiddenEdges,
+                spurInSec, spurAllowTurnback, ignoreNodeTransitions,
+                requiredNextSectionAtTarget);
             if (spurPath.empty()) {
                 continue;
             }
 
-            std::vector<StationID> totalPath;
-            totalPath.reserve(spurIdx + spurPath.size());
-            totalPath.insert(totalPath.end(),
-                             prevPath.begin(),
-                             prevPath.begin() + static_cast<std::ptrdiff_t>(spurIdx));
-            totalPath.insert(totalPath.end(), spurPath.begin(), spurPath.end());
+            EdgePath totalPath;
+            totalPath.stations.reserve(spurIdx + spurPath.stations.size());
+            totalPath.stations.insert(
+                totalPath.stations.end(),
+                prevPath.stations.begin(),
+                prevPath.stations.begin() + static_cast<std::ptrdiff_t>(spurIdx));
+            totalPath.stations.insert(
+                totalPath.stations.end(),
+                spurPath.stations.begin(),
+                spurPath.stations.end());
 
-            const std::string key = makeStationSeqKey(totalPath);
+            totalPath.sections.reserve(spurIdx + spurPath.sections.size());
+            totalPath.sections.insert(
+                totalPath.sections.end(),
+                prevPath.sections.begin(),
+                prevPath.sections.begin() + static_cast<std::ptrdiff_t>(spurIdx));
+            totalPath.sections.insert(
+                totalPath.sections.end(),
+                spurPath.sections.begin(),
+                spurPath.sections.end());
+
+            const std::string key = makeStationSeqKey(totalPath.stations);
             if (acceptedKeys.count(key) == 0) {
                 candidates.insert(std::move(totalPath));
             }
@@ -345,7 +419,7 @@ std::vector<std::vector<StationID>> yenKShortestStationPaths(
         }
 
         auto bestIt = candidates.begin();
-        acceptedKeys.insert(makeStationSeqKey(*bestIt));
+        acceptedKeys.insert(makeStationSeqKey(bestIt->stations));
         accepted.push_back(std::move(*bestIt));
         candidates.erase(bestIt);
     }
@@ -359,7 +433,8 @@ std::vector<std::vector<StationID>> findSegmentPathsWithRequiredSection(
     const StationID& to,
     const RouteConstraints& constraints,
     const SectionID& requiredSectionId,
-    std::size_t maxK) {
+    std::size_t maxK,
+    bool ignoreNodeTransitions = false) {
     const Section* reqSec = net.getSection(requiredSectionId);
     if (!reqSec) {
         return {};
@@ -387,7 +462,13 @@ std::vector<std::vector<StationID>> findSegmentPathsWithRequiredSection(
         return {};
     }
 
-    std::set<std::vector<StationID>, StationPathComparator> uniquePaths;
+    struct StationPathCmp {
+        bool operator()(const std::vector<StationID>& a, const std::vector<StationID>& b) const {
+            if (a.size() != b.size()) return a.size() < b.size();
+            return a < b;
+        }
+    };
+    std::set<std::vector<StationID>, StationPathCmp> uniquePaths;
     const std::size_t subK = std::max<std::size_t>(maxK * 2, 6);
 
     for (const auto& att : attempts) {
@@ -399,31 +480,33 @@ std::vector<std::vector<StationID>> findSegmentPathsWithRequiredSection(
             continue;
         }
 
-        std::vector<std::vector<StationID>> prefixes;
+        std::vector<EdgePath> prefixes;
         if (from == att.u) {
-            prefixes.push_back({from});
+            prefixes.push_back(EdgePath{{from}, {}});
         } else {
-            prefixes = yenKShortestStationPaths(
-                net, from, att.u, constraints, subK, {att.v, to});
+            prefixes = yenKShortestEdgePaths(
+                net, from, att.u, constraints, subK, {att.v, to}, {},
+                std::nullopt, false, ignoreNodeTransitions, reqSec->id);
         }
 
         for (const auto& p1 : prefixes) {
-            std::unordered_set<StationID> avoidForSuffix(p1.begin(), p1.end());
-            std::vector<std::vector<StationID>> suffixes;
+            std::unordered_set<StationID> avoidForSuffix(p1.stations.begin(), p1.stations.end());
+            std::vector<EdgePath> suffixes;
             if (att.v == to) {
                 if (avoidForSuffix.count(to) == 0) {
-                    suffixes.push_back({to});
+                    suffixes.push_back(EdgePath{{to}, {}});
                 }
             } else {
-                suffixes = yenKShortestStationPaths(
-                    net, att.v, to, constraints, subK, avoidForSuffix);
+                suffixes = yenKShortestEdgePaths(
+                    net, att.v, to, constraints, subK, avoidForSuffix, {},
+                    reqSec->id, false, ignoreNodeTransitions);
             }
 
             for (const auto& p2 : suffixes) {
                 std::vector<StationID> combined;
-                combined.reserve(p1.size() + p2.size());
-                combined.insert(combined.end(), p1.begin(), p1.end());
-                combined.insert(combined.end(), p2.begin(), p2.end());
+                combined.reserve(p1.stations.size() + p2.stations.size());
+                combined.insert(combined.end(), p1.stations.begin(), p1.stations.end());
+                combined.insert(combined.end(), p2.stations.begin(), p2.stations.end());
                 uniquePaths.insert(std::move(combined));
             }
         }
@@ -437,6 +520,22 @@ std::vector<std::vector<StationID>> findSegmentPathsWithRequiredSection(
         }
     }
     return result;
+}
+
+std::optional<std::string> findBlockingNodeInEdgePath(
+    const RailwayNetwork& net,
+    const EdgePath& path,
+    const RouteConstraints& constraints) {
+    for (std::size_t i = 0; i + 1 < path.sections.size(); ++i) {
+        const StationID& mid = path.stations[i + 1];
+        if (!isTransitionAllowedWithConstraints(
+                net, mid, path.sections[i], path.sections[i + 1],
+                constraints, false, false)) {
+            const Station* st = net.getStation(mid);
+            return st ? (st->name + " (" + mid + ")") : mid;
+        }
+    }
+    return std::nullopt;
 }
 
 OperationResult<std::vector<RouteCandidate>> diagnoseSegmentFailure(
@@ -455,10 +554,18 @@ OperationResult<std::vector<RouteCandidate>> diagnoseSegmentFailure(
                     "): Required section not found: " + *requiredSectionId);
         }
 
+        if (!findSegmentPathsWithRequiredSection(
+                net, from, to, constraints, *requiredSectionId, 1, true).empty()) {
+            return OperationResult<std::vector<RouteCandidate>>::fail(
+                "NODE_TURN_FORBIDDEN",
+                "Segment " + std::to_string(segIndex) + " (" + from + " -> " + to +
+                    "): Blocked by signal box / station interlocking transition restriction.");
+        }
+
         RouteConstraints ignoreDirConstraints = constraints;
         ignoreDirConstraints.ignoreDirection = true;
         if (!findSegmentPathsWithRequiredSection(
-                net, from, to, ignoreDirConstraints, *requiredSectionId, 1).empty()) {
+                net, from, to, ignoreDirConstraints, *requiredSectionId, 1, true).empty()) {
             return OperationResult<std::vector<RouteCandidate>>::fail(
                 "BLOCKED_BY_DIRECTION",
                 "Segment " + std::to_string(segIndex) + " (" + from + " -> " + to +
@@ -469,7 +576,7 @@ OperationResult<std::vector<RouteCandidate>> diagnoseSegmentFailure(
         RouteConstraints emptyConstraints;
         emptyConstraints.ignoreDirection = true;
         if (!findSegmentPathsWithRequiredSection(
-                net, from, to, emptyConstraints, *requiredSectionId, 1).empty()) {
+                net, from, to, emptyConstraints, *requiredSectionId, 1, true).empty()) {
             return OperationResult<std::vector<RouteCandidate>>::fail(
                 "EXCLUDED_BY_CONSTRAINT",
                 "Segment " + std::to_string(segIndex) + " (" + from + " -> " + to +
@@ -497,7 +604,8 @@ std::optional<RouteCandidate> buildCandidateFromSegments(
     const std::vector<std::optional<SectionID>>& segmentRequiredSections,
     const std::vector<WaypointItem>& vias,
     const RouteConstraints& constraints,
-    bool forbidImmediateReverseOnLoop2 = false) {
+    bool forbidImmediateReverseOnLoop2 = false,
+    bool ignoreNodeTransitions = false) {
     if (segmentStationPaths.empty()) {
         return std::nullopt;
     }
@@ -533,19 +641,19 @@ std::optional<RouteCandidate> buildCandidateFromSegments(
             RouteOccurrence{"occ_" + std::to_string(i + 1), fullStations[i]});
     }
 
+    std::vector<bool> allowTurnbackAtOcc(fullStations.size(), false);
     for (std::size_t v = 0; v < vias.size(); ++v) {
         if (vias[v].kind == ViaKind::Turnback && v + 1 < waypointOccIndices.size()) {
-            candidate.turnbackIndices.push_back(waypointOccIndices[v + 1]);
+            const std::size_t occIdx = waypointOccIndices[v + 1];
+            candidate.turnbackIndices.push_back(occIdx);
+            allowTurnbackAtOcc[occIdx] = true;
         }
     }
 
-    std::vector<bool> usedRequiredInSeg(segmentRequiredSections.size(), false);
-    std::optional<SectionNetID> prevNetId;
-
     const std::size_t numHops = fullStations.size() - 1;
-    candidate.route.sectionIds.reserve(numHops);
-    candidate.route.directions.reserve(numHops);
-    candidate.hopHasAlternatives.reserve(numHops);
+    std::vector<bool> usedRequiredInSeg(segmentRequiredSections.size(), false);
+    std::vector<std::vector<const Section*>> hopOptions(numHops);
+    std::vector<bool> hopAlts(numHops, false);
 
     for (std::size_t hop = 0; hop < numHops; ++hop) {
         const StationID& u = fullStations[hop];
@@ -561,70 +669,132 @@ std::optional<RouteCandidate> buildCandidateFromSegments(
             }
         }
 
-        std::optional<SectionID> forbiddenSec;
-        if (forbidImmediateReverseOnLoop2 && numHops == 2 && hop == 1) {
-            forbiddenSec = candidate.route.sectionIds[0];
-        }
-
-        bool hasAlt = false;
-        const Section* chosen = selectBestSection(
-            net, u, v, constraints, prevNetId, hopReqSec, forbiddenSec, hasAlt);
-        if (!chosen && forbidImmediateReverseOnLoop2 && numHops == 2 && hop == 1) {
-            // If greedy hop 0 picked a section that blocks a distinct return edge on hop 1,
-            // fall back to finding the best pair (e0, e1) with e0 != e1.
-            std::vector<const Section*> outAllowed;
-            std::vector<const Section*> inAllowed;
-            for (const Section* sec : net.getSectionsBetween(v, u)) {
-                if (sec && isSectionAllowedByConstraints(*sec, v, u, constraints)) {
-                    outAllowed.push_back(sec);
-                }
-                if (sec && isSectionAllowedByConstraints(*sec, u, v, constraints)) {
-                    inAllowed.push_back(sec);
-                }
+        std::vector<const Section*> allowedAll;
+        for (const Section* sec : net.getSectionsBetween(u, v)) {
+            if (sec && isSectionAllowedByConstraints(*sec, u, v, constraints)) {
+                allowedAll.push_back(sec);
             }
-            std::sort(outAllowed.begin(), outAllowed.end(),
-                      [](const Section* a, const Section* b) { return a->id < b->id; });
-            std::sort(inAllowed.begin(), inAllowed.end(),
-                      [](const Section* a, const Section* b) { return a->id < b->id; });
-            const Section* bestE0 = nullptr;
-            const Section* bestE1 = nullptr;
-            for (const Section* e0 : outAllowed) {
-                for (const Section* e1 : inAllowed) {
-                    if (e0->id != e1->id) {
-                        bestE0 = e0;
-                        bestE1 = e1;
-                        break;
-                    }
-                }
-                if (bestE0) {
+        }
+        hopAlts[hop] = allowedAll.size() > 1;
+
+        if (hopReqSec) {
+            for (const Section* sec : allowedAll) {
+                if (sec->id == *hopReqSec) {
+                    hopOptions[hop].push_back(sec);
                     break;
                 }
             }
-            if (bestE0 && bestE1) {
-                candidate.route.sectionIds[0] = bestE0->id;
-                candidate.route.directions[0] =
-                    bestE0->startStationId == v ? TraversalDirection::StartToEnd
-                                                : TraversalDirection::EndToStart;
-                chosen = bestE1;
-                hasAlt = inAllowed.size() > 1;
-            }
-        }
-        if (!chosen) {
-            return std::nullopt;
+        } else {
+            hopOptions[hop] = std::move(allowedAll);
         }
 
-        candidate.route.sectionIds.push_back(chosen->id);
-        candidate.route.directions.push_back(
-            chosen->startStationId == u ? TraversalDirection::StartToEnd
-                                        : TraversalDirection::EndToStart);
-        candidate.hopHasAlternatives.push_back(hasAlt);
-        prevNetId = chosen->sectionNetId;
+        if (hopOptions[hop].empty()) {
+            return std::nullopt;
+        }
     }
 
     for (std::size_t s = 0; s < segmentRequiredSections.size(); ++s) {
         if (segmentRequiredSections[s].has_value() && !usedRequiredInSeg[s]) {
             return std::nullopt;
         }
+    }
+
+    // Backward reachability DP across parallel sections at each hop
+    std::vector<std::vector<bool>> canReachEnd(numHops);
+    for (std::size_t hop = 0; hop < numHops; ++hop) {
+        canReachEnd[hop].assign(hopOptions[hop].size(), false);
+    }
+    std::fill(canReachEnd[numHops - 1].begin(), canReachEnd[numHops - 1].end(), true);
+
+    for (std::size_t hop = numHops - 1; hop > 0; --hop) {
+        const std::size_t prevHop = hop - 1;
+        const StationID& midSt = fullStations[hop];
+        const bool allowTb = allowTurnbackAtOcc[hop];
+
+        for (std::size_t i = 0; i < hopOptions[prevHop].size(); ++i) {
+            const Section* sPrev = hopOptions[prevHop][i];
+            for (std::size_t j = 0; j < hopOptions[hop].size(); ++j) {
+                if (!canReachEnd[hop][j]) {
+                    continue;
+                }
+                const Section* sNext = hopOptions[hop][j];
+                if (forbidImmediateReverseOnLoop2 && numHops == 2 && sPrev->id == sNext->id) {
+                    continue;
+                }
+                if (isTransitionAllowedWithConstraints(
+                        net, midSt, sPrev->id, sNext->id,
+                        constraints, allowTb, ignoreNodeTransitions)) {
+                    canReachEnd[prevHop][i] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    bool anyStart = false;
+    for (bool ok : canReachEnd[0]) {
+        if (ok) {
+            anyStart = true;
+            break;
+        }
+    }
+    if (!anyStart) {
+        return std::nullopt;
+    }
+
+    candidate.route.sectionIds.reserve(numHops);
+    candidate.route.directions.reserve(numHops);
+    candidate.hopHasAlternatives = std::move(hopAlts);
+
+    const Section* prevChosen = nullptr;
+    for (std::size_t hop = 0; hop < numHops; ++hop) {
+        const StationID& u = fullStations[hop];
+        const StationID& v = fullStations[hop + 1];
+        const bool allowTb = allowTurnbackAtOcc[hop];
+
+        auto score = [&](const Section* sec) {
+            const bool dirBlocked = !isSectionDirectionAllowed(*sec, u, v);
+            const std::size_t prefRank =
+                preferredNetRank(sec->sectionNetId, constraints.preferredNets);
+            const bool diffFromPrev =
+                (prevChosen != nullptr) ? (sec->sectionNetId != prevChosen->sectionNetId) : false;
+            return std::make_tuple(dirBlocked, prefRank, diffFromPrev, sec->id);
+        };
+
+        const Section* best = nullptr;
+        auto bestScore = std::make_tuple(
+            true, std::numeric_limits<std::size_t>::max(), true, std::string{});
+
+        for (std::size_t j = 0; j < hopOptions[hop].size(); ++j) {
+            if (!canReachEnd[hop][j]) {
+                continue;
+            }
+            const Section* sec = hopOptions[hop][j];
+            if (prevChosen != nullptr) {
+                if (forbidImmediateReverseOnLoop2 && numHops == 2 && prevChosen->id == sec->id) {
+                    continue;
+                }
+                if (!isTransitionAllowedWithConstraints(
+                        net, u, prevChosen->id, sec->id,
+                        constraints, allowTb, ignoreNodeTransitions)) {
+                    continue;
+                }
+            }
+            auto curScore = score(sec);
+            if (!best || curScore < bestScore) {
+                best = sec;
+                bestScore = std::move(curScore);
+            }
+        }
+        if (!best) {
+            return std::nullopt;
+        }
+
+        candidate.route.sectionIds.push_back(best->id);
+        candidate.route.directions.push_back(
+            best->startStationId == u ? TraversalDirection::StartToEnd
+                                      : TraversalDirection::EndToStart);
+        prevChosen = best;
     }
 
     candidate.totalHops = candidate.route.sectionIds.size();
@@ -706,7 +876,19 @@ OperationResult<std::vector<RouteCandidate>> findOrderedRoutes(
         return OperationResult<std::vector<RouteCandidate>>::ok({});
     }
 
-    const std::size_t perSegK = std::max<std::size_t>(req.maxCandidates, 1);
+    bool hasConstrainedNodes = false;
+    if (numSegments > 1) {
+        for (const auto& [_, st] : net.stations()) {
+            if (st.hasInterlockingRules() || st.isSignalBox()) {
+                hasConstrainedNodes = true;
+                break;
+            }
+        }
+    }
+    const std::size_t perSegK =
+        (numSegments > 1 && hasConstrainedNodes)
+            ? std::max<std::size_t>(req.maxCandidates * 2, 8)
+            : std::max<std::size_t>(req.maxCandidates, 1);
     std::vector<std::vector<std::vector<StationID>>> segCandidates(numSegments);
 
     for (std::size_t s = 0; s < numSegments; ++s) {
@@ -714,8 +896,12 @@ OperationResult<std::vector<RouteCandidate>> findOrderedRoutes(
             segCandidates[s] = findSegmentPathsWithRequiredSection(
                 net, waypoints[s], waypoints[s + 1], req.constraints, *segReq[s], perSegK);
         } else {
-            segCandidates[s] = yenKShortestStationPaths(
+            auto edgePaths = yenKShortestEdgePaths(
                 net, waypoints[s], waypoints[s + 1], req.constraints, perSegK);
+            segCandidates[s].reserve(edgePaths.size());
+            for (auto& ep : edgePaths) {
+                segCandidates[s].push_back(std::move(ep.stations));
+            }
         }
 
         if (segCandidates[s].empty()) {
@@ -816,6 +1002,18 @@ OperationResult<std::vector<RouteCandidate>> findOrderedRoutes(
                 "MAX_HOPS_EXCEEDED",
                 "Shortest path exceeds maxTotalHops (" + std::to_string(req.maxTotalHops) + ").");
         }
+        std::vector<std::vector<StationID>> firstSegCombo;
+        firstSegCombo.reserve(numSegments);
+        for (std::size_t s = 0; s < numSegments; ++s) {
+            firstSegCombo.push_back(segCandidates[s][0]);
+        }
+        if (buildCandidateFromSegments(
+                net, firstSegCombo, segReq, req.vias, req.constraints, false, true)
+                .has_value()) {
+            return OperationResult<std::vector<RouteCandidate>>::fail(
+                "NODE_TURN_FORBIDDEN",
+                "Route is blocked by signal box / station interlocking transition restriction.");
+        }
         return OperationResult<std::vector<RouteCandidate>>::fail(
             "NO_VALID_CANDIDATE",
             "Unable to assemble a valid route candidate.");
@@ -824,21 +1022,30 @@ OperationResult<std::vector<RouteCandidate>> findOrderedRoutes(
     return OperationResult<std::vector<RouteCandidate>>::ok(std::move(results));
 }
 
+struct StationSeqCmp {
+    bool operator()(const std::vector<StationID>& a, const std::vector<StationID>& b) const {
+        if (a.size() != b.size()) return a.size() < b.size();
+        return a < b;
+    }
+};
+
 std::vector<std::vector<StationID>> findLoopStationCycles(
     const RailwayNetwork& net,
     const StationID& origin,
     const RouteConstraints& constraints,
-    std::size_t maxK) {
+    std::size_t maxK,
+    bool ignoreNodeTransitions = false) {
     if (!net.getStation(origin) || constraints.avoidStations.count(origin) > 0) {
         return {};
     }
 
-    struct NeighborEntry {
+    struct OutEdgeEntry {
         bool dirBlocked = false;
         std::size_t prefRank = std::numeric_limits<std::size_t>::max();
-        StationID id;
+        StationID neighborId;
+        SectionID sectionId;
     };
-    std::unordered_map<StationID, NeighborEntry> neighborMap;
+    std::vector<OutEdgeEntry> outEdges;
 
     for (const Section* sec : net.getConnectedSections(origin)) {
         if (!sec) {
@@ -854,50 +1061,31 @@ std::vector<std::vector<StationID>> findLoopStationCycles(
         }
         const bool dirBlocked = !isSectionDirectionAllowed(*sec, origin, v);
         const std::size_t rank = preferredNetRank(sec->sectionNetId, constraints.preferredNets);
-        auto it = neighborMap.find(v);
-        if (it == neighborMap.end()) {
-            neighborMap.emplace(v, NeighborEntry{dirBlocked, rank, v});
-        } else if (std::tie(dirBlocked, rank) < std::tie(it->second.dirBlocked, it->second.prefRank)) {
-            it->second.dirBlocked = dirBlocked;
-            it->second.prefRank = rank;
-        }
+        outEdges.push_back(OutEdgeEntry{dirBlocked, rank, v, sec->id});
     }
 
-    std::vector<NeighborEntry> neighbors;
-    neighbors.reserve(neighborMap.size());
-    for (auto& kv : neighborMap) {
-        neighbors.push_back(std::move(kv.second));
-    }
-    std::sort(neighbors.begin(), neighbors.end(),
-              [](const NeighborEntry& a, const NeighborEntry& b) {
-                  return std::tie(a.dirBlocked, a.prefRank, a.id) <
-                         std::tie(b.dirBlocked, b.prefRank, b.id);
+    std::sort(outEdges.begin(), outEdges.end(),
+              [](const OutEdgeEntry& a, const OutEdgeEntry& b) {
+                  return std::tie(a.dirBlocked, a.prefRank, a.neighborId, a.sectionId) <
+                         std::tie(b.dirBlocked, b.prefRank, b.neighborId, b.sectionId);
               });
 
-    std::set<std::vector<StationID>, StationPathComparator> cycles;
+    std::set<std::vector<StationID>, StationSeqCmp> cycles;
 
-    for (const auto& nb : neighbors) {
-        const StationID& v = nb.id;
+    for (const auto& oe : outEdges) {
+        const StationID& v = oe.neighborId;
 
         bool has2HopLoop = false;
-        std::vector<const Section*> outSecs;
-        std::vector<const Section*> inSecs;
-        for (const Section* sec : net.getSectionsBetween(origin, v)) {
-            if (sec && isSectionAllowedByConstraints(*sec, origin, v, constraints)) {
-                outSecs.push_back(sec);
+        for (const Section* e1 : net.getSectionsBetween(origin, v)) {
+            if (!e1 || e1->id == oe.sectionId) {
+                continue;
             }
-            if (sec && isSectionAllowedByConstraints(*sec, v, origin, constraints)) {
-                inSecs.push_back(sec);
+            if (!isSectionAllowedByConstraints(*e1, v, origin, constraints)) {
+                continue;
             }
-        }
-        for (const Section* e0 : outSecs) {
-            for (const Section* e1 : inSecs) {
-                if (e0->id != e1->id) {
-                    has2HopLoop = true;
-                    break;
-                }
-            }
-            if (has2HopLoop) {
+            if (isTransitionAllowedWithConstraints(
+                    net, v, oe.sectionId, e1->id, constraints, false, ignoreNodeTransitions)) {
+                has2HopLoop = true;
                 break;
             }
         }
@@ -906,16 +1094,17 @@ std::vector<std::vector<StationID>> findLoopStationCycles(
         }
 
         std::unordered_set<std::string> forbidDirectReturn{makeDirectedEdgeKey(v, origin)};
-        auto returnPaths = yenKShortestStationPaths(
-            net, v, origin, constraints, std::max<std::size_t>(maxK, 3), {}, forbidDirectReturn);
+        auto returnPaths = yenKShortestEdgePaths(
+            net, v, origin, constraints, std::max<std::size_t>(maxK, 3), {},
+            forbidDirectReturn, oe.sectionId, false, ignoreNodeTransitions);
         for (const auto& rp : returnPaths) {
-            if (rp.size() < 3) {
+            if (rp.stations.size() < 3) {
                 continue;
             }
             std::vector<StationID> cycle;
-            cycle.reserve(rp.size() + 1);
+            cycle.reserve(rp.stations.size() + 1);
             cycle.push_back(origin);
-            cycle.insert(cycle.end(), rp.begin(), rp.end());
+            cycle.insert(cycle.end(), rp.stations.begin(), rp.stations.end());
             cycles.insert(std::move(cycle));
         }
     }
@@ -937,11 +1126,18 @@ OperationResult<std::vector<RouteCandidate>> findRoundTripLoopRoutes(
         return OperationResult<std::vector<RouteCandidate>>::ok({});
     }
 
-    auto cycles = findLoopStationCycles(net, req.origin, req.constraints, req.maxCandidates);
+    auto cycles = findLoopStationCycles(net, req.origin, req.constraints, req.maxCandidates, false);
     if (cycles.empty()) {
+        if (!findLoopStationCycles(net, req.origin, req.constraints, 1, true).empty()) {
+            return OperationResult<std::vector<RouteCandidate>>::fail(
+                "NODE_TURN_FORBIDDEN",
+                "Round-trip loop from " + req.origin +
+                    " is blocked by signal box / station interlocking transition restriction.");
+        }
+
         RouteConstraints ignoreDirConstraints = req.constraints;
         ignoreDirConstraints.ignoreDirection = true;
-        if (!findLoopStationCycles(net, req.origin, ignoreDirConstraints, 1).empty()) {
+        if (!findLoopStationCycles(net, req.origin, ignoreDirConstraints, 1, true).empty()) {
             return OperationResult<std::vector<RouteCandidate>>::fail(
                 "BLOCKED_BY_DIRECTION",
                 "Round-trip loop from " + req.origin + " is blocked by section direction restrictions.");
@@ -949,7 +1145,7 @@ OperationResult<std::vector<RouteCandidate>> findRoundTripLoopRoutes(
 
         RouteConstraints emptyConstraints;
         emptyConstraints.ignoreDirection = true;
-        if (!findLoopStationCycles(net, req.origin, emptyConstraints, 1).empty()) {
+        if (!findLoopStationCycles(net, req.origin, emptyConstraints, 1, true).empty()) {
             return OperationResult<std::vector<RouteCandidate>>::fail(
                 "EXCLUDED_BY_CONSTRAINT",
                 "Round-trip loop from " + req.origin + " is excluded by route constraints.");
@@ -1012,9 +1208,9 @@ OperationResult<std::vector<RouteCandidate>> findUnorderedViaRoutes(
             if (nodes[i] == nodes[j]) {
                 continue;
             }
-            auto p = bfsShortestStationPath(net, nodes[i], nodes[j], req.constraints, {}, {});
+            auto p = bfsShortestEdgePath(net, nodes[i], nodes[j], req.constraints);
             if (!p.empty()) {
-                plainDist[i][j] = p.size() - 1;
+                plainDist[i][j] = p.sections.size();
             }
         }
     }
@@ -1182,22 +1378,40 @@ OperationResult<std::vector<RouteCandidate>> PathFinder::findRoutes(
             "Unordered vias mode supports at most 6 waypoints.");
     }
 
-    if (!net.getStation(req.origin)) {
+    const Station* origSt = net.getStation(req.origin);
+    if (!origSt) {
         return OperationResult<std::vector<RouteCandidate>>::fail(
             "STATION_NOT_FOUND",
             "Origin station does not exist: " + req.origin);
     }
+    if (origSt->isSignalBox()) {
+        return OperationResult<std::vector<RouteCandidate>>::fail(
+            "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+            "SignalBox cannot be used as origin station: " + origSt->name);
+    }
     for (const auto& via : req.vias) {
-        if (!net.getStation(via.stationId)) {
+        const Station* vst = net.getStation(via.stationId);
+        if (!vst) {
             return OperationResult<std::vector<RouteCandidate>>::fail(
                 "STATION_NOT_FOUND",
                 "Via station does not exist: " + via.stationId);
         }
+        if (via.kind == ViaKind::Turnback && vst->isSignalBox()) {
+            return OperationResult<std::vector<RouteCandidate>>::fail(
+                "SIGNAL_BOX_TURNBACK_FORBIDDEN",
+                "SignalBox cannot be designated as a Turnback waypoint: " + vst->name);
+        }
     }
-    if (!net.getStation(req.destination)) {
+    const Station* destSt = net.getStation(req.destination);
+    if (!destSt) {
         return OperationResult<std::vector<RouteCandidate>>::fail(
             "STATION_NOT_FOUND",
             "Destination station does not exist: " + req.destination);
+    }
+    if (destSt->isSignalBox()) {
+        return OperationResult<std::vector<RouteCandidate>>::fail(
+            "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+            "SignalBox cannot be used as destination station: " + destSt->name);
     }
 
     if (req.allowRoundTripLoop && req.vias.empty() && req.origin == req.destination) {
@@ -1233,13 +1447,27 @@ ReachabilityInfo PathFinder::checkReachability(
         return ReachabilityInfo{true, {}, {}};
     }
 
-    if (!bfsShortestStationPath(net, from, to, constraints, {}, {}).empty()) {
+    if (!bfsShortestEdgePath(net, from, to, constraints).empty()) {
         return ReachabilityInfo{true, {}, {}};
+    }
+
+    const EdgePath unconstrainedPath =
+        bfsShortestEdgePath(net, from, to, constraints, {}, {}, std::nullopt, false, true);
+    if (!unconstrainedPath.empty()) {
+        const auto blocker = findBlockingNodeInEdgePath(net, unconstrainedPath, constraints);
+        std::string msg = "Blocked by signal box / station interlocking transition restriction";
+        if (blocker) {
+            msg += " at " + *blocker;
+        }
+        msg += ".";
+        return ReachabilityInfo{false, "NODE_TURN_FORBIDDEN", std::move(msg)};
     }
 
     RouteConstraints ignoreDirConstraints = constraints;
     ignoreDirConstraints.ignoreDirection = true;
-    if (!bfsShortestStationPath(net, from, to, ignoreDirConstraints, {}, {}).empty()) {
+    if (!bfsShortestEdgePath(
+             net, from, to, ignoreDirConstraints, {}, {}, std::nullopt, false, true)
+             .empty()) {
         return ReachabilityInfo{
             false, "BLOCKED_BY_DIRECTION",
             "Blocked by section direction restriction between " + from + " and " + to + "."};
@@ -1247,7 +1475,9 @@ ReachabilityInfo PathFinder::checkReachability(
 
     RouteConstraints emptyConstraints;
     emptyConstraints.ignoreDirection = true;
-    if (!bfsShortestStationPath(net, from, to, emptyConstraints, {}, {}).empty()) {
+    if (!bfsShortestEdgePath(
+             net, from, to, emptyConstraints, {}, {}, std::nullopt, false, true)
+             .empty()) {
         return ReachabilityInfo{
             false, "EXCLUDED_BY_CONSTRAINT",
             "Excluded by route constraints between " + from + " and " + to + "."};
@@ -1271,6 +1501,9 @@ std::optional<std::size_t> PathFinder::findOptimalViaInsertIndex(
         return std::nullopt;
     }
 
+    const Station* newViaSt = net.getStation(newVia);
+    const bool newViaIsSignalBox = newViaSt && newViaSt->isSignalBox();
+
     std::vector<StationID> waypoints;
     waypoints.reserve(currentReq.vias.size() + 2);
     waypoints.push_back(currentReq.origin);
@@ -1290,24 +1523,25 @@ std::optional<std::size_t> PathFinder::findOptimalViaInsertIndex(
             continue;
         }
 
-        const auto p1 = bfsShortestStationPath(
-            net, u, newVia, currentReq.constraints, {}, {});
-        if (p1.empty()) {
+        const auto p1 = bfsShortestEdgePath(
+            net, u, newVia, currentReq.constraints);
+        if (p1.empty() || p1.sections.empty()) {
             continue;
         }
-        const auto p2 = bfsShortestStationPath(
-            net, newVia, v, currentReq.constraints, {}, {});
-        if (p2.empty()) {
+        const auto p2 = bfsShortestEdgePath(
+            net, newVia, v, currentReq.constraints, {}, {},
+            p1.sections.back(), !newViaIsSignalBox, false);
+        if (p2.empty() || p2.sections.empty()) {
             continue;
         }
 
-        const std::size_t newSegHops = (p1.size() - 1) + (p2.size() - 1);
+        const std::size_t newSegHops = p1.sections.size() + p2.sections.size();
         std::int64_t oldHops = 0;
         if (u != v) {
-            const auto pOld = bfsShortestStationPath(
-                net, u, v, currentReq.constraints, {}, {});
+            const auto pOld = bfsShortestEdgePath(
+                net, u, v, currentReq.constraints);
             if (!pOld.empty()) {
-                oldHops = static_cast<std::int64_t>(pOld.size() - 1);
+                oldHops = static_cast<std::int64_t>(pOld.sections.size());
             }
         }
 

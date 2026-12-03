@@ -16,6 +16,9 @@
 #include <optional>
 #include <vector>
 
+class QKeySequence;
+class QTimer;
+
 namespace railweave::gui {
 
 class QtSessionBridge;
@@ -23,7 +26,9 @@ class RouteOverlay;
 
 enum class EditorTool {
     Select,
+    SlideAlongSection,
     AddStation,
+    AddSignalBox,
     AddSection,
     QuickSection,
     Pan,
@@ -35,6 +40,11 @@ enum class EditorTool {
 enum class QuickSectionActionMode {
     Create = 0,
     Modify = 1
+};
+
+enum class BuildLineMode {
+    AutoRoute = 0,
+    StepByStep = 1
 };
 
 /// 铁路线路图场景：管理图元与数据映射、局部刷新、画布交互工具与控制点手柄。
@@ -72,6 +82,38 @@ public:
     std::optional<core::Duration> quickSectionRunTime() const { return quickSectionRunTime_; }
     void setQuickSectionRunTime(std::optional<core::Duration> dur);
 
+    BuildLineMode buildLineMode() const { return buildLineMode_; }
+    void setBuildLineMode(BuildLineMode mode);
+
+    bool buildLineIncludeReverse() const { return buildLineIncludeReverse_; }
+    void setBuildLineIncludeReverse(bool include);
+
+    std::size_t buildingLineStationCount() const { return buildingLineStations_.size(); }
+    const std::vector<core::StationID>& buildingLineStations() const {
+        return buildingLineStations_;
+    }
+    const std::vector<core::SectionID>& buildingLineSections() const {
+        return buildingLineSections_;
+    }
+    bool undoLastBuildLineSegment();
+    void finishBuildLineNow(const std::optional<QString>& overrideName = std::nullopt);
+    void cancelBuildLine();
+
+    bool smartSnapDragEnabled() const { return smartSnapDragEnabled_; }
+    void setSmartSnapDragEnabled(bool enabled);
+
+    bool isDraggingStations() const { return draggingStations_; }
+    const std::optional<core::StationID>& keyStationId() const { return keyStationId_; }
+    void setKeyStationId(const std::optional<core::StationID>& stationId);
+    void setTestDragModifiersOverride(std::optional<Qt::KeyboardModifiers> mods) {
+        testDragModifiersOverride_ = mods;
+    }
+    bool hasSnapCrosshairVisible() const { return snapCrosshairRing_ != nullptr; }
+    int visibleSnapGuideCount() const;
+
+    void refreshAdaptiveLodNow();
+    void scheduleAdaptiveLodRefresh();
+
     StationGraphicsItem* findStationItem(const core::StationID& id) const;
     SectionGraphicsItem* findSectionItem(const core::SectionID& id) const;
 
@@ -82,10 +124,13 @@ public:
 
     // --- 供 GraphicsItems 回调 ---
     QPointF constrainStationDragPosition(const QPointF& candidate) const;
+    QPointF constrainStationDragPosition(const core::StationID& stationId,
+                                         const QPointF& candidate) const;
     void beginStationDrag(const core::StationID& anchorStationId);
     void onStationPreviewMoved(const core::StationID& stationId);
     void endStationDrag();
     void requestInlineRenameStation(const core::StationID& stationId);
+    void requestOpenSignalBoxEditor(const core::StationID& stationId);
 
     void onControlPointPreviewMoved(const core::SectionID& sectionId,
                                     std::size_t cpIndex,
@@ -128,6 +173,10 @@ public:
                              const std::optional<core::StationID>& preferredStart = std::nullopt);
     bool quickModifySectionsBetween(const core::StationID& fromId, const core::StationID& toId);
     void startBuildLineWithStation(const core::StationID& stationId);
+    core::StationID createSignalBoxAt(const QPointF& scenePos, bool openInlineRename = false);
+    core::StationID splitSectionsWithSignalBox(
+        const std::vector<core::SectionID>& sectionIds,
+        const std::optional<QPointF>& explicitPos = std::nullopt);
 
 public slots:
     void rebuildFromActiveLayout();
@@ -141,14 +190,18 @@ signals:
     void routePickSectionClicked(const QString& sectionId);
     void reachabilityHintChanged(const QString& text, bool isWarning);
     void stationTimetableRequested(const QString& stationId);
+    void signalBoxEditorRequested(const QString& stationId);
     void branchingStateChanged(bool active);
     void branchSectionTypeChanged(QuickSectionType type);
     void quickSectionConfigChanged();
+    void buildLineStateChanged();
+    void keyStationChanged();
 
 protected:
     void drawBackground(QPainter* painter, const QRectF& rect) override;
     void mousePressEvent(QGraphicsSceneMouseEvent* event) override;
     void mouseMoveEvent(QGraphicsSceneMouseEvent* event) override;
+    void mouseReleaseEvent(QGraphicsSceneMouseEvent* event) override;
     void mouseDoubleClickEvent(QGraphicsSceneMouseEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void contextMenuEvent(QGraphicsSceneContextMenuEvent* event) override;
@@ -163,7 +216,19 @@ private:
     void syncRouteOverlay();
     void refreshControlPointHandles();
     void clearTransientPreviews();
-    void finishBuildLine();
+    void clearSlideGuideLines();
+    void clearSnapGuides() const;
+    void showSingleSnapGuide(const QPointF& p0, const QPointF& p1) const;
+    void showIntersectionSnapGuides(const QPointF& a0,
+                                    const QPointF& a1,
+                                    const QPointF& b0,
+                                    const QPointF& b1,
+                                    const QPointF& hit) const;
+    double activeViewZoom() const;
+    QRectF activeViewportSceneRect() const;
+    void syncKeyStationVisuals();
+    void updateBuildLineHoverPreview(const core::StationID* hoverTargetId);
+    void finishBuildLine(const std::optional<QString>& overrideName = std::nullopt);
     void cycleOverlappingParallelSection();
 
     StationGraphicsItem* stationItemAt(const QPointF& pos) const;
@@ -188,6 +253,9 @@ private:
     QuickSectionActionMode quickSectionActionMode_ = QuickSectionActionMode::Create;
     core::SectionNetID quickSectionNetId_ = core::RailwayNetwork::kDefaultNetId;
     std::optional<core::Duration> quickSectionRunTime_;
+    BuildLineMode buildLineMode_ = BuildLineMode::AutoRoute;
+    bool buildLineIncludeReverse_ = true;
+    bool smartSnapDragEnabled_ = true;
 
     QHash<QString, StationGraphicsItem*> stationItems_;
     QHash<QString, SectionGraphicsItem*> sectionItems_;
@@ -198,8 +266,36 @@ private:
     std::optional<core::StationID> pickAnchorStationId_;
 
     // 拖动状态跟踪
+    struct SnapLine {
+        QPointF p;
+        QPointF dir;  // 单位方向向量
+    };
     bool draggingStations_ = false;
     std::unordered_map<core::StationID, QPointF> dragStartPositions_;
+    std::optional<core::StationID> dragAnchorStationId_;
+    QPointF dragAnchorOriginPos_;
+    std::vector<QPointF> dragNeighborPositions_;
+    std::vector<SnapLine> dragExtensionLines_;
+    std::optional<core::StationID> slideAnchorStationId_;
+    QPointF slideOriginPos_;
+    bool hasSlideLinePair_ = false;
+    QPointF slidePairLineAnchor_;
+    std::vector<QPointF> slideAxes_;
+    std::vector<QGraphicsLineItem*> slideGuideLines_;
+    mutable QGraphicsLineItem* activeSlideGuideLine_ = nullptr;
+    mutable QGraphicsLineItem* snapGuideLine1_ = nullptr;
+    mutable QGraphicsLineItem* snapGuideLine2_ = nullptr;
+    mutable QGraphicsEllipseItem* snapCrosshairRing_ = nullptr;
+    mutable QGraphicsLineItem* snapCrosshairH_ = nullptr;
+    mutable QGraphicsLineItem* snapCrosshairV_ = nullptr;
+    std::optional<Qt::KeyboardModifiers> testDragModifiersOverride_;
+
+    // 关键对象（对齐基准站）与短点击跟踪
+    std::optional<core::StationID> keyStationId_;
+    std::optional<core::StationID> pendingKeyObjectStationId_;
+    QPointF pendingKeyObjectPressPos_;
+    std::vector<core::StationID> preservedKeyPressStations_;
+    std::vector<core::SectionID> preservedKeyPressSections_;
 
     // 添加区间状态
     std::optional<core::StationID> pendingSectionStart_;
@@ -214,10 +310,15 @@ private:
     // 交互式创建线路状态
     std::vector<core::StationID> buildingLineStations_;
     std::vector<core::SectionID> buildingLineSections_;
+    std::vector<std::size_t> buildingLineHopCounts_;
     QGraphicsPathItem* previewLinePath_ = nullptr;
+    QGraphicsPathItem* previewLineHoverPath_ = nullptr;
+    std::optional<core::StationID> hoveredBuildLineTargetId_;
 
     // 复制剪贴板
     std::vector<core::StationID> clipboardStationIds_;
+
+    QTimer* lodRefreshTimer_ = nullptr;
 };
 
 }  // namespace railweave::gui

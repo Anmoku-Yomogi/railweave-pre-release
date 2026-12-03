@@ -15,6 +15,7 @@
 #include "logic/TimetableService.h"
 
 #include <QApplication>
+#include <QComboBox>
 #include <QListWidget>
 #include <QPushButton>
 #include <QTableWidget>
@@ -306,6 +307,46 @@ int main(int argc, char* argv[]) {
     assert(afterQuick[3].stopType == StopType::Stop);
     assert(afterQuick[1].stopType == StopType::Pass);
     assert(afterQuick[1].departureTime == ServiceTime{8 * 3600 + 10 * 60});
+
+    // 8. Stage 7A-4 选路面板与时刻表编辑器信号场联动检查
+    {
+        // 在 C-D 间插入独立信号场 sb_cd，路径中所有既有经过 sec_CD 的列车会自动更新为经过 sb_cd (Pass)
+        const StationID sbCdId = win.scene()->splitSectionsWithSignalBox({"sec_CD"});
+        assert(!sbCdId.empty());
+        QApplication::processEvents();
+
+        RoutePanel* rp = win.secondaryDrawer()->routePanel();
+        assert(rp != nullptr);
+        rp->refresh();
+        const QString sbCdQ = QtSessionBridge::toQString(sbCdId);
+        assert(rp->originStationCombo() != nullptr && rp->originStationCombo()->findData(sbCdQ) < 0);
+        assert(rp->destStationCombo() != nullptr && rp->destStationCombo()->findData(sbCdQ) < 0);
+        assert(rp->viaStationCombo() != nullptr && rp->viaStationCombo()->findData(sbCdQ) >= 0);
+
+        // 打开经由 sb_cd 的 tr_smoke 时刻表，确认信号场行标注 [信]、禁 Stop 且时刻格不可编辑
+        TimetableEditorDialog sbTtDlg(win.bridge(), "tr_smoke", &win);
+        sbTtDlg.show();
+        QApplication::processEvents();
+        QTableWidget* tbl = sbTtDlg.scheduleTable();
+        assert(tbl != nullptr);
+        int sbRow = -1;
+        for (int r = 0; r < tbl->rowCount(); ++r) {
+            if (tbl->item(r, 0) && tbl->item(r, 0)->data(Qt::UserRole + 1).toString() == sbCdQ) {
+                sbRow = r;
+                break;
+            }
+        }
+        assert(sbRow >= 0);
+        assert(tbl->item(sbRow, 1)->text().contains(QStringLiteral("[信]")));
+        auto* stopCombo = qobject_cast<QComboBox*>(tbl->cellWidget(sbRow, 3));
+        assert(stopCombo != nullptr);
+        assert(stopCombo->findData(static_cast<int>(StopType::Stop)) < 0);
+        assert(!(tbl->item(sbRow, 4)->flags() & Qt::ItemIsEditable));
+        assert(!(tbl->item(sbRow, 5)->flags() & Qt::ItemIsEditable));
+        assert(!sbTtDlg.rightClickToggleStopPass(sbRow));
+
+        assert(win.bridge()->undo().success);  // 撤销 sb_cd 插入
+    }
 
     std::cout << "Phase34GuiSmokeTest: ALL PASSED\n";
     return 0;

@@ -418,6 +418,87 @@ int main() {
     testRouteScheduleValidationAndRoundTrip();
     testCascadeDeletionClearsTrainRoutesAtomically();
     testNumberRangeValidationAllocationAndBatchGenerateSyncUndo();
+    // Stage 7A M3: 拆入信号场同步迁移既有车次与时刻表 + 禁停/进路命令行拦截
+    {
+        ProjectSession session;
+        const LayoutID layId = session.activeLayoutId();
+
+        assert(session.execute(
+                   std::make_unique<CreateStationCommand>(Station{"A", "A站", "A", 8, ""}, layId,
+                                                          Point2D{0.0, 0.0}),
+                   false)
+                   .success);
+        assert(session.execute(
+                   std::make_unique<CreateStationCommand>(Station{"B", "B站", "B", 8, ""}, layId,
+                                                          Point2D{400.0, 0.0}),
+                   false)
+                   .success);
+        Section secAB{"sec_ab", "AB", "A", "B", Duration(600), SectionDirection::Bidirectional,
+                      RailwayNetwork::kDefaultNetId, std::nullopt};
+        assert(session.execute(std::make_unique<CreateSectionCommand>(secAB, layId), false).success);
+        Line lMain{"L1", "干线", {"A", "B"}, {"sec_ab"}, std::nullopt, {}};
+        assert(session.execute(std::make_unique<CreateLineCommand>(lMain, layId), false).success);
+
+        TrainType tt{"TT1", "特急", "特", std::nullopt, 5, 0, 1.0, "#DC2626", LineStyleEnum::Solid};
+        assert(session.execute(std::make_unique<CreateTrainTypeCommand>(tt), false).success);
+
+        Train tr;
+        tr.id = "T1";
+        tr.trainNumber = "G1";
+        tr.trainTypeId = "TT1";
+        tr.route.occurrences = {{"o1", "A"}, {"o2", "B"}};
+        tr.route.sectionIds = {"sec_ab"};
+        tr.route.directions = {TraversalDirection::StartToEnd};
+        tr.schedule.id = "S1";
+        tr.schedule.records = {
+            {"o1", "A", std::nullopt, ServiceTime(28800), StopType::Stop, "1"},
+            {"o2", "B", ServiceTime(29400), std::nullopt, StopType::Stop, "2"},
+        };
+        assert(session.execute(std::make_unique<CreateTrainCommand>(tr), false).success);
+
+        // 在 sec_ab 中间拆入信号场 SB1，应自动展开线路与车次 T1 并插入 Pass 记录
+        auto splitRes = buildSplitSectionsWithSignalBoxCommand(
+            session.document(), {{"sec_ab", "sec_a_sb", "sec_sb_b"}},
+            "SB1", "AB信号场", std::nullopt, layId);
+        assert(splitRes.success);
+        assert(session.execute(std::move(splitRes.value), false).success);
+
+        const Train& migrated = session.document().trains.at("T1");
+        assert(migrated.route.occurrences.size() == 3);
+        assert(migrated.route.occurrences[1].stationId == "SB1");
+        assert(migrated.route.sectionIds == (std::vector<SectionID>{"sec_a_sb", "sec_sb_b"}));
+        assert(migrated.schedule.records.size() == 3);
+        assert(migrated.schedule.records[0].departureTime == ServiceTime(28800));
+        assert(migrated.schedule.records[1].stopType == StopType::Pass);
+        assert(!migrated.schedule.records[1].arrivalTime.has_value());
+        assert(migrated.schedule.records[2].arrivalTime == ServiceTime(29400));
+
+        // 禁止在 ModifyScheduleCommand 中将信号场设为 Stop
+        Schedule badSched = migrated.schedule;
+        badSched.records[1].stopType = StopType::Stop;
+        badSched.records[1].arrivalTime = ServiceTime(29100);
+        badSched.records[1].departureTime = ServiceTime(29100);
+        auto badSchedRes = session.execute(
+            std::make_unique<ModifyScheduleCommand>("T1", badSched), false);
+        assert(!badSchedRes.success && badSchedRes.errorCode == "SIGNAL_BOX_STOP_FORBIDDEN");
+
+        // 禁止通过 SetTrainRouteCommand 提交触犯信号场黑名单的路径
+        Station sbMod = *session.document().railwayNetwork.getStation("SB1");
+        sbMod.forbiddenTransitions = {{"sec_a_sb", "sec_sb_b"}};
+        assert(session.execute(std::make_unique<ModifyStationCommand>(sbMod), false).success);
+        auto badRouteRes = session.execute(
+            std::make_unique<SetTrainRouteCommand>("T1", migrated.route, true), false);
+        assert(!badRouteRes.success && badRouteRes.errorCode == "NODE_TRANSITION_FORBIDDEN");
+        assert(session.undo().success);  // 撤回 ModifyStationCommand
+
+        // 单步 Undo 撤回 buildSplitSectionsWithSignalBoxCommand，完整还原 T1
+        assert(session.undo().success);
+        const Train& restored = session.document().trains.at("T1");
+        assert(restored.route.occurrences.size() == 2);
+        assert(restored.route.sectionIds == (std::vector<SectionID>{"sec_ab"}));
+        assert(restored.schedule.records.size() == 2);
+        assert(restored.schedule.records[1].arrivalTime == ServiceTime(29400));
+    }
     std::cout << "Phase34AppTests: ALL PASSED\n";
     return 0;
 }

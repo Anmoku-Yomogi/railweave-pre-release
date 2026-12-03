@@ -44,7 +44,8 @@ public:
         const core::RailwayNetwork& net,
         const std::string& rawPrimaryName,
         const std::string& rawEnglishName = "",
-        std::size_t maxCandidates = 5);
+        std::size_t maxCandidates = 5,
+        bool includeSignalBoxes = false);
 };
 
 }  // namespace railweave::logic

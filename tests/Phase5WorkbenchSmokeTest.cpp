@@ -4,6 +4,7 @@
 #include "core/Data.h"
 #include "gui/DiagramCanvasWidget.h"
 #include "gui/MainWindow.h"
+#include "gui/NetworkScene.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/SchedulingWorkbench.h"
 #include "gui/StationSearchUtils.h"
@@ -513,6 +514,156 @@ int main(int argc, char* argv[]) {
     assert(revAfterUndo[1].arrivalTime->seconds == origB_arr);
     assert(revAfterUndo[1].departureTime->seconds == origB_dep);
     assert(revAfterUndo[2].arrivalTime->seconds == origA_arr);
+
+    // 13. Stage 7A/7B 工作台与运行图不完全车次端注 + 信号场联动冒烟测试
+    {
+        // 在 B-C 间拆入独立信号场 sb_bc，line_main 自动展开为 [st_A, st_B, sb_bc, st_C]
+        const StationID sbBcId = win.scene()->splitSectionsWithSignalBox({"sec_BC_bi"});
+        assert(!sbBcId.empty());
+        QApplication::processEvents();
+
+        // 新增前续站 st_pre -> st_A，及支线站 st_X -> sb_bc
+        makeSt("st_pre", "前站", 4, -160.0);
+        makeSt("st_X", "支线西", 3, 240.0);
+        makeSec("sec_pre_A", "st_pre", "st_A", SectionDirection::Bidirectional, 240, 0.0);
+        makeSec("sec_X_sb", "st_X", sbBcId, SectionDirection::Bidirectional, 200, 0.0);
+
+        const auto& lineAfterSplit = win.bridge()->document().railwayNetwork.lines().at("line_main");
+        assert(lineAfterSplit.stationIds.size() == 4);
+        assert(lineAfterSplit.stationIds[2] == sbBcId);
+        const SectionID secBToSb = lineAfterSplit.sectionIds[1];
+        const SectionID secSbToC = lineAfterSplit.sectionIds[2];
+
+        // 13.1 全轴贯穿 + 轴前轴后外延车次 tr_outer: st_pre -> A -> B -> sb_bc -> C -> D
+        {
+            Train t;
+            t.id = "tr_outer";
+            t.trainNumber = "G701";
+            t.trainTypeId = "tt_express";
+            assert(win.bridge()->execute(std::make_unique<CreateTrainCommand>(t), false).success);
+            TrainRoute r;
+            r.occurrences = {
+                {"o_0", "st_pre"}, {"o_1", "st_A"}, {"o_2", "st_B"},
+                {"o_3", sbBcId},   {"o_4", "st_C"}, {"o_5", "st_D"},
+            };
+            r.sectionIds = {"sec_pre_A", "sec_AB_fwd", secBToSb, secSbToC, "sec_CD_bi"};
+            r.directions = {
+                TraversalDirection::StartToEnd, TraversalDirection::StartToEnd,
+                TraversalDirection::StartToEnd, TraversalDirection::StartToEnd,
+                TraversalDirection::StartToEnd,
+            };
+            assert(win.bridge()->execute(std::make_unique<SetTrainRouteCommand>("tr_outer", r, true), false).success);
+            Schedule sc = win.bridge()->document().trains.at("tr_outer").schedule;
+            assert(sc.records.size() == 6);
+            sc.records[0].stopType = StopType::Stop;
+            sc.records[0].departureTime = ServiceTime{10 * 3600};
+            sc.records[1].stopType = StopType::Stop;
+            sc.records[1].arrivalTime = ServiceTime{10 * 3600 + 240};
+            sc.records[1].departureTime = ServiceTime{10 * 3600 + 300};
+            sc.records[2].stopType = StopType::Stop;
+            sc.records[2].arrivalTime = ServiceTime{10 * 3600 + 480};
+            sc.records[2].departureTime = ServiceTime{10 * 3600 + 540};
+            sc.records[3].stopType = StopType::Pass;
+            sc.records[3].arrivalTime = std::nullopt;
+            sc.records[3].departureTime = ServiceTime{10 * 3600 + 660};
+            sc.records[4].stopType = StopType::Stop;
+            sc.records[4].arrivalTime = ServiceTime{10 * 3600 + 780};
+            sc.records[4].departureTime = ServiceTime{10 * 3600 + 840};
+            sc.records[5].stopType = StopType::Stop;
+            sc.records[5].arrivalTime = ServiceTime{10 * 3600 + 1140};
+            assert(win.bridge()->execute(std::make_unique<ModifyScheduleCommand>("tr_outer", sc), false).success);
+        }
+
+        // 13.2 中途自支线经 sb_bc 切入本线并停 C 的车次 tr_branch: st_X -> sb_bc -> st_C
+        {
+            Train t;
+            t.id = "tr_branch";
+            t.trainNumber = "D702";
+            t.trainTypeId = "tt_express";
+            assert(win.bridge()->execute(std::make_unique<CreateTrainCommand>(t), false).success);
+            TrainRoute r;
+            r.occurrences = {{"b_0", "st_X"}, {"b_1", sbBcId}, {"b_2", "st_C"}};
+            r.sectionIds = {"sec_X_sb", secSbToC};
+            r.directions = {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd};
+            assert(win.bridge()->execute(std::make_unique<SetTrainRouteCommand>("tr_branch", r, true), false).success);
+            Schedule sc = win.bridge()->document().trains.at("tr_branch").schedule;
+            assert(sc.records.size() == 3);
+            sc.records[0].stopType = StopType::Stop;
+            sc.records[0].departureTime = ServiceTime{11 * 3600};
+            sc.records[1].stopType = StopType::Pass;
+            sc.records[1].arrivalTime = std::nullopt;
+            sc.records[1].departureTime = ServiceTime{11 * 3600 + 200};
+            sc.records[2].stopType = StopType::Stop;
+            sc.records[2].arrivalTime = ServiceTime{11 * 3600 + 340};
+            assert(win.bridge()->execute(std::make_unique<ModifyScheduleCommand>("tr_branch", sc), false).success);
+        }
+
+        wb->setAxisMode(DiagramAxisMode::ByLine);
+        wb->selectLineAxis("line_main");
+        QApplication::processEvents();
+
+        QTableWidget* tt = wb->axisTimetableTable();
+        assert(tt != nullptr);
+        // line_main 有 4 个节点，加上顶/底两个外延行共 6 行
+        assert(tt->rowCount() == 6);
+        assert(tt->verticalHeaderItem(0)->text().contains(QStringLiteral("始发站")));
+        assert(tt->verticalHeaderItem(5)->text().contains(QStringLiteral("终到站")));
+        assert(tt->verticalHeaderItem(3)->text().contains(QStringLiteral("[信]")));
+
+        int outerCol = -1;
+        int branchCol = -1;
+        for (int c = 0; c < tt->columnCount(); ++c) {
+            const QString hdr = tt->horizontalHeaderItem(c)->text();
+            if (hdr.startsWith(QStringLiteral("G701"))) outerCol = c;
+            if (hdr.startsWith(QStringLiteral("D702"))) branchCol = c;
+        }
+        assert(outerCol >= 0 && branchCol >= 0);
+        assert(tt->item(0, outerCol)->text() == QStringLiteral("自 前站发"));
+        assert(tt->item(5, outerCol)->text() == QStringLiteral("往 丁站行"));
+        // D702 在 sb_bc (第3行) 切入，第2行（乙站）为空邻格，渲染 "↘ 支线西发"
+        assert(tt->item(2, branchCol)->text().contains(QStringLiteral("↘ 支线西发")));
+
+        // 双击信号场行不触发打开时刻表弹窗
+        int ttPopupCount = 0;
+        QObject::connect(wb, &SchedulingWorkbench::openTimetableDialogRequested,
+                         [&](const QString&, const QString&) { ++ttPopupCount; });
+        emit tt->cellDoubleClicked(3, outerCol);
+        QApplication::processEvents();
+        assert(ttPopupCount == 0);
+
+        // 切换「显示信号场」开关：隐藏时刻表信号场行并同步至 DiagramCanvasWidget
+        assert(wb->showSignalBoxesCheck() != nullptr && wb->showSignalBoxesCheck()->isChecked());
+        assert(wb->showExternalLabelsCheck() != nullptr && wb->showExternalLabelsCheck()->isChecked());
+        wb->showSignalBoxesCheck()->setChecked(false);
+        QApplication::processEvents();
+        assert(!wb->diagramCanvas()->showSignalBoxes());
+        assert(tt->isRowHidden(3));
+        wb->showSignalBoxesCheck()->setChecked(true);
+        QApplication::processEvents();
+        assert(wb->diagramCanvas()->showSignalBoxes());
+        assert(!tt->isRowHidden(3));
+
+        // 排图 planTable_ 锁定信号场为 Pass（禁 Stop / 清空 dwell）
+        wb->selectTrainForScheduling("tr_outer");
+        QApplication::processEvents();
+        auto* sbPlanCombo = qobject_cast<QComboBox*>(wb->planTable()->cellWidget(3, 2));
+        assert(sbPlanCombo != nullptr);
+        assert(sbPlanCombo->findData(static_cast<int>(StopType::Stop)) < 0);
+        wb->setStationStopTypeInPlan(3, StopType::Stop, 90);
+        assert(sbPlanCombo->currentData().toInt() == static_cast<int>(StopType::Pass));
+        assert(wb->planTable()->item(3, 3)->text().isEmpty());
+
+        // 运行图离屏绘制外线端注开关对比
+        const QImage extOnImg = wb->diagramCanvas()->renderToImage(1200, 720);
+        assert(!extOnImg.isNull());
+        wb->showExternalLabelsCheck()->setChecked(false);
+        QApplication::processEvents();
+        assert(!wb->diagramCanvas()->showExternalLabels());
+        const QImage extOffImg = wb->diagramCanvas()->renderToImage(1200, 720);
+        assert(!extOffImg.isNull());
+        assert(extOnImg != extOffImg);
+        wb->showExternalLabelsCheck()->setChecked(true);
+    }
 
     std::cout << "Phase5WorkbenchSmokeTest: ALL PASSED\n";
     return 0;

@@ -24,6 +24,10 @@ public:
     void setCrossMidnightStyle(logic::CrossMidnightStyle style);
     void setShowMinuteLabels(bool show);
     void setShowConflicts(bool show);
+    void setShowSignalBoxes(bool show);
+    bool showSignalBoxes() const;
+    void setShowExternalLabels(bool show);
+    bool showExternalLabels() const;
     void setTimeRange(core::ServiceTime start, core::ServiceTime end);
     core::ServiceTime timeStart() const;
     core::ServiceTime timeEnd() const;

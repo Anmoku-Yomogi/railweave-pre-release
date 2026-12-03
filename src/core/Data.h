@@ -145,17 +145,38 @@ enum class NewEntityPolicy {
     ManualAdd   // 新实体默认不自动加入此布局
 };
 
+enum class StationKind {
+    Station = 0,   // 普通车站（可停站、可作起终点、支持站内信号场进路控制）
+    SignalBox = 1  // 独立信号场/线路所（不可停站、不可作起终点、仅 Pass/None）
+};
+
+/// 节点有向区间对进路限制（入区间 -> 出区间）。
+struct SectionTransition {
+    SectionID fromSectionId;
+    SectionID toSectionId;
+
+    bool operator==(const SectionTransition& o) const {
+        return fromSectionId == o.fromSectionId && toSectionId == o.toSectionId;
+    }
+    bool operator!=(const SectionTransition& o) const { return !(*this == o); }
+};
+
 // ============================================================================
 // 三、路网拓扑域
 // ============================================================================
 
-/// 车站实体（仅描述自身属性，不保存坐标与全局线路顺序）。
+/// 车站实体（仅描述自身属性，不保存坐标与全局线路顺序；同时作为独立信号场与站内信号场容器）。
 struct Station {
     StationID id;
     std::string name;
     std::string shortName;
     int level = 0;  // 车站等级 0–10，0 为最低等级
     std::string notes;
+    StationKind kind = StationKind::Station;
+    std::vector<SectionTransition> forbiddenTransitions = {};
+
+    bool isSignalBox() const { return kind == StationKind::SignalBox; }
+    bool hasInterlockingRules() const { return !forbiddenTransitions.empty(); }
 };
 
 /// 项目级车站等级名称配置（索引 0–10 对应各等级规模名称）。
@@ -199,6 +220,21 @@ struct Line {
     std::vector<StationID> stationIds;        // 长度为 N
     std::vector<SectionID> sectionIds;        // 长度必须为 N - 1（当 N >= 2）
     std::optional<LineID> parentLineId;       // 可选父线路 ID（用于支线归组）
+    /// 可选对向复线区间列表：空表示仅单向/单轨；非空时长度必须等于 sectionIds.size()，
+    /// 其中非空元素对应 stationIds[i+1] -> stationIds[i] 方向的对向区间（双向单线对应 nullopt）。
+    std::vector<std::optional<SectionID>> reverseSectionIds;
+
+    bool hasReverseTracks() const { return !reverseSectionIds.empty(); }
+
+    bool containsSection(const SectionID& secId) const {
+        for (const auto& s : sectionIds) {
+            if (s == secId) return true;
+        }
+        for (const auto& rs : reverseSectionIds) {
+            if (rs && *rs == secId) return true;
+        }
+        return false;
+    }
 };
 
 /// 顶层铁路网络容器：唯一拓扑权威，维护派生运行时索引并提供统一查询接口。
@@ -249,6 +285,18 @@ public:
     OperationResult<void> validateSectionPlacementInNet(
         const Section& candidate,
         const SectionID* excludeSectionId = nullptr) const;
+
+    /// 判断区间是否可合法驶入指定节点（节点为其物理方向终点之一）。
+    bool canSectionEnterStation(const Section& sec, const StationID& stationId) const;
+
+    /// 判断区间是否可合法驶离指定节点（节点为其物理方向起点之一）。
+    bool canSectionLeaveStation(const Section& sec, const StationID& stationId) const;
+
+    /// 统一节点进路判定（兼顾独立信号场与普通车站站内信号场黑名单及折返语义）。
+    bool isNodeTransitionAllowed(const StationID& nodeId,
+                                 const SectionID& inSecId,
+                                 const SectionID& outSecId,
+                                 bool allowSameSectionTurnback = false) const;
 
     /// 从权威映射表全量重建运行时派生索引（如反序列化加载后调用）。
     void rebuildIndices();
@@ -364,6 +412,7 @@ struct StationLayout {
     Point2D pos;           // 场景坐标（Scene Coordinates）
     Offset2D labelOffset;
     bool visible = true;
+    bool locked = false;   // true 时禁止画布拖拽与批量排版移动
 };
 
 struct SectionLayout {

@@ -1,4 +1,5 @@
 #include "gui/Dialogs.h"
+#include "gui/AppSettings.h"
 #include "gui/QtSessionBridge.h"
 
 #include <QCheckBox>
@@ -92,7 +93,10 @@ CreateSectionDialog::CreateSectionDialog(const core::RailwayNetwork& net,
 
     auto* modeGroup = new QGroupBox(QStringLiteral("区间类型"), this);
     auto* modeLayout = new QVBoxLayout(modeGroup);
-    radioDouble_ = new QRadioButton(QStringLiteral("对向双线（自动创建正向与反向两条区间）"), modeGroup);
+    radioDouble_ = new QRadioButton(
+        QStringLiteral("对向双线（自动创建正向与反向两条区间，当前：%1）")
+            .arg(doubleTrackHandednessLabel(AppSettings::instance().defaultDoubleTrackHandedness())),
+        modeGroup);
     radioBi_ = new QRadioButton(QStringLiteral("双向单线（单条区间，双向通行）"), modeGroup);
     radioFwd_ = new QRadioButton(QStringLiteral("单向（仅 %1 → %2）").arg(nameA, nameB), modeGroup);
     radioBwd_ = new QRadioButton(QStringLiteral("单向（仅 %1 → %2）").arg(nameB, nameA), modeGroup);

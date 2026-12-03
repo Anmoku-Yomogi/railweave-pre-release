@@ -1024,6 +1024,9 @@ void GlobalConflictPanel::applyFilterAndPopulateTable() {
     if (!lineFilter.empty() && bridge_) {
         if (const core::Line* ln = bridge_->document().railwayNetwork.getLine(lineFilter)) {
             lineSections.insert(ln->sectionIds.begin(), ln->sectionIds.end());
+            for (const auto& rs : ln->reverseSectionIds) {
+                if (rs) lineSections.insert(*rs);
+            }
             lineStations.insert(ln->stationIds.begin(), ln->stationIds.end());
         }
     }

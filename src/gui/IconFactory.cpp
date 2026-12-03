@@ -26,6 +26,22 @@ void drawIconShape(QPainter& p, IconId id, const QColor& fg) {
             p.drawPolygon(arrow);
             break;
         }
+        case IconId::SlideAlongSection: {
+            // 沿区间斜线滑动车站示意图
+            p.setPen(QPen(fg, 1.6, Qt::DashLine, Qt::RoundCap));
+            p.drawLine(3.5, 20.5, 20.5, 3.5);
+            p.setPen(QPen(fg, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            // 左下/右上双向沿线箭头
+            p.drawLine(7.5, 16.5, 4.5, 19.5);
+            p.drawLine(4.5, 16.5, 4.5, 19.5);
+            p.drawLine(4.5, 19.5, 7.5, 19.5);
+            p.drawLine(16.5, 7.5, 19.5, 4.5);
+            p.drawLine(16.5, 4.5, 19.5, 4.5);
+            p.drawLine(19.5, 4.5, 19.5, 7.5);
+            p.setBrush(Qt::white);
+            p.drawEllipse(QPointF(12, 12), 3.2, 3.2);
+            break;
+        }
         case IconId::Pan: {
             p.drawLine(12, 4, 12, 20);
             p.drawLine(4, 12, 20, 12);
@@ -42,6 +58,16 @@ void drawIconShape(QPainter& p, IconId id, const QColor& fg) {
         case IconId::AddStation: {
             p.setPen(QPen(fg, 2.2));
             p.drawEllipse(QPointF(11, 12), 5.5, 5.5);
+            p.drawLine(17, 5, 21, 5);
+            p.drawLine(19, 3, 19, 7);
+            break;
+        }
+        case IconId::AddSignalBox: {
+            p.setPen(QPen(fg, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            QPolygonF diamond;
+            diamond << QPointF(10.5, 5.5) << QPointF(16.5, 12.0)
+                    << QPointF(10.5, 18.5) << QPointF(4.5, 12.0);
+            p.drawPolygon(diamond);
             p.drawLine(17, 5, 21, 5);
             p.drawLine(19, 3, 19, 7);
             break;
@@ -244,6 +270,16 @@ void drawIconShape(QPainter& p, IconId id, const QColor& fg) {
             p.drawPath(curve);
             p.setPen(QPen(fg, 2.0, Qt::SolidLine, Qt::RoundCap));
             p.drawLine(4, 16, 20, 16);
+            break;
+        }
+        case IconId::AutoLayoutLabels: {
+            p.setPen(QPen(fg, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.setBrush(Qt::NoBrush);
+            p.drawRoundedRect(QRectF(4, 5, 10, 5), 1.5, 1.5);
+            p.drawRoundedRect(QRectF(10, 14, 10, 5), 1.5, 1.5);
+            p.setBrush(fg);
+            p.drawEllipse(QPointF(6.5, 16.5), 1.6, 1.6);
+            p.drawEllipse(QPointF(17.5, 7.5), 1.6, 1.6);
             break;
         }
         case IconId::DrawerStations: {

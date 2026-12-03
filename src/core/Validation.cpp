@@ -248,6 +248,11 @@ std::vector<ValidationResult> ProjectValidator::validateStructural(const Project
                                              "Line with fewer than 2 stations must have no sections.",
                                              {lineId}));
             }
+            if (!line.reverseSectionIds.empty()) {
+                results.push_back(makeResult(
+                    ValidationSeverity::Structural, "LINE_REVERSE_SECTION_COUNT_MISMATCH",
+                    "Line with fewer than 2 stations must have no reverse sections.", {lineId}));
+            }
         } else {
             if (line.sectionIds.size() != line.stationIds.size() - 1) {
                 results.push_back(makeResult(ValidationSeverity::Structural, "LINE_SECTION_COUNT_MISMATCH",
@@ -268,6 +273,33 @@ std::vector<ValidationResult> ProjectValidator::validateStructural(const Project
                             ValidationSeverity::Structural, "LINE_DISCONTINUOUS_SECTION",
                             "Section does not connect adjacent line stations in valid direction.",
                             {lineId, sec->id, line.stationIds[i], line.stationIds[i + 1]}));
+                    }
+                }
+            }
+            if (!line.reverseSectionIds.empty()) {
+                if (line.reverseSectionIds.size() != line.sectionIds.size()) {
+                    results.push_back(makeResult(
+                        ValidationSeverity::Structural, "LINE_REVERSE_SECTION_COUNT_MISMATCH",
+                        "Line reverseSectionIds length must equal sectionIds.size().", {lineId}));
+                } else {
+                    for (std::size_t i = 0; i < line.reverseSectionIds.size(); ++i) {
+                        if (!line.reverseSectionIds[i].has_value()) continue;
+                        const SectionID& revId = *line.reverseSectionIds[i];
+                        const Section* revSec = net.getSection(revId);
+                        if (!revSec) {
+                            results.push_back(makeResult(
+                                ValidationSeverity::Structural, "LINE_MISSING_SECTION",
+                                "Line reverseSectionIds references a non-existent section.",
+                                {lineId, revId}));
+                            continue;
+                        }
+                        if (!canTraverseSection(*revSec, line.stationIds[i + 1],
+                                                line.stationIds[i])) {
+                            results.push_back(makeResult(
+                                ValidationSeverity::Structural, "LINE_DISCONTINUOUS_SECTION",
+                                "Reverse section does not connect line stations in reverse direction.",
+                                {lineId, revSec->id, line.stationIds[i + 1], line.stationIds[i]}));
+                        }
                     }
                 }
             }
@@ -336,6 +368,25 @@ std::vector<ValidationResult> ProjectValidator::validateStructural(const Project
                                              {trainId}));
             }
         } else {
+            const StationID& originStId = route.occurrences.front().stationId;
+            if (const Station* originSt = net.getStation(originStId);
+                originSt && originSt->isSignalBox()) {
+                results.push_back(makeResult(
+                    ValidationSeverity::Structural, "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+                    "SignalBox cannot be the origin station of a TrainRoute.",
+                    {trainId, originStId}));
+            }
+            const StationID& destStId = route.occurrences.back().stationId;
+            if (destStId != originStId) {
+                if (const Station* destSt = net.getStation(destStId);
+                    destSt && destSt->isSignalBox()) {
+                    results.push_back(makeResult(
+                        ValidationSeverity::Structural, "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+                        "SignalBox cannot be the destination station of a TrainRoute.",
+                        {trainId, destStId}));
+                }
+            }
+
             const std::size_t expectedEdges = route.occurrences.size() - 1;
             if (route.sectionIds.size() != expectedEdges || route.directions.size() != expectedEdges) {
                 results.push_back(makeResult(
@@ -343,6 +394,7 @@ std::vector<ValidationResult> ProjectValidator::validateStructural(const Project
                     "TrainRoute sectionIds and directions must equal occurrences.size() - 1.",
                     {trainId}));
             } else {
+                std::vector<bool> hopValid(expectedEdges, false);
                 for (std::size_t i = 0; i < expectedEdges; ++i) {
                     const Section* sec = net.getSection(route.sectionIds[i]);
                     if (!sec) {
@@ -365,6 +417,25 @@ std::vector<ValidationResult> ProjectValidator::validateStructural(const Project
                             ValidationSeverity::Structural, "ROUTE_INVALID_SECTION_TRAVERSAL",
                             "TrainRoute section endpoints or direction violate Section definition.",
                             {trainId, sec->id, fromSt, toSt}));
+                    } else {
+                        hopValid[i] = true;
+                    }
+                }
+                for (std::size_t i = 0; i + 1 < expectedEdges; ++i) {
+                    if (!hopValid[i] || !hopValid[i + 1]) {
+                        continue;
+                    }
+                    const StationID& midStId = route.occurrences[i + 1].stationId;
+                    if (!net.getStation(midStId)) {
+                        continue;
+                    }
+                    const SectionID& inSecId = route.sectionIds[i];
+                    const SectionID& outSecId = route.sectionIds[i + 1];
+                    if (!net.isNodeTransitionAllowed(midStId, inSecId, outSecId, true)) {
+                        results.push_back(makeResult(
+                            ValidationSeverity::Structural, "NODE_TRANSITION_FORBIDDEN",
+                            "TrainRoute transition through node is forbidden by signal box / station interlocking rules.",
+                            {trainId, midStId, inSecId, outSecId}));
                     }
                 }
             }
@@ -394,6 +465,14 @@ std::vector<ValidationResult> ProjectValidator::validateStructural(const Project
                                              "DUPLICATE_SCHEDULE_OCCURRENCE",
                                              "Duplicate ScheduleRecord for the same occurrenceId.",
                                              {trainId, rec.occurrenceId}));
+            }
+
+            if (const Station* st = net.getStation(rec.stationId);
+                st && st->isSignalBox() && rec.stopType == StopType::Stop) {
+                results.push_back(makeResult(
+                    ValidationSeverity::Structural, "SIGNAL_BOX_STOP_FORBIDDEN",
+                    "SignalBox node cannot be scheduled with StopType::Stop.",
+                    {trainId, rec.occurrenceId, st->id}));
             }
 
             switch (rec.stopType) {
@@ -449,6 +528,18 @@ std::vector<ValidationResult> ProjectValidator::validateGlobal(const ProjectDocu
         if (net.getConnectedSections(stId).empty()) {
             results.push_back(makeResult(ValidationSeverity::Global, "ISOLATED_STATION",
                                          "Station has no connected sections: " + st.name, {stId}));
+        }
+        for (const auto& t : st.forbiddenTransitions) {
+            const Section* inSec = net.getSection(t.fromSectionId);
+            const Section* outSec = net.getSection(t.toSectionId);
+            if (!inSec || !outSec ||
+                !net.canSectionEnterStation(*inSec, stId) ||
+                !net.canSectionLeaveStation(*outSec, stId)) {
+                results.push_back(makeResult(
+                    ValidationSeverity::Global, "NODE_STALE_TRANSITION",
+                    "Node forbiddenTransitions references a non-existent or incompatible section.",
+                    {stId, t.fromSectionId, t.toSectionId}));
+            }
         }
     }
 
@@ -644,7 +735,8 @@ bool ProjectValidator::hasBlockingErrors(const std::vector<ValidationResult>& re
             return true;
         }
         if (r.severity == ValidationSeverity::Global &&
-            r.errorCode != "ISOLATED_STATION") {
+            r.errorCode != "ISOLATED_STATION" &&
+            r.errorCode != "NODE_STALE_TRANSITION") {
             return true;
         }
     }

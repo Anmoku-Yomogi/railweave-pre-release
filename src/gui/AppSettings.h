@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/Commands.h"
+#include "gui/GraphicsItems.h"
 #include "logic/TimeUtils.h"
 
 #include <QDialog>
@@ -33,6 +35,12 @@ inline QString quickSectionTypeLabel(QuickSectionType type) {
         case QuickSectionType::BackwardOnly: return QStringLiteral("单向反向");
     }
     return QStringLiteral("双向单线");
+}
+
+inline QString doubleTrackHandednessLabel(app::DoubleTrackHandedness handedness) {
+    return (handedness == app::DoubleTrackHandedness::Left)
+               ? QStringLiteral("左行（左侧通行）")
+               : QStringLiteral("右行（右侧通行）");
 }
 
 struct ShortcutSpec {
@@ -71,6 +79,17 @@ public:
     QuickSectionType defaultBranchSectionType() const { return defaultBranchSectionType_; }
     void setDefaultBranchSectionType(QuickSectionType type);
 
+    app::DoubleTrackHandedness defaultDoubleTrackHandedness() const {
+        return defaultDoubleTrackHandedness_;
+    }
+    void setDefaultDoubleTrackHandedness(app::DoubleTrackHandedness handedness);
+
+    bool defaultSmartSnapDrag() const { return defaultSmartSnapDrag_; }
+    void setDefaultSmartSnapDrag(bool enabled);
+
+    const LodDisplayConfig& lodDisplayConfig() const { return lodDisplayConfig_; }
+    void setLodDisplayConfig(const LodDisplayConfig& config);
+
     QKeySequence shortcut(const QString& id) const;
     void setShortcut(const QString& id, const QKeySequence& seq);
 
@@ -100,6 +119,9 @@ private:
     bool defaultSnapToGrid_ = false;
     double defaultGridSize_ = 40.0;
     QuickSectionType defaultBranchSectionType_ = QuickSectionType::Bidirectional;
+    app::DoubleTrackHandedness defaultDoubleTrackHandedness_ = app::DoubleTrackHandedness::Left;
+    bool defaultSmartSnapDrag_ = true;
+    LodDisplayConfig lodDisplayConfig_;
     QHash<QString, QKeySequence> shortcuts_;
     QString ocrHomePath_;
     QStringList ignoredConflictKeys_;
@@ -113,6 +135,16 @@ public:
     explicit SettingsDialog(QWidget* parent = nullptr);
 
     QSpinBox* defaultDwellSpin() const { return defaultDwellSpin_; }
+    QComboBox* doubleTrackHandednessCombo() const { return doubleTrackHandednessCombo_; }
+    QCheckBox* smartSnapDragCheck() const { return smartSnapDragCheck_; }
+    QComboBox* lodOverviewMinLevelCombo() const { return lodOverviewMinLevelCombo_; }
+    QComboBox* lodMidMinLevelCombo() const { return lodMidMinLevelCombo_; }
+    QComboBox* lodNearMinLevelCombo() const { return lodNearMinLevelCombo_; }
+    QSpinBox* lodOverviewMaxZoomSpin() const { return lodOverviewMaxZoomSpin_; }
+    QSpinBox* lodMidMaxZoomSpin() const { return lodMidMaxZoomSpin_; }
+    QSpinBox* lodNearMaxZoomSpin() const { return lodNearMaxZoomSpin_; }
+    QSpinBox* lodSignalBoxMinZoomSpin() const { return lodSignalBoxMinZoomSpin_; }
+    QCheckBox* lodAutoPromoteJunctionsCheck() const { return lodAutoPromoteJunctionsCheck_; }
     QTableWidget* shortcutTable() const { return shortcutTable_; }
 
 private slots:
@@ -131,6 +163,17 @@ private:
     QCheckBox* snapGridCheck_ = nullptr;
     QDoubleSpinBox* gridSizeSpin_ = nullptr;
     QComboBox* branchSectionTypeCombo_ = nullptr;
+    QComboBox* doubleTrackHandednessCombo_ = nullptr;
+    QCheckBox* smartSnapDragCheck_ = nullptr;
+
+    QComboBox* lodOverviewMinLevelCombo_ = nullptr;
+    QComboBox* lodMidMinLevelCombo_ = nullptr;
+    QComboBox* lodNearMinLevelCombo_ = nullptr;
+    QSpinBox* lodOverviewMaxZoomSpin_ = nullptr;
+    QSpinBox* lodMidMaxZoomSpin_ = nullptr;
+    QSpinBox* lodNearMaxZoomSpin_ = nullptr;
+    QSpinBox* lodSignalBoxMinZoomSpin_ = nullptr;
+    QCheckBox* lodAutoPromoteJunctionsCheck_ = nullptr;
 
     QTableWidget* shortcutTable_ = nullptr;
 };

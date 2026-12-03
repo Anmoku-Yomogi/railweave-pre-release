@@ -78,6 +78,14 @@ public:
     static core::OperationResult<void> switchStopType(core::ScheduleRecord& rec,
                                                       core::StopType newType,
                                                       bool isFirst,
+                                                      bool isLast,
+                                                      bool isSignalBox = false);
+
+    /// 切换单条记录的 StopType（基于路网自动识别独立信号场禁停约束）。
+    static core::OperationResult<void> switchStopType(const core::RailwayNetwork& net,
+                                                      core::ScheduleRecord& rec,
+                                                      core::StopType newType,
+                                                      bool isFirst,
                                                       bool isLast);
 
     /// 预览路径变更对现有时刻表的影响。
@@ -139,21 +147,24 @@ public:
         std::size_t rowIdx,
         core::ServiceTime arrivalTime,
         bool autoFillPass = true,
-        core::Duration defaultDwell = core::Duration{60});
+        core::Duration defaultDwell = core::Duration{60},
+        const core::RailwayNetwork* net = nullptr);
 
     /// 直接填写出发/通过时刻：若原为 None 则在首站或中间站转为 Stop，可选将两停站间空白站设为 Pass。
     static core::OperationResult<core::Schedule> applyQuickDepartureInput(
         const core::Schedule& sched,
         std::size_t rowIdx,
         core::ServiceTime departureTime,
-        bool autoFillPass = true);
+        bool autoFillPass = true,
+        const core::RailwayNetwork* net = nullptr);
 
     /// 从 TSV 剪贴板文本（两列或三列）解析时刻并从 startRow 起写入当前时刻表。
     static core::OperationResult<core::Schedule> parseClipboardGrid(
         const std::string& tsvText,
         const core::Schedule& current,
         std::size_t startRow,
-        bool autoCrossMidnight);
+        bool autoCrossMidnight,
+        const core::RailwayNetwork* net = nullptr);
 
     /// 将单趟列车时刻表导出为 CSV 字符串。
     static std::string exportTrainToCsv(const core::ProjectDocument& doc,

@@ -36,6 +36,7 @@ struct DiagramRenderOptions {
     bool includeOppositeTrack = true;       ///< 同时绘制复线对向车道（双向单线无论此开关如何均会绘制）
     bool includeOtherParallelNets = false;  ///< 是否包含同站对下其余 SectionNet 的平行区间
     bool proportionalY = true;              ///< 按基准运行时间比例分配站间距（否则等距）
+    bool showSignalBoxes = true;            ///< 是否在运行图纵轴与时刻表展示独立信号场行
     int64_t fallbackHopRunSeconds = 180;    ///< 无 baseRunTime 时的默认站间距权重（秒）
     core::ServiceTime timeStart{0};
     core::ServiceTime timeEnd{86400};
@@ -50,6 +51,7 @@ struct DiagramStationRow {
     std::string stationName;
     std::string shortName;
     int level = 0;
+    bool isSignalBox = false;
     double yNormalized = 0.0;
     int64_t cumulativeRunSeconds = 0;
     bool nextHopBidirectionalSingle = false;
@@ -70,6 +72,10 @@ struct DiagramPoint {
 struct DiagramTrainSegment {
     std::vector<DiagramPoint> points;
     bool isOppositeDirection = false;
+    bool startsOutsideAxis = false;
+    bool endsOutsideAxis = false;
+    std::string originLabel;
+    std::string destinationLabel;
 };
 
 /// 单趟列车在运行图中的全部可绘制运行线。
@@ -106,6 +112,17 @@ struct AxisTimetableCell {
     core::OccurrenceID occurrenceId;
 };
 
+/// 列车连续在轴区段及进/出轴外线起终点摘要（支持环线/折返多次进出纵轴）。
+struct AxisTimetableSpan {
+    std::size_t enterAxisRow = 0;
+    std::size_t exitAxisRow = 0;
+    bool startsOutsideAxis = false;
+    bool endsOutsideAxis = false;
+    bool isOppositeDirection = false;
+    std::string originStationName;
+    std::string destinationStationName;
+};
+
 /// 与当前运行图纵轴严格对齐的单列列车时刻列表。
 struct AxisTimetableColumn {
     core::TrainID trainId;
@@ -115,6 +132,12 @@ struct AxisTimetableColumn {
     bool isOppositeDirection = false;
     int64_t sortTimeSeconds = 0;
     std::vector<AxisTimetableCell> cells;  ///< 与 DiagramDisplayData.stationRows 长度严格一致
+    core::StationID originStationId;
+    std::string originStationName;
+    core::StationID destinationStationId;
+    std::string destinationStationName;
+    bool isPartialOnAxis = false;
+    std::vector<AxisTimetableSpan> spans;
 };
 
 /// 运行图与纵轴时刻表的统一投影输出（纯 C++17，无 Qt 依赖）。

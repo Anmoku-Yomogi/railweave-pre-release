@@ -706,6 +706,53 @@ void testStationTimetableExcludesTemplateOnly() {
     assert(entries[0].trainId == "t_real");
 }
 
+void testSignalBoxTimetableGuards() {
+    ProjectDocument doc = makeSampleDoc();
+    Station sb;
+    sb.id = "sSB";
+    sb.name = "SignalBox1";
+    sb.level = 0;
+    sb.kind = StationKind::SignalBox;
+    assert(doc.railwayNetwork.addStation(sb).success);
+
+    TrainRoute route;
+    route.occurrences = {{"o1", "sA"}, {"o2", "sSB"}, {"o3", "sB"}};
+    route.sectionIds = {"sec1", "sec2"};
+    route.directions = {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd};
+
+    for (auto mode : {ScheduleInitMode::AllStop,
+                      ScheduleInitMode::ByStationLevel,
+                      ScheduleInitMode::EndpointsOnly}) {
+        Schedule sched = TimetableService::initializeSchedule(doc, route, "tt_express", mode, "sc");
+        assert(sched.records.size() == 3);
+        assert(sched.records[1].stopType == StopType::Pass);
+        assert(!sched.records[1].arrivalTime.has_value());
+        assert(!sched.records[1].departureTime.has_value());
+    }
+
+    Schedule sched = TimetableService::initializeSchedule(
+        doc, route, "tt_express", ScheduleInitMode::AllStop, "sc");
+    auto swBad = TimetableService::switchStopType(
+        doc.railwayNetwork, sched.records[1], StopType::Stop, false, false);
+    assert(!swBad.success && swBad.errorCode == "SIGNAL_BOX_STOP_FORBIDDEN");
+    auto swNone = TimetableService::switchStopType(
+        doc.railwayNetwork, sched.records[1], StopType::None, false, false);
+    assert(swNone.success && sched.records[1].stopType == StopType::None);
+
+    auto arrBad = TimetableService::applyQuickArrivalInput(
+        sched, 1, ServiceTime{29000}, true, Duration{60}, &doc.railwayNetwork);
+    assert(!arrBad.success && arrBad.errorCode == "SIGNAL_BOX_STOP_FORBIDDEN");
+    auto depOk = TimetableService::applyQuickDepartureInput(
+        sched, 1, ServiceTime{29000}, true, &doc.railwayNetwork);
+    assert(depOk.success);
+    assert(depOk.value.records[1].stopType == StopType::Pass);
+    assert(!depOk.value.records[1].arrivalTime.has_value());
+    assert(depOk.value.records[1].departureTime == ServiceTime{29000});
+
+    // StationTimetableService 过滤独立信号场
+    assert(StationTimetableService::queryStation(doc, "sSB").empty());
+}
+
 }  // namespace
 
 int main() {
@@ -718,6 +765,7 @@ int main() {
     testStationTimetableQueryRepeatedVisits();
     testQuickArrivalDepartureAndAutoPass();
     testStationTimetableExcludesTemplateOnly();
+    testSignalBoxTimetableGuards();
 
     std::cout << "Phase4LogicTests: ALL PASSED" << std::endl;
     return 0;

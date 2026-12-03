@@ -3,6 +3,7 @@
 #include "app/ProjectSession.h"
 #include "core/Persistence.h"
 #include "core/Validation.h"
+#include "core/Validation.h"
 
 #include <cassert>
 #include <cmath>
@@ -105,7 +106,7 @@ void testDoubleTrackSplitAndCascadeDelete() {
     assert(session.undo().success);  // 把 sec_f 撤回 DefaultNet
 
     // 3. 建立线路并在 sec_f 中间插站拆分
-    Line line{"L1", "示例干线", {"A", "B"}, {"sec_f"}, std::nullopt};
+    Line line{"L1", "示例干线", {"A", "B"}, {"sec_f"}, std::nullopt, {}};
     assert(session.execute(std::make_unique<CreateLineCommand>(line, layId), false).success);
 
     auto splitCmd = buildSplitSectionWithStationCommand(
@@ -210,7 +211,11 @@ void testLayoutFormatters() {
     assert(std::abs(std::fmod(g2.x, 40.0)) < 1e-6);
     assert(std::abs(std::fmod(g2.y, 40.0)) < 1e-6);
 
-    // 水平居中对齐
+    // 水平对齐（众数聚类零漂移：先将 S2 移偏离，再水平对齐，S1/S3 保持 Y=40 不动，S2 归位 Y=40）
+    assert(session.execute(std::make_unique<MoveStationCommand>(
+                               layId, std::unordered_map<StationID, Point2D>{{"S2", {160.0, 120.0}}}),
+                           false)
+               .success);
     auto align = LayoutFormatter::buildAlignStationsCommand(session.document(), layId, ids,
                                                             AlignMode::CenterHorizontal);
     assert(align != nullptr);
@@ -218,7 +223,8 @@ void testLayoutFormatters() {
     const auto a1 = session.activeLayout()->stationLayouts.at("S1").pos;
     const auto a2 = session.activeLayout()->stationLayouts.at("S2").pos;
     const auto a3 = session.activeLayout()->stationLayouts.at("S3").pos;
-    assert(std::abs(a1.y - a2.y) < 1e-6 && std::abs(a2.y - a3.y) < 1e-6);
+    assert(std::abs(a1.y - 40.0) < 1e-6 && std::abs(a2.y - 40.0) < 1e-6 &&
+           std::abs(a3.y - 40.0) < 1e-6);
 }
 
 void testLargeScaleAndRoundTrip() {
@@ -406,6 +412,461 @@ void testUtf8FilePathPersistence() {
     fs::remove_all(tempDir);
 }
 
+void testSignalBoxSplitAndTransitionSyncCommands() {
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+
+    SectionNet fastNet{"net_fast", "快线网", true, false};
+    assert(session.execute(std::make_unique<CreateSectionNetCommand>(fastNet), false).success);
+
+    assert(session.execute(
+               std::make_unique<CreateStationCommand>(Station{"A", "A站", "A", 8, ""}, layId,
+                                                      Point2D{0.0, 0.0}),
+               false)
+               .success);
+    assert(session.execute(
+               std::make_unique<CreateStationCommand>(Station{"B", "B站", "B", 8, ""}, layId,
+                                                      Point2D{400.0, 0.0}),
+               false)
+               .success);
+    assert(session.execute(
+               std::make_unique<CreateStationCommand>(Station{"C", "C站", "C", 5, ""}, layId,
+                                                      Point2D{-200.0, 0.0}),
+               false)
+               .success);
+
+    // A <-> B 共 4 条平行区间（默认复线 2 条 + 快线 2 条）及 C <-> A 1 条
+    assert(session.execute(
+               buildCreateDoubleTrackCommand(
+                   session.document(), "A", "B", RailwayNetwork::kDefaultNetId, "ab_loc_f",
+                   "ab_loc_b", "普线", Duration(400), layId),
+               false)
+               .success);
+    assert(session.execute(
+               buildCreateDoubleTrackCommand(
+                   session.document(), "A", "B", "net_fast", "ab_fast_f", "ab_fast_b",
+                   "快线", Duration(300), layId),
+               false)
+               .success);
+    Section ca{"ca_bi", "CA", "C", "A", Duration(200), SectionDirection::Bidirectional,
+               RailwayNetwork::kDefaultNetId, std::nullopt};
+    assert(session.execute(std::make_unique<CreateSectionCommand>(ca, layId), false).success);
+
+    // 给 A 设置站内禁止进路: ca_bi -> ab_fast_f
+    Station stA = *session.document().railwayNetwork.getStation("A");
+    stA.forbiddenTransitions = {{"ca_bi", "ab_fast_f"}};
+    assert(session.execute(std::make_unique<ModifyStationCommand>(stA), false).success);
+
+    // 1. 部分拆入：仅将 2 条快线接入新信号场 SB1，其余 2 条普线保持原地直通
+    auto partialRes = buildSplitSectionsWithSignalBoxCommand(
+        session.document(),
+        {{"ab_fast_f", "a_sb_f", "sb_b_f"}, {"ab_fast_b", "a_sb_b", "sb_b_b"}},
+        "SB1", "A-B信号场", std::nullopt, layId);
+    assert(partialRes.success);
+    assert(session.execute(std::move(partialRes.value), false).success);
+
+    const Station* sb1 = session.document().railwayNetwork.getStation("SB1");
+    assert(sb1 != nullptr && sb1->isSignalBox());
+    // 部分拆分时信号场沿法向偏移，不应落在直线 y=0 上
+    assert(std::abs(session.activeLayout()->stationLayouts.at("SB1").pos.y) >= 20.0);
+    // 原端点 A 上的 forbiddenTransitions 应自动重映射为 ca_bi -> a_sb_f
+    const auto& aTrans = session.document().railwayNetwork.getStation("A")->forbiddenTransitions;
+    assert(aTrans.size() == 1 && aTrans[0] == (SectionTransition{"ca_bi", "a_sb_f"}));
+    // 未拆的普线 ab_loc_f / ab_loc_b 保留原状
+    assert(session.document().railwayNetwork.getSection("ab_loc_f") != nullptr);
+    assert(session.document().railwayNetwork.getSection("ab_fast_f") == nullptr);
+    assert(!railweave::validation::ProjectValidator::hasBlockingErrors(
+        railweave::validation::ProjectValidator::validateAll(session.document(), false)));
+
+    // 单步 Undo 完整撤回拆分与重映射
+    assert(session.undo().success);
+    assert(session.document().railwayNetwork.getStation("SB1") == nullptr);
+    assert(session.document().railwayNetwork.getSection("ab_fast_f") != nullptr);
+    assert(session.document().railwayNetwork.getStation("A")->forbiddenTransitions[0] ==
+           (SectionTransition{"ca_bi", "ab_fast_f"}));
+
+    // Redo 后测试全量拆入 / 改线 / 翻转 / 删线 / 复制粘贴对 forbiddenTransitions 的同步
+    assert(session.redo().success);
+
+    // 2. QuickSection 单改双 (ca_bi -> ca_bi + ca_opp) 同步迁移进路引用
+    int secGen = 1;
+    auto convRes = buildConvertSectionGroupCommand(
+        session.document(), {"ca_bi"}, TrackConvertMode::DoubleTrack,
+        RailwayNetwork::kDefaultNetId, std::nullopt, std::string("C"), layId,
+        [&]() { return "ca_gen_" + std::to_string(secGen++); });
+    assert(convRes.success);
+    assert(session.execute(std::move(convRes.value), false).success);
+    assert(session.document().railwayNetwork.getSection("ca_gen_1") != nullptr);
+    // ca_bi 方向为 C->A，故仍可驶入 A，因此 A 上的 {ca_bi, a_sb_f} 依然有效；
+    // 现在把 A 上的 forbiddenTransitions 加上 {a_sb_b, ca_gen_1}（A 经 ca_gen_1 驶回 C），再做双改单双向验证合并
+    Station stA2 = *session.document().railwayNetwork.getStation("A");
+    stA2.forbiddenTransitions.push_back({"a_sb_b", "ca_gen_1"});
+    assert(session.execute(std::make_unique<ModifyStationCommand>(stA2), false).success);
+
+    auto convBackRes = buildConvertSectionGroupCommand(
+        session.document(), {"ca_bi", "ca_gen_1"}, TrackConvertMode::Bidirectional,
+        RailwayNetwork::kDefaultNetId, std::nullopt, std::string("C"), layId,
+        [&]() { return "unused"; });
+    assert(convBackRes.success);
+    assert(session.execute(std::move(convBackRes.value), false).success);
+    const auto& aTransBack = session.document().railwayNetwork.getStation("A")->forbiddenTransitions;
+    assert(aTransBack.size() == 2);
+    assert(std::find(aTransBack.begin(), aTransBack.end(), SectionTransition{"a_sb_b", "ca_bi"}) !=
+           aTransBack.end());
+
+    // 3. 将单线 ca_bi 转为单向 (C->A) 再翻转方向为 (A->C)，ca_bi 无法再进入 A，规则应自动清理且 Undo 可恢复
+    auto fwdRes = buildConvertSectionGroupCommand(
+        session.document(), {"ca_bi"}, TrackConvertMode::ForwardOnly,
+        RailwayNetwork::kDefaultNetId, std::nullopt, std::string("C"), layId,
+        [&]() { return "unused"; });
+    assert(fwdRes.success);
+    assert(session.execute(std::move(fwdRes.value), false).success);
+    assert(session.document().railwayNetwork.getStation("A")->forbiddenTransitions.size() == 1);
+    assert(session.execute(std::make_unique<FlipSectionDirectionCommand>("ca_bi"), false).success);
+    const auto& aAfterFlip = session.document().railwayNetwork.getStation("A")->forbiddenTransitions;
+    assert(aAfterFlip.empty());
+    assert(std::find(aAfterFlip.begin(), aAfterFlip.end(), SectionTransition{"ca_bi", "a_sb_f"}) ==
+           aAfterFlip.end());
+    assert(session.undo().success);
+    assert(session.document().railwayNetwork.getStation("A")->forbiddenTransitions.size() == 1);
+    assert(session.undo().success);
+    assert(session.document().railwayNetwork.getStation("A")->forbiddenTransitions.size() == 2);
+
+    // 4. DeleteSectionRawCommand 删除 ca_bi 时同步清除并在 Undo 恢复
+    assert(session.execute(std::make_unique<DeleteSectionRawCommand>("ca_bi"), false).success);
+    assert(session.document().railwayNetwork.getStation("A")->forbiddenTransitions.empty());
+    assert(session.undo().success);
+    assert(session.document().railwayNetwork.getStation("A")->forbiddenTransitions.size() == 2);
+
+    // 5. buildPasteSelectionCommand 复制粘贴应重映射内部 sectionId 且过滤未复制外部区间
+    auto pasteCmd = buildPasteSelectionCommand(
+        session.document(), layId, {"A", "SB1"},
+        {{"A", "A_copy"}, {"SB1", "SB1_copy"}},
+        {{"a_sb_f", "a_sb_f_copy"}, {"a_sb_b", "a_sb_b_copy"}});
+    assert(session.execute(std::move(pasteCmd), false).success);
+    const Station* aCopy = session.document().railwayNetwork.getStation("A_copy");
+    assert(aCopy != nullptr);
+    // 原来两条都引用了未被选中的 ca_bi，复制后不得残留悬空 NODE_STALE_TRANSITION
+    assert(aCopy->forbiddenTransitions.empty());
+    const auto allVal =
+        railweave::validation::ProjectValidator::validateAll(session.document(), false);
+    for (const auto& r : allVal) {
+        assert(r.errorCode != "NODE_STALE_TRANSITION");
+    }
+}
+
+void testAutoLayoutLabelsCommand() {
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+
+    auto addNode = [&](const std::string& id, const std::string& name, StationKind kind,
+                       int level, Point2D pos) {
+        Station st;
+        st.id = id;
+        st.name = name;
+        st.kind = kind;
+        st.level = level;
+        assert(session.execute(std::make_unique<CreateStationCommand>(std::move(st), layId, pos), false)
+                   .success);
+    };
+    addNode("L1", "中央枢纽站", StationKind::Station, 8, {0.0, 0.0});
+    addNode("L2", "东郊公园站", StationKind::Station, 4, {22.0, 0.0});
+    addNode("L3", "西郊新城站", StationKind::Station, 4, {-22.0, 0.0});
+    addNode("LSB", "一号信号场", StationKind::SignalBox, 0, {11.0, 12.0});
+    assert(session
+               .execute(std::make_unique<CreateSectionCommand>(
+                            Section{"sec12", "1-2", "L1", "L2", std::nullopt,
+                                    SectionDirection::Bidirectional, RailwayNetwork::kDefaultNetId,
+                                    std::nullopt},
+                            layId),
+                        false)
+               .success);
+    assert(session
+               .execute(std::make_unique<CreateSectionCommand>(
+                            Section{"sec31", "3-1", "L3", "L1", std::nullopt,
+                                    SectionDirection::Bidirectional, RailwayNetwork::kDefaultNetId,
+                                    std::nullopt},
+                            layId),
+                        false)
+               .success);
+
+    // 确认初始所有站名采用统一默认偏移，密集水平/相邻布局下会存在矩形重叠
+    const auto origOffL1 = session.document().networkLayouts.at(layId).stationLayouts.at("L1").labelOffset;
+    auto cmd = LayoutFormatter::buildAutoLayoutLabelsCommand(session.document(), layId);
+    assert(cmd != nullptr);
+    assert(session.execute(std::move(cmd), false).success);
+
+    // 排版后估算四个标签框互不重叠
+    struct Box { double l, t, r, b; };
+    auto boxFor = [&](const std::string& sid, double estW, double estH) {
+        const auto& sl = session.document().networkLayouts.at(layId).stationLayouts.at(sid);
+        return Box{sl.pos.x + sl.labelOffset.x - 2.0,
+                   sl.pos.y + sl.labelOffset.y - 2.0,
+                   sl.pos.x + sl.labelOffset.x + estW,
+                   sl.pos.y + sl.labelOffset.y + estH};
+    };
+    const std::vector<Box> boxes = {
+        boxFor("L1", 80.0, 21.0),
+        boxFor("L2", 80.0, 21.0),
+        boxFor("L3", 80.0, 21.0),
+        boxFor("LSB", 86.0, 16.0),
+    };
+    for (std::size_t i = 0; i < boxes.size(); ++i) {
+        for (std::size_t j = i + 1; j < boxes.size(); ++j) {
+            const bool overlap = !(boxes[i].r <= boxes[j].l || boxes[i].l >= boxes[j].r ||
+                                   boxes[i].b <= boxes[j].t || boxes[i].t >= boxes[j].b);
+            assert(!overlap);
+        }
+    }
+
+    assert(session.undo().success);
+    const auto undoOffL1 = session.document().networkLayouts.at(layId).stationLayouts.at("L1").labelOffset;
+    assert(std::abs(undoOffL1.x - origOffL1.x) < 1e-6);
+    assert(std::abs(undoOffL1.y - origOffL1.y) < 1e-6);
+}
+
+void testDoubleTrackHandedness() {
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+
+    assert(session.execute(std::make_unique<CreateStationCommand>(
+                               Station{"E1", "E1", "", 2, ""}, layId, Point2D{0.0, 0.0}),
+                           false)
+               .success);
+    assert(session.execute(std::make_unique<CreateStationCommand>(
+                               Station{"E2", "E2", "", 2, ""}, layId, Point2D{100.0, 0.0}),
+                           false)
+               .success);
+    assert(session.execute(std::make_unique<CreateStationCommand>(
+                               Station{"N1", "N1", "", 2, ""}, layId, Point2D{0.0, 100.0}),
+                           false)
+               .success);
+
+    // 1. 左行 vs 右行：buildCreateDoubleTrackCommand
+    auto cmdLeft = buildCreateDoubleTrackCommand(
+        session.document(), "E1", "E2", RailwayNetwork::kDefaultNetId, "e_fwd_l", "e_bwd_l",
+        "东向左行", Duration(120), layId, DoubleTrackHandedness::Left);
+    assert(session.execute(std::move(cmdLeft), false).success);
+    assert(std::abs(session.activeLayout()->sectionLayouts.at("e_fwd_l").parallelOffset - (-4.0)) < 1e-6);
+    assert(std::abs(session.activeLayout()->sectionLayouts.at("e_bwd_l").parallelOffset - 4.0) < 1e-6);
+
+    // 屏幕坐标系 (+X 右, +Y 下) 几何校验：unitNormal = (-dy/len, dx/len) 指向行驶方向右侧
+    auto shiftedOffset = [&](const StationID& u, const StationID& v, double off) {
+        const Point2D pA = session.activeLayout()->stationLayouts.at(u).pos;
+        const Point2D pB = session.activeLayout()->stationLayouts.at(v).pos;
+        const double dx = pB.x - pA.x;
+        const double dy = pB.y - pA.y;
+        const double len = std::hypot(dx, dy);
+        return Point2D{-dy / len * off, dx / len * off};
+    };
+    // 东向 E1(0,0)->E2(100,0)：左行应偏北 (y < 0)，反向(西行)应偏南 (y > 0)
+    const Point2D offLeftFwd = shiftedOffset("E1", "E2", session.activeLayout()->sectionLayouts.at("e_fwd_l").parallelOffset);
+    const Point2D offLeftBwd = shiftedOffset("E1", "E2", session.activeLayout()->sectionLayouts.at("e_bwd_l").parallelOffset);
+    assert(offLeftFwd.y < -3.9);
+    assert(offLeftBwd.y > 3.9);
+
+    assert(session.undo().success);
+
+    // 北向 N1(0,100)->E1(0,0)：左行正向(向北)应偏西 (x < 0)，反向(向南)应偏东 (x > 0)
+    auto cmdNorthLeft = buildCreateDoubleTrackCommand(
+        session.document(), "N1", "E1", RailwayNetwork::kDefaultNetId, "n_fwd_l", "n_bwd_l",
+        "北向左行", Duration(120), layId, DoubleTrackHandedness::Left);
+    assert(session.execute(std::move(cmdNorthLeft), false).success);
+    const Point2D nFwdOff = shiftedOffset("N1", "E1", session.activeLayout()->sectionLayouts.at("n_fwd_l").parallelOffset);
+    const Point2D nBwdOff = shiftedOffset("N1", "E1", session.activeLayout()->sectionLayouts.at("n_bwd_l").parallelOffset);
+    assert(nFwdOff.x < -3.9);
+    assert(nBwdOff.x > 3.9);
+    assert(session.undo().success);
+
+    // 右行：东向 E1->E2 正向偏南 (y > 0, +4.0)，反向偏北 (y < 0, -4.0)
+    auto cmdRight = buildCreateDoubleTrackCommand(
+        session.document(), "E1", "E2", RailwayNetwork::kDefaultNetId, "e_fwd_r", "e_bwd_r",
+        "东向右行", Duration(120), layId, DoubleTrackHandedness::Right);
+    assert(session.execute(std::move(cmdRight), false).success);
+    assert(std::abs(session.activeLayout()->sectionLayouts.at("e_fwd_r").parallelOffset - 4.0) < 1e-6);
+    assert(std::abs(session.activeLayout()->sectionLayouts.at("e_bwd_r").parallelOffset - (-4.0)) < 1e-6);
+
+    // 2. buildConvertSectionGroupCommand (2-track 组切换左行/右行，以及单改双)
+    int nextConvId = 1;
+    auto allocId = [&]() { return "conv_sec_" + std::to_string(nextConvId++); };
+
+    // 将现有 e_fwd_r / e_bwd_r 转为左行
+    auto convToLeft = buildConvertSectionGroupCommand(
+        session.document(), {"e_fwd_r", "e_bwd_r"}, TrackConvertMode::DoubleTrack,
+        RailwayNetwork::kDefaultNetId, std::nullopt, std::string("E1"), layId, allocId,
+        DoubleTrackHandedness::Left);
+    assert(convToLeft.success);
+    assert(session.execute(std::move(convToLeft.value), false).success);
+    assert(std::abs(session.activeLayout()->sectionLayouts.at("e_fwd_r").parallelOffset - (-4.0)) < 1e-6);
+    assert(std::abs(session.activeLayout()->sectionLayouts.at("e_bwd_r").parallelOffset - 4.0) < 1e-6);
+
+    // 缩为单线后再以左行转回双线（单改双）
+    auto convSingle = buildConvertSectionGroupCommand(
+        session.document(), {"e_fwd_r", "e_bwd_r"}, TrackConvertMode::Bidirectional,
+        RailwayNetwork::kDefaultNetId, std::nullopt, std::string("E1"), layId, allocId,
+        DoubleTrackHandedness::Left);
+    assert(convSingle.success);
+    assert(session.execute(std::move(convSingle.value), false).success);
+    auto convSingleToLeftDbl = buildConvertSectionGroupCommand(
+        session.document(), {"e_fwd_r"}, TrackConvertMode::DoubleTrack,
+        RailwayNetwork::kDefaultNetId, std::nullopt, std::string("E1"), layId, allocId,
+        DoubleTrackHandedness::Left);
+    assert(convSingleToLeftDbl.success);
+    assert(session.execute(std::move(convSingleToLeftDbl.value), false).success);
+    const auto peersAfterSingleToDbl = session.document().railwayNetwork.getSectionsBetween("E1", "E2");
+    assert(peersAfterSingleToDbl.size() == 2);
+    for (const auto* s : peersAfterSingleToDbl) {
+        const double off = session.activeLayout()->sectionLayouts.at(s->id).parallelOffset;
+        if (s->direction == SectionDirection::ForwardOnly) {
+            assert(std::abs(off - (-4.0)) < 1e-6);
+        } else {
+            assert(s->direction == SectionDirection::BackwardOnly);
+            assert(std::abs(off - 4.0) < 1e-6);
+        }
+    }
+}
+
+void testLineReverseMaintenanceAndZeroDriftFormatting() {
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+
+    for (const auto& [id, x, y] : std::vector<std::tuple<std::string, double, double>>{
+             {"S0", 0.0, 100.0},
+             {"S1", 100.0, 100.0},
+             {"S2", 200.0, 100.0},
+             {"S3", 300.0, 100.0},
+             {"S4", 400.0, 100.0},
+             {"S5", 500.0, 100.0},
+             {"S6", 600.0, 100.0},
+             {"S7", 700.0, 100.0},
+             {"S8", 800.0, 100.0},
+             {"S9", 900.0, 145.0},
+         }) {
+        assert(session.execute(std::make_unique<CreateStationCommand>(
+                                   Station{id, id, "", 2, ""}, layId, Point2D{x, y}),
+                               false)
+                   .success);
+    }
+
+    // 1. 众数聚类零漂移对齐：9 站在 Y=100、1 站在 Y=145 -> 正常 9 站零偏移，偏离站 S9 归位 Y=100
+    std::vector<StationID> all10{"S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9"};
+    auto modeAlign = LayoutFormatter::buildAlignStationsCommand(
+        session.document(), layId, all10, AlignMode::CenterHorizontal);
+    assert(modeAlign != nullptr);
+    assert(session.execute(std::move(modeAlign), false).success);
+    for (int i = 0; i < 10; ++i) {
+        const double y = session.activeLayout()->stationLayouts.at("S" + std::to_string(i)).pos.y;
+        assert(std::abs(y - 100.0) < 1e-6);
+    }
+
+    // 2. 显式关键对象（Key Object）与坐标锁定（SetStationLockedCommand）
+    assert(session.execute(std::make_unique<MoveStationCommand>(
+                               layId, std::unordered_map<StationID, Point2D>{{"S9", {900.0, 160.0}}}),
+                           false)
+               .success);
+    auto keyAlign = LayoutFormatter::buildAlignStationsCommand(
+        session.document(), layId, {"S0", "S1", "S9"}, AlignMode::CenterHorizontal,
+        std::string("S9"));
+    assert(keyAlign != nullptr);
+    assert(session.execute(std::move(keyAlign), false).success);
+    assert(std::abs(session.activeLayout()->stationLayouts.at("S0").pos.y - 160.0) < 1e-6);
+    assert(std::abs(session.activeLayout()->stationLayouts.at("S1").pos.y - 160.0) < 1e-6);
+    assert(std::abs(session.activeLayout()->stationLayouts.at("S9").pos.y - 160.0) < 1e-6);
+
+    // 锁定 S0 后对齐必须受 S0 硬边界约束
+    auto lockCmd = LayoutFormatter::buildSetStationsLockedCommand(
+        session.document(), layId, {"S0"}, true);
+    assert(lockCmd != nullptr);
+    assert(session.execute(std::move(lockCmd), false).success);
+    assert(session.activeLayout()->stationLayouts.at("S0").locked);
+    assert(session.execute(std::make_unique<MoveStationCommand>(
+                               layId, std::unordered_map<StationID, Point2D>{{"S1", {100.0, 220.0}}}),
+                           false)
+               .success);
+    auto lockAlign = LayoutFormatter::buildAlignStationsCommand(
+        session.document(), layId, {"S0", "S1"}, AlignMode::CenterHorizontal);
+    assert(lockAlign != nullptr);
+    assert(session.execute(std::move(lockAlign), false).success);
+    assert(std::abs(session.activeLayout()->stationLayouts.at("S0").pos.y - 160.0) < 1e-6);
+    assert(std::abs(session.activeLayout()->stationLayouts.at("S1").pos.y - 160.0) < 1e-6);
+
+    // 3. 复线中间站（4 条 Section、2 个去重邻接站）：单站归位 + 拓扑首尾锚点投影拉直（首尾零偏移）
+    assert(session.execute(buildCreateDoubleTrackCommand(
+                               session.document(), "S2", "S3", RailwayNetwork::kDefaultNetId,
+                               "s23_f", "s23_b", "2-3", Duration{120}, layId,
+                               DoubleTrackHandedness::Left),
+                           false)
+               .success);
+    assert(session.execute(buildCreateDoubleTrackCommand(
+                               session.document(), "S3", "S4", RailwayNetwork::kDefaultNetId,
+                               "s34_f", "s34_b", "3-4", Duration{120}, layId,
+                               DoubleTrackHandedness::Left),
+                           false)
+               .success);
+    // 故意把 S2/S3/S4 放在斜线上并拖歪中间站 S3
+    assert(session.execute(std::make_unique<MoveStationCommand>(
+                               layId,
+                               std::unordered_map<StationID, Point2D>{
+                                   {"S2", {200.0, 100.0}},
+                                   {"S3", {320.0, 210.0}},
+                                   {"S4", {400.0, 200.0}}}),
+                           false)
+               .success);
+    auto snapCmd = LayoutFormatter::buildSnapStationToNeighborsLineCommand(
+        session.document(), layId, "S3");
+    assert(snapCmd != nullptr);
+    assert(session.execute(std::move(snapCmd), false).success);
+    const Point2D snappedS3 = session.activeLayout()->stationLayouts.at("S3").pos;
+    // 直线 S2(200,100) -> S4(400,200) 满足 y = 100 + 0.5*(x - 200)
+    assert(std::abs(snappedS3.y - (100.0 + 0.5 * (snappedS3.x - 200.0))) < 1e-6);
+    assert(std::abs(session.activeLayout()->stationLayouts.at("S2").pos.y - 100.0) < 1e-6);
+    assert(std::abs(session.activeLayout()->stationLayouts.at("S4").pos.y - 200.0) < 1e-6);
+
+    // 4. 逻辑线路包含对向复线：populate + 信号场同步拆分 + 级联删反向轨保留主干 + 降级单线清理
+    Line dblLine;
+    dblLine.id = "L_DBL";
+    dblLine.name = "复线示范";
+    dblLine.stationIds = {"S2", "S3", "S4"};
+    dblLine.sectionIds = {"s23_f", "s34_f"};
+    populateLineReverseSections(session.document().railwayNetwork, dblLine, true);
+    assert(dblLine.reverseSectionIds.size() == 2);
+    assert(*dblLine.reverseSectionIds[0] == "s23_b");
+    assert(*dblLine.reverseSectionIds[1] == "s34_b");
+    assert(session.execute(std::make_unique<CreateLineCommand>(dblLine, layId), false).success);
+
+    // 信号场同时拆 s23_f 和 s23_b，应同步拆入 4 段（前2 + 反2）
+    auto sbRes = buildSplitSectionsWithSignalBoxCommand(
+        session.document(),
+        {{"s23_f", "s23_f_l", "s23_f_r"}, {"s23_b", "s23_b_l", "s23_b_r"}},
+        "SB_D", "信号场D", std::nullopt, layId);
+    assert(sbRes.success);
+    assert(session.execute(std::move(sbRes.value), false).success);
+    const Line* afterSb = session.document().railwayNetwork.getLine("L_DBL");
+    assert(afterSb != nullptr && afterSb->stationIds.size() == 4);
+    assert(afterSb->sectionIds.size() == 3);
+    assert(afterSb->reverseSectionIds.size() == 3);
+    assert(afterSb->reverseSectionIds[0].has_value() && afterSb->reverseSectionIds[1].has_value());
+
+    // 级联删除单条反向轨 s34_b：不应破坏整条线路连续性，仅清空该跳 reverseSectionIds
+    assert(session.execute(buildCascadeDeleteSectionCommand(session.document(), "s34_b", false),
+                           false)
+               .success);
+    const Line* afterDelRev = session.document().railwayNetwork.getLine("L_DBL");
+    assert(afterDelRev != nullptr && afterDelRev->stationIds.size() == 4);
+    assert(!afterDelRev->reverseSectionIds[2].has_value());
+
+    // 将 S2->SB_D 两轨批量降级为双向单线时，可清理 s23_b_l 后成功删除对向多余区间
+    int extraAlloc = 1;
+    auto dowRes = buildConvertSectionGroupCommand(
+        session.document(), {"s23_f_l", "s23_b_l"}, TrackConvertMode::Bidirectional,
+        RailwayNetwork::kDefaultNetId, std::nullopt, std::string("S2"), layId,
+        [&]() { return "tmp_s_" + std::to_string(extraAlloc++); },
+        DoubleTrackHandedness::Left);
+    assert(dowRes.success);
+    assert(session.execute(std::move(dowRes.value), false).success);
+    assert(session.document().railwayNetwork.getSection("s23_b_l") == nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -416,6 +877,10 @@ int main() {
     testLargeScaleAndRoundTrip();
     testParallelSectionAutoOffsetRebalance();
     testUtf8FilePathPersistence();
+    testSignalBoxSplitAndTransitionSyncCommands();
+    testAutoLayoutLabelsCommand();
+    testDoubleTrackHandedness();
+    testLineReverseMaintenanceAndZeroDriftFormatting();
     std::cout << "All Phase 2 App tests passed!\n";
     return 0;
 }

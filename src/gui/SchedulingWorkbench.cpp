@@ -257,6 +257,18 @@ void SchedulingWorkbench::buildUi() {
     conflictCheck_->setChecked(true);
     viewRow->addWidget(conflictCheck_);
 
+    showSignalBoxesCheck_ = new QCheckBox(QStringLiteral("显示信号场"), topBarFrame);
+    showSignalBoxesCheck_->setChecked(true);
+    showSignalBoxesCheck_->setToolTip(
+        QStringLiteral("开启后在运行图与时刻表展示信号场位置；关闭后按客运站均分站距"));
+    viewRow->addWidget(showSignalBoxesCheck_);
+
+    showExternalLabelsCheck_ = new QCheckBox(QStringLiteral("显示外线始发终到标注"), topBarFrame);
+    showExternalLabelsCheck_->setChecked(true);
+    showExternalLabelsCheck_->setToolTip(
+        QStringLiteral("在运行图进出轴端头显示车次真实始发/终到站标注（← 〇〇发 / 〇〇行 →）"));
+    viewRow->addWidget(showExternalLabelsCheck_);
+
     viewRow->addStretch(1);
 
     zoomOutBtn_ = new QToolButton(topBarFrame);
@@ -670,6 +682,17 @@ void SchedulingWorkbench::connectSignals() {
             this, &SchedulingWorkbench::onMinuteLabelsToggled);
     connect(conflictCheck_, &QCheckBox::toggled,
             this, &SchedulingWorkbench::onConflictToggled);
+    connect(showSignalBoxesCheck_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (diagramCanvas_) {
+            diagramCanvas_->setShowSignalBoxes(checked);
+        }
+        rebuildDisplayData(false);
+    });
+    connect(showExternalLabelsCheck_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (diagramCanvas_) {
+            diagramCanvas_->setShowExternalLabels(checked);
+        }
+    });
 
     connect(zoomOutBtn_, &QToolButton::clicked, this, [this]() {
         diagramCanvas_->zoomXBy(0.8);
@@ -1148,6 +1171,16 @@ void SchedulingWorkbench::setStationStopTypeInPlan(std::size_t row,
                                                   std::optional<int64_t> customDwellSec) {
     if (row >= currentPlan_.stationRules.size()) {
         return;
+    }
+    if (bridge_) {
+        const core::Station* st =
+            bridge_->document().railwayNetwork.getStation(currentPlan_.stationRules[row].stationId);
+        if (st && st->isSignalBox()) {
+            if (stopType == core::StopType::Stop) {
+                stopType = core::StopType::Pass;
+            }
+            customDwellSec.reset();
+        }
     }
     currentPlan_.stationRules[row].stopType = stopType;
     currentPlan_.stationRules[row].customDwellSeconds = customDwellSec;
@@ -2451,8 +2484,19 @@ void SchedulingWorkbench::onPlanTableItemChanged(QTableWidgetItem* item) {
     }
     const auto row = static_cast<std::size_t>(rowInt);
     auto& rule = currentPlan_.stationRules[row];
+    const bool isSignalBoxRow =
+        (bridge_ != nullptr &&
+         bridge_->document().railwayNetwork.getStation(rule.stationId) != nullptr &&
+         bridge_->document().railwayNetwork.getStation(rule.stationId)->isSignalBox());
 
     if (colInt == 3) {
+        if (isSignalBoxRow) {
+            ScopedBoolGuard guard(populating_);
+            QSignalBlocker b(planTable_);
+            rule.customDwellSeconds.reset();
+            item->setText(QString());
+            return;
+        }
         const QString txt = item->text().trimmed();
         if (txt.isEmpty()) {
             rule.customDwellSeconds.reset();
@@ -2494,6 +2538,12 @@ void SchedulingWorkbench::onPlanTableItemChanged(QTableWidgetItem* item) {
     } else if (colInt == 6) {
         rule.lockExistingTimes = (item->checkState() == Qt::Checked);
     } else if ((colInt == 7 || colInt == 8) && bridge_ && !currentTrainId_.empty()) {
+        if (isSignalBoxRow) {
+            ScopedBoolGuard guard(populating_);
+            QSignalBlocker b(planTable_);
+            item->setText(item->data(Qt::UserRole).toString());
+            return;
+        }
         const auto& doc = bridge_->document();
         auto trIt = doc.trains.find(currentTrainId_);
         if (trIt == doc.trains.end()) {
@@ -2536,9 +2586,12 @@ void SchedulingWorkbench::onPlanTableItemChanged(QTableWidgetItem* item) {
         const core::Duration defaultDwell{
             defaultDwellSpin_ ? defaultDwellSpin_->value()
                               : AppSettings::instance().defaultDwellSeconds()};
-        auto quickRes = (colInt == 7)
-                            ? logic::TimetableService::applyQuickArrivalInput(sched, row, parsed.value, true, defaultDwell)
-                            : logic::TimetableService::applyQuickDepartureInput(sched, row, parsed.value, true);
+        auto quickRes =
+            (colInt == 7)
+                ? logic::TimetableService::applyQuickArrivalInput(
+                      sched, row, parsed.value, true, defaultDwell, &doc.railwayNetwork)
+                : logic::TimetableService::applyQuickDepartureInput(
+                      sched, row, parsed.value, true, &doc.railwayNetwork);
         if (!quickRes.success) {
             ScopedBoolGuard guard(populating_);
             QSignalBlocker b(planTable_);
@@ -2598,9 +2651,29 @@ void SchedulingWorkbench::onPlanTableContextMenu(const QPoint& pos) {
     const auto row = static_cast<std::size_t>(rowInt);
     const core::StopType curType = currentPlan_.stationRules[row].stopType;
     const QString stName = stationDisplayName(currentPlan_.stationRules[row].stationId);
+    const bool isSignalBoxRow =
+        (bridge_ != nullptr &&
+         bridge_->document().railwayNetwork.getStation(currentPlan_.stationRules[row].stationId) != nullptr &&
+         bridge_->document().railwayNetwork.getStation(currentPlan_.stationRules[row].stationId)->isSignalBox());
 
     QMenu menu(planTable_);
-    if (curType == core::StopType::Stop) {
+    if (isSignalBoxRow) {
+        if (curType != core::StopType::Pass) {
+            QAction* toPassAct = menu.addAction(
+                QStringLiteral("设为通过 (Pass) — %1").arg(stName));
+            connect(toPassAct, &QAction::triggered, this, [this, row]() {
+                setStationStopTypeInPlan(row, core::StopType::Pass, std::nullopt);
+                applyPlanTableFilter();
+            });
+        }
+        if (curType != core::StopType::None) {
+            QAction* toNoneAct = menu.addAction(QStringLiteral("设为无 (None)"));
+            connect(toNoneAct, &QAction::triggered, this, [this, row]() {
+                setStationStopTypeInPlan(row, core::StopType::None, std::nullopt);
+                applyPlanTableFilter();
+            });
+        }
+    } else if (curType == core::StopType::Stop) {
         QAction* toPassAct = menu.addAction(
             QStringLiteral("设为通过 (Pass) — %1").arg(stName));
         connect(toPassAct, &QAction::triggered, this, [this, row]() {
@@ -2802,7 +2875,11 @@ void SchedulingWorkbench::onReverseReturnDialog() {
         } else {
             rule.stopType = core::StopType::Stop;
         }
-        if (i == 0 || i + 1 == n) {
+        if (const core::Station* revSt = doc.railwayNetwork.getStation(rule.stationId);
+            revSt && revSt->isSignalBox()) {
+            rule.stopType = core::StopType::Pass;
+            rule.customDwellSeconds.reset();
+        } else if (i == 0 || i + 1 == n) {
             rule.stopType = core::StopType::Stop;
         }
         revPlan.stationRules.push_back(std::move(rule));
@@ -2843,6 +2920,9 @@ void SchedulingWorkbench::onAxisTimetableCellDoubleClicked(int row, int col) {
     if (!item) {
         return;
     }
+    if (item->data(Qt::UserRole + 2).toBool()) {
+        return;
+    }
     const QString tid = item->data(Qt::UserRole).toString();
     const QString occId = item->data(Qt::UserRole + 1).toString();
     if (!tid.isEmpty()) {
@@ -2861,6 +2941,16 @@ void SchedulingWorkbench::onCanvasTrainDoubleClicked(const QString& trainId) {
 
 void SchedulingWorkbench::onCanvasStationClicked(const QString& stationId) {
     const core::StationID sid = QtSessionBridge::fromQString(stationId);
+    if (bridge_ && !sid.empty()) {
+        if (const core::Station* st = bridge_->document().railwayNetwork.getStation(sid);
+            st && st->isSignalBox()) {
+            emit statusHintChanged(
+                QStringLiteral("[信] %1 为独立信号场，不办理客运停站，无车站时刻表")
+                    .arg(QtSessionBridge::toQString(st->name)),
+                false);
+            return;
+        }
+    }
     if (stationTimetablePage_ && !sid.empty()) {
         stationTimetablePage_->selectStation(sid);
         bottomTabs_->setCurrentWidget(stationTimetablePage_);
@@ -3180,9 +3270,13 @@ void SchedulingWorkbench::rebuildDisplayData(bool fitTimeRangeIfAuto) {
             bridge_->document(), currentAxis_, buildRenderOptions());
     }
 
+    const bool showSb = !showSignalBoxesCheck_ || showSignalBoxesCheck_->isChecked();
+    const bool showExt = !showExternalLabelsCheck_ || showExternalLabelsCheck_->isChecked();
     diagramCanvas_->setDisplayData(displayData_);
     diagramCanvas_->setShowMinuteLabels(minuteLabelsCheck_->isChecked());
     diagramCanvas_->setShowConflicts(conflictCheck_->isChecked());
+    diagramCanvas_->setShowSignalBoxes(showSb);
+    diagramCanvas_->setShowExternalLabels(showExt);
     diagramCanvas_->setSelectedTrainId(currentTrainId_);
 
     const int rangeMode = timeRangeCombo_->currentData().toInt();
@@ -3201,6 +3295,7 @@ logic::DiagramRenderOptions SchedulingWorkbench::buildRenderOptions() const {
     logic::DiagramRenderOptions opts;
     opts.includeOppositeTrack = oppositeTrackCheck_->isChecked();
     opts.proportionalY = proportionalYCheck_->isChecked();
+    opts.showSignalBoxes = !showSignalBoxesCheck_ || showSignalBoxesCheck_->isChecked();
     const int rangeMode = timeRangeCombo_->currentData().toInt();
     if (rangeMode == 1) {
         opts.timeStart = core::ServiceTime{5 * 3600};
@@ -3216,35 +3311,113 @@ void SchedulingWorkbench::populateAxisTimetableTable() {
     ScopedBoolGuard guard(populating_);
     const auto& rows = displayData_.stationRows;
     const auto& cols = displayData_.timetableColumns;
+    const bool showSb = !showSignalBoxesCheck_ || showSignalBoxesCheck_->isChecked();
+
+    bool hasTopOriginRow = false;
+    bool hasBottomDestRow = false;
+    for (const auto& col : cols) {
+        for (const auto& sp : col.spans) {
+            if (sp.startsOutsideAxis && sp.enterAxisRow == 0) {
+                hasTopOriginRow = true;
+            }
+            if (sp.endsOutsideAxis && !rows.empty() && sp.exitAxisRow + 1 == rows.size()) {
+                hasBottomDestRow = true;
+            }
+        }
+    }
+
+    const int rowOffset = hasTopOriginRow ? 1 : 0;
+    const int totalRows =
+        static_cast<int>(rows.size()) + rowOffset + (hasBottomDestRow ? 1 : 0);
 
     axisTimetableTable_->clear();
-    axisTimetableTable_->setRowCount(static_cast<int>(rows.size()));
+    axisTimetableTable_->setRowCount(totalRows);
     axisTimetableTable_->setColumnCount(static_cast<int>(cols.size()));
+
+    if (hasTopOriginRow) {
+        auto* topHdr = new QTableWidgetItem(QStringLiteral("始发站 (轴外)"));
+        QFont f = topHdr->font();
+        f.setItalic(true);
+        topHdr->setFont(f);
+        topHdr->setForeground(QColor(QStringLiteral("#475569")));
+        axisTimetableTable_->setVerticalHeaderItem(0, topHdr);
+        axisTimetableTable_->setRowHidden(0, false);
+    }
+    if (hasBottomDestRow) {
+        auto* botHdr = new QTableWidgetItem(QStringLiteral("终到站 (轴外)"));
+        QFont f = botHdr->font();
+        f.setItalic(true);
+        botHdr->setFont(f);
+        botHdr->setForeground(QColor(QStringLiteral("#475569")));
+        axisTimetableTable_->setVerticalHeaderItem(totalRows - 1, botHdr);
+        axisTimetableTable_->setRowHidden(totalRows - 1, false);
+    }
 
     for (std::size_t r = 0; r < rows.size(); ++r) {
         const auto& stRow = rows[r];
+        const int vr = static_cast<int>(r) + rowOffset;
         QString label = QtSessionBridge::toQString(stRow.stationName);
+        if (stRow.isSignalBox) {
+            label = QStringLiteral("[信] ") + label;
+        }
         if (stRow.nextHopBidirectionalSingle) {
             label += QStringLiteral(" [单]");
         }
         auto* vHeader = new QTableWidgetItem(label);
         vHeader->setData(Qt::UserRole, QtSessionBridge::toQString(stRow.stationId));
-        vHeader->setToolTip(
-            stRow.nextHopBidirectionalSingle
-                ? QStringLiteral("%1（下一区间为双向单线）").arg(QtSessionBridge::toQString(stRow.stationName))
-                : QtSessionBridge::toQString(stRow.stationName));
-        axisTimetableTable_->setVerticalHeaderItem(static_cast<int>(r), vHeader);
+        if (stRow.isSignalBox) {
+            vHeader->setForeground(QColor(QStringLiteral("#0F766E")));
+            vHeader->setToolTip(
+                QStringLiteral("[信] %1（独立信号场 · 禁止停站）")
+                    .arg(QtSessionBridge::toQString(stRow.stationName)));
+        } else {
+            vHeader->setToolTip(
+                stRow.nextHopBidirectionalSingle
+                    ? QStringLiteral("%1（下一区间为双向单线）")
+                          .arg(QtSessionBridge::toQString(stRow.stationName))
+                    : QtSessionBridge::toQString(stRow.stationName));
+        }
+        axisTimetableTable_->setVerticalHeaderItem(vr, vHeader);
+        axisTimetableTable_->setRowHidden(vr, stRow.isSignalBox && !showSb);
     }
+
+    const QBrush signalBoxStripeBrush(QColor(QStringLiteral("#E2E8F0")), Qt::BDiagPattern);
 
     for (std::size_t c = 0; c < cols.size(); ++c) {
         const auto& col = cols[c];
-        QString headerText = QtSessionBridge::toQString(col.trainNumber) +
-                             (col.isOppositeDirection ? QStringLiteral(" ↓") : QStringLiteral(" ↑"));
+        const QString trainNumQ = QtSessionBridge::toQString(col.trainNumber);
+        const QString diaNameQ = col.trainTypeDiaName.empty()
+                                     ? QStringLiteral("车")
+                                     : QtSessionBridge::toQString(col.trainTypeDiaName);
+        const QString origNameQ = QtSessionBridge::toQString(col.originStationName);
+        const QString destNameQ = QtSessionBridge::toQString(col.destinationStationName);
+
+        QString headerText =
+            trainNumQ + (col.isOppositeDirection ? QStringLiteral(" ↓") : QStringLiteral(" ↑"));
         if (!col.trainTypeDiaName.empty()) {
             headerText += QStringLiteral("\n[%1]").arg(QtSessionBridge::toQString(col.trainTypeDiaName));
         }
+
+        QString spanSummary;
+        if (!col.spans.empty() && !rows.empty()) {
+            const auto& firstSp = col.spans.front();
+            const auto& lastSp = col.spans.back();
+            const QString enterName =
+                firstSp.enterAxisRow < rows.size()
+                    ? QtSessionBridge::toQString(rows[firstSp.enterAxisRow].stationName)
+                    : origNameQ;
+            const QString exitName =
+                lastSp.exitAxisRow < rows.size()
+                    ? QtSessionBridge::toQString(rows[lastSp.exitAxisRow].stationName)
+                    : destNameQ;
+            spanSummary = QStringLiteral(" · 本表区段：%1 → %2").arg(enterName, exitName);
+        }
+        const QString fullTip = QStringLiteral("%1 [%2] · 全程：%3 → %4%5")
+                                    .arg(trainNumQ, diaNameQ, origNameQ, destNameQ, spanSummary);
+
         auto* hHeader = new QTableWidgetItem(headerText);
         hHeader->setData(Qt::UserRole, QtSessionBridge::toQString(col.trainId));
+        hHeader->setToolTip(fullTip);
         const QColor typeColor(QtSessionBridge::toQString(col.colorHex));
         if (typeColor.isValid()) {
             hHeader->setForeground(typeColor.darker(120));
@@ -3254,13 +3427,78 @@ void SchedulingWorkbench::populateAxisTimetableTable() {
         QColor tintColor = typeColor.isValid() ? typeColor : QColor(QStringLiteral("#475569"));
         tintColor.setAlpha(col.isOppositeDirection ? 18 : 28);
 
+        if (hasTopOriginRow) {
+            QString topText = QStringLiteral("—");
+            for (const auto& sp : col.spans) {
+                if (sp.startsOutsideAxis && sp.enterAxisRow == 0) {
+                    topText = QStringLiteral("自 %1发").arg(
+                        QtSessionBridge::toQString(sp.originStationName));
+                    break;
+                }
+            }
+            auto* topItem = new QTableWidgetItem(topText);
+            topItem->setTextAlignment(Qt::AlignCenter);
+            topItem->setData(Qt::UserRole, QtSessionBridge::toQString(col.trainId));
+            topItem->setData(Qt::UserRole + 1, QString());
+            topItem->setData(Qt::UserRole + 2, false);
+            topItem->setBackground(QColor(QStringLiteral("#F8FAFC")));
+            if (topText != QStringLiteral("—")) {
+                QFont f = topItem->font();
+                f.setItalic(true);
+                f.setPointSizeF(std::max(7.5, f.pointSizeF() - 1.0));
+                topItem->setFont(f);
+                topItem->setForeground(QColor(QStringLiteral("#0F766E")));
+                topItem->setToolTip(fullTip);
+            } else {
+                topItem->setForeground(QColor(QStringLiteral("#94A3B8")));
+            }
+            axisTimetableTable_->setItem(0, static_cast<int>(c), topItem);
+        }
+
+        if (hasBottomDestRow) {
+            QString botText = QStringLiteral("—");
+            for (const auto& sp : col.spans) {
+                if (sp.endsOutsideAxis && !rows.empty() && sp.exitAxisRow + 1 == rows.size()) {
+                    botText = QStringLiteral("往 %1行").arg(
+                        QtSessionBridge::toQString(sp.destinationStationName));
+                    break;
+                }
+            }
+            auto* botItem = new QTableWidgetItem(botText);
+            botItem->setTextAlignment(Qt::AlignCenter);
+            botItem->setData(Qt::UserRole, QtSessionBridge::toQString(col.trainId));
+            botItem->setData(Qt::UserRole + 1, QString());
+            botItem->setData(Qt::UserRole + 2, false);
+            botItem->setBackground(QColor(QStringLiteral("#F8FAFC")));
+            if (botText != QStringLiteral("—")) {
+                QFont f = botItem->font();
+                f.setItalic(true);
+                f.setPointSizeF(std::max(7.5, f.pointSizeF() - 1.0));
+                botItem->setFont(f);
+                botItem->setForeground(QColor(QStringLiteral("#0F766E")));
+                botItem->setToolTip(fullTip);
+            } else {
+                botItem->setForeground(QColor(QStringLiteral("#94A3B8")));
+            }
+            axisTimetableTable_->setItem(totalRows - 1, static_cast<int>(c), botItem);
+        }
+
         for (std::size_t r = 0; r < rows.size(); ++r) {
+            const auto& stRow = rows[r];
+            const int vr = static_cast<int>(r) + rowOffset;
             QString text = QStringLiteral("—");
             QString occIdQ;
             if (r < col.cells.size()) {
                 const auto& cell = col.cells[r];
                 occIdQ = QtSessionBridge::toQString(cell.occurrenceId);
-                if (cell.stopType == core::StopType::Pass) {
+                if (stRow.isSignalBox) {
+                    if (cell.stopType == core::StopType::Pass ||
+                        cell.stopType == core::StopType::Stop) {
+                        const QString tStr = formatCompactTime(
+                            cell.departure.has_value() ? cell.departure : cell.arrival);
+                        text = tStr.isEmpty() ? QStringLiteral("通") : (QStringLiteral("通 ") + tStr);
+                    }
+                } else if (cell.stopType == core::StopType::Pass) {
                     const QString tStr = formatCompactTime(
                         cell.departure.has_value() ? cell.departure : cell.arrival);
                     text = tStr.isEmpty() ? QStringLiteral("通") : (QStringLiteral("通 ") + tStr);
@@ -3285,13 +3523,89 @@ void SchedulingWorkbench::populateAxisTimetableTable() {
             item->setTextAlignment(Qt::AlignCenter);
             item->setData(Qt::UserRole, QtSessionBridge::toQString(col.trainId));
             item->setData(Qt::UserRole + 1, occIdQ);
-            item->setBackground(tintColor);
+            item->setData(Qt::UserRole + 2, stRow.isSignalBox);
+            if (stRow.isSignalBox) {
+                item->setBackground(signalBoxStripeBrush);
+                item->setForeground(QColor(QStringLiteral("#0F766E")));
+                item->setToolTip(
+                    QStringLiteral("[信] %1（独立信号场 · 仅通过）\n%2")
+                        .arg(QtSessionBridge::toQString(stRow.stationName), fullTip));
+            } else {
+                item->setBackground(tintColor);
+                item->setToolTip(fullTip);
+            }
             if (!currentTrainId_.empty() && col.trainId == currentTrainId_) {
                 QFont f = item->font();
                 f.setBold(true);
                 item->setFont(f);
             }
-            axisTimetableTable_->setItem(static_cast<int>(r), static_cast<int>(c), item);
+            axisTimetableTable_->setItem(vr, static_cast<int>(c), item);
+        }
+
+        // 轴内分支切入/分出徽章标注（↘ / ↗）
+        auto findVisibleNeighbor = [&](std::size_t baseIdx, int step) -> std::optional<std::size_t> {
+            int cur = static_cast<int>(baseIdx) + step;
+            while (cur >= 0 && cur < static_cast<int>(rows.size())) {
+                const std::size_t u = static_cast<std::size_t>(cur);
+                if (showSb || !rows[u].isSignalBox) {
+                    return u;
+                }
+                cur += step;
+            }
+            return std::nullopt;
+        };
+
+        auto applyBadgeToNeighborOrCell = [&](std::size_t anchorRow,
+                                              int neighborStep,
+                                              const QString& badgeText,
+                                              bool prependOnAnchor) {
+            if (auto nbrOpt = findVisibleNeighbor(anchorRow, neighborStep)) {
+                const std::size_t nbr = *nbrOpt;
+                if (nbr < col.cells.size() && col.cells[nbr].stopType == core::StopType::None) {
+                    if (auto* nbrItem = axisTimetableTable_->item(
+                            static_cast<int>(nbr) + rowOffset, static_cast<int>(c))) {
+                        if (nbrItem->text() == QStringLiteral("—")) {
+                            nbrItem->setText(badgeText);
+                            QFont f = nbrItem->font();
+                            f.setItalic(true);
+                            f.setPointSizeF(std::max(7.5, f.pointSizeF() - 1.0));
+                            nbrItem->setFont(f);
+                            nbrItem->setForeground(QColor(QStringLiteral("#0F766E")));
+                            nbrItem->setToolTip(fullTip);
+                            return;
+                        }
+                    }
+                }
+            }
+            if (auto* anchorItem = axisTimetableTable_->item(
+                    static_cast<int>(anchorRow) + rowOffset, static_cast<int>(c))) {
+                const QString curText = anchorItem->text();
+                anchorItem->setText(prependOnAnchor ? (badgeText + QStringLiteral("\n") + curText)
+                                                    : (curText + QStringLiteral("\n") + badgeText));
+            }
+        };
+
+        for (const auto& sp : col.spans) {
+            if (sp.startsOutsideAxis && sp.enterAxisRow > 0 && sp.enterAxisRow < rows.size()) {
+                const bool goingDown = (sp.exitAxisRow >= sp.enterAxisRow) && !col.isOppositeDirection;
+                const int preStep = goingDown ? -1 : 1;
+                const QString arrow = goingDown ? QStringLiteral("↘") : QStringLiteral("↗");
+                applyBadgeToNeighborOrCell(
+                    sp.enterAxisRow, preStep,
+                    QStringLiteral("%1 %2发").arg(
+                        arrow, QtSessionBridge::toQString(sp.originStationName)),
+                    true);
+            }
+            if (sp.endsOutsideAxis && !rows.empty() && sp.exitAxisRow + 1 < rows.size()) {
+                const bool goingDown = (sp.exitAxisRow >= sp.enterAxisRow) && !col.isOppositeDirection;
+                const int postStep = goingDown ? 1 : -1;
+                const QString arrow = goingDown ? QStringLiteral("↘") : QStringLiteral("↗");
+                applyBadgeToNeighborOrCell(
+                    sp.exitAxisRow, postStep,
+                    QStringLiteral("%1 往%2").arg(
+                        arrow, QtSessionBridge::toQString(sp.destinationStationName)),
+                    false);
+            }
         }
     }
 
@@ -3432,19 +3746,26 @@ void SchedulingWorkbench::populatePlanTable() {
         seqItem->setTextAlignment(Qt::AlignCenter);
         planTable_->setItem(r, 0, seqItem);
 
-        // Col 1: 车站（同时显式标出车站等级）
+        // Col 1: 车站（同时显式标出车站等级或信号场）
         const core::Station* st = doc.railwayNetwork.getStation(rule.stationId);
+        const bool isSb = (st != nullptr && st->isSignalBox());
         const QString stName = st ? QtSessionBridge::toQString(st->name)
                                   : QtSessionBridge::toQString(rule.stationId);
         QString stDisplay = stName;
-        if (st) {
+        if (isSb) {
+            stDisplay = QStringLiteral("[信] %1  [信号场]").arg(stName);
+        } else if (st) {
             const QString levelName = QtSessionBridge::toQString(
                 doc.railwayNetwork.stationLevelConfig().getName(st->level));
             stDisplay = QStringLiteral("%1  [L%2 %3]").arg(stName).arg(st->level).arg(levelName);
         }
         auto* stItem = new QTableWidgetItem(stDisplay);
         stItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-        if (st) {
+        if (isSb) {
+            stItem->setBackground(QColor(QStringLiteral("#F0FDFA")));
+            stItem->setForeground(QColor(QStringLiteral("#0F766E")));
+            stItem->setToolTip(QStringLiteral("[信] %1 (独立信号场 · 禁止停站)").arg(stName));
+        } else if (st) {
             stItem->setToolTip(QStringLiteral("%1 (等级 L%2 %3)")
                                    .arg(stName)
                                    .arg(st->level)
@@ -3455,10 +3776,15 @@ void SchedulingWorkbench::populatePlanTable() {
 
         // Col 2: 停站类型
         auto* stopCombo = new QComboBox(planTable_);
-        stopCombo->addItem(QStringLiteral("停车"), static_cast<int>(core::StopType::Stop));
+        if (!isSb) {
+            stopCombo->addItem(QStringLiteral("停车"), static_cast<int>(core::StopType::Stop));
+        }
         stopCombo->addItem(QStringLiteral("通过"), static_cast<int>(core::StopType::Pass));
         stopCombo->addItem(QStringLiteral("无"), static_cast<int>(core::StopType::None));
-        const int stopIdx = stopCombo->findData(static_cast<int>(rule.stopType));
+        int stopIdx = stopCombo->findData(static_cast<int>(rule.stopType));
+        if (stopIdx < 0 && isSb) {
+            stopIdx = stopCombo->findData(static_cast<int>(core::StopType::Pass));
+        }
         if (stopIdx >= 0) {
             stopCombo->setCurrentIndex(stopIdx);
         }
@@ -3477,13 +3803,14 @@ void SchedulingWorkbench::populatePlanTable() {
 
         // Col 3: 定制停站(s)
         auto* dwellItem = new QTableWidgetItem(
-            rule.customDwellSeconds.has_value()
+            (!isSb && rule.customDwellSeconds.has_value())
                 ? QString::number(*rule.customDwellSeconds)
                 : QString());
         dwellItem->setTextAlignment(Qt::AlignCenter);
-        if (i == 0 || i + 1 == n) {
+        if (isSb || i == 0 || i + 1 == n) {
             dwellItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-            dwellItem->setToolTip(QStringLiteral("首末站无中间停站时长"));
+            dwellItem->setToolTip(isSb ? QStringLiteral("信号场不可停站")
+                                       : QStringLiteral("首末站无中间停站时长"));
         } else {
             dwellItem->setToolTip(QStringLiteral("留空使用默认停站时长 (%1s)")
                                       .arg(currentPlan_.defaultDwellSeconds));
@@ -3528,25 +3855,27 @@ void SchedulingWorkbench::populatePlanTable() {
         const core::ScheduleRecord* recPtr =
             (trainPtr && i < trainPtr->schedule.records.size()) ? &trainPtr->schedule.records[i] : nullptr;
 
-        const QString arrStr = recPtr ? formatCompactTime(recPtr->arrivalTime) : QString();
-        auto* arrItem = new QTableWidgetItem(i == 0 ? QStringLiteral("—") : arrStr);
+        const QString arrStr = (!isSb && recPtr) ? formatCompactTime(recPtr->arrivalTime) : QString();
+        auto* arrItem = new QTableWidgetItem((isSb || i == 0) ? QStringLiteral("—") : arrStr);
         arrItem->setTextAlignment(Qt::AlignCenter);
-        arrItem->setData(Qt::UserRole, i == 0 ? QStringLiteral("—") : arrStr);
-        if (i == 0) {
+        arrItem->setData(Qt::UserRole, (isSb || i == 0) ? QStringLiteral("—") : arrStr);
+        if (isSb || i == 0) {
             arrItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-            arrItem->setToolTip(QStringLiteral("始发站无到达时刻"));
+            arrItem->setToolTip(isSb ? QStringLiteral("信号场不可停站")
+                                     : QStringLiteral("始发站无到达时刻"));
         } else {
             arrItem->setToolTip(QStringLiteral("可直接输入到达时刻（若原为通过/无，将自动转为停车）"));
         }
         planTable_->setItem(r, 7, arrItem);
 
         const QString depStr = recPtr ? formatCompactTime(recPtr->departureTime) : QString();
-        auto* depItem = new QTableWidgetItem((i + 1 == n) ? QStringLiteral("—") : depStr);
+        auto* depItem = new QTableWidgetItem((isSb || i + 1 == n) ? QStringLiteral("—") : depStr);
         depItem->setTextAlignment(Qt::AlignCenter);
-        depItem->setData(Qt::UserRole, (i + 1 == n) ? QStringLiteral("—") : depStr);
-        if (i + 1 == n) {
+        depItem->setData(Qt::UserRole, (isSb || i + 1 == n) ? QStringLiteral("—") : depStr);
+        if (isSb || i + 1 == n) {
             depItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-            depItem->setToolTip(QStringLiteral("终到站无出发时刻"));
+            depItem->setToolTip(isSb ? QStringLiteral("信号场不可停站")
+                                     : QStringLiteral("终到站无出发时刻"));
         } else {
             depItem->setToolTip(QStringLiteral("可直接输入出发/通过时刻"));
         }

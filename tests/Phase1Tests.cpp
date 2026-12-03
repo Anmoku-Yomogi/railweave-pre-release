@@ -237,7 +237,7 @@ void testJsonAndPersistenceRoundTrip() {
                {"S1", "下行", "A", "B", Duration(600), SectionDirection::ForwardOnly, "default",
                 Duration(180)})
                .success);
-    Line line{"L1", "示例线", {"A", "B"}, {"S1"}, std::nullopt};
+    Line line{"L1", "示例线", {"A", "B"}, {"S1"}, std::nullopt, {}};
     assert(doc.railwayNetwork.addLine(line).success);
 
     TrainType tt;
@@ -307,6 +307,274 @@ void testJsonAndPersistenceRoundTrip() {
     fs::remove_all(tempDir);
 }
 
+void testSignalBoxAndInterlocking() {
+    auto hasCode = [](const std::vector<ValidationResult>& v, const std::string& code) {
+        for (const auto& r : v) {
+            if (r.errorCode == code) return true;
+        }
+        return false;
+    };
+
+    // 1. 旧版无 kind/forbiddenTransitions 的 JSON 应无损回退默认值
+    const std::string legacyJson = R"({
+      "schemaVersion": 1,
+      "railwayNetwork": {
+        "stationLevelConfig": ["极小"],
+        "sectionNets": [{"id":"default","name":"DefaultNet","isDoubleLine":true,"isDefault":true}],
+        "stations": [{"id":"A","name":"A站","shortName":"A","level":5,"notes":""}],
+        "sections": [],
+        "lines": []
+      },
+      "trainTypes": [],
+      "trains": [],
+      "networkLayouts": [],
+      "diagramConfigs": [],
+      "trainNumberRanges": []
+    })";
+    auto legacyRes = ProjectParser::parseFromString(legacyJson);
+    assert(legacyRes.success);
+    const Station* legA = legacyRes.value.document.railwayNetwork.getStation("A");
+    assert(legA != nullptr);
+    assert(!legA->isSignalBox());
+    assert(!legA->hasInterlockingRules());
+
+    // 2. 构建含独立信号场与站内信号场的路网并测试进路判定
+    ProjectDocument doc;
+    assert(doc.railwayNetwork.addStation({"A", "A站", "A", 5, ""}).success);
+    Station sb;
+    sb.id = "SB";
+    sb.name = "甲信号场";
+    sb.level = 0;
+    sb.kind = StationKind::SignalBox;
+    assert(doc.railwayNetwork.addStation(sb).success);
+
+    Station hub{"H", "枢纽H", "H", 8, ""};
+    assert(doc.railwayNetwork.addStation(hub).success);
+    assert(doc.railwayNetwork.addStation({"B", "B站", "B", 5, ""}).success);
+    assert(doc.railwayNetwork.addStation({"C", "C站", "C", 5, ""}).success);
+
+    // 复线 A <-> SB, SB <-> B, 单线 SB <-> C
+    assert(doc.railwayNetwork
+               .addSection({"s_ab_f", "", "A", "SB", Duration(300), SectionDirection::ForwardOnly,
+                            "default", std::nullopt})
+               .success);
+    assert(doc.railwayNetwork
+               .addSection({"s_ab_b", "", "A", "SB", Duration(300), SectionDirection::BackwardOnly,
+                            "default", std::nullopt})
+               .success);
+    assert(doc.railwayNetwork
+               .addSection({"s_sb_h", "", "SB", "H", Duration(300), SectionDirection::Bidirectional,
+                            "default", std::nullopt})
+               .success);
+    assert(doc.railwayNetwork
+               .addSection({"s_sb_c", "", "SB", "C", Duration(300), SectionDirection::Bidirectional,
+                            "default", std::nullopt})
+               .success);
+    assert(doc.railwayNetwork
+               .addSection({"s_h_b", "", "H", "B", Duration(300), SectionDirection::Bidirectional,
+                            "default", std::nullopt})
+               .success);
+    assert(doc.railwayNetwork
+               .addSection({"s_h_c", "", "H", "C", Duration(300), SectionDirection::Bidirectional,
+                            "default", std::nullopt})
+               .success);
+
+    // 禁止 SB 上 s_ab_f -> s_sb_c 以及 H 站内 s_sb_h -> s_h_c
+    Station sbUpdated = *doc.railwayNetwork.getStation("SB");
+    sbUpdated.forbiddenTransitions.push_back({"s_ab_f", "s_sb_c"});
+    assert(doc.railwayNetwork.updateStation(sbUpdated).success);
+
+    Station hubUpdated = *doc.railwayNetwork.getStation("H");
+    hubUpdated.forbiddenTransitions.push_back({"s_sb_h", "s_h_c"});
+    assert(doc.railwayNetwork.updateStation(hubUpdated).success);
+
+    const auto& net = doc.railwayNetwork;
+    assert(net.canSectionEnterStation(*net.getSection("s_ab_f"), "SB"));
+    assert(!net.canSectionLeaveStation(*net.getSection("s_ab_f"), "SB"));
+    assert(net.canSectionLeaveStation(*net.getSection("s_ab_b"), "SB"));
+    // SB 默认允许复线异轨折返（s_ab_f -> s_ab_b）
+    assert(net.isNodeTransitionAllowed("SB", "s_ab_f", "s_ab_b", false));
+    // SB 永远禁止同轨原地掉头
+    assert(!net.isNodeTransitionAllowed("SB", "s_sb_c", "s_sb_c", true));
+    // SB 禁止黑名单中的 s_ab_f -> s_sb_c，但放行 s_ab_f -> s_sb_h
+    assert(!net.isNodeTransitionAllowed("SB", "s_ab_f", "s_sb_c", false));
+    assert(net.isNodeTransitionAllowed("SB", "s_ab_f", "s_sb_h", false));
+    // 普通车站 H 同轨掉头仅在 allowSameSectionTurnback=true 时放行，且黑名单 s_sb_h -> s_h_c 被拦截
+    assert(!net.isNodeTransitionAllowed("H", "s_h_b", "s_h_b", false));
+    assert(net.isNodeTransitionAllowed("H", "s_h_b", "s_h_b", true));
+    assert(!net.isNodeTransitionAllowed("H", "s_sb_h", "s_h_c", true));
+    assert(net.isNodeTransitionAllowed("H", "s_sb_h", "s_h_b", false));
+
+    // 3. 序列化往返一致性
+    auto jsonRes = ProjectWriter::serializeToString(doc, 2);
+    assert(jsonRes.success);
+    auto rtRes = ProjectParser::parseFromString(jsonRes.value);
+    assert(rtRes.success);
+    const Station* rtSb = rtRes.value.document.railwayNetwork.getStation("SB");
+    const Station* rtHub = rtRes.value.document.railwayNetwork.getStation("H");
+    assert(rtSb && rtSb->isSignalBox());
+    assert(rtSb->forbiddenTransitions.size() == 1 &&
+           rtSb->forbiddenTransitions[0] == (SectionTransition{"s_ab_f", "s_sb_c"}));
+    assert(rtHub && !rtHub->isSignalBox());
+    assert(rtHub->forbiddenTransitions.size() == 1 &&
+           rtHub->forbiddenTransitions[0] == (SectionTransition{"s_sb_h", "s_h_c"}));
+
+    // 4. 校验 4 项规则码
+    TrainType tt{"TT1", "普", "普", std::nullopt, 0, 0, 1.0, "#000000", LineStyleEnum::Solid};
+    doc.trainTypes[tt.id] = tt;
+
+    // 4a. 合法通过信号场的列车 -> 无阻塞错误
+    Train okTrain;
+    okTrain.id = "T_OK";
+    okTrain.trainNumber = "K1";
+    okTrain.trainTypeId = "TT1";
+    okTrain.route = {
+        {{"o1", "A"}, {"o2", "SB"}, {"o3", "H"}, {"o4", "B"}},
+        {"s_ab_f", "s_sb_h", "s_h_b"},
+        {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd, TraversalDirection::StartToEnd},
+        {}};
+    okTrain.schedule = {"SC_OK",
+                        {{"o1", "A", std::nullopt, ServiceTime(3600), StopType::Stop, ""},
+                         {"o2", "SB", std::nullopt, std::nullopt, StopType::Pass, ""},
+                         {"o3", "H", ServiceTime(4200), ServiceTime(4260), StopType::Stop, ""},
+                         {"o4", "B", ServiceTime(4600), std::nullopt, StopType::Stop, ""}}};
+    doc.trains[okTrain.id] = okTrain;
+    assert(!ProjectValidator::hasBlockingErrors(ProjectValidator::validateAll(doc, false)));
+
+    // 4b. SIGNAL_BOX_STOP_FORBIDDEN & SIGNAL_BOX_ENDPOINT_FORBIDDEN & NODE_TRANSITION_FORBIDDEN
+    Train badTrain;
+    badTrain.id = "T_BAD";
+    badTrain.trainNumber = "K2";
+    badTrain.trainTypeId = "TT1";
+    badTrain.route = {
+        {{"b1", "SB"}, {"b2", "H"}, {"b3", "C"}},
+        {"s_sb_h", "s_h_c"},
+        {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd},
+        {}};
+    badTrain.schedule = {"SC_BAD",
+                         {{"b1", "SB", std::nullopt, ServiceTime(5000), StopType::Stop, ""},
+                          {"b2", "H", ServiceTime(5300), ServiceTime(5360), StopType::Stop, ""},
+                          {"b3", "C", ServiceTime(5700), std::nullopt, StopType::Stop, ""}}};
+    doc.trains[badTrain.id] = badTrain;
+
+    // 独立信号场黑名单与同轨折返也触发 NODE_TRANSITION_FORBIDDEN
+    Train sbBadTurn;
+    sbBadTurn.id = "T_SB_TURN";
+    sbBadTurn.trainNumber = "K3";
+    sbBadTurn.trainTypeId = "TT1";
+    sbBadTurn.route = {
+        {{"c1", "A"}, {"c2", "SB"}, {"c3", "C"}},
+        {"s_ab_f", "s_sb_c"},
+        {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd},
+        {}};
+    sbBadTurn.schedule = {"SC_SB",
+                          {{"c1", "A", std::nullopt, ServiceTime(6000), StopType::Stop, ""},
+                           {"c2", "SB", std::nullopt, std::nullopt, StopType::Pass, ""},
+                           {"c3", "C", ServiceTime(6400), std::nullopt, StopType::Stop, ""}}};
+    doc.trains[sbBadTurn.id] = sbBadTurn;
+
+    auto structural = ProjectValidator::validateStructural(doc);
+    assert(hasCode(structural, "SIGNAL_BOX_ENDPOINT_FORBIDDEN"));
+    assert(hasCode(structural, "SIGNAL_BOX_STOP_FORBIDDEN"));
+    assert(hasCode(structural, "NODE_TRANSITION_FORBIDDEN"));
+
+    // 4c. NODE_STALE_TRANSITION (Global 非阻塞)
+    doc.trains.erase("T_BAD");
+    doc.trains.erase("T_SB_TURN");
+    Station staleHub = *doc.railwayNetwork.getStation("H");
+    staleHub.forbiddenTransitions.push_back({"non_existent_in", "s_h_b"});
+    assert(doc.railwayNetwork.updateStation(staleHub).success);
+    auto allRes = ProjectValidator::validateAll(doc, false);
+    assert(hasCode(allRes, "NODE_STALE_TRANSITION"));
+    assert(!ProjectValidator::hasBlockingErrors(allRes));
+}
+
+void testLineReverseSectionsAndStationLockPersistence() {
+    ProjectDocument doc;
+    auto& net = doc.railwayNetwork;
+    assert(net.addStation({"A", "A站", "A", 3, "", StationKind::Station, {}}).success);
+    assert(net.addStation({"B", "B站", "B", 3, "", StationKind::Station, {}}).success);
+    assert(net.addStation({"C", "C站", "C", 3, "", StationKind::Station, {}}).success);
+
+    assert(net.addSection({"sec_ab_f", "AB正", "A", "B", Duration{180},
+                           SectionDirection::ForwardOnly, RailwayNetwork::kDefaultNetId,
+                           std::nullopt})
+               .success);
+    assert(net.addSection({"sec_ab_b", "AB反", "A", "B", Duration{180},
+                           SectionDirection::BackwardOnly, RailwayNetwork::kDefaultNetId,
+                           std::nullopt})
+               .success);
+    assert(net.addSection({"sec_bc_bi", "BC单", "B", "C", Duration{200},
+                           SectionDirection::Bidirectional, RailwayNetwork::kDefaultNetId,
+                           std::nullopt})
+               .success);
+
+    // 混跑线路：第1跳为复线（含 reverseSectionIds[0]），第2跳为单线（std::nullopt）
+    Line mixLine{"L_MIX",
+                 "混跑线",
+                 {"A", "B", "C"},
+                 {"sec_ab_f", "sec_bc_bi"},
+                 std::nullopt,
+                 {std::string("sec_ab_b"), std::nullopt}};
+    assert(mixLine.hasReverseTracks());
+    assert(mixLine.containsSection("sec_ab_f"));
+    assert(mixLine.containsSection("sec_ab_b"));
+    assert(!mixLine.containsSection("sec_other"));
+    assert(net.addLine(mixLine).success);
+
+    // 受对向区间保护：直接 removeSection("sec_ab_b") 应被拒绝
+    auto remRev = net.removeSection("sec_ab_b");
+    assert(!remRev.success && remRev.errorCode == "SECTION_REFERENCED_BY_LINE");
+
+    NetworkLayout lay;
+    lay.id = "lay_1";
+    lay.name = "默认布局";
+    lay.stationLayouts["A"] = StationLayout{"A", {0.0, 0.0}, {10.0, -24.0}, true, true};
+    lay.stationLayouts["B"] = StationLayout{"B", {100.0, 0.0}, {10.0, -24.0}, true, false};
+    lay.stationLayouts["C"] = StationLayout{"C", {200.0, 0.0}, {10.0, -24.0}, true, false};
+    doc.networkLayouts["lay_1"] = lay;
+
+    const fs::path tempDir = fs::temp_directory_path() / "railweave_phase1_rev_lock_test";
+    fs::remove_all(tempDir);
+    fs::create_directories(tempDir);
+    const std::string projPath = (tempDir / "mix.rwproj").string();
+    assert(ProjectWriter::saveToFile(doc, projPath).success);
+    auto loadedRes = ProjectParser::loadFromFile(projPath);
+    fs::remove_all(tempDir);
+    assert(loadedRes.success);
+    const Line* loadedLine = loadedRes.value.document.railwayNetwork.getLine("L_MIX");
+    assert(loadedLine != nullptr);
+    assert(loadedLine->reverseSectionIds.size() == 2);
+    assert(loadedLine->reverseSectionIds[0].has_value() &&
+           *loadedLine->reverseSectionIds[0] == "sec_ab_b");
+    assert(!loadedLine->reverseSectionIds[1].has_value());
+    assert(loadedRes.value.document.networkLayouts.at("lay_1").stationLayouts.at("A").locked);
+    assert(!loadedRes.value.document.networkLayouts.at("lay_1").stationLayouts.at("B").locked);
+
+    assert(!ProjectValidator::hasBlockingErrors(
+        ProjectValidator::validateAll(loadedRes.value.document, false)));
+
+    auto hasCode = [](const std::vector<ValidationResult>& res, const std::string& code) {
+        for (const auto& r : res) {
+            if (r.errorCode == code) return true;
+        }
+        return false;
+    };
+
+    // 非法 reverseSectionIds 长度与反向不通方向校验
+    ProjectDocument badDoc = loadedRes.value.document;
+    Line badCount = *badDoc.railwayNetwork.getLine("L_MIX");
+    badCount.reverseSectionIds = {std::string("sec_ab_b")};
+    assert(badDoc.railwayNetwork.updateLine(badCount).success);
+    assert(hasCode(ProjectValidator::validateStructural(badDoc),
+                   "LINE_REVERSE_SECTION_COUNT_MISMATCH"));
+
+    Line badDir = *badDoc.railwayNetwork.getLine("L_MIX");
+    badDir.reverseSectionIds = {std::string("sec_ab_f"), std::nullopt};  // ForwardOnly 不能逆行 B->A
+    assert(badDoc.railwayNetwork.updateLine(badDir).success);
+    assert(hasCode(ProjectValidator::validateStructural(badDoc), "LINE_DISCONTINUOUS_SECTION"));
+}
+
 }  // namespace
 
 int main() {
@@ -314,6 +582,8 @@ int main() {
     testNetworkAndSectionNetRules();
     testValidationAndInheritance();
     testJsonAndPersistenceRoundTrip();
+    testSignalBoxAndInterlocking();
+    testLineReverseSectionsAndStationLockPersistence();
     std::cout << "All Phase 1 tests passed!\n";
     return 0;
 }

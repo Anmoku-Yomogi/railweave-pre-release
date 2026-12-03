@@ -30,13 +30,6 @@ std::string stationLabel(const ProjectDocument& doc, const StationID& sid) {
     return sid;
 }
 
-int stationLevelOf(const ProjectDocument& doc, const StationID& sid) {
-    if (const Station* st = doc.railwayNetwork.getStation(sid)) {
-        return st->level;
-    }
-    return 0;
-}
-
 int64_t hopEstimatedRunSec(const ProjectDocument& doc, const SectionID& secId) {
     if (const Section* sec = doc.railwayNetwork.getSection(secId)) {
         if (sec->baseRunTime && sec->baseRunTime->seconds > 0) {
@@ -247,7 +240,11 @@ std::vector<MeetingAnalysisRow> MeetingAnalyzer::analyzeCorridor(
                         // 向左侧（<= k）寻找最近合规车站：让正向列车在此等待反向列车通过
                         for (std::size_t step = 0; step <= k; ++step) {
                             const std::size_t s = k - step;
-                            const int lv = stationLevelOf(doc, stationIds[s]);
+                            const Station* candSt = doc.railwayNetwork.getStation(stationIds[s]);
+                            if (candSt && candSt->isSignalBox()) {
+                                continue;
+                            }
+                            const int lv = candSt ? candSt->level : 0;
                             if (lv < minStationLevel) {
                                 continue;
                             }
@@ -274,7 +271,11 @@ std::vector<MeetingAnalysisRow> MeetingAnalyzer::analyzeCorridor(
 
                         // 向右侧（>= k + 1）寻找最近合规车站：让反向列车在此等待正向列车通过
                         for (std::size_t s = k + 1; s < nStations; ++s) {
-                            const int lv = stationLevelOf(doc, stationIds[s]);
+                            const Station* candSt = doc.railwayNetwork.getStation(stationIds[s]);
+                            if (candSt && candSt->isSignalBox()) {
+                                continue;
+                            }
+                            const int lv = candSt ? candSt->level : 0;
                             if (lv < minStationLevel) {
                                 continue;
                             }
@@ -335,6 +336,10 @@ std::vector<MeetingAnalysisRow> MeetingAnalyzer::analyzeCorridor(
 
             // 2. 车站合法会车（StationMeet）与站内同向越行（SameDirOvertake）
             for (std::size_t s = 0; s < nStations; ++s) {
+                const Station* midSt = doc.railwayNetwork.getStation(stationIds[s]);
+                if (midSt && midSt->isSignalBox()) {
+                    continue;
+                }
                 const bool adjSingle =
                     (s > 0 && isSingleTrackHop[s - 1]) || (s < nHops && isSingleTrackHop[s]);
                 if (!adjSingle) {

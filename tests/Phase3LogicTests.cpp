@@ -1,4 +1,5 @@
 #include "core/Data.h"
+#include "logic/DiagramService.h"
 #include "logic/PathFinder.h"
 #include "logic/RouteService.h"
 
@@ -728,6 +729,173 @@ void test500StationPerformance() {
     assert(elapsedMs < 500);
 }
 
+void testSignalBoxAndStationInterlockingRouting() {
+    // 1. A - SignalBox(SB) - B + C, 禁止 A->C，允许 A->B，且四线快慢分流
+    RailwayNetwork net;
+    addNetChecked(net, "net_fast", "快线", true);
+    addNetChecked(net, "net_slow", "慢线", true);
+
+    addStationChecked(net, "A", "A站", 8);
+    Station sb{"SB", "甲信号场", "SB", 0, "", StationKind::SignalBox};
+    assert(net.addStation(sb).success);
+    addStationChecked(net, "B", "B站", 8);
+    addStationChecked(net, "C", "C站", 5);
+
+    // A ==(fast, slow)==> SB ==(fast, slow)==> B
+    addSectionChecked(net, "a_sb_fast", "A", "SB", SectionDirection::Bidirectional, "net_fast");
+    addSectionChecked(net, "a_sb_slow", "A", "SB", SectionDirection::Bidirectional, "net_slow");
+    addSectionChecked(net, "sb_b_fast", "SB", "B", SectionDirection::Bidirectional, "net_fast");
+    addSectionChecked(net, "sb_b_slow", "SB", "B", SectionDirection::Bidirectional, "net_slow");
+    // SB <-> C 从慢线分岔
+    addSectionChecked(net, "sb_c", "SB", "C", SectionDirection::Bidirectional, "net_slow");
+
+    // 禁止 SB 上快线跨慢线与除 a_sb_slow 以外去往 C 支线的进路
+    Station sbRules = *net.getStation("SB");
+    sbRules.forbiddenTransitions = {
+        {"a_sb_fast", "sb_b_slow"},
+        {"a_sb_slow", "sb_b_fast"},
+        {"a_sb_fast", "sb_c"},
+        {"sb_b_fast", "sb_c"},
+        {"sb_b_slow", "sb_c"},
+    };
+    assert(net.updateStation(sbRules).success);
+
+    // A -> C 必须从慢线 a_sb_slow 进入 SB 再走 sb_c!
+    PathFinder::RouteRequest acReq;
+    acReq.origin = "A";
+    acReq.destination = "C";
+    auto acRes = PathFinder::findRoutes(net, acReq);
+    assert(acRes.success && !acRes.value.empty());
+    assert((extractStations(acRes.value[0].route) == std::vector<StationID>{"A", "SB", "C"}));
+    assert(acRes.value[0].route.sectionIds[0] == "a_sb_slow");
+    assert(acRes.value[0].route.sectionIds[1] == "sb_c");
+
+    // 禁止 a_sb_slow -> sb_c 后，A -> C 应失败并诊断为 NODE_TURN_FORBIDDEN
+    sbRules.forbiddenTransitions.push_back({"a_sb_slow", "sb_c"});
+    assert(net.updateStation(sbRules).success);
+    auto acBlocked = PathFinder::findRoutes(net, acReq);
+    assert(!acBlocked.success && acBlocked.errorCode == "NODE_TURN_FORBIDDEN");
+    auto reachAc = PathFinder::checkReachability(net, "A", "C");
+    assert(!reachAc.reachable && reachAc.reasonCode == "NODE_TURN_FORBIDDEN");
+    // 而 A -> B 仍可达且保持快线直通
+    PathFinder::RouteRequest abReq;
+    abReq.origin = "A";
+    abReq.destination = "B";
+    auto abRes = PathFinder::findRoutes(net, abReq);
+    assert(abRes.success);
+    assert(abRes.value[0].route.sectionIds[0] == "a_sb_fast");
+    assert(abRes.value[0].route.sectionIds[1] == "sb_b_fast");
+
+    // SignalBox 作为起终点或折返点应直接拦截
+    PathFinder::RouteRequest sbOrigin;
+    sbOrigin.origin = "SB";
+    sbOrigin.destination = "B";
+    auto sbOriginRes = PathFinder::findRoutes(net, sbOrigin);
+    assert(!sbOriginRes.success && sbOriginRes.errorCode == "SIGNAL_BOX_ENDPOINT_FORBIDDEN");
+
+    PathFinder::RouteRequest sbTb;
+    sbTb.origin = "A";
+    sbTb.vias = {{"SB", ViaKind::Turnback, std::nullopt}};
+    sbTb.destination = "B";
+    auto sbTbRes = PathFinder::findRoutes(net, sbTb);
+    assert(!sbTbRes.success && sbTbRes.errorCode == "SIGNAL_BOX_TURNBACK_FORBIDDEN");
+
+    // 2. 普通车站站内信号场：A - Hub(Station) - B + C，禁止 A->C，允许 A->B 及 B 折返
+    RailwayNetwork hubNet;
+    addStationChecked(hubNet, "A", "A");
+    Station hub{"H", "H枢纽", "H", 8, ""};
+    assert(hubNet.addStation(hub).success);
+    addStationChecked(hubNet, "B", "B");
+    addStationChecked(hubNet, "C", "C");
+    addSectionChecked(hubNet, "ah", "A", "H", SectionDirection::Bidirectional);
+    addSectionChecked(hubNet, "hb", "H", "B", SectionDirection::Bidirectional);
+    addSectionChecked(hubNet, "hc", "H", "C", SectionDirection::Bidirectional);
+
+    Station hRules = *hubNet.getStation("H");
+    hRules.forbiddenTransitions = {{"ah", "hc"}};
+    assert(hubNet.updateStation(hRules).success);
+
+    // 多段途经点拼接也必须拦截 A -> H(Mandatory) -> C
+    PathFinder::RouteRequest viaBlocked;
+    viaBlocked.origin = "A";
+    viaBlocked.vias = {{"H", ViaKind::Mandatory, std::nullopt}};
+    viaBlocked.destination = "C";
+    auto viaBlockedRes = PathFinder::findRoutes(hubNet, viaBlocked);
+    assert(!viaBlockedRes.success && viaBlockedRes.errorCode == "NODE_TURN_FORBIDDEN");
+
+    // RouteService::validateRoute & reverseRoute 检查
+    TrainRoute manualBad;
+    manualBad.occurrences = {{"o1", "A"}, {"o2", "H"}, {"o3", "C"}};
+    manualBad.sectionIds = {"ah", "hc"};
+    manualBad.directions = {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd};
+    auto valBad = RouteService::validateRoute(hubNet, manualBad);
+    bool hasTurnErr = false;
+    for (const auto& vr : valBad) {
+        if (vr.errorCode == "NODE_TRANSITION_FORBIDDEN") hasTurnErr = true;
+    }
+    assert(hasTurnErr);
+
+    // B -> H -> A 允许，但 H 禁止 hc -> ah 时反转 A->H->C (if reversed) 拦截
+    hRules.forbiddenTransitions = {{"hc", "ah"}};
+    assert(hubNet.updateStation(hRules).success);
+    auto revFail = RouteService::reverseRoute(hubNet, manualBad);
+    assert(!revFail.success && revFail.errorCode == "NODE_TURN_FORBIDDEN");
+
+    // 普通车站显式 ViaKind::Turnback 允许同轨掉头
+    PathFinder::RouteRequest stTb;
+    stTb.origin = "A";
+    stTb.vias = {{"B", ViaKind::Turnback, std::nullopt}};
+    stTb.destination = "C";
+    // H: ah->hb & hb->hc are both allowed
+    auto stTbRes = PathFinder::findRoutes(hubNet, stTb);
+    assert(stTbRes.success);
+    assert((extractStations(stTbRes.value[0].route) ==
+            std::vector<StationID>{"A", "H", "B", "H", "C"}));
+}
+
+void testExplicitReverseSectionPriority() {
+    RailwayNetwork net;
+    assert(net.addStation({"X", "X站", "X", 5, "", StationKind::Station, {}}).success);
+    assert(net.addStation({"Y", "Y站", "Y", 5, "", StationKind::Station, {}}).success);
+    assert(net.addSectionNet({"net_b", "备线网", true, false}).success);
+
+    // 四线并行 Corridor：DefaultNet 与 net_b 各有对向双线，且故意使 net_b ID 排序或拓扑不同
+    assert(net.addSection({"sec_def_f", "默认正", "X", "Y", Duration{180},
+                           SectionDirection::ForwardOnly, RailwayNetwork::kDefaultNetId,
+                           std::nullopt})
+               .success);
+    assert(net.addSection({"sec_def_b", "默认反", "X", "Y", Duration{180},
+                           SectionDirection::BackwardOnly, RailwayNetwork::kDefaultNetId,
+                           std::nullopt})
+               .success);
+    assert(net.addSection({"sec_b_f", "备正", "X", "Y", Duration{180},
+                           SectionDirection::ForwardOnly, "net_b", std::nullopt})
+               .success);
+    assert(net.addSection({"sec_b_b", "备反", "X", "Y", Duration{180},
+                           SectionDirection::BackwardOnly, "net_b", std::nullopt})
+               .success);
+
+    // 若线路显式绑定反向轨道为 sec_b_b，则 DiagramService 与 RouteService 应优先选用 sec_b_b
+    Line line{"L_PREF_REV",
+              "混合绑轨",
+              {"X", "Y"},
+              {"sec_def_f"},
+              std::nullopt,
+              {std::string("sec_b_b")}};
+    assert(net.addLine(line).success);
+
+    auto axisRes = DiagramService::buildAxisFromLine(net, "L_PREF_REV");
+    assert(axisRes.success);
+    assert(axisRes.value.oppositeSectionIds.size() == 1);
+    assert(!axisRes.value.oppositeSectionIds[0].empty());
+    assert(axisRes.value.oppositeSectionIds[0].front() == "sec_b_b");
+
+    RouteService::LineSpan revSpan{"L_PREF_REV", "Y", "X"};
+    auto routeRes = RouteService::buildFromLineSpan(net, revSpan, false);
+    assert(routeRes.success);
+    assert(routeRes.value.route.sectionIds == std::vector<SectionID>{"sec_b_b"});
+}
+
 }  // namespace
 
 int main() {
@@ -739,6 +907,8 @@ int main() {
     testRouteServiceBuildersAlignDiffAndLineOps();
     testValidateRouteWarnings();
     test500StationPerformance();
+    testSignalBoxAndStationInterlockingRouting();
+    testExplicitReverseSectionPriority();
 
     std::cout << "All Phase3LogicTests passed!" << std::endl;
     return 0;

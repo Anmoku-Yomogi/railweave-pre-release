@@ -84,6 +84,8 @@ public:
     QWidget* paramContentWidget() const { return paramContentWidget_; }
     QCheckBox* templateOnlyCheck() const { return templateOnlyCheck_; }
     QCheckBox* syncWithBaseCheck() const { return syncWithBaseCheck_; }
+    QCheckBox* showSignalBoxesCheck() const { return showSignalBoxesCheck_; }
+    QCheckBox* showExternalLabelsCheck() const { return showExternalLabelsCheck_; }
     QPushButton* numberRangeBtn() const { return numberRangeBtn_; }
     RoutePanel* routePanel() const { return routePanel_; }
     QComboBox* customOriginCombo() const { return customOriginCombo_; }
@@ -217,6 +219,8 @@ private:
     QCheckBox* proportionalYCheck_ = nullptr;
     QCheckBox* minuteLabelsCheck_ = nullptr;
     QCheckBox* conflictCheck_ = nullptr;
+    QCheckBox* showSignalBoxesCheck_ = nullptr;
+    QCheckBox* showExternalLabelsCheck_ = nullptr;
     QToolButton* zoomOutBtn_ = nullptr;
     QToolButton* zoomInBtn_ = nullptr;
     QToolButton* zoomYOutBtn_ = nullptr;

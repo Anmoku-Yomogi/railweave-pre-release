@@ -513,8 +513,11 @@ void TimetableEditorDialog::refresh() {
         const int row = static_cast<int>(i);
 
         const core::Station* st = doc.railwayNetwork.getStation(rec.stationId);
-        const QString stName = st ? QtSessionBridge::toQString(st->name)
-                                  : QtSessionBridge::toQString(rec.stationId);
+        const bool isSignalBox = (st && st->isSignalBox());
+        const QString baseName = st ? QtSessionBridge::toQString(st->name)
+                                    : QtSessionBridge::toQString(rec.stationId);
+        const QString stName = isSignalBox ? QStringLiteral("[信] %1").arg(baseName) : baseName;
+        const QColor sbRowBg(QStringLiteral("#F0FDFA"));
 
         // Col 0: 序
         auto* idxItem = new QTableWidgetItem(QString::number(i + 1));
@@ -522,17 +525,26 @@ void TimetableEditorDialog::refresh() {
         idxItem->setTextAlignment(Qt::AlignCenter);
         idxItem->setData(Qt::UserRole, QtSessionBridge::toQString(rec.occurrenceId));
         idxItem->setData(Qt::UserRole + 1, QtSessionBridge::toQString(rec.stationId));
+        if (isSignalBox) idxItem->setBackground(sbRowBg);
         table_->setItem(row, 0, idxItem);
 
         // Col 1: 车站
         auto* stItem = new QTableWidgetItem(stName);
         stItem->setFlags(stItem->flags() & ~Qt::ItemIsEditable);
+        if (isSignalBox) {
+            stItem->setForeground(QColor(QStringLiteral("#0F766E")));
+            stItem->setBackground(sbRowBg);
+            stItem->setToolTip(QStringLiteral("独立信号场：禁止停站，仅支持「通过」或「无」"));
+        }
         table_->setItem(row, 1, stItem);
 
         // Col 2: 车站等级
         QString levelText = dash;
         QString levelTip;
-        if (st) {
+        if (isSignalBox) {
+            levelText = QStringLiteral("信号场");
+            levelTip = QStringLiteral("独立信号场：禁止办理客运停站");
+        } else if (st) {
             const QString levelName = QtSessionBridge::toQString(levelCfg.getName(st->level));
             levelText = QStringLiteral("L%1 %2").arg(st->level).arg(levelName);
             levelTip = QStringLiteral("车站等级：L%1（%2）").arg(st->level).arg(levelName);
@@ -543,7 +555,10 @@ void TimetableEditorDialog::refresh() {
         if (!levelTip.isEmpty()) {
             levelItem->setToolTip(levelTip);
         }
-        if (st && st->level >= 5) {
+        if (isSignalBox) {
+            levelItem->setForeground(QColor(QStringLiteral("#0F766E")));
+            levelItem->setBackground(sbRowBg);
+        } else if (st && st->level >= 5) {
             QFont lf = levelItem->font();
             lf.setBold(true);
             levelItem->setFont(lf);
@@ -556,18 +571,24 @@ void TimetableEditorDialog::refresh() {
         // Col 3: 停站类型 (嵌入式 QComboBox)
         auto* stopItem = new QTableWidgetItem();
         stopItem->setFlags(stopItem->flags() & ~Qt::ItemIsEditable);
+        if (isSignalBox) stopItem->setBackground(sbRowBg);
         table_->setItem(row, 3, stopItem);
 
         auto* stopCombo = new QComboBox(table_);
-        stopCombo->addItem(stopTypeDisplayText(core::StopType::Stop),
-                           static_cast<int>(core::StopType::Stop));
-        if (!isFirst && !isLast) {
+        if (!isSignalBox) {
+            stopCombo->addItem(stopTypeDisplayText(core::StopType::Stop),
+                               static_cast<int>(core::StopType::Stop));
+        }
+        if (isSignalBox || (!isFirst && !isLast)) {
             stopCombo->addItem(stopTypeDisplayText(core::StopType::Pass),
                                static_cast<int>(core::StopType::Pass));
         }
         stopCombo->addItem(stopTypeDisplayText(core::StopType::None),
                            static_cast<int>(core::StopType::None));
-        const int comboIdx = stopCombo->findData(static_cast<int>(rec.stopType));
+        int comboIdx = stopCombo->findData(static_cast<int>(rec.stopType));
+        if (comboIdx < 0 && isSignalBox) {
+            comboIdx = stopCombo->findData(static_cast<int>(core::StopType::Pass));
+        }
         if (comboIdx >= 0) {
             stopCombo->setCurrentIndex(comboIdx);
         }
@@ -580,9 +601,9 @@ void TimetableEditorDialog::refresh() {
                 });
         table_->setCellWidget(row, 3, stopCombo);
 
-        // Col 4: 到达时刻（非始发站支持直接输入并自动转为停车+填充通过）
-        const bool arrEditable = !isFirst;
-        const bool arrHasStop = (rec.stopType == core::StopType::Stop && !isFirst);
+        // Col 4: 到达时刻（非始发站支持直接输入并自动转为停车+填充通过；信号场锁灰不可编辑）
+        const bool arrEditable = !isFirst && !isSignalBox;
+        const bool arrHasStop = (!isSignalBox && rec.stopType == core::StopType::Stop && !isFirst);
         const QString arrText = arrHasStop ? formatTimeCell(rec.arrivalTime, includeSeconds) : dash;
         auto* arrItem = new QTableWidgetItem(arrText);
         arrItem->setTextAlignment(Qt::AlignCenter);
@@ -591,17 +612,20 @@ void TimetableEditorDialog::refresh() {
             arrItem->setFlags(arrItem->flags() & ~Qt::ItemIsEditable);
             arrItem->setBackground(lockedBg);
             arrItem->setForeground(lockedFg);
+            if (isSignalBox) {
+                arrItem->setToolTip(QStringLiteral("信号场不可停站，到达时刻锁定"));
+            }
         } else if (!arrHasStop) {
             arrItem->setForeground(QColor(148, 163, 184));
             arrItem->setToolTip(QStringLiteral("可直接输入到达时刻，将自动转为停车并自动识别中间通过站"));
         }
         table_->setItem(row, 4, arrItem);
 
-        // Col 5: 出发时刻（非终到站允许填写或直接从“无”启停）
+        // Col 5: 出发时刻（非终到站允许填写或直接从“无”启停；信号场锁灰不可编辑）
         const bool depHasActive =
             (rec.stopType == core::StopType::Pass) ||
-            (rec.stopType == core::StopType::Stop && !isLast);
-        const bool depEditable = !isLast;
+            (!isSignalBox && rec.stopType == core::StopType::Stop && !isLast);
+        const bool depEditable = !isLast && !isSignalBox;
         const QString depText = depHasActive ? formatTimeCell(rec.departureTime, includeSeconds) : dash;
         auto* depItem = new QTableWidgetItem(depText);
         depItem->setTextAlignment(Qt::AlignCenter);
@@ -610,6 +634,9 @@ void TimetableEditorDialog::refresh() {
             depItem->setFlags(depItem->flags() & ~Qt::ItemIsEditable);
             depItem->setBackground(lockedBg);
             depItem->setForeground(lockedFg);
+            if (isSignalBox) {
+                depItem->setToolTip(QStringLiteral("信号场不可停站，时刻格不可编辑"));
+            }
         } else if (!depHasActive) {
             depItem->setForeground(QColor(148, 163, 184));
             depItem->setToolTip(QStringLiteral("可直接输入出发时刻，将自动转为停车状态"));
@@ -618,7 +645,8 @@ void TimetableEditorDialog::refresh() {
 
         // Col 6: 停站时长
         const bool dwellEditable =
-            (!isFirst && !isLast && rec.stopType == core::StopType::Stop && rec.arrivalTime.has_value());
+            (!isSignalBox && !isFirst && !isLast &&
+             rec.stopType == core::StopType::Stop && rec.arrivalTime.has_value());
         const auto dwellOpt = logic::TimetableService::computeDwellTime(rec);
         QString dwellText = dash;
         if (rec.stopType == core::StopType::Stop && !isFirst && !isLast) {
@@ -881,7 +909,8 @@ void TimetableEditorDialog::onRowStopTypeChanged(int row, int stopTypeInt) {
     const bool isLast = (idx + 1 == n);
     const auto newType = static_cast<core::StopType>(stopTypeInt);
 
-    auto res = logic::TimetableService::switchStopType(sched.records[idx], newType, isFirst, isLast);
+    auto res = logic::TimetableService::switchStopType(
+        bridge_->document().railwayNetwork, sched.records[idx], newType, isFirst, isLast);
     if (!res.success) {
         setStatusWarning(QtSessionBridge::toQString(res.errorMessage), true);
         refresh();
@@ -938,7 +967,7 @@ void TimetableEditorDialog::onTableItemChanged(QTableWidgetItem* item) {
         if (col == 4 && parsedTime.has_value()) {
             const core::Duration defaultDwell{AppSettings::instance().defaultDwellSeconds()};
             auto quickRes = logic::TimetableService::applyQuickArrivalInput(
-                sched, idx, *parsedTime, true, defaultDwell);
+                sched, idx, *parsedTime, true, defaultDwell, &bridge_->document().railwayNetwork);
             if (!quickRes.success) {
                 setStatusWarning(QtSessionBridge::toQString(quickRes.errorMessage), true);
                 restorePrev();
@@ -950,7 +979,8 @@ void TimetableEditorDialog::onTableItemChanged(QTableWidgetItem* item) {
         }
 
         if (col == 5 && parsedTime.has_value() && sched.records[idx].stopType == core::StopType::None) {
-            auto quickRes = logic::TimetableService::applyQuickDepartureInput(sched, idx, *parsedTime, true);
+            auto quickRes = logic::TimetableService::applyQuickDepartureInput(
+                sched, idx, *parsedTime, true, &bridge_->document().railwayNetwork);
             if (!quickRes.success) {
                 setStatusWarning(QtSessionBridge::toQString(quickRes.errorMessage), true);
                 restorePrev();
@@ -1056,7 +1086,8 @@ bool TimetableEditorDialog::quickSetArrivalAtRow(int row, const QString& timeTex
     }
     const core::Duration defaultDwell{AppSettings::instance().defaultDwellSeconds()};
     auto quickRes = logic::TimetableService::applyQuickArrivalInput(
-        sched, static_cast<std::size_t>(row), parsed.value, true, defaultDwell);
+        sched, static_cast<std::size_t>(row), parsed.value, true, defaultDwell,
+        &bridge_->document().railwayNetwork);
     if (!quickRes.success) {
         setStatusWarning(QtSessionBridge::toQString(quickRes.errorMessage), true);
         return false;
@@ -1082,7 +1113,8 @@ bool TimetableEditorDialog::rightClickToggleStopPass(int row) {
     const core::StopType targetType =
         (sched.records[idx].stopType == core::StopType::Stop) ? core::StopType::Pass
                                                              : core::StopType::Stop;
-    auto swRes = logic::TimetableService::switchStopType(sched.records[idx], targetType, false, false);
+    auto swRes = logic::TimetableService::switchStopType(
+        doc.railwayNetwork, sched.records[idx], targetType, false, false);
     if (!swRes.success) {
         setStatusWarning(QtSessionBridge::toQString(swRes.errorMessage), true);
         return false;
@@ -1324,7 +1356,8 @@ void TimetableEditorDialog::onPasteTsv() {
                                      : 0;
     const std::string tsvStd = QtSessionBridge::fromQString(clipText);
 
-    auto parsedRes = logic::TimetableService::parseClipboardGrid(tsvStd, currentSched, startRow, true);
+    auto parsedRes = logic::TimetableService::parseClipboardGrid(
+        tsvStd, currentSched, startRow, true, &doc.railwayNetwork);
     if (!parsedRes.success) {
         QMessageBox::warning(this, QStringLiteral("解析剪贴板失败"),
                              QtSessionBridge::toQString(parsedRes.errorMessage));
@@ -1375,7 +1408,8 @@ void TimetableEditorDialog::onPasteTsv() {
     populatePreview();
 
     connect(autoMidnightCheck, &QCheckBox::toggled, &dlg, [&](bool checked) {
-        auto nextRes = logic::TimetableService::parseClipboardGrid(tsvStd, currentSched, startRow, checked);
+        auto nextRes = logic::TimetableService::parseClipboardGrid(
+            tsvStd, currentSched, startRow, checked, &doc.railwayNetwork);
         if (nextRes.success) {
             candidateSched = std::move(nextRes.value);
             populatePreview();

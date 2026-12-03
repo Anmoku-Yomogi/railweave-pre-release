@@ -115,6 +115,8 @@ add_library(railweave_gui STATIC
     src/gui/IconFactory.h
     src/gui/MainWindow.cpp
     src/gui/MainWindow.h
+    src/gui/MinimapWidget.cpp
+    src/gui/MinimapWidget.h
     src/gui/NetworkScene.cpp
     src/gui/NetworkScene.h
     src/gui/NetworkView.cpp
@@ -135,6 +137,8 @@ add_library(railweave_gui STATIC
     src/gui/RoutePanel.h
     src/gui/SchedulingWorkbench.cpp
     src/gui/SchedulingWorkbench.h
+    src/gui/SignalBoxEditorDialog.cpp
+    src/gui/SignalBoxEditorDialog.h
     src/gui/StationSearchUtils.cpp
     src/gui/StationSearchUtils.h
     src/gui/TimetableEditorDialog.cpp

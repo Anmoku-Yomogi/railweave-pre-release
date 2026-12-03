@@ -27,6 +27,7 @@
 #include <QStackedWidget>
 #include <QTableWidget>
 #include <QTextEdit>
+#include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -104,11 +105,18 @@ SecondaryManagerDrawer::SecondaryManagerDrawer(QtSessionBridge* bridge,
     : QFrame(parent), bridge_(bridge), scene_(scene), view_(view) {
     setObjectName(QStringLiteral("SecondaryManagerDrawer"));
     setStyleSheet(QStringLiteral(
-        "#SecondaryManagerDrawer { background: #FFFFFF; border-right: 1px solid #E5E7EB; }"));
-    setFixedWidth(368);
+        "#SecondaryManagerDrawer { background: rgba(255, 255, 255, 248); "
+        "border: 1px solid #CBD5E1; border-radius: 12px; }"));
+    setFixedWidth(340);
+
+    auto* shadow = new QGraphicsDropShadowEffect(this);
+    shadow->setBlurRadius(18);
+    shadow->setOffset(0, 4);
+    shadow->setColor(QColor(15, 23, 42, 28));
+    setGraphicsEffect(shadow);
 
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(10, 10, 10, 10);
+    root->setContentsMargins(12, 12, 12, 12);
     root->setSpacing(8);
 
     auto* header = new QHBoxLayout();
@@ -248,9 +256,16 @@ void SecondaryManagerDrawer::buildLinesPage() {
     auto* layout = new QVBoxLayout(page);
     layout->setContentsMargins(0, 0, 0, 0);
 
+    auto* topRow = new QHBoxLayout();
+    topRow->setSpacing(6);
     auto* buildBtn = new QPushButton(QStringLiteral("+ 画布构建新线路"), page);
-    buildBtn->setToolTip(QStringLiteral("在画布依次点选车站构建逻辑线路"));
-    layout->addWidget(buildBtn);
+    buildBtn->setToolTip(QStringLiteral("在画布点选起终点自动寻路（或逐站手选）构建逻辑线路"));
+    clearLineHighlightBtn_ = new QPushButton(QStringLiteral("取消聚焦"), page);
+    clearLineHighlightBtn_->setToolTip(QStringLiteral("清除当前逻辑线路高亮并恢复默认全部显示"));
+    clearLineHighlightBtn_->setEnabled(false);
+    topRow->addWidget(buildBtn, 1);
+    topRow->addWidget(clearLineHighlightBtn_);
+    layout->addLayout(topRow);
 
     lineTree_ = new QTreeWidget(page);
     lineTree_->setHeaderHidden(true);
@@ -259,12 +274,23 @@ void SecondaryManagerDrawer::buildLinesPage() {
     connect(buildBtn, &QPushButton::clicked, this, [this]() {
         if (scene_) scene_->setToolMode(EditorTool::BuildLine);
     });
+    connect(clearLineHighlightBtn_, &QPushButton::clicked, this,
+            &SecondaryManagerDrawer::clearHighlightSelection);
     connect(lineTree_, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item, int) {
         if (!item) return;
         const QString id = item->data(0, Qt::UserRole).toString();
         if (id.isEmpty()) return;
+        const core::LineID lid = QtSessionBridge::fromQString(id);
+        if (activeHighlightLineId_ && *activeHighlightLineId_ == lid) {
+            clearHighlightSelection();
+            return;
+        }
+        activeHighlightLineId_ = lid;
+        activeHighlightNetId_.reset();
+        if (clearLineHighlightBtn_) clearLineHighlightBtn_->setEnabled(true);
+        if (clearNetHighlightBtn_) clearNetHighlightBtn_->setEnabled(false);
         emit highlightNetChanged(std::nullopt);
-        emit highlightLineChanged(QtSessionBridge::fromQString(id));
+        emit highlightLineChanged(lid);
         emit entitySelected(TreeEntityKind::Line, id);
     });
 
@@ -276,12 +302,21 @@ void SecondaryManagerDrawer::buildSectionNetsPage() {
     auto* layout = new QVBoxLayout(page);
     layout->setContentsMargins(0, 0, 0, 0);
 
+    auto* topRow = new QHBoxLayout();
+    topRow->setSpacing(6);
     auto* addBtn = new QPushButton(QStringLiteral("+ 新建 SectionNet"), page);
-    layout->addWidget(addBtn);
+    clearNetHighlightBtn_ = new QPushButton(QStringLiteral("取消聚焦"), page);
+    clearNetHighlightBtn_->setToolTip(QStringLiteral("清除当前区间网高亮并恢复默认全部显示"));
+    clearNetHighlightBtn_->setEnabled(false);
+    topRow->addWidget(addBtn, 1);
+    topRow->addWidget(clearNetHighlightBtn_);
+    layout->addLayout(topRow);
 
     netList_ = new QListWidget(page);
     layout->addWidget(netList_, 1);
 
+    connect(clearNetHighlightBtn_, &QPushButton::clicked, this,
+            &SecondaryManagerDrawer::clearHighlightSelection);
     connect(addBtn, &QPushButton::clicked, this, [this]() {
         if (!bridge_) return;
         bool ok = false;
@@ -309,12 +344,42 @@ void SecondaryManagerDrawer::buildSectionNetsPage() {
     connect(netList_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
         if (!item) return;
         const QString id = item->data(Qt::UserRole).toString();
+        const core::SectionNetID nid = QtSessionBridge::fromQString(id);
+        if (activeHighlightNetId_ && *activeHighlightNetId_ == nid) {
+            clearHighlightSelection();
+            return;
+        }
+        activeHighlightNetId_ = nid;
+        activeHighlightLineId_.reset();
+        if (clearNetHighlightBtn_) clearNetHighlightBtn_->setEnabled(true);
+        if (clearLineHighlightBtn_) clearLineHighlightBtn_->setEnabled(false);
         emit highlightLineChanged(std::nullopt);
-        emit highlightNetChanged(QtSessionBridge::fromQString(id));
+        emit highlightNetChanged(nid);
         emit entitySelected(TreeEntityKind::SectionNet, id);
     });
 
     stack_->addWidget(page);
+}
+
+void SecondaryManagerDrawer::clearHighlightSelection() {
+    const bool hadHighlight = activeHighlightLineId_.has_value() || activeHighlightNetId_.has_value();
+    activeHighlightLineId_.reset();
+    activeHighlightNetId_.reset();
+    if (clearLineHighlightBtn_) clearLineHighlightBtn_->setEnabled(false);
+    if (clearNetHighlightBtn_) clearNetHighlightBtn_->setEnabled(false);
+    if (lineTree_) {
+        QSignalBlocker b(lineTree_);
+        lineTree_->clearSelection();
+    }
+    if (netList_) {
+        QSignalBlocker b(netList_);
+        netList_->clearSelection();
+    }
+    if (hadHighlight || (scene_ && (scene_->renderOptions().highlightedLineId.has_value() ||
+                                    scene_->renderOptions().highlightedNetId.has_value()))) {
+        emit highlightLineChanged(std::nullopt);
+        emit highlightNetChanged(std::nullopt);
+    }
 }
 
 void SecondaryManagerDrawer::buildLayoutsPage() {
@@ -364,6 +429,12 @@ void SecondaryManagerDrawer::buildLayoutsPage() {
 
     scaleByLevelCheck_ = new QCheckBox(QStringLiteral("按车站规模缩放节点"), styleGroup);
     scaleByLevelCheck_->setChecked(true);
+    abbreviateSignalBoxCheck_ =
+        new QCheckBox(QStringLiteral("省略信号场名称 (仅显示 [信])"), styleGroup);
+    abbreviateSignalBoxCheck_->setChecked(false);
+    adaptiveLodCheck_ =
+        new QCheckBox(QStringLiteral("自适应缩放显示 (LOD 与标签防重叠)"), styleGroup);
+    adaptiveLodCheck_->setChecked(true);
     showGridCheck_ = new QCheckBox(QStringLiteral("显示参考网格"), styleGroup);
     snapGridCheck_ = new QCheckBox(QStringLiteral("拖动时吸附网格"), styleGroup);
     gridSizeSpin_ = new QDoubleSpinBox(styleGroup);
@@ -372,6 +443,8 @@ void SecondaryManagerDrawer::buildLayoutsPage() {
 
     styleForm->addRow(QStringLiteral("着色:"), coloringCombo_);
     styleForm->addRow(QString(), scaleByLevelCheck_);
+    styleForm->addRow(QString(), abbreviateSignalBoxCheck_);
+    styleForm->addRow(QString(), adaptiveLodCheck_);
     styleForm->addRow(QString(), showGridCheck_);
     styleForm->addRow(QString(), snapGridCheck_);
     styleForm->addRow(QStringLiteral("间距:"), gridSizeSpin_);
@@ -478,6 +551,10 @@ void SecondaryManagerDrawer::buildLayoutsPage() {
     connect(coloringCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
             &SecondaryManagerDrawer::applyRenderOptions);
     connect(scaleByLevelCheck_, &QCheckBox::toggled, this,
+            &SecondaryManagerDrawer::applyRenderOptions);
+    connect(abbreviateSignalBoxCheck_, &QCheckBox::toggled, this,
+            &SecondaryManagerDrawer::applyRenderOptions);
+    connect(adaptiveLodCheck_, &QCheckBox::toggled, this,
             &SecondaryManagerDrawer::applyRenderOptions);
     connect(netFilterList_, &QListWidget::itemChanged, this,
             &SecondaryManagerDrawer::applyRenderOptions);
@@ -619,11 +696,19 @@ void SecondaryManagerDrawer::refreshStations() {
             !shortQ.toLower().contains(filter)) {
             continue;
         }
-        const QString text = QStringLiteral("%1  [Lv%2 %3]")
-                                 .arg(nameQ)
-                                 .arg(st->level)
-                                 .arg(QtSessionBridge::toQString(
-                                     net.stationLevelConfig().getName(st->level)));
+        const QString kindTag = st->isSignalBox() ? QStringLiteral("[信] ") : QString();
+        const QString lockTag = st->hasInterlockingRules()
+                                    ? QStringLiteral(" [限%1]").arg(st->forbiddenTransitions.size())
+                                    : QString();
+        const QString text = st->isSignalBox()
+                                 ? QStringLiteral("%1%2  [信号场]%3")
+                                       .arg(kindTag, nameQ, lockTag)
+                                 : QStringLiteral("%1  [Lv%2 %3]%4")
+                                       .arg(nameQ)
+                                       .arg(st->level)
+                                       .arg(QtSessionBridge::toQString(
+                                           net.stationLevelConfig().getName(st->level)),
+                                           lockTag);
         auto* item = new QListWidgetItem(text, stList_);
         item->setData(Qt::UserRole, QtSessionBridge::toQString(st->id));
     }
@@ -746,8 +831,9 @@ void SecondaryManagerDrawer::refreshLayouts() {
         for (const auto& [sid, st] : doc.railwayNetwork.stations()) {
             auto it = nl->stationLayouts.find(sid);
             if (it == nl->stationLayouts.end() || !it->second.visible) {
+                const QString tag = st.isSignalBox() ? QStringLiteral("[信号场]") : QStringLiteral("[车站]");
                 auto* item = new QListWidgetItem(
-                    QStringLiteral("[车站] %1").arg(QtSessionBridge::toQString(st.name)),
+                    QStringLiteral("%1 %2").arg(tag, QtSessionBridge::toQString(st.name)),
                     missingEntitiesList_);
                 item->setData(Qt::UserRole, QStringLiteral("station"));
                 item->setData(Qt::UserRole + 1, QtSessionBridge::toQString(sid));
@@ -785,6 +871,9 @@ void SecondaryManagerDrawer::applyRenderOptions() {
     opts.coloringMode =
         static_cast<RenderOptions::ColoringMode>(coloringCombo_->currentData().toInt());
     opts.scaleStationByLevel = scaleByLevelCheck_->isChecked();
+    opts.abbreviateSignalBoxNames =
+        abbreviateSignalBoxCheck_ && abbreviateSignalBoxCheck_->isChecked();
+    opts.adaptiveLod = !adaptiveLodCheck_ || adaptiveLodCheck_->isChecked();
     opts.hiddenNets.clear();
     for (int i = 0; i < netFilterList_->count(); ++i) {
         const auto* item = netFilterList_->item(i);
@@ -794,6 +883,24 @@ void SecondaryManagerDrawer::applyRenderOptions() {
         }
     }
     scene_->setRenderOptions(opts);
+    emit renderOptionsUpdated();
+}
+
+void SecondaryManagerDrawer::syncRenderOptionsToUi() {
+    if (!scene_) return;
+    const auto& opts = scene_->renderOptions();
+    if (abbreviateSignalBoxCheck_) {
+        QSignalBlocker b(abbreviateSignalBoxCheck_);
+        abbreviateSignalBoxCheck_->setChecked(opts.abbreviateSignalBoxNames);
+    }
+    if (scaleByLevelCheck_) {
+        QSignalBlocker b(scaleByLevelCheck_);
+        scaleByLevelCheck_->setChecked(opts.scaleStationByLevel);
+    }
+    if (adaptiveLodCheck_) {
+        QSignalBlocker b(adaptiveLodCheck_);
+        adaptiveLodCheck_->setChecked(opts.adaptiveLod);
+    }
 }
 
 void SecondaryManagerDrawer::runValidation(bool includeBusinessWarnings) {
@@ -1070,6 +1177,13 @@ void FloatingPropertyDrawer::buildStationPage() {
     auto* form = new QFormLayout(page);
     configurePropertyForm(form);
 
+    stKindBadgeLabel_ = new QLabel(page);
+    stKindBadgeLabel_->setWordWrap(true);
+    stKindBadgeLabel_->setStyleSheet(QStringLiteral(
+        "color: #0F766E; background: #CCFBF1; border: 1px solid #99F6E4; "
+        "border-radius: 5px; padding: 4px 8px; font-weight: 600; font-size: 11px;"));
+    stKindBadgeLabel_->hide();
+
     stNameEdit_ = new QLineEdit(page);
     stNameEdit_->setMinimumWidth(0);
     stShortEdit_ = new QLineEdit(page);
@@ -1083,6 +1197,21 @@ void FloatingPropertyDrawer::buildStationPage() {
     cfgLevelBtn->setToolTip(QStringLiteral("配置 0–10 级车站规模名称"));
     levelRow->addWidget(stLevelCombo_, 1);
     levelRow->addWidget(cfgLevelBtn);
+
+    stInterlockingLabel_ = new QLabel(page);
+    stInterlockingLabel_->setWordWrap(true);
+    stInterlockingLabel_->setStyleSheet(QStringLiteral("color: #475569; font-size: 11px;"));
+
+    stEditInterlockingBtn_ = new QPushButton(QStringLiteral("编辑站内信号场…"), page);
+    stEditInterlockingBtn_->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #0F766E; color: #FFFFFF; border-radius: 6px; padding: 6px 10px; font-weight: 600; }"
+        "QPushButton:hover { background: #0D9488; }"
+        "QPushButton:disabled { background: #CBD5E1; color: #64748B; }"));
+    connect(stEditInterlockingBtn_, &QPushButton::clicked, this, [this]() {
+        if (!currentStationId_.empty()) {
+            emit signalBoxEditorRequested(QtSessionBridge::toQString(currentStationId_));
+        }
+    });
 
     stNotesEdit_ = new QTextEdit(page);
     stNotesEdit_->setMinimumWidth(0);
@@ -1115,14 +1244,19 @@ void FloatingPropertyDrawer::buildStationPage() {
     labelRow->addWidget(resetLabelBtn);
 
     stVisibleCheck_ = new QCheckBox(QStringLiteral("在当前布局显示"), page);
+    stLockedCheck_ = new QCheckBox(QStringLiteral("锁定此布局中的车站坐标 (禁止拖动与对齐移动)"), page);
 
+    form->addRow(stKindBadgeLabel_);
     form->addRow(QStringLiteral("名称:"), stNameEdit_);
     form->addRow(QStringLiteral("简称:"), stShortEdit_);
     form->addRow(QStringLiteral("规模等级:"), levelRow);
+    form->addRow(QStringLiteral("咽喉联锁:"), stInterlockingLabel_);
+    form->addRow(QString(), stEditInterlockingBtn_);
     form->addRow(QStringLiteral("备注:"), stNotesEdit_);
     form->addRow(QStringLiteral("坐标:"), posRow);
     form->addRow(QStringLiteral("标签偏移:"), labelRow);
     form->addRow(QString(), stVisibleCheck_);
+    form->addRow(QString(), stLockedCheck_);
 
     auto commitStationProps = [this]() {
         if (populating_ || !bridge_ || currentStationId_.empty()) return;
@@ -1193,6 +1327,13 @@ void FloatingPropertyDrawer::buildStationPage() {
         bridge_->execute(
             std::make_unique<app::SetStationVisibleCommand>(bridge_->activeLayoutId(),
                                                             currentStationId_, checked),
+            false);
+    });
+    connect(stLockedCheck_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (populating_ || !bridge_ || currentStationId_.empty()) return;
+        bridge_->execute(
+            std::make_unique<app::SetStationLockedCommand>(bridge_->activeLayoutId(),
+                                                           currentStationId_, checked),
             false);
     });
 
@@ -1289,6 +1430,18 @@ void FloatingPropertyDrawer::buildSectionPage() {
     curveRow->addWidget(toggleCpBtn, 1);
     curveRow->addWidget(resetCurveBtn, 1);
 
+    secInsertSignalBoxBtn_ = new QPushButton(QStringLiteral("在此区间插入信号场"), page);
+    secInsertSignalBoxBtn_->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #0F766E; color: #FFFFFF; border-radius: 6px; padding: 6px 10px; font-weight: 600; }"
+        "QPushButton:hover { background: #0D9488; }"));
+    connect(secInsertSignalBoxBtn_, &QPushButton::clicked, this, [this]() {
+        if (!scene_ || currentSectionId_.empty()) return;
+        const core::StationID sbId = scene_->splitSectionsWithSignalBox({currentSectionId_});
+        if (!sbId.empty()) {
+            populateStationPage(sbId);
+        }
+    });
+
     form->addRow(secBackToPickerBtn_);
     form->addRow(QStringLiteral("起讫站:"), secEndpointsLabel_);
     form->addRow(QStringLiteral("名称:"), secNameEdit_);
@@ -1300,6 +1453,7 @@ void FloatingPropertyDrawer::buildSectionPage() {
     form->addRow(QStringLiteral("线条颜色:"), secColorBtn_);
     form->addRow(QStringLiteral("曲线:"), secCurveInfoLabel_);
     form->addRow(QString(), curveRow);
+    form->addRow(QString(), secInsertSignalBoxBtn_);
     form->addRow(QString(), secVisibleCheck_);
 
     auto commitSectionProps = [this]() {
@@ -1409,12 +1563,14 @@ void FloatingPropertyDrawer::buildLinePage() {
     lineWidthSpin_->setSingleStep(0.5);
     configureCompactSpin(lineWidthSpin_, 1);
     lineVisibleCheck_ = new QCheckBox(QStringLiteral("在当前布局显示"), page);
+    lineIncludeReverseCheck_ = new QCheckBox(QStringLiteral("包含对向复线轨道"), page);
 
     form->addRow(QStringLiteral("线路名称:"), lineNameEdit_);
     form->addRow(QStringLiteral("归属主线:"), lineParentCombo_);
     form->addRow(QStringLiteral("线路颜色:"), lineColorBtn_);
     form->addRow(QStringLiteral("线宽倍率:"), lineWidthSpin_);
     form->addRow(QString(), lineVisibleCheck_);
+    form->addRow(QString(), lineIncludeReverseCheck_);
     layout->addLayout(form);
 
     layout->addWidget(new QLabel(QStringLiteral("有序站点:"), page));
@@ -1466,6 +1622,15 @@ void FloatingPropertyDrawer::buildLinePage() {
     };
     connect(lineWidthSpin_, &QDoubleSpinBox::editingFinished, this, commitLineLayout);
     connect(lineVisibleCheck_, &QCheckBox::toggled, this, commitLineLayout);
+    connect(lineIncludeReverseCheck_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (populating_ || !bridge_ || currentLineId_.empty()) return;
+        const auto& net = bridge_->document().railwayNetwork;
+        const core::Line* orig = net.getLine(currentLineId_);
+        if (!orig) return;
+        core::Line updated = *orig;
+        app::populateLineReverseSections(net, updated, checked);
+        bridge_->execute(std::make_unique<app::EditLineCommand>(std::move(updated)), false);
+    });
 
     connect(lineColorBtn_, &QPushButton::clicked, this, [this]() {
         if (!bridge_ || currentLineId_.empty() || !bridge_->activeLayout()) return;
@@ -1518,8 +1683,12 @@ void FloatingPropertyDrawer::buildLinePage() {
         const int idx = choices.indexOf(picked);
         if (idx < 0) return;
         core::Line updated = *orig;
+        const bool hadRev = updated.hasReverseTracks();
         updated.stationIds.push_back(candidates[static_cast<std::size_t>(idx)].first);
         updated.sectionIds.push_back(candidates[static_cast<std::size_t>(idx)].second);
+        if (hadRev) {
+            app::populateLineReverseSections(net, updated, true);
+        }
         bridge_->execute(std::make_unique<app::EditLineCommand>(std::move(updated)), false);
     });
 
@@ -1530,6 +1699,13 @@ void FloatingPropertyDrawer::buildLinePage() {
         core::Line updated = *orig;
         updated.stationIds.pop_back();
         if (!updated.sectionIds.empty()) updated.sectionIds.pop_back();
+        if (!updated.reverseSectionIds.empty()) {
+            updated.reverseSectionIds.pop_back();
+            const bool anyRev = std::any_of(updated.reverseSectionIds.begin(),
+                                            updated.reverseSectionIds.end(),
+                                            [](const auto& opt) { return opt.has_value(); });
+            if (!anyRev) updated.reverseSectionIds.clear();
+        }
         bridge_->execute(std::make_unique<app::EditLineCommand>(std::move(updated)), false);
     });
 
@@ -1598,6 +1774,15 @@ void FloatingPropertyDrawer::buildSectionPickerPage() {
     secPickerHintLabel_->setStyleSheet(QStringLiteral("color: #475569; font-size: 11px;"));
     layout->addWidget(secPickerHintLabel_);
 
+    auto* checkToolsRow = new QHBoxLayout();
+    checkToolsRow->setSpacing(6);
+    secPickerSelectAllBtn_ = new QPushButton(QStringLiteral("全选"), page);
+    secPickerSelectNoneBtn_ = new QPushButton(QStringLiteral("全不选"), page);
+    checkToolsRow->addWidget(secPickerSelectAllBtn_);
+    checkToolsRow->addWidget(secPickerSelectNoneBtn_);
+    checkToolsRow->addStretch(1);
+    layout->addLayout(checkToolsRow);
+
     secCandidateList_ = new QListWidget(page);
     secCandidateList_->setSelectionMode(QAbstractItemView::SingleSelection);
     secCandidateList_->setAlternatingRowColors(true);
@@ -1613,8 +1798,76 @@ void FloatingPropertyDrawer::buildSectionPickerPage() {
         "QPushButton:disabled { background: #94A3B8; }"));
     layout->addWidget(secPickerOpenBtn_);
 
+    btnSplitAllSignalBox_ = new QPushButton(QStringLiteral("将全部区间接入新信号场"), page);
+    btnSplitAllSignalBox_->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #0F766E; color: #FFFFFF; border-radius: 6px; padding: 6px 10px; font-weight: 600; }"
+        "QPushButton:hover { background: #0D9488; }"
+        "QPushButton:disabled { background: #94A3B8; }"));
+    layout->addWidget(btnSplitAllSignalBox_);
+
+    btnSplitCheckedSignalBox_ = new QPushButton(QStringLiteral("仅在勾选区间插入信号场"), page);
+    btnSplitCheckedSignalBox_->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #F59E0B; color: #FFFFFF; border-radius: 6px; padding: 6px 10px; font-weight: 600; }"
+        "QPushButton:hover { background: #D97706; }"
+        "QPushButton:disabled { background: #CBD5E1; color: #64748B; }"));
+    layout->addWidget(btnSplitCheckedSignalBox_);
+
+    auto updateCheckedActionsState = [this]() {
+        int checkedCount = 0;
+        for (int i = 0; i < secCandidateList_->count(); ++i) {
+            if (auto* it = secCandidateList_->item(i)) {
+                if (it->checkState() == Qt::Checked) ++checkedCount;
+            }
+        }
+        btnSplitAllSignalBox_->setEnabled(secCandidateList_->count() > 0);
+        btnSplitCheckedSignalBox_->setEnabled(checkedCount > 0);
+        btnSplitCheckedSignalBox_->setText(
+            QStringLiteral("仅在勾选区间插入信号场 (%1)").arg(checkedCount));
+    };
+
+    connect(secPickerSelectAllBtn_, &QPushButton::clicked, this, [this, updateCheckedActionsState]() {
+        populating_ = true;
+        for (int i = 0; i < secCandidateList_->count(); ++i) {
+            if (auto* it = secCandidateList_->item(i)) {
+                it->setCheckState(Qt::Checked);
+                it->setData(Qt::UserRole + 1, static_cast<int>(Qt::Checked));
+            }
+        }
+        populating_ = false;
+        updateCheckedActionsState();
+    });
+
+    connect(secPickerSelectNoneBtn_, &QPushButton::clicked, this, [this, updateCheckedActionsState]() {
+        populating_ = true;
+        for (int i = 0; i < secCandidateList_->count(); ++i) {
+            if (auto* it = secCandidateList_->item(i)) {
+                it->setCheckState(Qt::Unchecked);
+                it->setData(Qt::UserRole + 1, static_cast<int>(Qt::Unchecked));
+            }
+        }
+        populating_ = false;
+        updateCheckedActionsState();
+    });
+
+    connect(secCandidateList_, &QListWidget::itemChanged, this,
+            [this, updateCheckedActionsState](QListWidgetItem* item) {
+                if (populating_ || !item) return;
+                const int prevState = item->data(Qt::UserRole + 1).toInt();
+                const int newState = static_cast<int>(item->checkState());
+                if (prevState != newState) {
+                    item->setData(Qt::UserRole + 1, newState);
+                    checkStateJustToggled_ = true;
+                    QTimer::singleShot(0, this, [this]() { checkStateJustToggled_ = false; });
+                }
+                updateCheckedActionsState();
+            });
+
     auto openSelectedCandidate = [this](QListWidgetItem* item) {
         if (populating_ || !item) return;
+        if (checkStateJustToggled_) {
+            checkStateJustToggled_ = false;
+            return;
+        }
         const std::string chosenId = QtSessionBridge::fromQString(item->data(Qt::UserRole).toString());
         if (chosenId.empty()) return;
         sectionDetailUnlocked_ = true;
@@ -1623,7 +1876,40 @@ void FloatingPropertyDrawer::buildSectionPickerPage() {
     connect(secCandidateList_, &QListWidget::itemClicked, this, openSelectedCandidate);
     connect(secCandidateList_, &QListWidget::itemActivated, this, openSelectedCandidate);
     connect(secPickerOpenBtn_, &QPushButton::clicked, this, [this, openSelectedCandidate]() {
+        checkStateJustToggled_ = false;
         openSelectedCandidate(secCandidateList_->currentItem());
+    });
+
+    connect(btnSplitAllSignalBox_, &QPushButton::clicked, this, [this]() {
+        if (!scene_) return;
+        std::vector<core::SectionID> allIds;
+        for (int i = 0; i < secCandidateList_->count(); ++i) {
+            if (auto* it = secCandidateList_->item(i)) {
+                const auto sid = QtSessionBridge::fromQString(it->data(Qt::UserRole).toString());
+                if (!sid.empty()) allIds.push_back(sid);
+            }
+        }
+        if (allIds.empty()) return;
+        const core::StationID sbId = scene_->splitSectionsWithSignalBox(allIds);
+        if (!sbId.empty()) {
+            populateStationPage(sbId);
+        }
+    });
+
+    connect(btnSplitCheckedSignalBox_, &QPushButton::clicked, this, [this]() {
+        if (!scene_) return;
+        std::vector<core::SectionID> checkedIds;
+        for (int i = 0; i < secCandidateList_->count(); ++i) {
+            if (auto* it = secCandidateList_->item(i); it && it->checkState() == Qt::Checked) {
+                const auto sid = QtSessionBridge::fromQString(it->data(Qt::UserRole).toString());
+                if (!sid.empty()) checkedIds.push_back(sid);
+            }
+        }
+        if (checkedIds.empty()) return;
+        const core::StationID sbId = scene_->splitSectionsWithSignalBox(checkedIds);
+        if (!sbId.empty()) {
+            populateStationPage(sbId);
+        }
     });
 
     stack_->addWidget(page);
@@ -1716,17 +2002,50 @@ void FloatingPropertyDrawer::populateStationPage(const core::StationID& id) {
     }
     populating_ = true;
     currentStationId_ = id;
+    const auto& net = bridge_->document().railwayNetwork;
+    const std::size_t connCount = net.getConnectedSections(id).size();
+    const bool isSb = st->isSignalBox();
+    const bool canInterlock = isSb || connCount >= 2 || st->hasInterlockingRules();
+
+    if (stKindBadgeLabel_) {
+        stKindBadgeLabel_->setVisible(isSb);
+        if (isSb) {
+            stKindBadgeLabel_->setText(
+                QStringLiteral("[信] 独立信号场 · 禁止停站与作为起终点，仅用于咽喉分歧/进路联锁"));
+        }
+    }
+    if (stInterlockingLabel_) {
+        const std::size_t ruleCount = st->forbiddenTransitions.size();
+        if (ruleCount > 0) {
+            stInterlockingLabel_->setText(
+                QStringLiteral("连接 %1 条区间 · 已禁止 %2 条进路").arg(connCount).arg(ruleCount));
+        } else {
+            stInterlockingLabel_->setText(
+                QStringLiteral("连接 %1 条区间 · 默认全通 (0 条禁止)").arg(connCount));
+        }
+    }
+    if (stEditInterlockingBtn_) {
+        stEditInterlockingBtn_->setText(
+            isSb ? QStringLiteral("编辑信号场进路…") : QStringLiteral("编辑站内信号场…"));
+        stEditInterlockingBtn_->setVisible(canInterlock || isSb);
+        stEditInterlockingBtn_->setEnabled(canInterlock);
+        stEditInterlockingBtn_->setToolTip(
+            canInterlock ? QStringLiteral("打开 TM:PE 风格咽喉进路画线编辑器")
+                         : QStringLiteral("连接至少 2 条区间后可配置站内进路"));
+    }
+
     stNameEdit_->setText(QtSessionBridge::toQString(st->name));
     stShortEdit_->setText(QtSessionBridge::toQString(st->shortName));
     stNotesEdit_->setPlainText(QtSessionBridge::toQString(st->notes));
 
     stLevelCombo_->clear();
-    const auto& cfg = bridge_->document().railwayNetwork.stationLevelConfig();
+    const auto& cfg = net.stationLevelConfig();
     for (int i = 0; i <= 10; ++i) {
         stLevelCombo_->addItem(
             QStringLiteral("%1 - %2").arg(i).arg(QtSessionBridge::toQString(cfg.getName(i))), i);
     }
     stLevelCombo_->setCurrentIndex(std::clamp(st->level, 0, 10));
+    stLevelCombo_->setEnabled(!isSb);
 
     if (const auto* lay = bridge_->activeLayout()) {
         auto it = lay->stationLayouts.find(id);
@@ -1736,16 +2055,18 @@ void FloatingPropertyDrawer::populateStationPage(const core::StationID& id) {
         stLabelDx_->setEnabled(inLay);
         stLabelDy_->setEnabled(inLay);
         stVisibleCheck_->setEnabled(inLay);
+        if (stLockedCheck_) stLockedCheck_->setEnabled(inLay);
         if (inLay) {
             stPosX_->setValue(it->second.pos.x);
             stPosY_->setValue(it->second.pos.y);
             stLabelDx_->setValue(it->second.labelOffset.x);
             stLabelDy_->setValue(it->second.labelOffset.y);
             stVisibleCheck_->setChecked(it->second.visible);
+            if (stLockedCheck_) stLockedCheck_->setChecked(it->second.locked);
         }
     }
     populating_ = false;
-    openWithTitle(QStringLiteral("车站属性"), 0);
+    openWithTitle(isSb ? QStringLiteral("信号场属性") : QStringLiteral("车站属性"), 0);
 }
 
 void FloatingPropertyDrawer::populateMultiStationPage(const std::vector<core::StationID>& ids) {
@@ -1902,7 +2223,10 @@ void FloatingPropertyDrawer::populateSectionPickerPage(const core::SectionID& cl
             QStringLiteral("%1%2\n%3 · %4 · 时分 %5%6")
                 .arg(titleText, clickedBadge, dirText, netName, runStr, offStr),
             secCandidateList_);
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        item->setCheckState(Qt::Checked);
         item->setData(Qt::UserRole, QtSessionBridge::toQString(s->id));
+        item->setData(Qt::UserRole + 1, static_cast<int>(Qt::Checked));
         if (s->id == clickedSectionId) {
             selectedRow = i;
         }
@@ -1915,6 +2239,15 @@ void FloatingPropertyDrawer::populateSectionPickerPage(const core::SectionID& cl
     }
     if (secPickerOpenBtn_) {
         secPickerOpenBtn_->setEnabled(secCandidateList_->count() > 0);
+    }
+    if (btnSplitAllSignalBox_) {
+        btnSplitAllSignalBox_->setEnabled(secCandidateList_->count() > 0);
+    }
+    if (btnSplitCheckedSignalBox_) {
+        const int cnt = secCandidateList_->count();
+        btnSplitCheckedSignalBox_->setEnabled(cnt > 0);
+        btnSplitCheckedSignalBox_->setText(
+            QStringLiteral("仅在勾选区间插入信号场 (%1)").arg(cnt));
     }
 
     populating_ = false;
@@ -1956,6 +2289,9 @@ void FloatingPropertyDrawer::populateLinePage(const core::LineID& id) {
             lineVisibleCheck_->setChecked(true);
         }
     }
+    if (lineIncludeReverseCheck_) {
+        lineIncludeReverseCheck_->setChecked(line->hasReverseTracks());
+    }
 
     lineStationsList_->clear();
     for (std::size_t i = 0; i < line->stationIds.size(); ++i) {
@@ -1970,6 +2306,9 @@ void FloatingPropertyDrawer::populateLinePage(const core::LineID& id) {
                        .arg(sec && !sec->name.empty()
                                 ? QtSessionBridge::toQString(sec->name)
                                 : QtSessionBridge::toQString(line->sectionIds[i]));
+            if (i < line->reverseSectionIds.size() && line->reverseSectionIds[i].has_value()) {
+                row += QStringLiteral(" (含对向)");
+            }
         }
         lineStationsList_->addItem(row);
     }

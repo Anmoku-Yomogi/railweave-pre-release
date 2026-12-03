@@ -11,8 +11,11 @@
 
 class QAction;
 class QActionGroup;
+class QCheckBox;
 class QComboBox;
 class QEvent;
+class QFrame;
+class QKeyEvent;
 class QLabel;
 class QMenu;
 class QPushButton;
@@ -28,6 +31,8 @@ class EditorCommand;
 
 namespace railweave::gui {
 
+class MinimapWidget;
+enum class EditorTool;
 class NetworkScene;
 class NetworkView;
 struct Oud2SessionCache;
@@ -62,12 +67,26 @@ public:
     void closeSecondaryDrawer();
     void runGlobalValidation();
     bool openProjectFile(const QString& filePath, bool promptForRecovery = true);
+    void openSignalBoxEditor(const core::StationID& stationId);
     QAction* shortcutAction(const QString& id) const { return shortcutActions_.value(id, nullptr); }
+    QAction* settingsAction() const { return actSettings_; }
+    QAction* abbreviateSignalBoxNamesAction() const { return actAbbreviateSignalBoxNames_; }
+    QAction* adaptiveLodAction() const { return actAdaptiveLod_; }
+    QAction* smartSnapDragAction() const { return actSmartSnapDrag_; }
+    QAction* snapToNeighborsLineAction() const { return actSnapToNeighborsLine_; }
+    QToolButton* alignFormatButton() const { return btnFmtAlign_; }
+    QToolButton* distributeFormatButton() const { return btnFmtDistribute_; }
+    QToolButton* tidyFormatButton() const { return btnFmtTidy_; }
+    QWidget* viewCapsuleWidget() const { return viewCapsule_; }
+    QToolButton* capsuleZoomButton() const { return btnCapsuleZoomPct_; }
+    QToolButton* capsuleMinimapButton() const { return btnCapsuleMinimap_; }
+    MinimapWidget* minimap() const { return minimap_; }
     Oud2SessionCache* oud2SessionCache() const { return oud2Cache_.get(); }
 
 protected:
     void closeEvent(QCloseEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;
 
 private slots:
     void onNewProject();
@@ -92,11 +111,16 @@ private:
     void setupCentralWorkspace();
     void setupQuickSectionBar();
     void refreshQuickSectionBar();
+    void setupBuildLineBar();
+    void refreshBuildLineBar();
     void setupActionsMenusAndBars();
     void setupStatusBar();
     bool confirmDiscardIfDirty();
     void addRecentFile(const QString& filePath);
     void applyFormatterCommand(std::unique_ptr<app::EditorCommand> cmd);
+    void updateFormattingActionsState();
+    void syncLeftRailToolSlot(EditorTool tool);
+    void syncLeftRailDrawerButtons(std::optional<DrawerPage> activePage);
     void toggleDrawerPage(DrawerPage page);
     void openTimetableEditorForTrain(const core::TrainID& trainId,
                                      const core::OccurrenceID& focusOccId = {});
@@ -111,11 +135,34 @@ private:
     std::unique_ptr<Oud2SessionCache> oud2Cache_;
 
     QWidget* canvasContainer_ = nullptr;
+    MinimapWidget* minimap_ = nullptr;
+    QFrame* viewCapsule_ = nullptr;
+    QToolButton* btnCapsuleMinimap_ = nullptr;
+    QToolButton* btnCapsuleZoomOut_ = nullptr;
+    QToolButton* btnCapsuleZoomPct_ = nullptr;
+    QToolButton* btnCapsuleZoomIn_ = nullptr;
+    QToolButton* btnCapsuleZoomFit_ = nullptr;
+
     SecondaryManagerDrawer* secondaryDrawer_ = nullptr;
     FloatingPropertyDrawer* propertyDrawer_ = nullptr;
     QHash<QString, QPointer<TimetableEditorDialog>> openTimetableDialogs_;
 
-    QToolBar* leftRail_ = nullptr;
+    QFrame* leftRail_ = nullptr;
+    QToolButton* btnSlotSelect_ = nullptr;
+    QToolButton* btnSlotStation_ = nullptr;
+    QToolButton* btnSlotSection_ = nullptr;
+    QToolButton* btnSlotLine_ = nullptr;
+    QToolButton* btnOverviewStations_ = nullptr;
+    QToolButton* btnOverviewSections_ = nullptr;
+    QToolButton* btnOverviewLines_ = nullptr;
+    QToolButton* btnOverviewValidation_ = nullptr;
+    QToolButton* btnOverviewMore_ = nullptr;
+
+    QToolBar* topBar_ = nullptr;
+    QToolButton* btnFmtAlign_ = nullptr;
+    QToolButton* btnFmtDistribute_ = nullptr;
+    QToolButton* btnFmtTidy_ = nullptr;
+
     QActionGroup* modeGroup_ = nullptr;
     QAction* actModeNetwork_ = nullptr;
     QAction* actModeScheduling_ = nullptr;
@@ -123,13 +170,16 @@ private:
 
     QActionGroup* toolGroup_ = nullptr;
     QAction* actSelect_ = nullptr;
+    QAction* actSlideAlongSection_ = nullptr;
     QAction* actPan_ = nullptr;
     QAction* actAddStation_ = nullptr;
+    QAction* actAddSignalBox_ = nullptr;
     QAction* actAddSection_ = nullptr;
     QAction* actQuickSection_ = nullptr;
     QAction* actBuildLine_ = nullptr;
     QAction* actSplitSection_ = nullptr;
     QAction* actPickRoute_ = nullptr;
+    QAction* actCurve_ = nullptr;
 
     QWidget* quickSectionBar_ = nullptr;
     QToolButton* btnQuickCreateMode_ = nullptr;
@@ -141,13 +191,41 @@ private:
     QPushButton* btnQuickApplySelected_ = nullptr;
     QLabel* lblQuickSecHint_ = nullptr;
 
-    std::array<QAction*, 11> drawerActions_{};
+    QWidget* buildLineBar_ = nullptr;
+    QToolButton* btnBuildAutoRoute_ = nullptr;
+    QToolButton* btnBuildStepByStep_ = nullptr;
+    QCheckBox* chkBuildLineIncludeReverse_ = nullptr;
+    QPushButton* btnBuildUndoSeg_ = nullptr;
+    QPushButton* btnBuildFinish_ = nullptr;
+    QPushButton* btnBuildCancel_ = nullptr;
+    QLabel* lblBuildLineHint_ = nullptr;
 
     QAction* actUndo_ = nullptr;
     QAction* actRedo_ = nullptr;
     QAction* actSettings_ = nullptr;
     QAction* actShowGrid_ = nullptr;
     QAction* actSnapGrid_ = nullptr;
+    QAction* actAbbreviateSignalBoxNames_ = nullptr;
+    QAction* actAdaptiveLod_ = nullptr;
+    QAction* actSnapToNeighborsLine_ = nullptr;
+    QAction* actSmartSnapDrag_ = nullptr;
+    QAction* actAlignL_ = nullptr;
+    QAction* actAlignCH_ = nullptr;
+    QAction* actAlignR_ = nullptr;
+    QAction* actAlignT_ = nullptr;
+    QAction* actAlignCV_ = nullptr;
+    QAction* actAlignB_ = nullptr;
+    QAction* actDistH_ = nullptr;
+    QAction* actDistV_ = nullptr;
+    QAction* actStraighten_ = nullptr;
+    QAction* actStraightenEq_ = nullptr;
+    QAction* actOcti_ = nullptr;
+    QAction* actSnapNow_ = nullptr;
+    QAction* actLockStations_ = nullptr;
+    QAction* actUnlockStations_ = nullptr;
+    QAction* actAutoOffset_ = nullptr;
+    QAction* actResetCurves_ = nullptr;
+    QAction* actAutoLabels_ = nullptr;
     QMenu* recentFilesMenu_ = nullptr;
     QHash<QString, QAction*> shortcutActions_;
 

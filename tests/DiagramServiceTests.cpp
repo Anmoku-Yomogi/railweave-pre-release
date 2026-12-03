@@ -421,6 +421,149 @@ void testUntimedPassSegmentDrawing() {
     assert(!conflictDisp.conflicts.empty());
 }
 
+void testSignalBoxAndOuterEndpointSpans() {
+    // 拓扑：Z - A - SB[信] - B - D，且 SB - C 支线
+    ProjectDocument doc;
+    doc.railwayNetwork.addStation(makeSt("Z", "外线始发Z", 5));
+    doc.railwayNetwork.addStation(makeSt("A", "A站", 8));
+    Station sb = makeSt("SB", "中继信号场", 0);
+    sb.kind = StationKind::SignalBox;
+    doc.railwayNetwork.addStation(sb);
+    doc.railwayNetwork.addStation(makeSt("B", "B站", 8));
+    doc.railwayNetwork.addStation(makeSt("C", "C支线站", 5));
+    doc.railwayNetwork.addStation(makeSt("D", "外线终到D", 5));
+
+    doc.railwayNetwork.addSection(
+        makeSec("sec_ZA", RailwayNetwork::kDefaultNetId, "Z", "A", SectionDirection::Bidirectional, 300));
+    doc.railwayNetwork.addSection(
+        makeSec("sec_ASB", RailwayNetwork::kDefaultNetId, "A", "SB", SectionDirection::Bidirectional, 180));
+    doc.railwayNetwork.addSection(
+        makeSec("sec_SBB", RailwayNetwork::kDefaultNetId, "SB", "B", SectionDirection::Bidirectional, 180));
+    doc.railwayNetwork.addSection(
+        makeSec("sec_BD", RailwayNetwork::kDefaultNetId, "B", "D", SectionDirection::Bidirectional, 300));
+    doc.railwayNetwork.addSection(
+        makeSec("sec_SBC", RailwayNetwork::kDefaultNetId, "SB", "C", SectionDirection::Bidirectional, 240));
+
+    Line mainAxisLine{"L_AXIS", "主轴", {"A", "SB", "B"}, {"sec_ASB", "sec_SBB"}, std::nullopt, {}};
+    doc.railwayNetwork.addLine(mainAxisLine);
+
+    TrainType tt;
+    tt.id = "tt_g";
+    tt.diaName = "G";
+    tt.name = "高铁";
+    tt.color = "#2563EB";
+    doc.trainTypes[tt.id] = tt;
+
+    // 1. 排图计划不可将 SB 设为停站
+    Train planTrain;
+    planTrain.id = "tr_plan";
+    planTrain.trainNumber = "G10";
+    planTrain.trainTypeId = "tt_g";
+    planTrain.route.occurrences = {{"o1", "A"}, {"o2", "SB"}, {"o3", "B"}};
+    planTrain.route.sectionIds = {"sec_ASB", "sec_SBB"};
+    planTrain.route.directions = {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd};
+    TrainSchedulePlan plan = DiagramService::buildDefaultSchedulePlan(doc, planTrain);
+    assert(plan.stationRules[1].stopType == StopType::Pass);
+    DiagramService::applyStopPresetToPlan(doc, plan, 0, 0);  // 全停预设也必须保持 SB 为 Pass
+    assert(plan.stationRules[1].stopType == StopType::Pass);
+    plan.anchorTime = ServiceTime{36000};
+    auto schedRes = DiagramService::generateScheduleFromPlan(doc, planTrain, plan);
+    assert(schedRes.success);
+    assert(schedRes.value.records[1].stopType == StopType::Pass);
+    assert(!schedRes.value.records[1].arrivalTime.has_value());
+
+    // 2. 四种外线进出表情形：
+    // 情况 A + D: Z -> A -> SB -> B -> D (enterRow=0 startsOutside, exitRow=2 endsOutside)
+    Train trAD = makeTimedTrain("tr_AD", "G101", "tt_g", {"Z", "A", "SB", "B", "D"},
+                                {"sec_ZA", "sec_ASB", "sec_SBB", "sec_BD"},
+                                {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd,
+                                 TraversalDirection::StartToEnd, TraversalDirection::StartToEnd},
+                                28800, 300);
+    trAD.schedule.records[2].stopType = StopType::Pass;
+    trAD.schedule.records[2].arrivalTime = std::nullopt;
+    doc.trains[trAD.id] = trAD;
+
+    // 情况 B: C -> SB -> B (enterRow=1 startsOutside, ends on axis at B)
+    Train trCB = makeTimedTrain("tr_CB", "G102", "tt_g", {"C", "SB", "B"},
+                                {"sec_SBC", "sec_SBB"},
+                                {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd},
+                                30000, 240);
+    trCB.schedule.records[1].stopType = StopType::Pass;
+    trCB.schedule.records[1].arrivalTime = std::nullopt;
+    doc.trains[trCB.id] = trCB;
+
+    // 情况 C: A -> SB -> C (starts on axis at A, exitRow=1 endsOutside)
+    Train trAC = makeTimedTrain("tr_AC", "G103", "tt_g", {"A", "SB", "C"},
+                                {"sec_ASB", "sec_SBC"},
+                                {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd},
+                                31200, 240);
+    trAC.schedule.records[1].stopType = StopType::Pass;
+    trAC.schedule.records[1].arrivalTime = std::nullopt;
+    doc.trains[trAC.id] = trAC;
+
+    auto axisRes = DiagramService::buildAxisFromLine(doc.railwayNetwork, "L_AXIS");
+    assert(axisRes.success);
+    DiagramRenderOptions opts;
+    opts.showSignalBoxes = true;
+    DiagramDisplayData disp = DiagramService::buildDisplayData(doc, axisRes.value, opts);
+    assert(disp.stationRows.size() == 3);
+    assert(!disp.stationRows[0].isSignalBox);
+    assert(disp.stationRows[1].isSignalBox);
+    assert(!disp.stationRows[2].isSignalBox);
+
+    assert(disp.timetableColumns.size() == 3);
+    // G101: Z->D
+    const auto& colAD = disp.timetableColumns[0];
+    assert(colAD.trainId == "tr_AD");
+    assert(colAD.spans.size() == 1);
+    assert(colAD.spans[0].enterAxisRow == 0 && colAD.spans[0].startsOutsideAxis);
+    assert(colAD.spans[0].exitAxisRow == 2 && colAD.spans[0].endsOutsideAxis);
+    assert(colAD.spans[0].originStationName == "外线始发Z");
+    assert(colAD.spans[0].destinationStationName == "外线终到D");
+
+    // G102: C->B
+    const auto& colCB = disp.timetableColumns[1];
+    assert(colCB.trainId == "tr_CB");
+    assert(colCB.isPartialOnAxis);
+    assert(colCB.spans.size() == 1);
+    assert(colCB.spans[0].enterAxisRow == 1 && colCB.spans[0].startsOutsideAxis);
+    assert(colCB.spans[0].exitAxisRow == 2 && !colCB.spans[0].endsOutsideAxis);
+
+    // G103: A->C
+    const auto& colAC = disp.timetableColumns[2];
+    assert(colAC.trainId == "tr_AC");
+    assert(colAC.isPartialOnAxis);
+    assert(colAC.spans.size() == 1);
+    assert(colAC.spans[0].enterAxisRow == 0 && !colAC.spans[0].startsOutsideAxis);
+    assert(colAC.spans[0].exitAxisRow == 1 && colAC.spans[0].endsOutsideAxis);
+
+    // 检查运行图线段起末端头标注派生
+    auto findRun = [&](const TrainID& tid) -> const DiagramTrainRun* {
+        for (const auto& r : disp.trainRuns) {
+            if (r.trainId == tid) return &r;
+        }
+        return nullptr;
+    };
+    const auto* runAD = findRun("tr_AD");
+    assert(runAD && runAD->segments.size() == 1);
+    assert(runAD->segments[0].startsOutsideAxis && runAD->segments[0].originLabel == "外线始发Z");
+    assert(runAD->segments[0].endsOutsideAxis && runAD->segments[0].destinationLabel == "外线终到D");
+
+    const auto* runCB = findRun("tr_CB");
+    assert(runCB && runCB->segments.size() == 1);
+    assert(runCB->segments[0].startsOutsideAxis && !runCB->segments[0].endsOutsideAxis);
+
+    // showSignalBoxes = false + proportionalY = false 仍保持索引对齐与均分插值
+    DiagramRenderOptions hiddenOpts;
+    hiddenOpts.showSignalBoxes = false;
+    hiddenOpts.proportionalY = false;
+    DiagramDisplayData hiddenDisp = DiagramService::buildDisplayData(doc, axisRes.value, hiddenOpts);
+    assert(hiddenDisp.stationRows.size() == 3);
+    assert(std::abs(hiddenDisp.stationRows[0].yNormalized - 0.0) < 1e-9);
+    assert(std::abs(hiddenDisp.stationRows[1].yNormalized - 0.5) < 1e-9);
+    assert(std::abs(hiddenDisp.stationRows[2].yNormalized - 1.0) < 1e-9);
+}
+
 }  // namespace
 
 int main() {
@@ -428,6 +571,7 @@ int main() {
     testPerStationCustomScheduling();
     testDiagramExcludesTemplateOnlyTrains();
     testUntimedPassSegmentDrawing();
+    testSignalBoxAndOuterEndpointSpans();
     std::cout << "DiagramServiceTests: ALL PASSED\n";
     return 0;
 }

@@ -124,6 +124,8 @@ struct DiagramCanvasWidget::State {
     logic::CrossMidnightStyle timeStyle = logic::CrossMidnightStyle::Extended24;
     bool showMinuteLabels = true;
     bool showConflicts = true;
+    bool showSignalBoxes = true;
+    bool showExternalLabels = true;
     int64_t timeStartSec = 0;
     int64_t timeEndSec = 86400;
 
@@ -359,6 +361,10 @@ struct DiagramCanvasWidget::State {
                 const auto& seg = run.segments[sIdx];
                 for (std::size_t pIdx = 0; pIdx < seg.points.size(); ++pIdx) {
                     const auto& pt = seg.points[pIdx];
+                    if (pt.stationIndex < data.stationRows.size() &&
+                        data.stationRows[pt.stationIndex].isSignalBox) {
+                        continue;
+                    }
                     if (pt.occurrenceId.empty() ||
                         (pt.stopType != core::StopType::Stop && pt.stopType != core::StopType::Pass)) {
                         continue;
@@ -605,6 +611,93 @@ struct DiagramCanvasWidget::State {
                 }
                 p.restore();
             }
+
+            // 5. 外线始发 / 终到端头标注（← 〇〇发 / 〇〇行 →），纳入碰撞矩形池避免互遮
+            if (showExternalLabels && !screenPts.empty()) {
+                QFont extFont = p.font();
+                extFont.setPointSizeF(7.4);
+                extFont.setItalic(true);
+                const QFontMetricsF extFm(extFont);
+
+                auto drawOuterBadge = [&](const QPointF& anchorPt, const QPointF& travelVec,
+                                          const QString& text, bool isOrigin) {
+                    const double w = extFm.horizontalAdvance(text) + 10.0;
+                    const double h = extFm.height() + 3.0;
+                    const double len = std::hypot(travelVec.x(), travelVec.y());
+                    const double dirX = (len > 1e-3) ? (travelVec.x() / len) : 1.0;
+                    const double dirY = (len > 1e-3) ? (travelVec.y() / len) : 1.0;
+
+                    QPointF baseCenter;
+                    if (isOrigin) {
+                        baseCenter = anchorPt - QPointF(dirX * (w * 0.45 + 10.0), dirY * 14.0);
+                    } else {
+                        baseCenter = anchorPt + QPointF(dirX * (w * 0.45 + 10.0), dirY * 14.0);
+                    }
+
+                    const double yNudges[] = {0.0, -14.0, 14.0, -26.0, 26.0};
+                    QRectF chosen;
+                    bool found = false;
+                    for (double dy : yNudges) {
+                        QRectF cand(baseCenter.x() - w * 0.5, baseCenter.y() + dy - h * 0.5, w, h);
+                        if (cand.left() < plotRectF.left() + 2.0) {
+                            cand.moveLeft(plotRectF.left() + 2.0);
+                        }
+                        if (cand.right() > plotRectF.right() - 2.0) {
+                            cand.moveRight(plotRectF.right() - 2.0);
+                        }
+                        if (cand.top() < plotRectF.top() + 2.0) {
+                            cand.moveTop(plotRectF.top() + 2.0);
+                        }
+                        if (cand.bottom() > plotRectF.bottom() - 2.0) {
+                            cand.moveBottom(plotRectF.bottom() - 2.0);
+                        }
+                        if (!rectsOverlap(cand.adjusted(-1.0, -1.0, 1.0, 1.0), minuteLabelRects)) {
+                            chosen = cand;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        chosen = QRectF(
+                            std::clamp(baseCenter.x() - w * 0.5, plotRectF.left() + 2.0,
+                                       std::max(plotRectF.left() + 2.0, plotRectF.right() - w - 2.0)),
+                            std::clamp(baseCenter.y() - h * 0.5, plotRectF.top() + 2.0,
+                                       std::max(plotRectF.top() + 2.0, plotRectF.bottom() - h - 2.0)),
+                            w, h);
+                    }
+
+                    p.save();
+                    p.setFont(extFont);
+                    p.setPen(QPen(lineColor.lighter(125), 0.8));
+                    p.setBrush(QColor(255, 255, 255, 228));
+                    p.drawRoundedRect(chosen, 3.0, 3.0);
+                    p.setPen(lineColor.darker(115));
+                    p.drawText(chosen, Qt::AlignCenter, text);
+                    p.restore();
+                    minuteLabelRects.push_back(chosen);
+                };
+
+                if (seg.startsOutsideAxis && !seg.originLabel.empty() &&
+                    plotRectF.adjusted(-12, -12, 12, 12).contains(screenPts.front())) {
+                    const QPointF vec = (screenPts.size() >= 2) ? (screenPts[1] - screenPts[0])
+                                                                : QPointF(1.0, 1.0);
+                    drawOuterBadge(screenPts.front(), vec,
+                                   QStringLiteral("← %1发").arg(
+                                       QtSessionBridge::toQString(seg.originLabel)),
+                                   true);
+                }
+                if (seg.endsOutsideAxis && !seg.destinationLabel.empty() &&
+                    plotRectF.adjusted(-12, -12, 12, 12).contains(screenPts.back())) {
+                    const QPointF vec =
+                        (screenPts.size() >= 2)
+                            ? (screenPts.back() - screenPts[screenPts.size() - 2])
+                            : QPointF(1.0, 1.0);
+                    drawOuterBadge(screenPts.back(), vec,
+                                   QStringLiteral("%1行 →").arg(
+                                       QtSessionBridge::toQString(seg.destinationLabel)),
+                                   false);
+                }
+            }
         }
     }
 
@@ -750,11 +843,16 @@ struct DiagramCanvasWidget::State {
         // 3. Station horizontal lines
         if (contentRightX > contentLeftX) {
             for (const auto& row : data.stationRows) {
+                if (row.isSignalBox && !showSignalBoxes) {
+                    continue;
+                }
                 const double y = normYToY(row.yNormalized, plotRect, useZoomY, usePanY);
                 if (y < plotRect.top() - 1.0 || y > plotRect.bottom() + 1.0) {
                     continue;
                 }
-                if (row.level >= 4) {
+                if (row.isSignalBox) {
+                    p.setPen(QPen(QColor(QStringLiteral("#CBD5E1")), 0.9, Qt::DashLine));
+                } else if (row.level >= 4) {
                     p.setPen(QPen(QColor(QStringLiteral("#94A3B8")), 1.2));
                 } else {
                     p.setPen(QPen(QColor(QStringLiteral("#CBD5E1")), 0.9));
@@ -969,6 +1067,9 @@ struct DiagramCanvasWidget::State {
             double lastLabelY = -1e9;
             for (std::size_t i = 0; i < data.stationRows.size(); ++i) {
                 const auto& row = data.stationRows[i];
+                if (row.isSignalBox && !showSignalBoxes) {
+                    continue;
+                }
                 const double y = normYToY(row.yNormalized, plotRect, useZoomY, usePanY);
                 if (y < leftColRect.top() - 20.0 || y > leftColRect.bottom() + 20.0) {
                     continue;
@@ -1016,19 +1117,25 @@ struct DiagramCanvasWidget::State {
                 lastLabelY = y;
 
                 QFont stFont = p.font();
-                stFont.setPointSizeF(row.level >= 4 ? 9.0 : 8.5);
-                stFont.setBold(row.level >= 4);
+                stFont.setPointSizeF(row.isSignalBox ? 8.0 : (row.level >= 4 ? 9.0 : 8.5));
+                stFont.setBold(!row.isSignalBox && row.level >= 4);
                 p.setFont(stFont);
                 const QFontMetrics fm(stFont);
 
-                const bool showLevelBadge = (row.level >= 4);
+                const bool showLevelBadge = (!row.isSignalBox && row.level >= 4);
                 const int rightReserve = showLevelBadge ? 34 : 10;
                 const int textWidth = std::max(24, leftAxisWidth - 8 - rightReserve);
 
                 const QRectF textRect(targetRect.left() + 8.0, y - 9.0, textWidth, 18.0);
-                const QString rawName = QtSessionBridge::toQString(row.stationName);
+                const QString rawName =
+                    row.isSignalBox
+                        ? QStringLiteral("[信] %1").arg(QtSessionBridge::toQString(row.stationName))
+                        : QtSessionBridge::toQString(row.stationName);
                 const QString elidedName = fm.elidedText(rawName, Qt::ElideRight, textWidth);
-                p.setPen(QColor(row.level >= 4 ? QStringLiteral("#0F172A") : QStringLiteral("#334155")));
+                p.setPen(QColor(row.isSignalBox
+                                    ? QStringLiteral("#0F766E")
+                                    : (row.level >= 4 ? QStringLiteral("#0F172A")
+                                                      : QStringLiteral("#334155"))));
                 p.drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, elidedName);
 
                 if (showLevelBadge) {
@@ -1221,6 +1328,28 @@ void DiagramCanvasWidget::setShowConflicts(bool show) {
         state_->showConflicts = show;
         update();
     }
+}
+
+void DiagramCanvasWidget::setShowSignalBoxes(bool show) {
+    if (state_->showSignalBoxes != show) {
+        state_->showSignalBoxes = show;
+        update();
+    }
+}
+
+bool DiagramCanvasWidget::showSignalBoxes() const {
+    return state_->showSignalBoxes;
+}
+
+void DiagramCanvasWidget::setShowExternalLabels(bool show) {
+    if (state_->showExternalLabels != show) {
+        state_->showExternalLabels = show;
+        update();
+    }
+}
+
+bool DiagramCanvasWidget::showExternalLabels() const {
+    return state_->showExternalLabels;
 }
 
 void DiagramCanvasWidget::setTimeRange(core::ServiceTime start, core::ServiceTime end) {

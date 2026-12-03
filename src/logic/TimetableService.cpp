@@ -197,6 +197,15 @@ core::Schedule TimetableService::initializeSchedule(const core::ProjectDocument&
         rec.occurrenceId = occ.occurrenceId;
         rec.stationId = occ.stationId;
 
+        const core::Station* st = doc.railwayNetwork.getStation(occ.stationId);
+        if (st && st->isSignalBox()) {
+            rec.stopType =
+                (mode == ScheduleInitMode::Blank) ? core::StopType::None : core::StopType::Pass;
+            normalizeRecord(rec, false, false);
+            sched.records.push_back(std::move(rec));
+            continue;
+        }
+
         switch (mode) {
             case ScheduleInitMode::Blank:
                 rec.stopType = core::StopType::None;
@@ -251,8 +260,14 @@ void TimetableService::normalizeRecord(core::ScheduleRecord& rec, bool isFirst, 
 core::OperationResult<void> TimetableService::switchStopType(core::ScheduleRecord& rec,
                                                              core::StopType newType,
                                                              bool isFirst,
-                                                             bool isLast) {
-    if (newType == core::StopType::Pass && (isFirst || isLast)) {
+                                                             bool isLast,
+                                                             bool isSignalBox) {
+    if (isSignalBox && newType == core::StopType::Stop) {
+        return core::OperationResult<void>::fail(
+            "SIGNAL_BOX_STOP_FORBIDDEN",
+            "SignalBox cannot be scheduled with StopType::Stop.");
+    }
+    if (newType == core::StopType::Pass && (isFirst || isLast) && !isSignalBox) {
         return core::OperationResult<void>::fail(
             "INVALID_STOP_TYPE_ENDPOINT",
             "Origin and terminus stations cannot be set to Pass.");
@@ -290,6 +305,15 @@ core::OperationResult<void> TimetableService::switchStopType(core::ScheduleRecor
     }
     normalizeRecord(rec, isFirst, isLast);
     return core::OperationResult<void>::ok();
+}
+
+core::OperationResult<void> TimetableService::switchStopType(const core::RailwayNetwork& net,
+                                                             core::ScheduleRecord& rec,
+                                                             core::StopType newType,
+                                                             bool isFirst,
+                                                             bool isLast) {
+    const core::Station* st = net.getStation(rec.stationId);
+    return switchStopType(rec, newType, isFirst, isLast, st != nullptr && st->isSignalBox());
 }
 
 ReconcilePreview TimetableService::previewReconcile(
@@ -725,11 +749,20 @@ core::OperationResult<core::Schedule> TimetableService::applyQuickArrivalInput(
     std::size_t rowIdx,
     core::ServiceTime arrivalTime,
     bool autoFillPass,
-    core::Duration defaultDwell) {
+    core::Duration defaultDwell,
+    const core::RailwayNetwork* net) {
     const std::size_t n = sched.records.size();
     if (rowIdx >= n) {
         return core::OperationResult<core::Schedule>::fail(
             "INVALID_ROW_INDEX", "Row index is out of range.");
+    }
+    if (net != nullptr) {
+        const core::Station* st = net->getStation(sched.records[rowIdx].stationId);
+        if (st && st->isSignalBox()) {
+            return core::OperationResult<core::Schedule>::fail(
+                "SIGNAL_BOX_STOP_FORBIDDEN",
+                "SignalBox does not allow arrival/stop times.");
+        }
     }
     if (rowIdx == 0) {
         return core::OperationResult<core::Schedule>::fail(
@@ -763,7 +796,8 @@ core::OperationResult<core::Schedule> TimetableService::applyQuickDepartureInput
     const core::Schedule& sched,
     std::size_t rowIdx,
     core::ServiceTime departureTime,
-    bool autoFillPass) {
+    bool autoFillPass,
+    const core::RailwayNetwork* net) {
     const std::size_t n = sched.records.size();
     if (rowIdx >= n) {
         return core::OperationResult<core::Schedule>::fail(
@@ -781,15 +815,24 @@ core::OperationResult<core::Schedule> TimetableService::applyQuickDepartureInput
     core::Schedule next = sched;
     auto& rec = next.records[rowIdx];
     const bool isFirst = (rowIdx == 0);
-    if (rec.stopType == core::StopType::None) {
-        rec.stopType = core::StopType::Stop;
+    const bool isSignalBox =
+        (net != nullptr) &&
+        (net->getStation(rec.stationId) != nullptr && net->getStation(rec.stationId)->isSignalBox());
+    if (isSignalBox) {
+        rec.stopType = core::StopType::Pass;
+        rec.arrivalTime = std::nullopt;
+        rec.departureTime = departureTime;
+    } else {
+        if (rec.stopType == core::StopType::None) {
+            rec.stopType = core::StopType::Stop;
+        }
+        rec.departureTime = departureTime;
+        if (!isFirst && rec.stopType == core::StopType::Stop &&
+            (!rec.arrivalTime.has_value() || *rec.arrivalTime > departureTime)) {
+            rec.arrivalTime = departureTime;
+        }
+        normalizeRecord(rec, isFirst, false);
     }
-    rec.departureTime = departureTime;
-    if (!isFirst && rec.stopType == core::StopType::Stop &&
-        (!rec.arrivalTime.has_value() || *rec.arrivalTime > departureTime)) {
-        rec.arrivalTime = departureTime;
-    }
-    normalizeRecord(rec, isFirst, false);
 
     if (autoFillPass) {
         autoFillPassBetweenStops(next);
@@ -801,7 +844,8 @@ core::OperationResult<core::Schedule> TimetableService::parseClipboardGrid(
     const std::string& tsvText,
     const core::Schedule& current,
     std::size_t startRow,
-    bool autoCrossMidnight) {
+    bool autoCrossMidnight,
+    const core::RailwayNetwork* net) {
     if (startRow >= current.records.size()) {
         return core::OperationResult<core::Schedule>::fail(
             "INVALID_ROW_INDEX", "Clipboard start row is out of range.");
@@ -974,6 +1018,15 @@ core::OperationResult<core::Schedule> TimetableService::parseClipboardGrid(
             }
         }
 
+        if (net != nullptr) {
+            const core::Station* st = net->getStation(rec.stationId);
+            if (st && st->isSignalBox() && rec.stopType == core::StopType::Stop) {
+                return core::OperationResult<core::Schedule>::fail(
+                    "SIGNAL_BOX_STOP_FORBIDDEN",
+                    "Row " + std::to_string(k + 1) + ": SignalBox cannot be set to Stop.");
+            }
+        }
+
         normalizeRecord(rec, isFirst, isLast);
     }
 
@@ -1118,6 +1171,25 @@ std::vector<core::ValidationResult> TimetableService::validateTrainTimetable(
             }
         }
 
+        // SignalBox structural checks
+        if (const core::Station* st = doc.railwayNetwork.getStation(rec.stationId);
+            st && st->isSignalBox()) {
+            if (isFirst || isLast) {
+                results.push_back(makeValidation(
+                    core::ValidationSeverity::Structural,
+                    "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+                    "SignalBox cannot be the origin or destination station of a train.",
+                    {train.id, st->id}));
+            }
+            if (rec.stopType == core::StopType::Stop) {
+                results.push_back(makeValidation(
+                    core::ValidationSeverity::Structural,
+                    "SIGNAL_BOX_STOP_FORBIDDEN",
+                    "SignalBox cannot be scheduled with StopType::Stop.",
+                    {train.id, rec.occurrenceId, st->id}));
+            }
+        }
+
         // StopType semantic structural checks
         if (rec.stopType == core::StopType::None) {
             if (rec.arrivalTime.has_value() || rec.departureTime.has_value()) {
@@ -1250,6 +1322,10 @@ std::vector<StationTimetableEntry> StationTimetableService::queryStation(
     const core::ProjectDocument& doc,
     const core::StationID& stationId) {
     std::vector<StationTimetableEntry> entries;
+    if (const core::Station* st = doc.railwayNetwork.getStation(stationId);
+        st && st->isSignalBox()) {
+        return entries;
+    }
 
     for (const auto& [trainId, train] : doc.trains) {
         if (train.isTemplateOnly) {

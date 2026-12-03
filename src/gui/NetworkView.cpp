@@ -1,4 +1,5 @@
 #include "gui/NetworkView.h"
+#include "gui/AppSettings.h"
 #include "gui/GraphicsItems.h"
 #include "gui/NetworkScene.h"
 #include "gui/QtSessionBridge.h"
@@ -6,6 +7,7 @@
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QResizeEvent>
 #include <QScrollBar>
 #include <QWheelEvent>
 #include <algorithm>
@@ -24,28 +26,58 @@ NetworkView::NetworkView(NetworkScene* scene, QtSessionBridge* bridge, QWidget* 
     : QGraphicsView(scene, parent), networkScene_(scene), bridge_(bridge) {
     setRenderHint(QPainter::Antialiasing, true);
     setRenderHint(QPainter::TextAntialiasing, true);
-    setViewportUpdateMode(BoundingRectViewportUpdate);
+    setViewportUpdateMode(FullViewportUpdate);
     setTransformationAnchor(AnchorUnderMouse);
     setResizeAnchor(AnchorViewCenter);
     setDragMode(RubberBandDrag);
     setMouseTracking(true);
     setBackgroundBrush(QColor("#FFFFFF"));
 
+    connect(horizontalScrollBar(), &QScrollBar::valueChanged, this, [this](int) {
+        if (networkScene_) networkScene_->scheduleAdaptiveLodRefresh();
+        emit viewportChanged();
+    });
+    connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int) {
+        if (networkScene_) networkScene_->scheduleAdaptiveLodRefresh();
+        emit viewportChanged();
+    });
+
     if (networkScene_) {
-        connect(networkScene_, &NetworkScene::toolModeChanged, this, [this](EditorTool tool) {
-            if (!panning_ && !spacePressed_) {
-                setDragMode((tool == EditorTool::Select || tool == EditorTool::QuickSection)
-                                ? RubberBandDrag
-                                : NoDrag);
-                viewport()->setCursor(tool == EditorTool::Pan ? Qt::OpenHandCursor
-                                                              : Qt::ArrowCursor);
-            }
-        });
+        connect(networkScene_, &NetworkScene::toolModeChanged, this,
+                [this](EditorTool) { syncDragModeForState(); });
     }
+    syncDragModeForState();
 }
 
 double NetworkView::currentZoom() const {
     return transform().m11();
+}
+
+bool NetworkView::isOverviewPanZoom() const {
+    double cutoff = networkScene_
+                        ? networkScene_->renderOptions().lodConfig.overviewMaxZoom
+                        : AppSettings::instance().lodDisplayConfig().overviewMaxZoom;
+    cutoff = std::clamp(cutoff, 0.05, 3.0);
+    return currentZoom() < (cutoff - 1e-4);
+}
+
+void NetworkView::syncDragModeForState() {
+    if (panning_ || spacePressed_) {
+        setDragMode(NoDrag);
+        return;
+    }
+    const EditorTool tool = networkScene_ ? networkScene_->toolMode() : EditorTool::Select;
+    const bool overviewPan = isOverviewPanZoom();
+    const bool allowRubberBand =
+        (tool == EditorTool::Select || tool == EditorTool::QuickSection) && !overviewPan;
+    setDragMode(allowRubberBand ? RubberBandDrag : NoDrag);
+    if (tool == EditorTool::Pan || ((tool == EditorTool::Select || tool == EditorTool::QuickSection) && overviewPan)) {
+        viewport()->setCursor(Qt::OpenHandCursor);
+    } else if (tool == EditorTool::SlideAlongSection) {
+        viewport()->setCursor(Qt::SizeAllCursor);
+    } else {
+        viewport()->setCursor(Qt::ArrowCursor);
+    }
 }
 
 void NetworkView::zoomBy(double factor) {
@@ -54,7 +86,10 @@ void NetworkView::zoomBy(double factor) {
     if (std::abs(next - cur) < 1e-6) return;
     const double applied = next / cur;
     scale(applied, applied);
+    syncDragModeForState();
+    if (networkScene_) networkScene_->refreshAdaptiveLodNow();
     emit zoomChanged(currentZoom());
+    emit viewportChanged();
 }
 
 void NetworkView::setZoomFactor(double zoom) {
@@ -62,7 +97,10 @@ void NetworkView::setZoomFactor(double zoom) {
     QTransform t;
     t.scale(clamped, clamped);
     setTransform(t);
+    syncDragModeForState();
+    if (networkScene_) networkScene_->refreshAdaptiveLodNow();
     emit zoomChanged(currentZoom());
+    emit viewportChanged();
 }
 
 void NetworkView::resetZoom100() {
@@ -85,8 +123,11 @@ void NetworkView::fitToContent() {
     fitInView(bounds, Qt::KeepAspectRatio);
     if (currentZoom() > kMaxZoom) setZoomFactor(kMaxZoom);
     if (currentZoom() < kMinZoom) setZoomFactor(kMinZoom);
+    syncDragModeForState();
     ensureViewportWithinScene();
+    if (networkScene_) networkScene_->refreshAdaptiveLodNow();
     emit zoomChanged(currentZoom());
+    emit viewportChanged();
 }
 
 void NetworkView::zoomToSelection() {
@@ -103,7 +144,10 @@ void NetworkView::zoomToSelection() {
     bounds.adjust(-100, -100, 100, 100);
     fitInView(bounds, Qt::KeepAspectRatio);
     if (currentZoom() > 2.5) setZoomFactor(2.5);
+    syncDragModeForState();
+    if (networkScene_) networkScene_->refreshAdaptiveLodNow();
     emit zoomChanged(currentZoom());
+    emit viewportChanged();
 }
 
 void NetworkView::centerOnEntity(const core::StationID& stationId) {
@@ -112,12 +156,16 @@ void NetworkView::centerOnEntity(const core::StationID& stationId) {
         centerOn(stItem);
         scene()->clearSelection();
         stItem->setSelected(true);
+        networkScene_->refreshAdaptiveLodNow();
+        emit viewportChanged();
         return;
     }
     if (auto* secItem = networkScene_->findSectionItem(stationId)) {
         centerOn(secItem);
         scene()->clearSelection();
         secItem->setSelected(true);
+        networkScene_->refreshAdaptiveLodNow();
+        emit viewportChanged();
     }
 }
 
@@ -175,12 +223,18 @@ void NetworkView::wheelEvent(QWheelEvent* event) {
 }
 
 void NetworkView::mousePressEvent(QMouseEvent* event) {
+    const EditorTool tool = networkScene_ ? networkScene_->toolMode() : EditorTool::Select;
+    const bool selectOrQuick = (tool == EditorTool::Select || tool == EditorTool::QuickSection);
+    const bool overviewBlankPan = (event->button() == Qt::LeftButton && !spacePressed_ &&
+                                   selectOrQuick && isOverviewPanZoom() &&
+                                   itemAt(event->pos()) == nullptr);
     const bool panMode =
         (event->button() == Qt::MiddleButton) ||
         (event->button() == Qt::LeftButton &&
-         (spacePressed_ || (networkScene_ && networkScene_->toolMode() == EditorTool::Pan)));
+         (spacePressed_ || tool == EditorTool::Pan || overviewBlankPan));
     if (panMode) {
         panning_ = true;
+        setDragMode(NoDrag);
         panStartPos_ = event->pos();
         panStartHScroll_ = horizontalScrollBar()->value();
         panStartVScroll_ = verticalScrollBar()->value();
@@ -234,9 +288,7 @@ void NetworkView::mouseReleaseEvent(QMouseEvent* event) {
     if (panning_ &&
         (event->button() == Qt::MiddleButton || event->button() == Qt::LeftButton)) {
         panning_ = false;
-        const bool stillPan =
-            spacePressed_ || (networkScene_ && networkScene_->toolMode() == EditorTool::Pan);
-        viewport()->setCursor(stillPan ? Qt::OpenHandCursor : Qt::ArrowCursor);
+        syncDragModeForState();
         event->accept();
         return;
     }
@@ -255,19 +307,25 @@ void NetworkView::keyPressEvent(QKeyEvent* event) {
 }
 
 void NetworkView::keyReleaseEvent(QKeyEvent* event) {
+    if (event->key() == Qt::Key_Alt && networkScene_ && networkScene_->isDraggingStations()) {
+        event->accept();
+        return;
+    }
     if (event->key() == Qt::Key_Space && !event->isAutoRepeat()) {
         spacePressed_ = false;
         if (!panning_ && networkScene_) {
-            const EditorTool t = networkScene_->toolMode();
-            setDragMode((t == EditorTool::Select || t == EditorTool::QuickSection)
-                            ? RubberBandDrag
-                            : NoDrag);
-            viewport()->setCursor(t == EditorTool::Pan ? Qt::OpenHandCursor : Qt::ArrowCursor);
+            syncDragModeForState();
         }
         event->accept();
         return;
     }
     QGraphicsView::keyReleaseEvent(event);
+}
+
+void NetworkView::resizeEvent(QResizeEvent* event) {
+    QGraphicsView::resizeEvent(event);
+    if (networkScene_) networkScene_->scheduleAdaptiveLodRefresh();
+    emit viewportChanged();
 }
 
 }  // namespace railweave::gui
