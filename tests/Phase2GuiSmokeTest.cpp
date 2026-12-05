@@ -11,6 +11,7 @@
 #include "gui/Panels.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/SignalBoxEditorDialog.h"
+#include "gui/TrainPanels.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -18,6 +19,7 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileInfo>
+#include <QGraphicsSceneHoverEvent>
 #include <QGraphicsSceneMouseEvent>
 #include <QKeyEvent>
 #include <QListWidget>
@@ -1319,6 +1321,114 @@ int main(int argc, char* argv[]) {
         QApplication::processEvents();
         assert(!wUi.minimap()->isExpanded());
         assert(!wUi.minimap()->isVisible());
+
+        // 18.4 悬停与选中双状态区分高亮 + 车站时刻表随画布选站联动（信号场/多选/空选保持原站）
+        Section secU12;
+        secU12.id = "SEC_U12";
+        secU12.name = "U1-U2";
+        secU12.sectionNetId = RailwayNetwork::kDefaultNetId;
+        secU12.startStationId = "U1";
+        secU12.endStationId = "U2";
+        secU12.direction = SectionDirection::Bidirectional;
+        assert(bu->execute(std::make_unique<CreateSectionCommand>(secU12, layU), false).success);
+
+        Station sbU;
+        sbU.id = "SB_U";
+        sbU.name = "甲乙信号场";
+        sbU.kind = StationKind::SignalBox;
+        sbU.level = 1;
+        assert(bu->execute(std::make_unique<CreateStationCommand>(sbU, layU, Point2D{90.0, 60.0}),
+                           false)
+                   .success);
+        QApplication::processEvents();
+
+        u1Item = su->findStationItem("U1");
+        u2Item = su->findStationItem("U2");
+        auto* secU12Item = su->findSectionItem("SEC_U12");
+        auto* sbUItem = su->findStationItem("SB_U");
+        assert(u1Item != nullptr && u2Item != nullptr && secU12Item != nullptr && sbUItem != nullptr);
+
+        su->clearSelection();
+        QApplication::processEvents();
+        assert(!u1Item->isMouseHovered() && !u1Item->isSelected());
+        assert(!secU12Item->isMouseHovered() && !secU12Item->isSelected());
+
+        vu->setZoomFactor(1.0);
+        vu->centerOn(90.0, 0.0);
+        QApplication::processEvents();
+
+        QPointF lastScenePt(0.0, -120.0);
+        auto sendHoverMove = [&](const QPointF& scenePt) {
+            const QPoint vpPos = vu->mapFromScene(scenePt);
+            assert(vu->viewport()->rect().contains(vpPos));
+            QGraphicsSceneHoverEvent hoverEv(QEvent::GraphicsSceneHoverMove);
+            hoverEv.setScenePos(scenePt);
+            hoverEv.setLastScenePos(lastScenePt);
+            hoverEv.setScreenPos(vu->viewport()->mapToGlobal(vpPos));
+            hoverEv.setLastScreenPos(vu->viewport()->mapToGlobal(vu->mapFromScene(lastScenePt)));
+            QApplication::sendEvent(su, &hoverEv);
+            lastScenePt = scenePt;
+            QApplication::processEvents();
+        };
+
+        // 悬停车站 U1：仅进入悬停态，不改变已选中态
+        sendHoverMove(QPointF(0.0, 0.0));
+        assert(u1Item->isMouseHovered());
+        assert(!u1Item->isSelected());
+
+        // 移至区间 SEC_U12 中点：U1 退出悬停态，区间进入悬停态
+        sendHoverMove(QPointF(90.0, 0.0));
+        assert(!u1Item->isMouseHovered());
+        assert(secU12Item->isMouseHovered());
+        assert(!secU12Item->isSelected());
+
+        // 移至空白处：两者均退出悬停态
+        sendHoverMove(QPointF(90.0, -120.0));
+        assert(!u1Item->isMouseHovered());
+        assert(!secU12Item->isMouseHovered());
+
+        // 单击/选中 U1 与区间：进入 confirmed selected 状态且互不混淆
+        u1Item->setSelected(true);
+        QApplication::processEvents();
+        assert(u1Item->isSelected() && !u1Item->isMouseHovered());
+        secU12Item->setSelected(true);
+        QApplication::processEvents();
+        assert(secU12Item->isSelected() && !secU12Item->isMouseHovered());
+
+        // 车站时刻表自动同步画布单选车站
+        su->clearSelection();
+        u2Item->setSelected(true);
+        wUi.openSecondaryDrawer(DrawerPage::StationTimetable);
+        QApplication::processEvents();
+        auto* sttPage = wUi.secondaryDrawer()->stationTimetablePage();
+        assert(sttPage != nullptr);
+        assert(sttPage->selectedStationId() == "U2");
+
+        // 画布切换单选 U1：自动联动至 U1
+        u2Item->setSelected(false);
+        u1Item->setSelected(true);
+        QApplication::processEvents();
+        assert(sttPage->selectedStationId() == "U1");
+
+        // 点击空白 / 信号场 / 区间 / 多选：保留当前显示车站 U1 不被重置
+        su->clearSelection();
+        QApplication::processEvents();
+        assert(sttPage->selectedStationId() == "U1");
+
+        sbUItem->setSelected(true);
+        QApplication::processEvents();
+        assert(sttPage->selectedStationId() == "U1");
+
+        sbUItem->setSelected(false);
+        secU12Item->setSelected(true);
+        QApplication::processEvents();
+        assert(sttPage->selectedStationId() == "U1");
+
+        secU12Item->setSelected(false);
+        u1Item->setSelected(true);
+        u2Item->setSelected(true);
+        QApplication::processEvents();
+        assert(sttPage->selectedStationId() == "U1");
     }
 
     fs::remove_all(tempDir);

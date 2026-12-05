@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Data.h"
+#include "gui/TrainPickerWidget.h"
 
 #include <QColor>
 #include <QDialog>
@@ -160,6 +161,11 @@ public:
 
     core::TrainID selectedTrainId() const;
     QTreeWidget* trainTree() const { return tree_; }
+    QCheckBox* groupByTypeCheck() const { return groupByTypeCheck_; }
+    QCheckBox* foldDerivedCheck() const { return foldDerivedCheck_; }
+    QToolButton* filterMenuButton() const { return filterMenuBtn_; }
+    const TrainFilterCriteria& filterCriteria() const { return filterCriteria_; }
+    void setFilterCriteria(const TrainFilterCriteria& criteria);
 
 public slots:
     void refresh();
@@ -184,6 +190,7 @@ private slots:
     void onManageRanges();
     void onDeleteTrains();
     void onExpandAll();
+    void onCollapseSubTypes();
     void onCollapseAll();
 
 private:
@@ -197,12 +204,18 @@ private:
     bool populating_ = false;
     std::unordered_set<core::TrainID> knownParentIds_;
     std::unordered_set<core::TrainID> collapsedParentIds_;
+    std::unordered_set<std::string> collapsedGroupKeys_;
+    TrainFilterCriteria filterCriteria_;
 
     QLineEdit* searchEdit_ = nullptr;
+    QToolButton* filterMenuBtn_ = nullptr;
     QComboBox* typeFilterCombo_ = nullptr;
     QComboBox* dirFilterCombo_ = nullptr;
     QComboBox* statusFilterCombo_ = nullptr;
+    QCheckBox* groupByTypeCheck_ = nullptr;
+    QCheckBox* foldDerivedCheck_ = nullptr;
     QPushButton* expandAllBtn_ = nullptr;
+    QPushButton* collapseSubTypesBtn_ = nullptr;
     QPushButton* collapseAllBtn_ = nullptr;
     QTreeWidget* tree_ = nullptr;
 
@@ -291,6 +304,7 @@ public:
     explicit StationTimetablePage(QtSessionBridge* bridge, QWidget* parent = nullptr);
 
     JapaneseStationTimetableWidget* timetableWidget() const { return timetableWidget_; }
+    core::StationID selectedStationId() const;
 
 public slots:
     void refresh();

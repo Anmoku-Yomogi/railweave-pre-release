@@ -119,6 +119,7 @@ private:
     void addRecentFile(const QString& filePath);
     void applyFormatterCommand(std::unique_ptr<app::EditorCommand> cmd);
     void updateFormattingActionsState();
+    void syncStationTimetableFromSelection();
     void syncLeftRailToolSlot(EditorTool tool);
     void syncLeftRailDrawerButtons(std::optional<DrawerPage> activePage);
     void toggleDrawerPage(DrawerPage page);

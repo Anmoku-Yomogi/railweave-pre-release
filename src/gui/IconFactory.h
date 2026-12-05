@@ -56,6 +56,7 @@ enum class IconId {
     ZoomIn,
     ZoomOut,
     ZoomFit,
+    Filter,
     WorkspaceNetwork,
     WorkspaceScheduling
 };

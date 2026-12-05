@@ -170,7 +170,8 @@ public:
     bool isLocked() const { return locked_; }
     bool isKeyObject() const { return keyObject_; }
     bool isHighlighted() const { return highlighted_; }
-    bool isHoverHighlighted() const { return hoverHighlight_; }
+    bool isHoverHighlighted() const { return hoverHighlight_ || mouseHovered_; }
+    bool isMouseHovered() const { return mouseHovered_; }
     NetworkScene* networkScene() const { return scene_; }
     StationLabelItem* labelItem() const { return labelItem_; }
 
@@ -192,6 +193,8 @@ protected:
     void mousePressEvent(QGraphicsSceneMouseEvent* event) override;
     void mouseReleaseEvent(QGraphicsSceneMouseEvent* event) override;
     void mouseDoubleClickEvent(QGraphicsSceneMouseEvent* event) override;
+    void hoverEnterEvent(QGraphicsSceneHoverEvent* event) override;
+    void hoverLeaveEvent(QGraphicsSceneHoverEvent* event) override;
 
 private:
     core::StationID stationId_;
@@ -209,6 +212,7 @@ private:
     bool keyObject_ = false;
     bool highlighted_ = false;
     bool hoverHighlight_ = false;
+    bool mouseHovered_ = false;
     bool updatingFromModel_ = false;
     QPointF dragStartPos_;
 };
@@ -222,6 +226,7 @@ public:
 
     int type() const override { return Type; }
     const core::SectionID& sectionId() const { return sectionId_; }
+    bool isMouseHovered() const { return mouseHovered_; }
 
     void syncFromModel(const core::ProjectDocument& doc,
                        const core::NetworkLayout& layout,
@@ -235,6 +240,10 @@ public:
     void paint(QPainter* painter,
                const QStyleOptionGraphicsItem* option,
                QWidget* widget) override;
+
+protected:
+    void hoverEnterEvent(QGraphicsSceneHoverEvent* event) override;
+    void hoverLeaveEvent(QGraphicsSceneHoverEvent* event) override;
 
 private:
     struct ArrowMarker {
@@ -260,6 +269,7 @@ private:
     double lineWidth_ = 4.5;
     bool highlighted_ = false;
     bool dimmed_ = false;
+    bool mouseHovered_ = false;
 };
 
 /// 选中区间后显示的贝塞尔曲线控制点手柄。

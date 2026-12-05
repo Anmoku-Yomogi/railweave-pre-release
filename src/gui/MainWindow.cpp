@@ -272,6 +272,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
     connect(scene_, &NetworkScene::entitySelectionChanged, this,
             &MainWindow::updateFormattingActionsState);
+    connect(scene_, &NetworkScene::entitySelectionChanged, this,
+            &MainWindow::syncStationTimetableFromSelection);
     connect(bridge_, &QtSessionBridge::dataChanged, this,
             &MainWindow::updateFormattingActionsState);
     connect(bridge_, &QtSessionBridge::documentReset, this,
@@ -1072,6 +1074,24 @@ void MainWindow::updateFormattingActionsState() {
     if (btnFmtTidy_) btnFmtTidy_->setEnabled(true);
 }
 
+void MainWindow::syncStationTimetableFromSelection() {
+    if (!secondaryDrawer_ || !secondaryDrawer_->isVisible() ||
+        secondaryDrawer_->currentPage() != DrawerPage::StationTimetable || !scene_ || !bridge_) {
+        return;
+    }
+    const auto selStations = scene_->selectedStationIds();
+    if (selStations.size() != 1) {
+        return;
+    }
+    const core::Station* st = bridge_->document().railwayNetwork.getStation(selStations.front());
+    if (!st || st->isSignalBox()) {
+        return;
+    }
+    if (StationTimetablePage* stp = secondaryDrawer_->stationTimetablePage()) {
+        stp->selectStation(st->id);
+    }
+}
+
 void MainWindow::openSecondaryDrawer(DrawerPage page) {
     if (workspaceMode_ != WorkspaceMode::Network) {
         setWorkspaceMode(WorkspaceMode::Network);
@@ -1080,6 +1100,9 @@ void MainWindow::openSecondaryDrawer(DrawerPage page) {
     positionFloatingPropertyDrawer();
     secondaryDrawer_->raise();
     syncLeftRailDrawerButtons(page);
+    if (page == DrawerPage::StationTimetable) {
+        syncStationTimetableFromSelection();
+    }
 }
 
 void MainWindow::closeSecondaryDrawer() {

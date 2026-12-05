@@ -1,6 +1,7 @@
 #include "gui/TrainPanels.h"
 #include "app/Commands.h"
 #include "app/TrainCommands.h"
+#include "gui/IconFactory.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/StationSearchUtils.h"
 #include "gui/TimetableEditorDialog.h"
@@ -27,6 +28,7 @@
 #include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QMetaMethod>
 #include <QMouseEvent>
@@ -51,6 +53,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -1781,15 +1784,44 @@ void TrainsPage::buildUi() {
     searchEdit_->setPlaceholderText(QStringLiteral("搜索车次/名称..."));
     searchEdit_->setClearButtonEnabled(true);
 
+    filterMenuBtn_ = new QToolButton(this);
+    filterMenuBtn_->setIcon(IconFactory::make(IconId::Filter));
+    filterMenuBtn_->setIconSize(QSize(15, 15));
+    filterMenuBtn_->setCheckable(true);
+    filterMenuBtn_->setFixedSize(26, 26);
+    filterMenuBtn_->setCursor(Qt::PointingHandCursor);
+    filterMenuBtn_->setToolTip(QStringLiteral("漏斗筛选（按线路 / 种别等级 / 号段）"));
+    filterMenuBtn_->setStyleSheet(QStringLiteral(
+        "QToolButton { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 5px; padding: 2px; }"
+        "QToolButton:hover { background: #F1F5F9; border-color: #94A3B8; }"
+        "QToolButton:checked { background: #EFF6FF; border-color: #3B82F6; color: #1D4ED8; }"));
+    connect(filterMenuBtn_, &QToolButton::clicked, this, [this]() {
+        if (!bridge_) return;
+        {
+            QSignalBlocker blk(filterMenuBtn_);
+            filterMenuBtn_->setChecked(filterCriteria_.isActive());
+        }
+        auto* menu = new QMenu(filterMenuBtn_);
+        menu->setAttribute(Qt::WA_DeleteOnClose, true);
+        populateTrainFilterMenu(menu, bridge_->document(), filterCriteria_,
+                                [this](TrainFilterCriteria next) { setFilterCriteria(next); });
+        menu->popup(filterMenuBtn_->mapToGlobal(QPoint(0, filterMenuBtn_->height() + 2)));
+    });
+
     expandAllBtn_ = new QPushButton(QStringLiteral("展开"), this);
-    expandAllBtn_->setToolTip(QStringLiteral("全部展开派生子车次"));
+    expandAllBtn_->setToolTip(QStringLiteral("全部展开种别与派生子车次"));
+    collapseSubTypesBtn_ = new QPushButton(QStringLiteral("折子"), this);
+    collapseSubTypesBtn_->setToolTip(QStringLiteral("展开父种别并折叠子种别与派生子车次"));
     collapseAllBtn_ = new QPushButton(QStringLiteral("折叠"), this);
-    collapseAllBtn_->setToolTip(QStringLiteral("全部折叠派生子车次"));
+    collapseAllBtn_->setToolTip(QStringLiteral("全部折叠种别与派生子车次"));
     connect(expandAllBtn_, &QPushButton::clicked, this, &TrainsPage::onExpandAll);
+    connect(collapseSubTypesBtn_, &QPushButton::clicked, this, &TrainsPage::onCollapseSubTypes);
     connect(collapseAllBtn_, &QPushButton::clicked, this, &TrainsPage::onCollapseAll);
 
     searchRow->addWidget(searchEdit_, 1);
+    searchRow->addWidget(filterMenuBtn_);
     searchRow->addWidget(expandAllBtn_);
+    searchRow->addWidget(collapseSubTypesBtn_);
     searchRow->addWidget(collapseAllBtn_);
     root->addLayout(searchRow);
 
@@ -1808,6 +1840,13 @@ void TrainsPage::buildUi() {
     statusFilterCombo_->addItem(QStringLiteral("全部状态"), 0);
     statusFilterCombo_->addItem(QStringLiteral("仅无路径"), 1);
     statusFilterCombo_->addItem(QStringLiteral("仅时刻未完成"), 2);
+
+    groupByTypeCheck_ = new QCheckBox(QStringLiteral("按种别"), this);
+    groupByTypeCheck_->setChecked(true);
+    groupByTypeCheck_->setToolTip(QStringLiteral("按父种别 -> 子种别分级折叠展示列车"));
+    foldDerivedCheck_ = new QCheckBox(QStringLiteral("折派生"), this);
+    foldDerivedCheck_->setChecked(true);
+    foldDerivedCheck_->setToolTip(QStringLiteral("勾选后将同基底派生子车次折叠到基底列车下"));
 
     connect(searchEdit_, &QLineEdit::textChanged, this, &TrainsPage::refresh);
     connect(typeFilterCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
@@ -1828,10 +1867,18 @@ void TrainsPage::buildUi() {
                     refresh();
                 }
             });
+    connect(groupByTypeCheck_, &QCheckBox::toggled, this, [this](bool) {
+        if (!populating_) refresh();
+    });
+    connect(foldDerivedCheck_, &QCheckBox::toggled, this, [this](bool) {
+        if (!populating_) refresh();
+    });
 
     filterRow->addWidget(typeFilterCombo_, 1);
     filterRow->addWidget(dirFilterCombo_, 1);
     filterRow->addWidget(statusFilterCombo_, 1);
+    filterRow->addWidget(groupByTypeCheck_);
+    filterRow->addWidget(foldDerivedCheck_);
     root->addLayout(filterRow);
 
     // 2. 操作工具栏（双行简明按钮，避免窄栏文字溢出）
@@ -1920,6 +1967,11 @@ void TrainsPage::buildUi() {
         if (populating_ || !item) {
             return;
         }
+        const QString gKey = item->data(0, Qt::UserRole + 2).toString();
+        if (!gKey.isEmpty()) {
+            collapsedGroupKeys_.insert(gKey.toStdString());
+            return;
+        }
         const core::TrainID tid =
             QtSessionBridge::fromQString(item->data(1, Qt::UserRole).toString());
         if (!tid.empty()) {
@@ -1928,6 +1980,11 @@ void TrainsPage::buildUi() {
     });
     connect(tree_, &QTreeWidget::itemExpanded, this, [this](QTreeWidgetItem* item) {
         if (populating_ || !item) {
+            return;
+        }
+        const QString gKey = item->data(0, Qt::UserRole + 2).toString();
+        if (!gKey.isEmpty()) {
+            collapsedGroupKeys_.erase(gKey.toStdString());
             return;
         }
         const core::TrainID tid =
@@ -1990,13 +2047,32 @@ void TrainsPage::repopulateFilterCombos(const core::ProjectDocument& doc) {
     dirFilterCombo_->setCurrentIndex(dirIdx >= 0 ? dirIdx : 0);
 }
 
+void TrainsPage::setFilterCriteria(const TrainFilterCriteria& criteria) {
+    filterCriteria_ = criteria;
+    if (filterMenuBtn_) {
+        QSignalBlocker blk(filterMenuBtn_);
+        filterMenuBtn_->setChecked(filterCriteria_.isActive());
+        if (bridge_ && filterCriteria_.isActive()) {
+            filterMenuBtn_->setToolTip(
+                QStringLiteral("已启用筛选：%1（点击修改）")
+                    .arg(formatTrainFilterSummary(bridge_->document(), filterCriteria_)));
+        } else {
+            filterMenuBtn_->setToolTip(QStringLiteral("漏斗筛选（按线路 / 种别等级 / 号段）"));
+        }
+    }
+    refresh();
+}
+
 void TrainsPage::populateTree(const core::ProjectDocument& doc) {
     const QString query = searchEdit_->text().trimmed();
     const QString filterTypeId = typeFilterCombo_->currentData().toString();
     const QString filterDir = dirFilterCombo_->currentData().toString();
     const int statusFilter = statusFilterCombo_->currentData().toInt();
     const bool hasActiveFilter = !query.isEmpty() || !filterTypeId.isEmpty() ||
-                                 !filterDir.isEmpty() || statusFilter != 0;
+                                 !filterDir.isEmpty() || statusFilter != 0 ||
+                                 filterCriteria_.isActive();
+    const bool groupByType = !groupByTypeCheck_ || groupByTypeCheck_->isChecked();
+    const bool foldDerived = !foldDerivedCheck_ || foldDerivedCheck_->isChecked();
 
     auto matchesFilter = [&](const core::Train& tr) -> bool {
         const QString numQ = QtSessionBridge::toQString(tr.trainNumber);
@@ -2010,6 +2086,9 @@ void TrainsPage::populateTree(const core::ProjectDocument& doc) {
             return false;
         }
         if (!filterDir.isEmpty() && QtSessionBridge::toQString(tr.directionLabel) != filterDir) {
+            return false;
+        }
+        if (!trainMatchesCriteria(doc, tr, filterCriteria_)) {
             return false;
         }
         if (statusFilter == 1 && tr.route.occurrences.size() >= 2) {
@@ -2043,25 +2122,10 @@ void TrainsPage::populateTree(const core::ProjectDocument& doc) {
         return false;
     };
 
-    std::vector<const core::Train*> roots;
-    std::unordered_map<core::TrainID, std::vector<const core::Train*>> childrenByParent;
-    for (const auto& [tid, tr] : doc.trains) {
-        (void)tid;
-        if (tr.baseTrainId.has_value() && !tr.baseTrainId->empty() &&
-            *tr.baseTrainId != tr.id && doc.trains.count(*tr.baseTrainId) > 0 &&
-            !hasCycle(tr)) {
-            childrenByParent[*tr.baseTrainId].push_back(&tr);
-        } else {
-            roots.push_back(&tr);
-        }
-    }
-
-    auto sortRoots = [](std::vector<const core::Train*>& vec) {
+    auto sortTrainsNum = [](std::vector<const core::Train*>& vec) {
         std::sort(vec.begin(), vec.end(),
                   [](const core::Train* a, const core::Train* b) {
-                      if (a->trainNumber != b->trainNumber) {
-                          return a->trainNumber < b->trainNumber;
-                      }
+                      if (a->trainNumber != b->trainNumber) return a->trainNumber < b->trainNumber;
                       return a->id < b->id;
                   });
     };
@@ -2077,11 +2141,6 @@ void TrainsPage::populateTree(const core::ProjectDocument& doc) {
                       return a->id < b->id;
                   });
     };
-    sortRoots(roots);
-    for (auto& [pid, list] : childrenByParent) {
-        (void)pid;
-        sortChildren(list);
-    }
 
     auto makeTreeItem = [&](const core::Train& tr,
                             bool isChild,
@@ -2172,50 +2231,23 @@ void TrainsPage::populateTree(const core::ProjectDocument& doc) {
         return item;
     };
 
-    auto buildFilteredSubtree = [&](auto& self,
-                                    const core::Train& tr,
-                                    bool isChild) -> QTreeWidgetItem* {
-        const auto childIt = childrenByParent.find(tr.id);
-        const std::size_t totalChildCount =
-            (childIt != childrenByParent.end()) ? childIt->second.size() : 0;
-
-        std::vector<QTreeWidgetItem*> childItems;
-        if (childIt != childrenByParent.end()) {
-            childItems.reserve(childIt->second.size());
-            for (const core::Train* child : childIt->second) {
-                if (QTreeWidgetItem* ci = self(self, *child, true)) {
-                    childItems.push_back(ci);
-                }
-            }
-        }
-
-        const bool selfMatches = matchesFilter(tr);
-        if (hasActiveFilter && !selfMatches && childItems.empty()) {
-            return nullptr;
-        }
-
-        QTreeWidgetItem* item = makeTreeItem(tr, isChild, totalChildCount);
-        for (QTreeWidgetItem* ci : childItems) {
-            item->addChild(ci);
-        }
-
-        if (totalChildCount > 0) {
-            knownParentIds_.insert(tr.id);
-        }
-        return item;
-    };
-
     auto applyExpandState = [&](auto& self, QTreeWidgetItem* item) -> void {
         if (!item) {
             return;
         }
         if (item->childCount() > 0) {
-            const core::TrainID tid =
-                QtSessionBridge::fromQString(item->data(1, Qt::UserRole).toString());
-            if (hasActiveFilter) {
-                item->setExpanded(true);
+            const QString gKey = item->data(0, Qt::UserRole + 2).toString();
+            if (!gKey.isEmpty()) {
+                item->setExpanded(hasActiveFilter ||
+                                  collapsedGroupKeys_.count(gKey.toStdString()) == 0);
             } else {
-                item->setExpanded(collapsedParentIds_.count(tid) == 0);
+                const core::TrainID tid =
+                    QtSessionBridge::fromQString(item->data(1, Qt::UserRole).toString());
+                if (hasActiveFilter) {
+                    item->setExpanded(true);
+                } else {
+                    item->setExpanded(collapsedParentIds_.count(tid) == 0);
+                }
             }
             for (int i = 0; i < item->childCount(); ++i) {
                 self(self, item->child(i));
@@ -2223,11 +2255,209 @@ void TrainsPage::populateTree(const core::ProjectDocument& doc) {
         }
     };
 
+    auto appendTrainsBucket = [&](QTreeWidgetItem* parentContainer,
+                                  const std::vector<const core::Train*>& bucket) -> int {
+        if (bucket.empty()) return 0;
+        std::vector<QTreeWidgetItem*> built;
+        if (!foldDerived) {
+            std::vector<const core::Train*> matched;
+            for (const core::Train* tr : bucket) {
+                if (matchesFilter(*tr)) matched.push_back(tr);
+            }
+            sortTrainsNum(matched);
+            for (const core::Train* tr : matched) {
+                built.push_back(makeTreeItem(*tr, false, 0));
+            }
+        } else {
+            std::unordered_set<core::TrainID> idsInBucket;
+            for (const core::Train* tr : bucket) idsInBucket.insert(tr->id);
+
+            std::vector<const core::Train*> roots;
+            std::unordered_map<core::TrainID, std::vector<const core::Train*>> childrenByParent;
+            for (const core::Train* tr : bucket) {
+                if (tr->baseTrainId.has_value() && !tr->baseTrainId->empty() &&
+                    *tr->baseTrainId != tr->id && idsInBucket.count(*tr->baseTrainId) > 0 &&
+                    !hasCycle(*tr)) {
+                    childrenByParent[*tr->baseTrainId].push_back(tr);
+                } else {
+                    roots.push_back(tr);
+                }
+            }
+            sortTrainsNum(roots);
+            for (auto& [pid, list] : childrenByParent) {
+                (void)pid;
+                sortChildren(list);
+            }
+
+            auto buildSub = [&](auto& self, const core::Train& tr,
+                                bool isChild) -> QTreeWidgetItem* {
+                const auto childIt = childrenByParent.find(tr.id);
+                const std::size_t totalChildCount =
+                    (childIt != childrenByParent.end()) ? childIt->second.size() : 0;
+
+                std::vector<QTreeWidgetItem*> childItems;
+                if (childIt != childrenByParent.end()) {
+                    childItems.reserve(childIt->second.size());
+                    for (const core::Train* child : childIt->second) {
+                        if (QTreeWidgetItem* ci = self(self, *child, true)) {
+                            childItems.push_back(ci);
+                        }
+                    }
+                }
+                if (hasActiveFilter && !matchesFilter(tr) && childItems.empty()) {
+                    return nullptr;
+                }
+                QTreeWidgetItem* node = makeTreeItem(tr, isChild, totalChildCount);
+                for (QTreeWidgetItem* ci : childItems) {
+                    node->addChild(ci);
+                }
+                if (totalChildCount > 0) {
+                    knownParentIds_.insert(tr.id);
+                }
+                return node;
+            };
+
+            for (const core::Train* r : roots) {
+                if (QTreeWidgetItem* node = buildSub(buildSub, *r, false)) {
+                    built.push_back(node);
+                }
+            }
+        }
+
+        int totalLeafCount = 0;
+        std::function<int(QTreeWidgetItem*)> countLeaves = [&](QTreeWidgetItem* it) {
+            int c = 1;
+            for (int i = 0; i < it->childCount(); ++i) c += countLeaves(it->child(i));
+            return c;
+        };
+        for (QTreeWidgetItem* node : built) {
+            totalLeafCount += countLeaves(node);
+            if (parentContainer) {
+                parentContainer->addChild(node);
+            } else {
+                tree_->addTopLevelItem(node);
+            }
+        }
+        return totalLeafCount;
+    };
+
     tree_->clear();
-    for (const core::Train* rootTrain : roots) {
-        if (QTreeWidgetItem* rootItem = buildFilteredSubtree(buildFilteredSubtree, *rootTrain, false)) {
-            tree_->addTopLevelItem(rootItem);
-            applyExpandState(applyExpandState, rootItem);
+    if (!groupByType) {
+        std::vector<const core::Train*> allTrains;
+        allTrains.reserve(doc.trains.size());
+        for (const auto& [tid, tr] : doc.trains) {
+            (void)tid;
+            allTrains.push_back(&tr);
+        }
+        appendTrainsBucket(nullptr, allTrains);
+        for (int i = 0; i < tree_->topLevelItemCount(); ++i) {
+            applyExpandState(applyExpandState, tree_->topLevelItem(i));
+        }
+        return;
+    }
+
+    // 按 父种别 -> 子种别 分级分组
+    std::unordered_map<core::TrainTypeID, std::vector<const core::Train*>> trainsByType;
+    std::vector<const core::Train*> uncategorizedTrains;
+    for (const auto& [tid, tr] : doc.trains) {
+        (void)tid;
+        if (!tr.trainTypeId.empty() && doc.trainTypes.count(tr.trainTypeId) > 0) {
+            trainsByType[tr.trainTypeId].push_back(&tr);
+        } else {
+            uncategorizedTrains.push_back(&tr);
+        }
+    }
+
+    std::vector<const core::TrainType*> parentTypes;
+    std::unordered_map<core::TrainTypeID, std::vector<const core::TrainType*>> childTypesByParent;
+    for (const auto& [tid, tt] : doc.trainTypes) {
+        (void)tid;
+        const bool hasValidParent = tt.parentTypeId.has_value() && !tt.parentTypeId->empty() &&
+                                    *tt.parentTypeId != tt.id &&
+                                    doc.trainTypes.count(*tt.parentTypeId) > 0;
+        if (hasValidParent) {
+            childTypesByParent[*tt.parentTypeId].push_back(&tt);
+        } else {
+            parentTypes.push_back(&tt);
+        }
+    }
+    auto sortTypes = [](std::vector<const core::TrainType*>& vec) {
+        std::sort(vec.begin(), vec.end(),
+                  [](const core::TrainType* a, const core::TrainType* b) {
+                      if (a->level != b->level) return a->level > b->level;
+                      if (a->name != b->name) return a->name < b->name;
+                      return a->id < b->id;
+                  });
+    };
+    sortTypes(parentTypes);
+    for (auto& [pid, children] : childTypesByParent) {
+        (void)pid;
+        sortTypes(children);
+    }
+
+    auto makeTypeRow = [&](const core::TrainType& tt, bool isChildType) -> QTreeWidgetItem* {
+        auto* item = new QTreeWidgetItem();
+        const QColor c(QtSessionBridge::toQString(doc.getEffectiveTrainTypeColor(tt.id)));
+        item->setIcon(0, makeColorSwatchIcon(c));
+        item->setText(0, QtSessionBridge::toQString(tt.diaName));
+        item->setText(1, QtSessionBridge::toQString(tt.name));
+        item->setData(0, Qt::UserRole + 2,
+                      QStringLiteral("type:%1").arg(QtSessionBridge::toQString(tt.id)));
+        item->setData(0, Qt::UserRole + 3, isChildType ? 1 : 0);
+        QFont f = item->font(1);
+        f.setBold(!isChildType);
+        item->setFont(1, f);
+        return item;
+    };
+
+    for (const core::TrainType* pt : parentTypes) {
+        auto* parentRow = makeTypeRow(*pt, false);
+        int parentTotal = 0;
+
+        if (auto chIt = childTypesByParent.find(pt->id); chIt != childTypesByParent.end()) {
+            for (const core::TrainType* ct : chIt->second) {
+                auto tIt = trainsByType.find(ct->id);
+                if (tIt == trainsByType.end()) continue;
+                auto* childRow = makeTypeRow(*ct, true);
+                const int cnt = appendTrainsBucket(childRow, tIt->second);
+                if (cnt > 0) {
+                    childRow->setText(2, QStringLiteral("%1 车次").arg(cnt));
+                    parentRow->addChild(childRow);
+                    parentTotal += cnt;
+                } else {
+                    delete childRow;
+                }
+            }
+        }
+        if (auto pIt = trainsByType.find(pt->id); pIt != trainsByType.end()) {
+            parentTotal += appendTrainsBucket(parentRow, pIt->second);
+        }
+
+        if (parentTotal > 0) {
+            parentRow->setText(2, QStringLiteral("%1 车次").arg(parentTotal));
+            tree_->addTopLevelItem(parentRow);
+            applyExpandState(applyExpandState, parentRow);
+        } else {
+            delete parentRow;
+        }
+    }
+
+    if (!uncategorizedTrains.empty()) {
+        auto* uncRow = new QTreeWidgetItem();
+        uncRow->setIcon(0, makeColorSwatchIcon(QColor("#64748B")));
+        uncRow->setText(1, QStringLiteral("未分类"));
+        uncRow->setData(0, Qt::UserRole + 2, QStringLiteral("uncat"));
+        uncRow->setData(0, Qt::UserRole + 3, 0);
+        QFont f = uncRow->font(1);
+        f.setBold(true);
+        uncRow->setFont(1, f);
+        const int cnt = appendTrainsBucket(uncRow, uncategorizedTrains);
+        if (cnt > 0) {
+            uncRow->setText(2, QStringLiteral("%1 车次").arg(cnt));
+            tree_->addTopLevelItem(uncRow);
+            applyExpandState(applyExpandState, uncRow);
+        } else {
+            delete uncRow;
         }
     }
 }
@@ -2337,8 +2567,39 @@ void TrainsPage::onExpandAll() {
         return;
     }
     collapsedParentIds_.clear();
+    collapsedGroupKeys_.clear();
     ScopedBoolGuard guard(populating_);
     tree_->expandAll();
+}
+
+void TrainsPage::onCollapseSubTypes() {
+    if (!tree_) {
+        return;
+    }
+    ScopedBoolGuard guard(populating_);
+    QTreeWidgetItemIterator it(tree_);
+    while (*it) {
+        QTreeWidgetItem* item = *it;
+        const QString gKey = item->data(0, Qt::UserRole + 2).toString();
+        const int isChildType = item->data(0, Qt::UserRole + 3).toInt();
+        if (!gKey.isEmpty()) {
+            if (isChildType == 1) {
+                collapsedGroupKeys_.insert(gKey.toStdString());
+                item->setExpanded(false);
+            } else {
+                collapsedGroupKeys_.erase(gKey.toStdString());
+                item->setExpanded(true);
+            }
+        } else if (item->childCount() > 0) {
+            const core::TrainID tid =
+                QtSessionBridge::fromQString(item->data(1, Qt::UserRole).toString());
+            if (!tid.empty()) {
+                collapsedParentIds_.insert(tid);
+            }
+            item->setExpanded(false);
+        }
+        ++it;
+    }
 }
 
 void TrainsPage::onCollapseAll() {
@@ -2348,9 +2609,13 @@ void TrainsPage::onCollapseAll() {
     ScopedBoolGuard guard(populating_);
     QTreeWidgetItemIterator it(tree_);
     while (*it) {
-        if ((*it)->childCount() > 0) {
+        QTreeWidgetItem* item = *it;
+        const QString gKey = item->data(0, Qt::UserRole + 2).toString();
+        if (!gKey.isEmpty()) {
+            collapsedGroupKeys_.insert(gKey.toStdString());
+        } else if (item->childCount() > 0) {
             const core::TrainID tid =
-                QtSessionBridge::fromQString((*it)->data(1, Qt::UserRole).toString());
+                QtSessionBridge::fromQString(item->data(1, Qt::UserRole).toString());
             if (!tid.empty()) {
                 collapsedParentIds_.insert(tid);
             }
@@ -2376,6 +2641,10 @@ void TrainsPage::onSelectionChanged() {
 void TrainsPage::onTreeDoubleClicked(QTreeWidgetItem* item, int col) {
     (void)col;
     if (!item || !bridge_) {
+        return;
+    }
+    if (!item->data(0, Qt::UserRole + 2).toString().isEmpty()) {
+        item->setExpanded(!item->isExpanded());
         return;
     }
     const QString tidQ = item->data(1, Qt::UserRole).toString();
@@ -3643,6 +3912,13 @@ void StationTimetablePage::selectStation(const core::StationID& stationId) {
     if (idx >= 0) {
         stationCombo_->setCurrentIndex(idx);
     }
+}
+
+core::StationID StationTimetablePage::selectedStationId() const {
+    if (!stationCombo_) {
+        return {};
+    }
+    return QtSessionBridge::fromQString(stationCombo_->currentData().toString());
 }
 
 void StationTimetablePage::onEntryDoubleClicked(const QString& trainId, const QString& occurrenceId) {

@@ -33,6 +33,7 @@ class GlobalConflictPanel;
 class QtSessionBridge;
 class RoutePanel;
 class StationTimetablePage;
+class TrainPickerWidget;
 class TrainTypesPage;
 class TrainsPage;
 
@@ -88,6 +89,8 @@ public:
     QCheckBox* showExternalLabelsCheck() const { return showExternalLabelsCheck_; }
     QPushButton* numberRangeBtn() const { return numberRangeBtn_; }
     RoutePanel* routePanel() const { return routePanel_; }
+    TrainPickerWidget* axisTrainPicker() const { return axisTrainPicker_; }
+    TrainPickerWidget* schedTrainPicker() const { return schedTrainPicker_; }
     QComboBox* customOriginCombo() const { return customOriginCombo_; }
     QComboBox* customDestCombo() const { return customDestCombo_; }
 
@@ -113,7 +116,7 @@ private slots:
 
     void onAxisModeComboChanged(int index);
     void onLineComboChanged(int index);
-    void onAxisTrainComboChanged(int index);
+    void onAxisTrainChanged(const railweave::core::TrainID& trainId);
     void onFindCustomAxis();
     void onCustomCandidateChanged(int index);
     void onOppositeTrackToggled(bool checked);
@@ -129,7 +132,7 @@ private slots:
     void onRenameDiagramConfig();
     void onDeleteDiagramConfig();
 
-    void onSchedTrainComboChanged(int index);
+    void onSchedTrainChanged(const railweave::core::TrainID& trainId);
     void onQuickNewTrain();
     void onDuplicateCurrentTrain();
     void onOpenCurrentTimetable();
@@ -204,7 +207,7 @@ private:
     QComboBox* axisModeCombo_ = nullptr;
     QStackedWidget* modeInputStack_ = nullptr;
     QComboBox* lineCombo_ = nullptr;
-    QComboBox* axisTrainCombo_ = nullptr;
+    TrainPickerWidget* axisTrainPicker_ = nullptr;
     QComboBox* customOriginCombo_ = nullptr;
     QToolButton* customOriginPickBtn_ = nullptr;
     QComboBox* customDestCombo_ = nullptr;
@@ -240,7 +243,7 @@ private:
     QTabWidget* leftTabs_ = nullptr;
 
     // Tab 0: 列车排图与单站停站
-    QComboBox* schedTrainCombo_ = nullptr;
+    TrainPickerWidget* schedTrainPicker_ = nullptr;
     QPushButton* quickNewTrainBtn_ = nullptr;
     QPushButton* duplicateTrainBtn_ = nullptr;
     QPushButton* detailTimetableBtn_ = nullptr;

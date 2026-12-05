@@ -429,6 +429,20 @@ void drawIconShape(QPainter& p, IconId id, const QColor& fg) {
             p.drawRect(QRectF(8.5, 8.5, 7, 7));
             break;
         }
+        case IconId::Filter: {
+            QPainterPath funnel;
+            funnel.moveTo(4.0, 5.5);
+            funnel.lineTo(20.0, 5.5);
+            funnel.lineTo(13.8, 12.2);
+            funnel.lineTo(13.8, 18.8);
+            funnel.lineTo(10.2, 17.2);
+            funnel.lineTo(10.2, 12.2);
+            funnel.closeSubpath();
+            p.setPen(QPen(fg, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(funnel);
+            break;
+        }
         case IconId::WorkspaceNetwork: {
             p.drawLine(5, 17, 11, 8);
             p.drawLine(11, 8, 19, 13);

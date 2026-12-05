@@ -220,23 +220,55 @@ void StationLabelItem::paint(QPainter* painter,
     }
 
     const bool parentSelected = parentStation_ && parentStation_->isSelected();
+    const bool parentHovered = parentStation_ && parentStation_->isHoverHighlighted();
     const QFont tf = isSignalBox_
                          ? signalBoxTitleFont()
                          : titleFont(effAdaptive, visualTier_, currentZoom_, midMaxZoom_);
     const QFontMetricsF fmTitle(tf);
+    double contentW = fmTitle.boundingRect(title_.isEmpty() ? QStringLiteral(" ") : title_).width();
+    double contentH = fmTitle.height();
+    QFont sf;
+    if (!subtitle_.isEmpty()) {
+        sf = isSignalBox_ ? signalBoxSubtitleFont() : subtitleFont();
+        const QFontMetricsF fmSub(sf);
+        contentW = std::max(contentW, fmSub.boundingRect(subtitle_).width());
+        contentH += fmSub.height() + 1.0;
+    }
+
+    // 单击确认选中站名：浅蓝圆角高亮底纹 + 深蓝文字，清晰区分悬停预选（天蓝文字无底框）
+    if (parentSelected) {
+        painter->save();
+        painter->setPen(QPen(QColor(37, 99, 235, 95), 1.0));
+        painter->setBrush(QColor(37, 99, 235, 28));
+        painter->drawRoundedRect(
+            QRectF(push.x() - 2.0, push.y() - 1.5, contentW + 5.0, contentH + 2.5), 4.0, 4.0);
+        painter->restore();
+    }
+
     painter->setFont(tf);
-    const QColor titleColor =
-        isSignalBox_ ? QColor(parentSelected ? "#475569" : "#94A3B8") : QColor("#111827");
+    QColor titleColor;
+    if (parentSelected) {
+        titleColor = isSignalBox_ ? QColor("#334155") : QColor("#1D4ED8");
+    } else if (parentHovered) {
+        titleColor = isSignalBox_ ? QColor("#0284C7") : QColor("#0284C7");
+    } else {
+        titleColor = isSignalBox_ ? QColor("#94A3B8") : QColor("#111827");
+    }
     const double yTitle = fmTitle.ascent();
     drawTextWithHalo(painter, QPointF(push.x(), push.y() + yTitle), title_, titleColor,
                      effAdaptive);
 
     if (!subtitle_.isEmpty()) {
-        const QFont sf = isSignalBox_ ? signalBoxSubtitleFont() : subtitleFont();
         const QFontMetricsF fmSub(sf);
         painter->setFont(sf);
-        const QColor subColor =
-            isSignalBox_ ? QColor(parentSelected ? "#64748B" : "#CBD5E1") : QColor("#6B7280");
+        QColor subColor;
+        if (parentSelected) {
+            subColor = isSignalBox_ ? QColor("#475569") : QColor("#2563EB");
+        } else if (parentHovered) {
+            subColor = QColor("#0369A1");
+        } else {
+            subColor = isSignalBox_ ? QColor("#CBD5E1") : QColor("#6B7280");
+        }
         const double ySub = fmTitle.height() + fmSub.ascent() - 1.0;
         drawTextWithHalo(painter, QPointF(push.x(), push.y() + ySub), subtitle_, subColor,
                          effAdaptive);
@@ -401,7 +433,8 @@ void StationGraphicsItem::paint(QPainter* painter,
                                                painter->worldTransform()))
                                          : 1.0);
     const bool useAdaptive = isAdaptiveZoomActive(adaptiveLod_, z);
-    const bool important = isSelected() || highlighted_ || hoverHighlight_;
+    const bool hoverAny = hoverHighlight_ || mouseHovered_;
+    const bool important = isSelected() || highlighted_ || hoverAny;
     if (useAdaptive && !important) {
         if (visualTier_ == StationVisualTier::T3_Regular && z < lodConfig_.overviewMaxZoom) {
             return;
@@ -432,42 +465,60 @@ void StationGraphicsItem::paint(QPainter* painter,
         };
 
         if (important) {
-            QColor halo = isSelected() ? QColor("#2563EB")
-                                       : (hoverHighlight_ ? QColor("#10B981") : QColor("#F59E0B"));
-            halo.setAlpha(60);
+            QColor halo = isSelected()
+                              ? QColor(37, 99, 235, 85)
+                              : (hoverHighlight_
+                                     ? QColor(16, 185, 129, 65)
+                                     : (mouseHovered_ ? QColor(56, 189, 248, 65)
+                                                      : QColor(245, 158, 11, 60)));
             painter->setPen(Qt::NoPen);
             painter->setBrush(halo);
-            painter->drawPolygon(makeDiamond(r + 3.8));
+            painter->drawPolygon(makeDiamond(r + (isSelected() ? 4.2 : 3.4)));
         }
 
-        const QColor borderColor = isSelected() ? QColor("#2563EB") : QColor("#94A3B8");
-        painter->setPen(QPen(borderColor, isSelected() ? 1.8 : 1.3, Qt::SolidLine,
-                             Qt::RoundCap, Qt::RoundJoin));
+        const QColor borderColor = isSelected()
+                                       ? QColor("#2563EB")
+                                       : (mouseHovered_ ? QColor("#0284C7") : QColor("#94A3B8"));
+        painter->setPen(QPen(borderColor, (isSelected() || mouseHovered_) ? 1.8 : 1.3,
+                             Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         painter->setBrush(QColor("#F8FAFC"));
         painter->drawPolygon(makeDiamond(r));
 
-        painter->setPen(QPen(isSelected() ? QColor("#2563EB") : QColor("#CBD5E1"), 0.9));
+        painter->setPen(QPen(isSelected() ? QColor("#2563EB")
+                                          : (mouseHovered_ ? QColor("#38BDF8") : QColor("#CBD5E1")),
+                             0.9));
         painter->setBrush(QColor("#F1F5F9"));
         painter->drawPolygon(makeDiamond(std::max(2.0, r * 0.45)));
     } else {
         if (important) {
-            QColor halo = isSelected() ? QColor("#2563EB")
-                                       : (hoverHighlight_ ? QColor("#10B981") : QColor("#F59E0B"));
-            halo.setAlpha(65);
+            QColor halo = isSelected()
+                              ? QColor(37, 99, 235, 85)
+                              : (hoverHighlight_
+                                     ? QColor(16, 185, 129, 70)
+                                     : (mouseHovered_ ? QColor(56, 189, 248, 65)
+                                                      : QColor(245, 158, 11, 65)));
             painter->setPen(Qt::NoPen);
             painter->setBrush(halo);
-            painter->drawEllipse(QPointF(0, 0), drawR + 5.0, drawR + 5.0);
+            const double haloExpand = isSelected() ? 5.6 : 4.2;
+            painter->drawEllipse(QPointF(0, 0), drawR + haloExpand, drawR + haloExpand);
         }
 
-        QPen borderPen(isSelected() ? QColor("#2563EB") : QColor("#1F2937"),
-                       visualTier_ == StationVisualTier::T1_Hub ? 2.1 : 1.8);
+        const QColor borderColor = isSelected()
+                                       ? QColor("#2563EB")
+                                       : (mouseHovered_ ? QColor("#0284C7") : QColor("#1F2937"));
+        QPen borderPen(borderColor,
+                       isSelected() ? (visualTier_ == StationVisualTier::T1_Hub ? 2.5 : 2.2)
+                                    : (visualTier_ == StationVisualTier::T1_Hub ? 2.1 : 1.8));
         painter->setPen(borderPen);
         painter->setBrush(QColor("#FFFFFF"));
         painter->drawEllipse(QPointF(0, 0), drawR, drawR);
 
         // 枢纽站（T1）在中等及以上视图绘制精致内环以示换乘/重要等级
         if (visualTier_ == StationVisualTier::T1_Hub && drawR >= 4.2) {
-            painter->setPen(QPen(isSelected() ? QColor("#2563EB") : QColor("#64748B"), 1.2));
+            painter->setPen(QPen(
+                isSelected() ? QColor("#2563EB")
+                             : (mouseHovered_ ? QColor("#0284C7") : QColor("#64748B")),
+                1.2));
             painter->setBrush(Qt::NoBrush);
             painter->drawEllipse(QPointF(0, 0), std::max(2.0, drawR - 2.8),
                                  std::max(2.0, drawR - 2.8));
@@ -517,7 +568,30 @@ QVariant StationGraphicsItem::itemChange(GraphicsItemChange change, const QVaria
     if (change == ItemPositionHasChanged && !updatingFromModel_ && scene_) {
         scene_->onStationPreviewMoved(stationId_);
     }
+    if (change == ItemSelectedHasChanged && labelItem_) {
+        labelItem_->update();
+    }
     return QGraphicsItem::itemChange(change, value);
+}
+
+void StationGraphicsItem::hoverEnterEvent(QGraphicsSceneHoverEvent* event) {
+    QGraphicsItem::hoverEnterEvent(event);
+    if (!mouseHovered_) {
+        mouseHovered_ = true;
+        update();
+        if (labelItem_) labelItem_->update();
+        if (scene_) scene_->scheduleAdaptiveLodRefresh();
+    }
+}
+
+void StationGraphicsItem::hoverLeaveEvent(QGraphicsSceneHoverEvent* event) {
+    QGraphicsItem::hoverLeaveEvent(event);
+    if (mouseHovered_) {
+        mouseHovered_ = false;
+        update();
+        if (labelItem_) labelItem_->update();
+        if (scene_) scene_->scheduleAdaptiveLodRefresh();
+    }
 }
 
 void StationGraphicsItem::mousePressEvent(QGraphicsSceneMouseEvent* event) {
@@ -556,6 +630,7 @@ void StationGraphicsItem::mouseDoubleClickEvent(QGraphicsSceneMouseEvent* event)
 SectionGraphicsItem::SectionGraphicsItem(core::SectionID sectionId, NetworkScene* scene)
     : sectionId_(std::move(sectionId)), scene_(scene) {
     setFlag(ItemIsSelectable, true);
+    setAcceptHoverEvents(true);
     setZValue(2.0);
 }
 
@@ -709,7 +784,7 @@ void SectionGraphicsItem::paint(QPainter* painter,
         useAdaptive ? computeDampedScreenSize(baseW, z, 1.8, std::max(baseW, 6.5)) : baseW;
 
     QColor drawColor = color_;
-    if (dimmed_ && !isSelected()) {
+    if (dimmed_ && !isSelected() && !mouseHovered_) {
         drawColor.setAlpha(45);
     }
 
@@ -735,10 +810,23 @@ void SectionGraphicsItem::paint(QPainter* painter,
         painter->translate(midOffsetShift);
     }
 
-    if (isSelected() || highlighted_) {
-        QColor halo = isSelected() ? QColor("#2563EB") : QColor("#F59E0B");
-        halo.setAlpha(90);
-        QPen haloPen(halo, drawW + 4.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    if (isSelected() || mouseHovered_ || highlighted_) {
+        QColor halo;
+        double haloExtra = 4.5;
+        if (isSelected()) {
+            halo = QColor("#2563EB");
+            halo.setAlpha(mouseHovered_ ? 140 : 115);
+            haloExtra = mouseHovered_ ? 6.0 : 5.2;
+        } else if (mouseHovered_) {
+            halo = QColor("#38BDF8");
+            halo.setAlpha(85);
+            haloExtra = 3.4;
+        } else {
+            halo = QColor("#F59E0B");
+            halo.setAlpha(90);
+            haloExtra = 4.5;
+        }
+        QPen haloPen(halo, drawW + haloExtra, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
         if (useAdaptive) haloPen.setCosmetic(true);
         painter->setPen(haloPen);
         painter->setBrush(Qt::NoBrush);
@@ -783,6 +871,22 @@ void SectionGraphicsItem::paint(QPainter* painter,
             painter->drawPolygon(arrow);
             painter->restore();
         }
+    }
+}
+
+void SectionGraphicsItem::hoverEnterEvent(QGraphicsSceneHoverEvent* event) {
+    QGraphicsItem::hoverEnterEvent(event);
+    if (!mouseHovered_) {
+        mouseHovered_ = true;
+        update();
+    }
+}
+
+void SectionGraphicsItem::hoverLeaveEvent(QGraphicsSceneHoverEvent* event) {
+    QGraphicsItem::hoverLeaveEvent(event);
+    if (mouseHovered_) {
+        mouseHovered_ = false;
+        update();
     }
 }
 

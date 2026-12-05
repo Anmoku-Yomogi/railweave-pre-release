@@ -9,6 +9,7 @@
 #include "gui/SchedulingWorkbench.h"
 #include "gui/StationSearchUtils.h"
 #include "gui/TrainPanels.h"
+#include "gui/TrainPickerWidget.h"
 #include "logic/DiagramService.h"
 #include "logic/TimetableService.h"
 
@@ -21,6 +22,7 @@
 #include <QTreeWidget>
 #include <cassert>
 #include <cmath>
+#include <functional>
 #include <iostream>
 #include <memory>
 
@@ -332,13 +334,27 @@ int main(int argc, char* argv[]) {
     QTreeWidget* trTree = win.secondaryDrawer()->trainsPage()->trainTree();
     assert(trTree != nullptr);
     QTreeWidgetItem* baseTreeItem = nullptr;
-    for (int i = 0; i < trTree->topLevelItemCount(); ++i) {
-        QTreeWidgetItem* item = trTree->topLevelItem(i);
-        if (item->data(0, Qt::UserRole).toString() == QStringLiteral("tr_fwd")) {
-            baseTreeItem = item;
-            break;
+    auto findTrainTreeItem = [&](const QString& targetTrainId) -> QTreeWidgetItem* {
+        std::function<QTreeWidgetItem*(QTreeWidgetItem*)> walk =
+            [&](QTreeWidgetItem* node) -> QTreeWidgetItem* {
+            if (node->data(0, Qt::UserRole).toString() == targetTrainId) {
+                return node;
+            }
+            for (int c = 0; c < node->childCount(); ++c) {
+                if (QTreeWidgetItem* hit = walk(node->child(c))) {
+                    return hit;
+                }
+            }
+            return nullptr;
+        };
+        for (int i = 0; i < trTree->topLevelItemCount(); ++i) {
+            if (QTreeWidgetItem* hit = walk(trTree->topLevelItem(i))) {
+                return hit;
+            }
         }
-    }
+        return nullptr;
+    };
+    baseTreeItem = findTrainTreeItem(QStringLiteral("tr_fwd"));
     assert(baseTreeItem != nullptr && baseTreeItem->childCount() == 3);
 
     // 9. 验证排图推算参数默认收起并可切换、车次复制及撤销
@@ -663,6 +679,181 @@ int main(int argc, char* argv[]) {
         assert(!extOffImg.isNull());
         assert(extOnImg != extOffImg);
         wb->showExternalLabelsCheck()->setChecked(true);
+    }
+
+    // 13. 验证分层折叠车次选择器、折叠派生车次联动、漏斗多维筛选及 TrainsPage 同步筛选
+    {
+        // 创建父种别 tt_express 下的子种别 tt_express_sub，以及独立等级慢车种别 tt_slow
+        TrainType subType;
+        subType.id = "tt_express_sub";
+        subType.name = "标杆高速";
+        subType.diaName = "高";
+        subType.parentTypeId = std::string("tt_express");
+        subType.level = 99;  // 子种别实际生效等级以父种别 tt_express 为准
+        subType.color = "#DC2626";
+        assert(win.bridge()->execute(std::make_unique<CreateTrainTypeCommand>(subType), false).success);
+
+        const int expressLevel = win.bridge()->document().trainTypes.at("tt_express").level;
+        const int slowLevel = expressLevel + 2;
+
+        TrainType slowType;
+        slowType.id = "tt_slow";
+        slowType.name = "普通慢车";
+        slowType.diaName = "慢";
+        slowType.level = slowLevel;
+        slowType.color = "#059669";
+        assert(win.bridge()->execute(std::make_unique<CreateTrainTypeCommand>(slowType), false).success);
+
+        // 新建使用子种别的车次 G5 (沿 line_main 径路) 与使用慢车种别的区外车次 C88 (仅走 sec_CD_bi)
+        auto createPickedTrain = [&](const std::string& id,
+                                     const std::string& num,
+                                     const std::string& typeId,
+                                     const std::vector<StationID>& stIds,
+                                     const std::vector<SectionID>& secIds) {
+            Train tr;
+            tr.id = id;
+            tr.trainNumber = num;
+            tr.trainTypeId = typeId;
+            assert(win.bridge()->execute(std::make_unique<CreateTrainCommand>(tr), false).success);
+            TrainRoute route;
+            route.sectionIds = secIds;
+            route.directions.assign(secIds.size(), TraversalDirection::StartToEnd);
+            for (std::size_t i = 0; i < stIds.size(); ++i) {
+                route.occurrences.push_back(
+                    RouteOccurrence{id + "_occ_" + std::to_string(i), stIds[i]});
+            }
+            assert(win.bridge()
+                       ->execute(std::make_unique<SetTrainRouteCommand>(id, route, true), false)
+                       .success);
+        };
+        createPickedTrain("tr_sub_g5", "G5", "tt_express_sub", {"st_A", "st_B"},
+                          {"sec_AB_fwd"});
+        createPickedTrain("tr_off_slow", "C88", "tt_slow", {"st_C", "st_D"}, {"sec_CD_bi"});
+        QApplication::processEvents();
+
+        TrainPickerWidget* picker = wb->schedTrainPicker();
+        assert(picker != nullptr);
+        assert(wb->axisTrainPicker() != nullptr);
+        QTreeWidget* pTree = picker->popupTree();
+        assert(pTree != nullptr);
+
+        auto findPickerTypeItem = [&](const QString& typeId, int expectedKind) -> QTreeWidgetItem* {
+            std::function<QTreeWidgetItem*(QTreeWidgetItem*)> walk =
+                [&](QTreeWidgetItem* n) -> QTreeWidgetItem* {
+                if (n->data(0, Qt::UserRole).toInt() == expectedKind &&
+                    n->data(0, Qt::UserRole + 2).toString() == typeId) {
+                    return n;
+                }
+                for (int i = 0; i < n->childCount(); ++i) {
+                    if (auto* hit = walk(n->child(i))) return hit;
+                }
+                return nullptr;
+            };
+            for (int i = 0; i < pTree->topLevelItemCount(); ++i) {
+                if (auto* hit = walk(pTree->topLevelItem(i))) return hit;
+            }
+            return nullptr;
+        };
+        auto findPickerTrainItem = [&](const QString& trainId) -> QTreeWidgetItem* {
+            std::function<QTreeWidgetItem*(QTreeWidgetItem*)> walk =
+                [&](QTreeWidgetItem* n) -> QTreeWidgetItem* {
+                if (n->data(0, Qt::UserRole).toInt() == 2 &&
+                    n->data(0, Qt::UserRole + 1).toString() == trainId) {
+                    return n;
+                }
+                for (int i = 0; i < n->childCount(); ++i) {
+                    if (auto* hit = walk(n->child(i))) return hit;
+                }
+                return nullptr;
+            };
+            for (int i = 0; i < pTree->topLevelItemCount(); ++i) {
+                if (auto* hit = walk(pTree->topLevelItem(i))) return hit;
+            }
+            return nullptr;
+        };
+
+        // 验证父种别 -> 子种别层级与折叠按钮行为
+        QTreeWidgetItem* parentTtItem = findPickerTypeItem(QStringLiteral("tt_express"), 0);
+        QTreeWidgetItem* childTtItem = findPickerTypeItem(QStringLiteral("tt_express_sub"), 1);
+        assert(parentTtItem != nullptr && childTtItem != nullptr);
+        assert(childTtItem->parent() == parentTtItem);
+        assert(findPickerTrainItem(QStringLiteral("tr_sub_g5")) != nullptr);
+        assert(findPickerTrainItem(QStringLiteral("tr_sub_g5"))->parent() == childTtItem);
+
+        picker->expandAllGroups();
+        assert(parentTtItem->isExpanded() && childTtItem->isExpanded());
+        picker->collapseSubTypesOnly();
+        assert(parentTtItem->isExpanded());
+        assert(!childTtItem->isExpanded());
+        picker->collapseAllGroups();
+        assert(!parentTtItem->isExpanded());
+
+        // 验证“折叠派生车次”开关：开启时 tr_fwd_c1 在 tr_fwd 下，关闭时平铺在种别下
+        assert(picker->foldDerivedTrains());
+        QTreeWidgetItem* fwdItem = findPickerTrainItem(QStringLiteral("tr_fwd"));
+        QTreeWidgetItem* fwdChild = findPickerTrainItem(QStringLiteral("tr_fwd_c1"));
+        assert(fwdItem != nullptr && fwdChild != nullptr);
+        assert(fwdChild->parent() == fwdItem);
+
+        picker->setFoldDerivedTrains(false);
+        assert(!picker->foldDerivedTrains());
+        QTreeWidgetItem* fwdFlat = findPickerTrainItem(QStringLiteral("tr_fwd"));
+        QTreeWidgetItem* fwdChildFlat = findPickerTrainItem(QStringLiteral("tr_fwd_c1"));
+        assert(fwdFlat != nullptr && fwdFlat->childCount() == 0);
+        assert(fwdChildFlat != nullptr && fwdChildFlat->parent() != fwdFlat);
+        picker->setFoldDerivedTrains(true);
+
+        // 验证漏斗筛选菜单按钮及按线路 / 按种别等级 / 按号段筛选
+        assert(picker->filterButton() != nullptr);
+        TrainFilterCriteria byLine;
+        byLine.lineId = std::string("line_main");
+        picker->setFilterCriteria(byLine);
+        assert(findPickerTrainItem(QStringLiteral("tr_fwd")) != nullptr);
+        assert(findPickerTrainItem(QStringLiteral("tr_off_slow")) == nullptr);
+
+        TrainFilterCriteria byLevel;
+        byLevel.typeLevel = slowLevel;
+        picker->setFilterCriteria(byLevel);
+        assert(findPickerTrainItem(QStringLiteral("tr_off_slow")) != nullptr);
+        assert(findPickerTrainItem(QStringLiteral("tr_fwd")) == nullptr);
+        assert(findPickerTrainItem(QStringLiteral("tr_sub_g5")) == nullptr);
+
+        TrainFilterCriteria byRange;
+        byRange.numberRangeId = std::string("nr_g");
+        picker->setFilterCriteria(byRange);
+        assert(findPickerTrainItem(QStringLiteral("tr_sub_g5")) != nullptr);
+        assert(findPickerTrainItem(QStringLiteral("tr_fwd")) == nullptr);
+
+        picker->setFilterCriteria(TrainFilterCriteria{});
+        assert(findPickerTrainItem(QStringLiteral("tr_fwd")) != nullptr);
+        assert(findPickerTrainItem(QStringLiteral("tr_off_slow")) != nullptr);
+
+        // 同步验证 TrainsPage 的分组/折派生开关及漏斗筛选
+        win.setWorkspaceMode(WorkspaceMode::Network);
+        win.openSecondaryDrawer(DrawerPage::Trains);
+        QApplication::processEvents();
+        TrainsPage* trainsPage = win.secondaryDrawer()->trainsPage();
+        assert(trainsPage != nullptr);
+        assert(trainsPage->groupByTypeCheck() != nullptr && trainsPage->groupByTypeCheck()->isChecked());
+        assert(trainsPage->foldDerivedCheck() != nullptr && trainsPage->foldDerivedCheck()->isChecked());
+        assert(trainsPage->filterMenuButton() != nullptr);
+
+        trainsPage->foldDerivedCheck()->setChecked(false);
+        QApplication::processEvents();
+        QTreeWidgetItem* tpFwdFlat = findTrainTreeItem(QStringLiteral("tr_fwd"));
+        assert(tpFwdFlat != nullptr && tpFwdFlat->childCount() == 0);
+
+        trainsPage->foldDerivedCheck()->setChecked(true);
+        QApplication::processEvents();
+        QTreeWidgetItem* tpFwdFolded = findTrainTreeItem(QStringLiteral("tr_fwd"));
+        assert(tpFwdFolded != nullptr && tpFwdFolded->childCount() == 3);
+
+        trainsPage->setFilterCriteria(byRange);
+        assert(findTrainTreeItem(QStringLiteral("tr_sub_g5")) != nullptr);
+        assert(findTrainTreeItem(QStringLiteral("tr_fwd")) == nullptr);
+
+        trainsPage->setFilterCriteria(TrainFilterCriteria{});
+        assert(findTrainTreeItem(QStringLiteral("tr_fwd")) != nullptr);
     }
 
     std::cout << "Phase5WorkbenchSmokeTest: ALL PASSED\n";

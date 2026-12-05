@@ -145,6 +145,8 @@ add_library(railweave_gui STATIC
     src/gui/TimetableEditorDialog.h
     src/gui/TrainPanels.cpp
     src/gui/TrainPanels.h
+    src/gui/TrainPickerWidget.cpp
+    src/gui/TrainPickerWidget.h
 )
 
 set_target_properties(railweave_gui PROPERTIES AUTOMOC ON)

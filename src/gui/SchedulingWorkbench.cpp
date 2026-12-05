@@ -9,6 +9,7 @@
 #include "gui/RoutePanel.h"
 #include "gui/StationSearchUtils.h"
 #include "gui/TrainPanels.h"
+#include "gui/TrainPickerWidget.h"
 #include "logic/RouteService.h"
 #include "logic/TimetableService.h"
 
@@ -173,9 +174,11 @@ void SchedulingWorkbench::buildUi() {
     trainPageLayout->setContentsMargins(0, 0, 0, 0);
     trainPageLayout->setSpacing(6);
     trainPageLayout->addWidget(new QLabel(QStringLiteral("基准车次:"), trainPage));
-    axisTrainCombo_ = new QComboBox(trainPage);
-    axisTrainCombo_->setMinimumWidth(180);
-    trainPageLayout->addWidget(axisTrainCombo_, 1);
+    axisTrainPicker_ = new TrainPickerWidget(bridge_, trainPage);
+    axisTrainPicker_->setRequireValidRoute(true);
+    axisTrainPicker_->setEmptyPlaceholder(QStringLiteral("选择基准车次"));
+    axisTrainPicker_->setMinimumWidth(210);
+    trainPageLayout->addWidget(axisTrainPicker_, 1);
     modeInputStack_->addWidget(trainPage);
 
     // Page 2: 自定义起终点
@@ -355,9 +358,10 @@ void SchedulingWorkbench::buildUi() {
     auto* targetRow = new QHBoxLayout();
     targetRow->setSpacing(4);
     targetRow->addWidget(new QLabel(QStringLiteral("列车:"), schedTab));
-    schedTrainCombo_ = new QComboBox(schedTab);
-    schedTrainCombo_->setMinimumWidth(100);
-    targetRow->addWidget(schedTrainCombo_, 1);
+    schedTrainPicker_ = new TrainPickerWidget(bridge_, schedTab);
+    schedTrainPicker_->setEmptyPlaceholder(QStringLiteral("选择目标列车"));
+    schedTrainPicker_->setMinimumWidth(140);
+    targetRow->addWidget(schedTrainPicker_, 1);
 
     quickNewTrainBtn_ = new QPushButton(QStringLiteral("新建"), schedTab);
     quickNewTrainBtn_->setToolTip(QStringLiteral("快速新建列车"));
@@ -658,8 +662,8 @@ void SchedulingWorkbench::connectSignals() {
             this, &SchedulingWorkbench::onAxisModeComboChanged);
     connect(lineCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
             this, &SchedulingWorkbench::onLineComboChanged);
-    connect(axisTrainCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
-            this, &SchedulingWorkbench::onAxisTrainComboChanged);
+    connect(axisTrainPicker_, &TrainPickerWidget::currentTrainChanged,
+            this, &SchedulingWorkbench::onAxisTrainChanged);
     connect(findCustomAxisBtn_, &QPushButton::clicked,
             this, &SchedulingWorkbench::onFindCustomAxis);
     connect(customOriginPickBtn_, &QToolButton::clicked, this, [this]() {
@@ -740,8 +744,8 @@ void SchedulingWorkbench::connectSignals() {
     });
 
     // 排图面板
-    connect(schedTrainCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
-            this, &SchedulingWorkbench::onSchedTrainComboChanged);
+    connect(schedTrainPicker_, &TrainPickerWidget::currentTrainChanged,
+            this, &SchedulingWorkbench::onSchedTrainChanged);
     connect(quickNewTrainBtn_, &QPushButton::clicked,
             this, &SchedulingWorkbench::onQuickNewTrain);
     connect(duplicateTrainBtn_, &QPushButton::clicked,
@@ -808,10 +812,9 @@ void SchedulingWorkbench::connectSignals() {
             });
 
     connect(pickRouteOnNetworkBtn_, &QPushButton::clicked, this, [this]() {
-        const QString tidQ = !currentTrainId_.empty()
-                                 ? QtSessionBridge::toQString(currentTrainId_)
-                                 : schedTrainCombo_->currentData().toString();
-        emit requestPickRouteOnNetwork(tidQ);
+        const core::TrainID tid =
+            !currentTrainId_.empty() ? currentTrainId_ : schedTrainPicker_->currentTrainId();
+        emit requestPickRouteOnNetwork(QtSessionBridge::toQString(tid));
     });
     connect(routePanel_, &RoutePanel::routeCommitted,
             this, [this](const QString& trainIdQ) {
@@ -872,11 +875,8 @@ void SchedulingWorkbench::jumpToConflict(const QString& trainId,
     }
     if (!visibleInCurrentAxis && axisModeCombo_) {
         axisModeCombo_->setCurrentIndex(static_cast<int>(logic::DiagramAxisMode::ByTrain));
-        if (axisTrainCombo_) {
-            const int idx = axisTrainCombo_->findData(trainId);
-            if (idx >= 0) {
-                axisTrainCombo_->setCurrentIndex(idx);
-            }
+        if (axisTrainPicker_) {
+            axisTrainPicker_->setCurrentTrainId(tid, true);
         }
     }
 
@@ -1062,10 +1062,8 @@ void SchedulingWorkbench::selectTrainAxis(const core::TrainID& trainId) {
             axisModeCombo_->setCurrentIndex(modeIdx);
             modeInputStack_->setCurrentIndex(modeIdx);
         }
-        const int trIdx = axisTrainCombo_->findData(QtSessionBridge::toQString(trainId));
-        if (trIdx >= 0) {
-            QSignalBlocker bTr(axisTrainCombo_);
-            axisTrainCombo_->setCurrentIndex(trIdx);
+        if (axisTrainPicker_) {
+            axisTrainPicker_->setCurrentTrainId(trainId, false);
         }
     }
     rebuildAxisAndDisplay(true);
@@ -1137,11 +1135,8 @@ bool SchedulingWorkbench::isAxisInverted() const {
 
 void SchedulingWorkbench::selectTrainForScheduling(const core::TrainID& trainId) {
     if (currentTrainId_ == trainId && !trainId.empty()) {
-        // 确保下拉框同步
-        const int idx = schedTrainCombo_->findData(QtSessionBridge::toQString(trainId));
-        if (idx >= 0 && schedTrainCombo_->currentIndex() != idx) {
-            QSignalBlocker b(schedTrainCombo_);
-            schedTrainCombo_->setCurrentIndex(idx);
+        if (schedTrainPicker_ && schedTrainPicker_->currentTrainId() != trainId) {
+            schedTrainPicker_->setCurrentTrainId(trainId, false);
         }
         syncTemplateControlsFromCurrentTrain();
         return;
@@ -1151,10 +1146,8 @@ void SchedulingWorkbench::selectTrainForScheduling(const core::TrainID& trainId)
     currentTrainId_ = trainId;
     {
         ScopedBoolGuard guard(populating_);
-        const int idx = schedTrainCombo_->findData(QtSessionBridge::toQString(trainId));
-        if (idx >= 0) {
-            QSignalBlocker b(schedTrainCombo_);
-            schedTrainCombo_->setCurrentIndex(idx);
+        if (schedTrainPicker_) {
+            schedTrainPicker_->setCurrentTrainId(trainId, false);
         }
     }
 
@@ -1401,8 +1394,8 @@ void SchedulingWorkbench::onLineComboChanged(int index) {
     rebuildAxisAndDisplay(true);
 }
 
-void SchedulingWorkbench::onAxisTrainComboChanged(int index) {
-    (void)index;
+void SchedulingWorkbench::onAxisTrainChanged(const core::TrainID& trainId) {
+    (void)trainId;
     if (populating_) {
         return;
     }
@@ -1992,18 +1985,13 @@ void SchedulingWorkbench::onDeleteDiagramConfig() {
     deleteDiagramConfig(currentDiagramConfigId_);
 }
 
-void SchedulingWorkbench::onSchedTrainComboChanged(int index) {
-    if (populating_ || index < 0) {
+void SchedulingWorkbench::onSchedTrainChanged(const core::TrainID& tid) {
+    if (populating_ || tid.empty()) {
         return;
     }
-    const core::TrainID tid = QtSessionBridge::fromQString(
-        schedTrainCombo_->itemData(index).toString());
     if (tid != currentTrainId_ && !confirmDiscardOrSavePlan(QStringLiteral("切换目标列车"))) {
-        QSignalBlocker b(schedTrainCombo_);
-        const int curIdx = schedTrainCombo_->findData(
-            QtSessionBridge::toQString(currentTrainId_));
-        if (curIdx >= 0) {
-            schedTrainCombo_->setCurrentIndex(curIdx);
+        if (schedTrainPicker_) {
+            schedTrainPicker_->setCurrentTrainId(currentTrainId_, false);
         }
         return;
     }
@@ -3084,36 +3072,26 @@ void SchedulingWorkbench::repopulateAxisSelectors() {
         }
     }
 
-    // 2. 按车次纵轴列表
-    const QString prevAxisTrainId = axisTrainCombo_->currentData().toString();
-    {
-        QSignalBlocker b(axisTrainCombo_);
-        axisTrainCombo_->clear();
-        std::vector<const core::Train*> trains;
-        for (const auto& [tid, tr] : doc.trains) {
-            (void)tid;
-            if (tr.route.occurrences.size() >= 2) {
-                trains.push_back(&tr);
+    // 2. 按车次纵轴选择器（分级折叠 + 漏斗筛选）
+    if (axisTrainPicker_) {
+        axisTrainPicker_->refresh();
+        if (axisTrainPicker_->currentTrainId().empty()) {
+            std::vector<const core::Train*> validTrains;
+            for (const auto& [tid, tr] : doc.trains) {
+                (void)tid;
+                if (tr.route.occurrences.size() >= 2) {
+                    validTrains.push_back(&tr);
+                }
             }
-        }
-        std::sort(trains.begin(), trains.end(),
-                  [](const core::Train* a, const core::Train* b) {
-                      if (a->trainNumber != b->trainNumber) return a->trainNumber < b->trainNumber;
-                      return a->id < b->id;
-                  });
-        for (const core::Train* tr : trains) {
-            const QColor c(QtSessionBridge::toQString(doc.getEffectiveTrainTypeColor(tr->trainTypeId)));
-            axisTrainCombo_->addItem(
-                makeColorSwatchIcon(c),
-                QStringLiteral("%1 (%2 → %3)")
-                    .arg(QtSessionBridge::toQString(tr->trainNumber))
-                    .arg(stationDisplayName(tr->route.occurrences.front().stationId))
-                    .arg(stationDisplayName(tr->route.occurrences.back().stationId)),
-                QtSessionBridge::toQString(tr->id));
-        }
-        const int idx = axisTrainCombo_->findData(prevAxisTrainId);
-        if (idx >= 0) {
-            axisTrainCombo_->setCurrentIndex(idx);
+            if (!validTrains.empty()) {
+                auto firstIt = std::min_element(
+                    validTrains.begin(), validTrains.end(),
+                    [](const core::Train* a, const core::Train* b) {
+                        if (a->trainNumber != b->trainNumber) return a->trainNumber < b->trainNumber;
+                        return a->id < b->id;
+                    });
+                axisTrainPicker_->setCurrentTrainId((*firstIt)->id, false);
+            }
         }
     }
 
@@ -3162,51 +3140,31 @@ void SchedulingWorkbench::repopulateAxisSelectors() {
 }
 
 void SchedulingWorkbench::repopulateSchedTrainCombo() {
-    if (!bridge_) {
+    if (!bridge_ || !schedTrainPicker_) {
         return;
     }
     ScopedBoolGuard guard(populating_);
     const auto& doc = bridge_->document();
 
-    std::vector<const core::Train*> trains;
-    trains.reserve(doc.trains.size());
-    for (const auto& [tid, tr] : doc.trains) {
-        (void)tid;
-        trains.push_back(&tr);
+    if (!currentTrainId_.empty() && doc.trains.count(currentTrainId_) == 0) {
+        currentTrainId_.clear();
     }
-    std::sort(trains.begin(), trains.end(),
-              [](const core::Train* a, const core::Train* b) {
-                  if (a->trainNumber != b->trainNumber) return a->trainNumber < b->trainNumber;
-                  return a->id < b->id;
-              });
-
-    QSignalBlocker b(schedTrainCombo_);
-    schedTrainCombo_->clear();
-    for (const core::Train* tr : trains) {
-        const QColor c(QtSessionBridge::toQString(doc.getEffectiveTrainTypeColor(tr->trainTypeId)));
-        QString label = tr->trainName.empty()
-                            ? QtSessionBridge::toQString(tr->trainNumber)
-                            : QStringLiteral("%1 (%2)")
-                                  .arg(QtSessionBridge::toQString(tr->trainNumber))
-                                  .arg(QtSessionBridge::toQString(tr->trainName));
-        if (tr->isTemplateOnly) {
-            label += QStringLiteral(" [模板]");
+    if (currentTrainId_.empty() && !doc.trains.empty()) {
+        std::vector<const core::Train*> trains;
+        trains.reserve(doc.trains.size());
+        for (const auto& [tid, tr] : doc.trains) {
+            (void)tid;
+            trains.push_back(&tr);
         }
-        schedTrainCombo_->addItem(makeColorSwatchIcon(c), label, QtSessionBridge::toQString(tr->id));
+        auto firstIt = std::min_element(
+            trains.begin(), trains.end(), [](const core::Train* a, const core::Train* b) {
+                if (a->trainNumber != b->trainNumber) return a->trainNumber < b->trainNumber;
+                return a->id < b->id;
+            });
+        currentTrainId_ = (*firstIt)->id;
     }
-
-    if (!currentTrainId_.empty()) {
-        const int idx = schedTrainCombo_->findData(QtSessionBridge::toQString(currentTrainId_));
-        if (idx >= 0) {
-            schedTrainCombo_->setCurrentIndex(idx);
-        } else {
-            currentTrainId_.clear();
-        }
-    }
-    if (currentTrainId_.empty() && schedTrainCombo_->count() > 0) {
-        schedTrainCombo_->setCurrentIndex(0);
-        currentTrainId_ = QtSessionBridge::fromQString(schedTrainCombo_->currentData().toString());
-    }
+    schedTrainPicker_->refresh();
+    schedTrainPicker_->setCurrentTrainId(currentTrainId_, false);
 }
 
 void SchedulingWorkbench::rebuildAxisAndDisplay(bool fitTimeRangeIfAuto) {
@@ -3233,8 +3191,8 @@ void SchedulingWorkbench::rebuildAxisAndDisplay(bool fitTimeRangeIfAuto) {
             }
         }
     } else if (mode == logic::DiagramAxisMode::ByTrain) {
-        const core::TrainID tid = QtSessionBridge::fromQString(
-            axisTrainCombo_->currentData().toString());
+        const core::TrainID tid =
+            axisTrainPicker_ ? axisTrainPicker_->currentTrainId() : core::TrainID{};
         auto it = doc.trains.find(tid);
         if (it != doc.trains.end()) {
             auto res = logic::DiagramService::buildAxisFromTrain(net, it->second);
