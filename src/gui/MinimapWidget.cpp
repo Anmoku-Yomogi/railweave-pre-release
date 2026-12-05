@@ -1,5 +1,7 @@
 #include "gui/MinimapWidget.h"
 #include "core/Data.h"
+#include "gui/GraphicsItems.h"
+#include "gui/NetworkScene.h"
 #include "gui/NetworkView.h"
 #include "gui/QtSessionBridge.h"
 
@@ -207,10 +209,14 @@ void MinimapWidget::rebuildCacheIfNeeded(const QSize& canvasSize) {
 
     const core::NetworkLayout* nl = bridge_->activeLayout();
     const auto& net = bridge_->document().railwayNetwork;
+    const auto* netScene = view_ ? qobject_cast<NetworkScene*>(view_->scene()) : nullptr;
+    const auto* hiddenLines = netScene ? &netScene->renderOptions().hiddenLines : nullptr;
+    const auto* hiddenNets = netScene ? &netScene->renderOptions().hiddenNets : nullptr;
 
     // 预构建 区间 -> 首条可见线路颜色 映射，与主画布默认按线路着色保持一致
     std::unordered_map<core::SectionID, QColor> secLineColor;
     for (const auto& [lineId, line] : net.lines()) {
+        if (hiddenLines && hiddenLines->count(lineId) > 0) continue;
         auto llIt = nl->lineLayouts.find(lineId);
         if (llIt == nl->lineLayouts.end() || !llIt->second.visible) continue;
         const QColor lc(QtSessionBridge::toQString(llIt->second.color));
@@ -225,6 +231,8 @@ void MinimapWidget::rebuildCacheIfNeeded(const QSize& canvasSize) {
         if (!scl.visible) continue;
         const core::Section* sec = net.getSection(secId);
         if (!sec) continue;
+        if (hiddenNets && hiddenNets->count(sec->sectionNetId) > 0) continue;
+        if (hiddenLines && isSectionHiddenByLineFilter(net, secId, *hiddenLines)) continue;
         auto itA = nl->stationLayouts.find(sec->startStationId);
         auto itB = nl->stationLayouts.find(sec->endStationId);
         if (itA == nl->stationLayouts.end() || itB == nl->stationLayouts.end()) continue;

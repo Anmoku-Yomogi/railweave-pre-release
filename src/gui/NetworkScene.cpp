@@ -91,6 +91,7 @@ std::optional<logic::PathFinder::RouteCandidate> findBuildLineAutoSegment(
     logic::PathFinder::RouteRequest req;
     req.origin = committedStations.back();
     req.destination = targetId;
+    req.allowSignalBoxEndpoints = true;
     req.maxCandidates = 1;
     req.maxTotalHops = 500;
     const bool closingLoop = (committedStations.size() >= 3 && targetId == committedStations.front());
@@ -103,6 +104,81 @@ std::optional<logic::PathFinder::RouteCandidate> findBuildLineAutoSegment(
         return std::nullopt;
     }
     return res.value.front();
+}
+
+struct ExtendLineCandidate {
+    bool isHead = false;
+    logic::PathFinder::RouteCandidate route;
+};
+
+std::optional<ExtendLineCandidate> findExtendLineCandidate(const core::RailwayNetwork& net,
+                                                           const core::Line& line,
+                                                           const core::StationID& targetId,
+                                                           LineExtendEnd end) {
+    if (line.stationIds.empty() || targetId.empty()) {
+        return std::nullopt;
+    }
+    const core::StationID& headId = line.stationIds.front();
+    const core::StationID& tailId = line.stationIds.back();
+    const bool closingHeadToTail = (line.stationIds.size() >= 3 && targetId == headId);
+    const bool closingTailToHead = (line.stationIds.size() >= 3 && targetId == tailId);
+
+    auto runSearch = [&](const core::StationID& origin,
+                         const core::StationID& dest,
+                         std::size_t skipAvoidBegin,
+                         std::size_t skipAvoidEnd,
+                         std::optional<std::size_t> extraAllowIdx)
+        -> std::optional<logic::PathFinder::RouteCandidate> {
+        logic::PathFinder::RouteRequest req;
+        req.origin = origin;
+        req.destination = dest;
+        req.allowSignalBoxEndpoints = true;
+        req.maxCandidates = 1;
+        req.maxTotalHops = 500;
+        for (std::size_t i = skipAvoidBegin; i < skipAvoidEnd; ++i) {
+            if (extraAllowIdx && i == *extraAllowIdx) continue;
+            req.constraints.avoidStations.insert(line.stationIds[i]);
+        }
+        auto res = logic::PathFinder::findRoutes(net, req);
+        if (!res.success || res.value.empty() || res.value.front().route.occurrences.size() < 2 ||
+            res.value.front().route.sectionIds.empty()) {
+            return std::nullopt;
+        }
+        return res.value.front();
+    };
+
+    std::optional<logic::PathFinder::RouteCandidate> tailCand;
+    if (end != LineExtendEnd::Head && targetId != tailId) {
+        tailCand = runSearch(tailId, targetId, 0,
+                             line.stationIds.size() > 1 ? line.stationIds.size() - 1 : 0,
+                             closingHeadToTail ? std::optional<std::size_t>(0) : std::nullopt);
+    }
+
+    std::optional<logic::PathFinder::RouteCandidate> headCand;
+    if (end != LineExtendEnd::Tail && targetId != headId) {
+        headCand = runSearch(targetId, headId, 1, line.stationIds.size(),
+                             closingTailToHead
+                                 ? std::optional<std::size_t>(line.stationIds.size() - 1)
+                                 : std::nullopt);
+    }
+
+    if (end == LineExtendEnd::Tail) {
+        if (tailCand) return ExtendLineCandidate{false, std::move(*tailCand)};
+        return std::nullopt;
+    }
+    if (end == LineExtendEnd::Head) {
+        if (headCand) return ExtendLineCandidate{true, std::move(*headCand)};
+        return std::nullopt;
+    }
+    if (headCand && tailCand) {
+        const bool pickHead =
+            headCand->route.sectionIds.size() < tailCand->route.sectionIds.size();
+        return pickHead ? ExtendLineCandidate{true, std::move(*headCand)}
+                        : ExtendLineCandidate{false, std::move(*tailCand)};
+    }
+    if (tailCand) return ExtendLineCandidate{false, std::move(*tailCand)};
+    if (headCand) return ExtendLineCandidate{true, std::move(*headCand)};
+    return std::nullopt;
 }
 
 }  // namespace
@@ -128,6 +204,8 @@ NetworkScene::NetworkScene(QtSessionBridge* bridge, QObject* parent)
             highlightedTrainId_.reset();
             pickAnchorStationId_.reset();
             keyStationId_.reset();
+            extendingLineId_.reset();
+            hoveredExtendLineTargetId_.reset();
             rebuildFromActiveLayout();
         });
         connect(bridge_, &QtSessionBridge::dataChanged, this, &NetworkScene::applyEvents);
@@ -1223,12 +1301,18 @@ void NetworkScene::refreshAdaptiveLodNow() {
         renderOptions_.adaptiveLod &&
         ((zoom < lodCfg.nearMaxZoom - 1e-4) || (zoom < lodCfg.signalBoxMinZoom - 1e-4));
 
+    auto isLabelAllowed = [&](const StationGraphicsItem* stItem) {
+        return stItem->isSignalBox()
+                   ? (renderOptions_.showSignalBoxes && renderOptions_.showSignalBoxNames)
+                   : renderOptions_.showStationNames;
+    };
+
     if (!geomAdaptive && !labelLodActive) {
         for (auto it = stationItems_.cbegin(); it != stationItems_.cend(); ++it) {
             StationGraphicsItem* stItem = it.value();
             if (!stItem || !stItem->labelItem()) continue;
             stItem->labelItem()->setCurrentZoom(zoom);
-            stItem->labelItem()->setVisible(stItem->isVisible());
+            stItem->labelItem()->setVisible(stItem->isVisible() && isLabelAllowed(stItem));
         }
         return;
     }
@@ -1265,7 +1349,7 @@ void NetworkScene::refreshAdaptiveLodNow() {
         StationLabelItem* lbl = stItem->labelItem();
         lbl->setCurrentZoom(zoom);
 
-        if (!stItem->isVisible()) {
+        if (!stItem->isVisible() || !isLabelAllowed(stItem)) {
             lbl->setVisible(false);
             continue;
         }
@@ -1513,11 +1597,56 @@ void NetworkScene::updateBuildLineHoverPreview(const core::StationID* hoverTarge
     }
 }
 
+void NetworkScene::updateExtendLineHoverPreview(const core::StationID* hoverTargetId) {
+    if (previewLineHoverPath_) {
+        removeItem(previewLineHoverPath_);
+        delete previewLineHoverPath_;
+        previewLineHoverPath_ = nullptr;
+    }
+    if (!bridge_ || toolMode_ != EditorTool::ExtendLine || !extendingLineId_ ||
+        !hoverTargetId || hoverTargetId->empty()) {
+        return;
+    }
+    const auto& net = bridge_->document().railwayNetwork;
+    const core::Line* line = net.getLine(*extendingLineId_);
+    if (!line || line->stationIds.empty()) {
+        return;
+    }
+    auto cand = findExtendLineCandidate(net, *line, *hoverTargetId, extendLineEnd_);
+    const auto* stTarget = net.getStation(*hoverTargetId);
+    const QString targetName =
+        stTarget ? QtSessionBridge::toQString(stTarget->name)
+                 : QtSessionBridge::toQString(*hoverTargetId);
+    if (!cand) {
+        emit reachabilityHintChanged(
+            QStringLiteral("无法自动寻路延长至 %1：请检查方向连通性或切换延长端点").arg(targetName),
+            true);
+        return;
+    }
+
+    QPainterPath hp;
+    hp.moveTo(stationCurrentPos(cand->route.route.occurrences.front().stationId));
+    for (std::size_t i = 1; i < cand->route.route.occurrences.size(); ++i) {
+        hp.lineTo(stationCurrentPos(cand->route.route.occurrences[i].stationId));
+    }
+    QPen hPen(QColor("#10B981"), 3.5, Qt::DotLine);
+    hPen.setCosmetic(true);
+    previewLineHoverPath_ = addPath(hp, hPen);
+    previewLineHoverPath_->setZValue(6.2);
+
+    emit reachabilityHintChanged(
+        QStringLiteral("延长预览（%1）→ %2（新增 %3 区间），左键确认并入，右键或 Esc 退出")
+            .arg(cand->isHead ? QStringLiteral("首端") : QStringLiteral("末端"), targetName)
+            .arg(cand->route.route.sectionIds.size()),
+        false);
+}
+
 void NetworkScene::clearTransientPreviews() {
     clearSlideGuideLines();
     clearSnapGuides();
     const bool wasBranching = branchingFromStation_.has_value();
     const bool hadBuildLine = !buildingLineStations_.empty();
+    const bool hadExtendLine = extendingLineId_.has_value();
     pendingSectionStart_.reset();
     branchingFromStation_.reset();
     for (auto* ray : branchGuideRays_) {
@@ -1545,6 +1674,8 @@ void NetworkScene::clearTransientPreviews() {
     buildingLineSections_.clear();
     buildingLineHopCounts_.clear();
     hoveredBuildLineTargetId_.reset();
+    extendingLineId_.reset();
+    hoveredExtendLineTargetId_.reset();
     if (previewLinePath_) {
         removeItem(previewLinePath_);
         delete previewLinePath_;
@@ -1560,6 +1691,9 @@ void NetworkScene::clearTransientPreviews() {
     }
     if (hadBuildLine) {
         emit buildLineStateChanged();
+    }
+    if (hadExtendLine) {
+        emit extendLineStateChanged();
     }
 }
 
@@ -1603,6 +1737,7 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
     if (branchingFromStation_) {
         if (event->button() == Qt::RightButton) {
             clearTransientPreviews();
+            suppressNextContextMenu_ = true;
             emit reachabilityHintChanged(QString(), false);
             event->accept();
             return;
@@ -1622,10 +1757,40 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
     if (event->button() == Qt::RightButton) {
         if (toolMode_ == EditorTool::BuildLine && !buildingLineHopCounts_.empty()) {
             undoLastBuildLineSegment();
+            suppressNextContextMenu_ = true;
+            event->accept();
+            return;
+        }
+        if (toolMode_ == EditorTool::QuickSection && pendingSectionStart_) {
+            clearTransientPreviews();
+            suppressNextContextMenu_ = true;
+            emit reachabilityHintChanged(
+                QStringLiteral("已结束本轮快速区间连接，可点击新起点继续，或按 Esc 退出快速区间"),
+                false);
+            event->accept();
+            return;
+        }
+        if (toolMode_ == EditorTool::ExtendLine) {
+            stopExtendLine();
+            suppressNextContextMenu_ = true;
             event->accept();
             return;
         }
         QGraphicsScene::mousePressEvent(event);
+        return;
+    }
+
+    if (event->button() == Qt::LeftButton && toolMode_ == EditorTool::ExtendLine && bridge_) {
+        auto* stItem = stationItemAt(event->scenePos());
+        if (stItem && extendingLineId_) {
+            QString errMsg;
+            if (!extendLineToStation(*extendingLineId_, stItem->stationId(), extendLineEnd_,
+                                      &errMsg) &&
+                !errMsg.isEmpty()) {
+                QMessageBox::warning(nullptr, QStringLiteral("无法延长线路"), errMsg);
+            }
+        }
+        event->accept();
         return;
     }
 
@@ -1683,12 +1848,12 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
 
         if (toolMode_ == EditorTool::QuickSection) {
             if (auto* stItem = stationItemAt(event->scenePos())) {
+                const QColor lineCol =
+                    (quickSectionActionMode_ == QuickSectionActionMode::Modify)
+                        ? QColor("#F59E0B")
+                        : QColor("#2563EB");
                 if (!pendingSectionStart_) {
                     pendingSectionStart_ = stItem->stationId();
-                    const QColor lineCol =
-                        (quickSectionActionMode_ == QuickSectionActionMode::Modify)
-                            ? QColor("#F59E0B")
-                            : QColor("#2563EB");
                     previewLine_ = addLine(QLineF(stItem->pos(), event->scenePos()),
                                            QPen(lineCol, 2.2, Qt::DashLine));
                     previewLine_->setZValue(5.0);
@@ -1698,8 +1863,6 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
 
                 const core::StationID fromId = *pendingSectionStart_;
                 const core::StationID toId = stItem->stationId();
-                clearTransientPreviews();
-
                 if (fromId == toId) {
                     emit reachabilityHintChanged(
                         QStringLiteral("起点站与终点站不能相同（禁止自环区间）"), true);
@@ -1707,10 +1870,27 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
                     return;
                 }
 
-                if (quickSectionActionMode_ == QuickSectionActionMode::Create) {
-                    quickCreateSectionBetween(fromId, toId);
-                } else {
-                    quickModifySectionsBetween(fromId, toId);
+                clearTransientPreviews();
+                const bool ok = (quickSectionActionMode_ == QuickSectionActionMode::Create)
+                                    ? quickCreateSectionBetween(fromId, toId)
+                                    : quickModifySectionsBetween(fromId, toId);
+                const core::StationID nextAnchor = ok ? toId : fromId;
+                pendingSectionStart_ = nextAnchor;
+                previewLine_ = addLine(QLineF(stationCurrentPos(nextAnchor), event->scenePos()),
+                                       QPen(lineCol, 2.2, Qt::DashLine));
+                previewLine_->setZValue(5.0);
+                if (ok) {
+                    const auto* stTo = bridge_->document().railwayNetwork.getStation(toId);
+                    const QString toName =
+                        stTo ? QtSessionBridge::toQString(stTo->name)
+                             : QtSessionBridge::toQString(toId);
+                    emit reachabilityHintChanged(
+                        QStringLiteral("已%1至 %2，继续点选下一站可连续%1，右键结束本轮")
+                            .arg(quickSectionActionMode_ == QuickSectionActionMode::Create
+                                     ? QStringLiteral("连接")
+                                     : QStringLiteral("修改"),
+                                 toName),
+                        false);
                 }
                 event->accept();
                 return;
@@ -2049,6 +2229,24 @@ void NetworkScene::mouseMoveEvent(QGraphicsSceneMouseEvent* event) {
             hoveredBuildLineTargetId_.reset();
             updateBuildLineHoverPreview(nullptr);
         }
+    } else if (toolMode_ == EditorTool::ExtendLine && bridge_) {
+        auto* stItem = stationItemAt(event->scenePos());
+        if (hoveredStationItem_ && hoveredStationItem_ != stItem) {
+            hoveredStationItem_->setHoverHighlight(false);
+            hoveredStationItem_ = nullptr;
+        }
+        if (stItem) {
+            hoveredStationItem_ = stItem;
+            hoveredStationItem_->setHoverHighlight(true);
+            const core::StationID tid = stItem->stationId();
+            if (!hoveredExtendLineTargetId_ || *hoveredExtendLineTargetId_ != tid) {
+                hoveredExtendLineTargetId_ = tid;
+                updateExtendLineHoverPreview(&tid);
+            }
+        } else if (hoveredExtendLineTargetId_) {
+            hoveredExtendLineTargetId_.reset();
+            updateExtendLineHoverPreview(nullptr);
+        }
     }
     QGraphicsScene::mouseMoveEvent(event);
 }
@@ -2221,6 +2419,11 @@ void NetworkScene::keyPressEvent(QKeyEvent* event) {
 
 void NetworkScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
     if (!bridge_) return;
+    if (suppressNextContextMenu_) {
+        suppressNextContextMenu_ = false;
+        event->accept();
+        return;
+    }
 
     if (auto* stItem = stationItemAt(event->scenePos())) {
         if (!stItem->isSelected()) {
@@ -2943,6 +3146,124 @@ void NetworkScene::startBuildLineWithStation(const core::StationID& stationId) {
     previewLinePath_ = addPath(p, QPen(QColor("#F59E0B"), 4.0, Qt::DashLine));
     previewLinePath_->setZValue(6.0);
     emit buildLineStateChanged();
+}
+
+void NetworkScene::startExtendLine(const core::LineID& lineId, LineExtendEnd end) {
+    if (!bridge_ || lineId.empty()) return;
+    const core::Line* line = bridge_->document().railwayNetwork.getLine(lineId);
+    if (!line || line->stationIds.empty()) return;
+    if (toolMode_ == EditorTool::ExtendLine) {
+        extendingLineId_ = lineId;
+        extendLineEnd_ = end;
+        hoveredExtendLineTargetId_.reset();
+        updateExtendLineHoverPreview(nullptr);
+        emit extendLineStateChanged();
+        return;
+    }
+    setToolMode(EditorTool::ExtendLine);
+    extendingLineId_ = lineId;
+    extendLineEnd_ = end;
+    hoveredExtendLineTargetId_.reset();
+    emit extendLineStateChanged();
+}
+
+void NetworkScene::stopExtendLine() {
+    if (toolMode_ != EditorTool::ExtendLine && !extendingLineId_) return;
+    extendingLineId_.reset();
+    hoveredExtendLineTargetId_.reset();
+    updateExtendLineHoverPreview(nullptr);
+    emit reachabilityHintChanged(QString(), false);
+    if (toolMode_ == EditorTool::ExtendLine) {
+        setToolMode(EditorTool::Select);
+    } else {
+        emit extendLineStateChanged();
+    }
+}
+
+void NetworkScene::setExtendLineEnd(LineExtendEnd end) {
+    if (extendLineEnd_ == end) return;
+    extendLineEnd_ = end;
+    updateExtendLineHoverPreview(hoveredExtendLineTargetId_ ? &*hoveredExtendLineTargetId_ : nullptr);
+    emit extendLineStateChanged();
+}
+
+bool NetworkScene::extendLineToStation(const core::LineID& lineId,
+                                         const core::StationID& targetId,
+                                         LineExtendEnd end,
+                                         QString* outError,
+                                         bool* outExtendedHead) {
+    if (!bridge_) {
+        if (outError) *outError = QStringLiteral("会话未初始化。");
+        return false;
+    }
+    const auto& net = bridge_->document().railwayNetwork;
+    const core::Line* orig = net.getLine(lineId);
+    if (!orig || orig->stationIds.empty()) {
+        if (outError) *outError = QStringLiteral("目标逻辑线路不存在或尚无站点。");
+        return false;
+    }
+    if (targetId.empty() || !net.getStation(targetId)) {
+        if (outError) *outError = QStringLiteral("所选目标车站不存在。");
+        return false;
+    }
+
+    auto cand = findExtendLineCandidate(net, *orig, targetId, end);
+    if (!cand) {
+        const auto* stTarget = net.getStation(targetId);
+        const QString targetName =
+            stTarget ? QtSessionBridge::toQString(stTarget->name)
+                     : QtSessionBridge::toQString(targetId);
+        if (outError) {
+            *outError = QStringLiteral("无法从所选端点自动寻路延长至 %1（请检查区间连通方向、信号场联锁规则或避免穿过线路已有中间站）。")
+                            .arg(targetName);
+        }
+        return false;
+    }
+
+    core::Line updated = *orig;
+    const bool hadRev = updated.hasReverseTracks();
+    const auto& occs = cand->route.route.occurrences;
+    const auto& secs = cand->route.route.sectionIds;
+
+    if (cand->isHead) {
+        std::vector<core::StationID> newSts;
+        newSts.reserve((occs.size() - 1) + updated.stationIds.size());
+        for (std::size_t i = 0; i + 1 < occs.size(); ++i) {
+            newSts.push_back(occs[i].stationId);
+        }
+        newSts.insert(newSts.end(), updated.stationIds.begin(), updated.stationIds.end());
+
+        std::vector<core::SectionID> newSecs = secs;
+        newSecs.insert(newSecs.end(), updated.sectionIds.begin(), updated.sectionIds.end());
+
+        updated.stationIds = std::move(newSts);
+        updated.sectionIds = std::move(newSecs);
+    } else {
+        for (std::size_t i = 1; i < occs.size(); ++i) {
+            updated.stationIds.push_back(occs[i].stationId);
+        }
+        for (const auto& sid : secs) {
+            updated.sectionIds.push_back(sid);
+        }
+    }
+
+    if (hadRev) {
+        app::populateLineReverseSections(net, updated, true);
+    }
+
+    const auto res = bridge_->execute(std::make_unique<app::EditLineCommand>(std::move(updated)), false);
+    if (!res.success) {
+        if (outError) *outError = QtSessionBridge::toQString(res.errorMessage);
+        return false;
+    }
+
+    if (outExtendedHead) {
+        *outExtendedHead = cand->isHead;
+    }
+    hoveredExtendLineTargetId_.reset();
+    updateExtendLineHoverPreview(nullptr);
+    emit extendLineStateChanged();
+    return true;
 }
 
 core::StationID NetworkScene::createSignalBoxAt(const QPointF& scenePos, bool openInlineRename) {

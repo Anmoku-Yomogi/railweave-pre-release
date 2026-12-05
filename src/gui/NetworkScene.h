@@ -33,6 +33,7 @@ enum class EditorTool {
     QuickSection,
     Pan,
     BuildLine,
+    ExtendLine,
     SplitSection,
     PickRoute
 };
@@ -45,6 +46,12 @@ enum class QuickSectionActionMode {
 enum class BuildLineMode {
     AutoRoute = 0,
     StepByStep = 1
+};
+
+enum class LineExtendEnd {
+    Auto = 0,
+    Head = 1,
+    Tail = 2
 };
 
 /// 铁路线路图场景：管理图元与数据映射、局部刷新、画布交互工具与控制点手柄。
@@ -98,6 +105,17 @@ public:
     bool undoLastBuildLineSegment();
     void finishBuildLineNow(const std::optional<QString>& overrideName = std::nullopt);
     void cancelBuildLine();
+
+    void startExtendLine(const core::LineID& lineId, LineExtendEnd end = LineExtendEnd::Auto);
+    void stopExtendLine();
+    const std::optional<core::LineID>& extendingLineId() const { return extendingLineId_; }
+    LineExtendEnd extendLineEnd() const { return extendLineEnd_; }
+    void setExtendLineEnd(LineExtendEnd end);
+    bool extendLineToStation(const core::LineID& lineId,
+                             const core::StationID& targetId,
+                             LineExtendEnd end = LineExtendEnd::Auto,
+                             QString* outError = nullptr,
+                             bool* outExtendedHead = nullptr);
 
     bool smartSnapDragEnabled() const { return smartSnapDragEnabled_; }
     void setSmartSnapDragEnabled(bool enabled);
@@ -165,6 +183,9 @@ public:
                                          const QPointF& targetScenePos,
                                          bool openInlineRename = true);
     bool isBranchingNewStation() const { return branchingFromStation_.has_value(); }
+    const std::optional<core::StationID>& pendingSectionStart() const {
+        return pendingSectionStart_;
+    }
     QPointF snapBranchPositionToFixedAngle(const QPointF& origin,
                                             const QPointF& rawScenePos,
                                             double* outAngleDeg = nullptr) const;
@@ -195,6 +216,7 @@ signals:
     void branchSectionTypeChanged(QuickSectionType type);
     void quickSectionConfigChanged();
     void buildLineStateChanged();
+    void extendLineStateChanged();
     void keyStationChanged();
 
 protected:
@@ -228,6 +250,7 @@ private:
     QRectF activeViewportSceneRect() const;
     void syncKeyStationVisuals();
     void updateBuildLineHoverPreview(const core::StationID* hoverTargetId);
+    void updateExtendLineHoverPreview(const core::StationID* hoverTargetId);
     void finishBuildLine(const std::optional<QString>& overrideName = std::nullopt);
     void cycleOverlappingParallelSection();
 
@@ -299,6 +322,7 @@ private:
 
     // 添加区间状态
     std::optional<core::StationID> pendingSectionStart_;
+    bool suppressNextContextMenu_ = false;
     StationGraphicsItem* hoveredStationItem_ = nullptr;
     QGraphicsLineItem* previewLine_ = nullptr;
 
@@ -314,6 +338,11 @@ private:
     QGraphicsPathItem* previewLinePath_ = nullptr;
     QGraphicsPathItem* previewLineHoverPath_ = nullptr;
     std::optional<core::StationID> hoveredBuildLineTargetId_;
+
+    // 交互式延长既有线路状态
+    std::optional<core::LineID> extendingLineId_;
+    LineExtendEnd extendLineEnd_ = LineExtendEnd::Auto;
+    std::optional<core::StationID> hoveredExtendLineTargetId_;
 
     // 复制剪贴板
     std::vector<core::StationID> clipboardStationIds_;

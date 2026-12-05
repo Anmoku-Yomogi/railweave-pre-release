@@ -22,6 +22,8 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPixmap>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QStackedWidget>
@@ -38,18 +40,25 @@ namespace railweave::gui {
 
 namespace {
 
-bool canTraverseSec(const core::Section& sec,
-                    const core::StationID& fromId,
-                    const core::StationID& toId) {
-    if (sec.startStationId == fromId && sec.endStationId == toId) {
-        return sec.direction == core::SectionDirection::Bidirectional ||
-               sec.direction == core::SectionDirection::ForwardOnly;
+QColor resolveLineColor(const core::NetworkLayout* layout, const core::LineID& lineId) {
+    if (layout) {
+        if (auto it = layout->lineLayouts.find(lineId); it != layout->lineLayouts.end()) {
+            const QColor c(QtSessionBridge::toQString(it->second.color));
+            if (c.isValid()) return c;
+        }
     }
-    if (sec.endStationId == fromId && sec.startStationId == toId) {
-        return sec.direction == core::SectionDirection::Bidirectional ||
-               sec.direction == core::SectionDirection::BackwardOnly;
-    }
-    return false;
+    return QColor("#E60033");
+}
+
+QIcon makeLineColorSwatch(const QColor& col, int sizePx = 12) {
+    QPixmap pm(sizePx, sizePx);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(QColor("#CBD5E1"), 0.8));
+    p.setBrush(col.isValid() ? col : QColor("#E60033"));
+    p.drawRoundedRect(QRectF(1.0, 1.0, sizePx - 2.0, sizePx - 2.0), 2.5, 2.5);
+    return QIcon(pm);
 }
 
 QString drawerTitleFor(DrawerPage page) {
@@ -759,12 +768,14 @@ void SecondaryManagerDrawer::refreshLines() {
         return a->name < b->name;
     });
 
+    const core::NetworkLayout* activeLay = bridge_->activeLayout();
     QHash<QString, QTreeWidgetItem*> itemMap;
     for (const auto* l : lines) {
         if (l->parentLineId.has_value()) continue;
         auto* item = new QTreeWidgetItem(
             lineTree_,
             {QStringLiteral("%1 (%2站)").arg(QtSessionBridge::toQString(l->name)).arg(l->stationIds.size())});
+        item->setIcon(0, makeLineColorSwatch(resolveLineColor(activeLay, l->id), 12));
         item->setData(0, Qt::UserRole, QtSessionBridge::toQString(l->id));
         itemMap.insert(QtSessionBridge::toQString(l->id), item);
     }
@@ -776,6 +787,7 @@ void SecondaryManagerDrawer::refreshLines() {
             QStringLiteral("%1 (%2站)").arg(QtSessionBridge::toQString(l->name)).arg(l->stationIds.size());
         auto* item = parentItem ? new QTreeWidgetItem(parentItem, {text})
                                 : new QTreeWidgetItem(lineTree_, {text});
+        item->setIcon(0, makeLineColorSwatch(resolveLineColor(activeLay, l->id), 12));
         item->setData(0, Qt::UserRole, QtSessionBridge::toQString(l->id));
     }
     lineTree_->expandAll();
@@ -889,6 +901,11 @@ void SecondaryManagerDrawer::applyRenderOptions() {
 void SecondaryManagerDrawer::syncRenderOptionsToUi() {
     if (!scene_) return;
     const auto& opts = scene_->renderOptions();
+    if (coloringCombo_) {
+        QSignalBlocker b(coloringCombo_);
+        const int idx = coloringCombo_->findData(static_cast<int>(opts.coloringMode));
+        if (idx >= 0) coloringCombo_->setCurrentIndex(idx);
+    }
     if (abbreviateSignalBoxCheck_) {
         QSignalBlocker b(abbreviateSignalBoxCheck_);
         abbreviateSignalBoxCheck_->setChecked(opts.abbreviateSignalBoxNames);
@@ -1243,7 +1260,6 @@ void FloatingPropertyDrawer::buildStationPage() {
     labelRow->addWidget(stLabelDy_, 1);
     labelRow->addWidget(resetLabelBtn);
 
-    stVisibleCheck_ = new QCheckBox(QStringLiteral("在当前布局显示"), page);
     stLockedCheck_ = new QCheckBox(QStringLiteral("锁定此布局中的车站坐标 (禁止拖动与对齐移动)"), page);
 
     form->addRow(stKindBadgeLabel_);
@@ -1255,7 +1271,6 @@ void FloatingPropertyDrawer::buildStationPage() {
     form->addRow(QStringLiteral("备注:"), stNotesEdit_);
     form->addRow(QStringLiteral("坐标:"), posRow);
     form->addRow(QStringLiteral("标签偏移:"), labelRow);
-    form->addRow(QString(), stVisibleCheck_);
     form->addRow(QString(), stLockedCheck_);
 
     auto commitStationProps = [this]() {
@@ -1320,13 +1335,6 @@ void FloatingPropertyDrawer::buildStationPage() {
         bridge_->execute(
             std::make_unique<app::MoveStationLabelCommand>(
                 bridge_->activeLayoutId(), currentStationId_, core::Offset2D{10.0, -28.0}),
-            false);
-    });
-    connect(stVisibleCheck_, &QCheckBox::toggled, this, [this](bool checked) {
-        if (populating_ || !bridge_ || currentStationId_.empty()) return;
-        bridge_->execute(
-            std::make_unique<app::SetStationVisibleCommand>(bridge_->activeLayoutId(),
-                                                            currentStationId_, checked),
             false);
     });
     connect(stLockedCheck_, &QCheckBox::toggled, this, [this](bool checked) {
@@ -1420,7 +1428,6 @@ void FloatingPropertyDrawer::buildSectionPage() {
     configureCompactSpin(secOffsetSpin_, 1);
 
     secColorBtn_ = new QPushButton(QStringLiteral("选择颜色"), page);
-    secVisibleCheck_ = new QCheckBox(QStringLiteral("在当前布局显示"), page);
     secCurveInfoLabel_ = new QLabel(page);
 
     auto* curveRow = new QHBoxLayout();
@@ -1454,7 +1461,6 @@ void FloatingPropertyDrawer::buildSectionPage() {
     form->addRow(QStringLiteral("曲线:"), secCurveInfoLabel_);
     form->addRow(QString(), curveRow);
     form->addRow(QString(), secInsertSignalBoxBtn_);
-    form->addRow(QString(), secVisibleCheck_);
 
     auto commitSectionProps = [this]() {
         if (populating_ || !bridge_ || currentSectionId_.empty()) return;
@@ -1512,13 +1518,11 @@ void FloatingPropertyDrawer::buildSectionPage() {
         if (it == bridge_->activeLayout()->sectionLayouts.end()) return;
         core::SectionLayout next = it->second;
         next.parallelOffset = secOffsetSpin_->value();
-        next.visible = secVisibleCheck_->isChecked();
         bridge_->execute(std::make_unique<app::ModifySectionLayoutCommand>(
                              bridge_->activeLayoutId(), currentSectionId_, std::move(next)),
                          false);
     };
     connect(secOffsetSpin_, &QDoubleSpinBox::editingFinished, this, commitSectionLayout);
-    connect(secVisibleCheck_, &QCheckBox::toggled, this, commitSectionLayout);
 
     connect(secColorBtn_, &QPushButton::clicked, this, [this]() {
         if (!bridge_ || currentSectionId_.empty() || !bridge_->activeLayout()) return;
@@ -1580,14 +1584,18 @@ void FloatingPropertyDrawer::buildLinePage() {
 
     auto* btnRow = new QHBoxLayout();
     btnRow->setSpacing(6);
-    auto* appendStBtn = new QPushButton(QStringLiteral("+ 追加站"), page);
+    lineExtendBtn_ = new QPushButton(QStringLiteral("延长线路"), page);
+    lineExtendBtn_->setToolTip(QStringLiteral("在画布点选或搜索目标站，自动寻路并延长该逻辑线路"));
+    lineExtendBtn_->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #0F766E; color: #FFFFFF; border: none; border-radius: 6px; padding: 5px 10px; font-weight: 600; }"
+        "QPushButton:hover { background: #0D9488; color: #FFFFFF; }"));
     auto* removeStBtn = new QPushButton(QStringLiteral("移除末端"), page);
-    auto* delLineBtn = new QPushButton(QStringLiteral("删除"), page);
+    auto* delLineBtn = new QPushButton(QStringLiteral("删除线路"), page);
     delLineBtn->setProperty("danger", true);
-    btnRow->addWidget(appendStBtn, 1);
+    btnRow->addWidget(lineExtendBtn_, 1);
     btnRow->addWidget(removeStBtn, 1);
-    btnRow->addWidget(delLineBtn);
     layout->addLayout(btnRow);
+    layout->addWidget(delLineBtn);
 
     auto commitLineProps = [this]() {
         if (populating_ || !bridge_ || currentLineId_.empty()) return;
@@ -1649,47 +1657,9 @@ void FloatingPropertyDrawer::buildLinePage() {
                          false);
     });
 
-    connect(appendStBtn, &QPushButton::clicked, this, [this]() {
+    connect(lineExtendBtn_, &QPushButton::clicked, this, [this]() {
         if (!bridge_ || currentLineId_.empty()) return;
-        const auto& net = bridge_->document().railwayNetwork;
-        const core::Line* orig = net.getLine(currentLineId_);
-        if (!orig || orig->stationIds.empty()) return;
-
-        const core::StationID& tailId = orig->stationIds.back();
-        QStringList choices;
-        std::vector<std::pair<core::StationID, core::SectionID>> candidates;
-        for (const auto* sec : net.getConnectedSections(tailId)) {
-            const core::StationID nextId =
-                (sec->startStationId == tailId) ? sec->endStationId : sec->startStationId;
-            if (!canTraverseSec(*sec, tailId, nextId)) continue;
-            const auto* nextSt = net.getStation(nextId);
-            const QString nextName =
-                nextSt ? QtSessionBridge::toQString(nextSt->name) : QtSessionBridge::toQString(nextId);
-            choices << QStringLiteral("%1 (经由 %2)")
-                           .arg(nextName, QtSessionBridge::toQString(
-                                              sec->name.empty() ? sec->id : sec->name));
-            candidates.emplace_back(nextId, sec->id);
-        }
-        if (candidates.empty()) {
-            QMessageBox::information(this, QStringLiteral("无可用邻接站"),
-                                     QStringLiteral("当前末端站没有符合通行方向的后续区间。"));
-            return;
-        }
-        bool ok = false;
-        const QString picked = QInputDialog::getItem(this, QStringLiteral("追加站点"),
-                                                     QStringLiteral("选择下一站:"), choices, 0,
-                                                     false, &ok);
-        if (!ok) return;
-        const int idx = choices.indexOf(picked);
-        if (idx < 0) return;
-        core::Line updated = *orig;
-        const bool hadRev = updated.hasReverseTracks();
-        updated.stationIds.push_back(candidates[static_cast<std::size_t>(idx)].first);
-        updated.sectionIds.push_back(candidates[static_cast<std::size_t>(idx)].second);
-        if (hadRev) {
-            app::populateLineReverseSections(net, updated, true);
-        }
-        bridge_->execute(std::make_unique<app::EditLineCommand>(std::move(updated)), false);
+        emit extendLineRequested(QtSessionBridge::toQString(currentLineId_));
     });
 
     connect(removeStBtn, &QPushButton::clicked, this, [this]() {
@@ -2054,14 +2024,12 @@ void FloatingPropertyDrawer::populateStationPage(const core::StationID& id) {
         stPosY_->setEnabled(inLay);
         stLabelDx_->setEnabled(inLay);
         stLabelDy_->setEnabled(inLay);
-        stVisibleCheck_->setEnabled(inLay);
         if (stLockedCheck_) stLockedCheck_->setEnabled(inLay);
         if (inLay) {
             stPosX_->setValue(it->second.pos.x);
             stPosY_->setValue(it->second.pos.y);
             stLabelDx_->setValue(it->second.labelOffset.x);
             stLabelDy_->setValue(it->second.labelOffset.y);
-            stVisibleCheck_->setChecked(it->second.visible);
             if (stLockedCheck_) stLockedCheck_->setChecked(it->second.locked);
         }
     }
@@ -2134,7 +2102,6 @@ void FloatingPropertyDrawer::populateSectionPage(const core::SectionID& id) {
         auto it = lay->sectionLayouts.find(id);
         if (it != lay->sectionLayouts.end()) {
             secOffsetSpin_->setValue(it->second.parallelOffset);
-            secVisibleCheck_->setChecked(it->second.visible);
             secCurveInfoLabel_->setText(
                 it->second.controlPoints.empty()
                     ? QStringLiteral("直线")
@@ -2269,9 +2236,11 @@ void FloatingPropertyDrawer::populateLinePage(const core::LineID& id) {
     lineParentCombo_->clear();
     lineParentCombo_->addItem(QStringLiteral("(无 / 主线)"), QString());
     int parentIdx = 0;
+    const core::NetworkLayout* activeLay = bridge_->activeLayout();
     for (const auto& [otherId, other] : net.lines()) {
         if (otherId == id) continue;
-        lineParentCombo_->addItem(QtSessionBridge::toQString(other.name),
+        lineParentCombo_->addItem(makeLineColorSwatch(resolveLineColor(activeLay, otherId), 12),
+                                  QtSessionBridge::toQString(other.name),
                                   QtSessionBridge::toQString(otherId));
         if (line->parentLineId && *line->parentLineId == otherId) {
             parentIdx = lineParentCombo_->count() - 1;
@@ -2279,9 +2248,24 @@ void FloatingPropertyDrawer::populateLinePage(const core::LineID& id) {
     }
     lineParentCombo_->setCurrentIndex(parentIdx);
 
-    if (const auto* lay = bridge_->activeLayout()) {
-        auto it = lay->lineLayouts.find(id);
-        if (it != lay->lineLayouts.end()) {
+    const QColor lineCol = resolveLineColor(activeLay, id);
+    if (lineColorBtn_) {
+        lineColorBtn_->setIcon(makeLineColorSwatch(lineCol, 14));
+        lineColorBtn_->setIconSize(QSize(14, 14));
+        lineColorBtn_->setText(QStringLiteral("%1  选择颜色").arg(lineCol.name().toUpper()));
+        lineColorBtn_->setStyleSheet(
+            QStringLiteral("QPushButton { text-align: left; border: 1.5px solid %1; "
+                           "background: rgba(%2, %3, %4, 24); border-radius: 6px; padding: 4px 10px; "
+                           "color: #0F172A; font-weight: 600; }")
+                .arg(lineCol.name())
+                .arg(lineCol.red())
+                .arg(lineCol.green())
+                .arg(lineCol.blue()));
+    }
+
+    if (activeLay) {
+        auto it = activeLay->lineLayouts.find(id);
+        if (it != activeLay->lineLayouts.end()) {
             lineWidthSpin_->setValue(it->second.width);
             lineVisibleCheck_->setChecked(it->second.visible);
         } else {

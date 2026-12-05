@@ -126,6 +126,8 @@ class TrainTypesPage : public QWidget {
 public:
     explicit TrainTypesPage(QtSessionBridge* bridge, QWidget* parent = nullptr);
 
+    QTreeWidget* tree() const { return tree_; }
+
 public slots:
     void refresh();
 

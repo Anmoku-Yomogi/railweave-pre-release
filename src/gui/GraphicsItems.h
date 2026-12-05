@@ -107,13 +107,25 @@ struct RenderOptions {
 
     ColoringMode coloringMode = ColoringMode::ByLine;
     bool scaleStationByLevel = true;
+    bool showStationNames = true;
+    bool showSignalBoxes = true;
+    bool showSignalBoxNames = true;
     bool abbreviateSignalBoxNames = false;
     bool adaptiveLod = true;
     LodDisplayConfig lodConfig;
     std::unordered_set<core::SectionNetID> hiddenNets;
+    std::unordered_set<core::LineID> hiddenLines;
     std::optional<core::LineID> highlightedLineId;
     std::optional<core::SectionNetID> highlightedNetId;
 };
+
+/// 判断指定物理区间/节点是否在当前线路多选显示筛选下被隐藏。
+bool isSectionHiddenByLineFilter(const core::RailwayNetwork& net,
+                                 const core::SectionID& sectionId,
+                                 const std::unordered_set<core::LineID>& hiddenLines);
+bool isStationHiddenByLineFilter(const core::RailwayNetwork& net,
+                                 const core::StationID& stationId,
+                                 const std::unordered_set<core::LineID>& hiddenLines);
 
 /// 车站名称标签图元：作为车站图元的非交互子图元展示主名称与可选副标题，按 StationLayout::labelOffset 定位。
 class StationLabelItem : public QGraphicsItem {

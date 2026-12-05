@@ -77,6 +77,7 @@ public:
 
     QPushButton* clearLineHighlightButton() const { return clearLineHighlightBtn_; }
     QPushButton* clearNetHighlightButton() const { return clearNetHighlightBtn_; }
+    QTreeWidget* lineTree() const { return lineTree_; }
 
 public slots:
     void refreshAll();
@@ -179,6 +180,8 @@ public:
     QPushButton* singleSectionInsertSignalBoxButton() const {
         return secInsertSignalBoxBtn_;
     }
+    QPushButton* lineExtendButton() const { return lineExtendBtn_; }
+    QPushButton* lineColorButton() const { return lineColorBtn_; }
 
 public slots:
     void refreshFromSceneSelection();
@@ -188,6 +191,7 @@ public slots:
 signals:
     void visibilityChanged(bool visible);
     void signalBoxEditorRequested(const QString& stationId);
+    void extendLineRequested(const QString& lineId);
 
 private:
     void buildStationPage();
@@ -239,7 +243,6 @@ private:
     QDoubleSpinBox* stPosY_ = nullptr;
     QDoubleSpinBox* stLabelDx_ = nullptr;
     QDoubleSpinBox* stLabelDy_ = nullptr;
-    QCheckBox* stVisibleCheck_ = nullptr;
     QCheckBox* stLockedCheck_ = nullptr;
 
     // 多选车站批量表单
@@ -258,7 +261,6 @@ private:
     QComboBox* secNetCombo_ = nullptr;
     QDoubleSpinBox* secOffsetSpin_ = nullptr;
     QPushButton* secColorBtn_ = nullptr;
-    QCheckBox* secVisibleCheck_ = nullptr;
     QLabel* secCurveInfoLabel_ = nullptr;
     QPushButton* secInsertSignalBoxBtn_ = nullptr;
 
@@ -267,6 +269,7 @@ private:
     QLineEdit* lineNameEdit_ = nullptr;
     QComboBox* lineParentCombo_ = nullptr;
     QPushButton* lineColorBtn_ = nullptr;
+    QPushButton* lineExtendBtn_ = nullptr;
     QDoubleSpinBox* lineWidthSpin_ = nullptr;
     QCheckBox* lineVisibleCheck_ = nullptr;
     QCheckBox* lineIncludeReverseCheck_ = nullptr;

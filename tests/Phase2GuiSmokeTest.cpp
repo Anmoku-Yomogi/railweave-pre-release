@@ -30,6 +30,7 @@
 #include <QScrollBar>
 #include <QSpinBox>
 #include <QToolButton>
+#include <QTreeWidget>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -1429,6 +1430,357 @@ int main(int argc, char* argv[]) {
         u2Item->setSelected(true);
         QApplication::processEvents();
         assert(sttPage->selectedStationId() == "U1");
+
+        // 18.5 菜单简化、移除编辑栏显隐框、驻留视图菜单/线路多选筛选与 [信] 左侧贴靠修复
+        for (QAction* ma : wUi.menuBar()->actions()) {
+            assert(!ma->text().contains(QStringLiteral("工作台")));
+        }
+        assert(wUi.shortcutAction(QStringLiteral("workspace.network")) != nullptr);
+        assert(wUi.shortcutAction(QStringLiteral("workspace.scheduling")) != nullptr);
+
+        // 车站/区间属性栏不再包含 "在当前布局显示" 复选框
+        su->clearSelection();
+        u1Item->setSelected(true);
+        QApplication::processEvents();
+        assert(wUi.propertyDrawer()->isVisible());
+        for (QCheckBox* cb : wUi.propertyDrawer()->findChildren<QCheckBox*>()) {
+            if (cb->isVisibleTo(wUi.propertyDrawer())) {
+                assert(!cb->text().contains(QStringLiteral("在当前布局显示")));
+            }
+        }
+        u1Item->setSelected(false);
+        secU12Item->setSelected(true);
+        QApplication::processEvents();
+        for (QCheckBox* cb : wUi.propertyDrawer()->findChildren<QCheckBox*>()) {
+            if (cb->isVisibleTo(wUi.propertyDrawer())) {
+                assert(!cb->text().contains(QStringLiteral("在当前布局显示")));
+            }
+        }
+
+        // 视图菜单点击开关类选项保持菜单展开不自动关闭
+        assert(wUi.viewMenu() != nullptr && wUi.showStationNamesAction() != nullptr);
+        wUi.viewMenu()->popup(wUi.mapToGlobal(QPoint(40, 40)));
+        QApplication::processEvents();
+        const QPoint showNamesPt =
+            wUi.viewMenu()->actionGeometry(wUi.showStationNamesAction()).center();
+        QMouseEvent menuHover(QEvent::MouseMove, QPointF(showNamesPt),
+                              QPointF(wUi.viewMenu()->mapToGlobal(showNamesPt)),
+                              Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QMouseEvent menuClick(QEvent::MouseButtonRelease, QPointF(showNamesPt),
+                              QPointF(wUi.viewMenu()->mapToGlobal(showNamesPt)),
+                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(wUi.viewMenu(), &menuHover);
+        QApplication::sendEvent(wUi.viewMenu(), &menuClick);
+        QApplication::processEvents();
+        assert(!wUi.showStationNamesAction()->isChecked());
+        assert(wUi.viewMenu()->isVisible());
+        wUi.viewMenu()->hide();
+        QApplication::processEvents();
+
+        // 显示站名 / 显示信号场 / 显示信号场名 独立切换（setRenderOptions 会重建图元，需重新按 ID 获取）
+        su->clearSelection();
+        vu->setZoomFactor(1.5);
+        QApplication::processEvents();
+        u1Item = su->findStationItem("U1");
+        assert(u1Item && !u1Item->labelItem()->isVisible());
+        wUi.showStationNamesAction()->setChecked(true);
+        QApplication::processEvents();
+        u1Item = su->findStationItem("U1");
+        assert(u1Item && u1Item->labelItem()->isVisible());
+
+        wUi.showSignalBoxNamesAction()->setChecked(false);
+        QApplication::processEvents();
+        sbUItem = su->findStationItem("SB_U");
+        assert(sbUItem && sbUItem->isVisible());
+        assert(!sbUItem->labelItem()->isVisible());
+        wUi.showSignalBoxesAction()->setChecked(false);
+        QApplication::processEvents();
+        sbUItem = su->findStationItem("SB_U");
+        secU12Item = su->findSectionItem("SEC_U12");
+        assert(sbUItem && !sbUItem->isVisible());
+        assert(secU12Item && secU12Item->isVisible());
+        wUi.showSignalBoxesAction()->setChecked(true);
+        wUi.showSignalBoxNamesAction()->setChecked(true);
+        QApplication::processEvents();
+        sbUItem = su->findStationItem("SB_U");
+        assert(sbUItem && sbUItem->isVisible() && sbUItem->labelItem()->isVisible());
+
+        // 线路显示筛选（方案 A：多选显隐，共享站/区间只要任一勾选线路包含即保留）
+        assert(bu->execute(std::make_unique<CreateStationCommand>(
+                               Station{"U3", "丙站", "", 2, ""}, layU, Point2D{360.0, 0.0}),
+                           false)
+                   .success);
+        assert(bu->execute(std::make_unique<CreateStationCommand>(
+                               Station{"U4", "丁站", "", 2, ""}, layU, Point2D{180.0, 140.0}),
+                           false)
+                   .success);
+        Section secU23;
+        secU23.id = "SEC_U23";
+        secU23.name = "U2-U3";
+        secU23.sectionNetId = RailwayNetwork::kDefaultNetId;
+        secU23.startStationId = "U2";
+        secU23.endStationId = "U3";
+        secU23.direction = SectionDirection::Bidirectional;
+        assert(bu->execute(std::make_unique<CreateSectionCommand>(secU23, layU), false).success);
+
+        Section secU24;
+        secU24.id = "SEC_U24";
+        secU24.name = "U2-U4";
+        secU24.sectionNetId = RailwayNetwork::kDefaultNetId;
+        secU24.startStationId = "U2";
+        secU24.endStationId = "U4";
+        secU24.direction = SectionDirection::Bidirectional;
+        assert(bu->execute(std::make_unique<CreateSectionCommand>(secU24, layU), false).success);
+
+        Line lineA;
+        lineA.id = "LINE_A";
+        lineA.name = "A线";
+        lineA.stationIds = {"U1", "U2", "U3"};
+        lineA.sectionIds = {"SEC_U12", "SEC_U23"};
+        assert(bu->execute(std::make_unique<CreateLineCommand>(lineA, layU), false).success);
+
+        Line lineB;
+        lineB.id = "LINE_B";
+        lineB.name = "B线";
+        lineB.stationIds = {"U1", "U2", "U4"};
+        lineB.sectionIds = {"SEC_U12", "SEC_U24"};
+        assert(bu->execute(std::make_unique<CreateLineCommand>(lineB, layU), false).success);
+        QApplication::processEvents();
+
+        u1Item = su->findStationItem("U1");
+        u2Item = su->findStationItem("U2");
+        auto* u3Item = su->findStationItem("U3");
+        auto* u4Item = su->findStationItem("U4");
+        secU12Item = su->findSectionItem("SEC_U12");
+        auto* secU23Item = su->findSectionItem("SEC_U23");
+        auto* secU24Item = su->findSectionItem("SEC_U24");
+        sbUItem = su->findStationItem("SB_U");
+        assert(u1Item && u2Item && u3Item && u4Item && secU12Item && secU23Item && secU24Item &&
+               sbUItem);
+
+        assert(wUi.lineFilterMenu() != nullptr);
+        QMetaObject::invokeMethod(wUi.lineFilterMenu(), "aboutToShow");
+        QAction* actLineA = nullptr;
+        QAction* actShowAllLines = nullptr;
+        for (QAction* la : wUi.lineFilterMenu()->actions()) {
+            if (la->data().toString() == QStringLiteral("LINE_A")) actLineA = la;
+            if (la->text() == QStringLiteral("全部显示")) actShowAllLines = la;
+        }
+        assert(actLineA != nullptr && actShowAllLines != nullptr);
+        actLineA->setChecked(false);
+        QApplication::processEvents();
+        u1Item = su->findStationItem("U1");
+        u2Item = su->findStationItem("U2");
+        u3Item = su->findStationItem("U3");
+        u4Item = su->findStationItem("U4");
+        secU12Item = su->findSectionItem("SEC_U12");
+        secU23Item = su->findSectionItem("SEC_U23");
+        secU24Item = su->findSectionItem("SEC_U24");
+        assert(u1Item && u2Item && u3Item && u4Item && secU12Item && secU23Item && secU24Item);
+        assert(!secU23Item->isVisible());
+        assert(!u3Item->isVisible());
+        assert(secU12Item->isVisible());
+        assert(secU24Item->isVisible());
+        assert(u1Item->isVisible() && u2Item->isVisible() && u4Item->isVisible());
+
+        actShowAllLines->trigger();
+        QApplication::processEvents();
+        u3Item = su->findStationItem("U3");
+        secU23Item = su->findSectionItem("SEC_U23");
+        assert(secU23Item && secU23Item->isVisible() && u3Item && u3Item->isVisible());
+
+        // [信] 缩写位于图标左侧时自动右靠贴近图标，不保留长名称左缘留白，取消缩写无损还原
+        assert(bu->execute(std::make_unique<MoveStationLabelCommand>(
+                               layU, "SB_U", Offset2D{-90.0, -8.0}),
+                           false)
+                   .success);
+        QApplication::processEvents();
+        sbUItem = su->findStationItem("SB_U");
+        assert(sbUItem != nullptr && sbUItem->labelItem() != nullptr);
+        assert(std::abs(sbUItem->labelItem()->pos().x() - (-90.0)) < 1e-4);
+
+        wUi.abbreviateSignalBoxNamesAction()->setChecked(true);
+        QApplication::processEvents();
+        sbUItem = su->findStationItem("SB_U");
+        assert(sbUItem && sbUItem->labelItem());
+        assert(sbUItem->labelItem()->titleText() == QStringLiteral("[信]"));
+        assert(sbUItem->labelItem()->pos().x() > -45.0 && sbUItem->labelItem()->pos().x() < -5.0);
+
+        wUi.abbreviateSignalBoxNamesAction()->setChecked(false);
+        QApplication::processEvents();
+        sbUItem = su->findStationItem("SB_U");
+        assert(sbUItem && sbUItem->labelItem());
+        assert(std::abs(sbUItem->labelItem()->pos().x() - (-90.0)) < 1e-4);
+
+        // 18.6 逻辑线路自动寻路延长、线路标志色展示及列车种别边框徽章/列宽防挤压
+        assert(bu->execute(std::make_unique<CreateStationCommand>(
+                               Station{"U0", "零站", "", 2, ""}, layU, Point2D{-180.0, 0.0}),
+                           false)
+                   .success);
+        assert(bu->execute(std::make_unique<CreateStationCommand>(
+                               Station{"U5", "戊站", "", 2, ""}, layU, Point2D{540.0, 0.0}),
+                           false)
+                   .success);
+        assert(bu->execute(std::make_unique<CreateStationCommand>(
+                               Station{"U6", "己站", "", 2, ""}, layU, Point2D{720.0, 0.0}),
+                           false)
+                   .success);
+        auto mkBiSec = [&](const std::string& sid, const std::string& a, const std::string& b) {
+            Section s;
+            s.id = sid;
+            s.name = sid;
+            s.sectionNetId = RailwayNetwork::kDefaultNetId;
+            s.startStationId = a;
+            s.endStationId = b;
+            s.direction = SectionDirection::Bidirectional;
+            assert(bu->execute(std::make_unique<CreateSectionCommand>(s, layU), false).success);
+        };
+        mkBiSec("SEC_U01", "U0", "U1");
+        mkBiSec("SEC_U35", "U3", "U5");
+        mkBiSec("SEC_U56", "U5", "U6");
+
+        LineLayout customCol;
+        customCol.lineId = "LINE_A";
+        customCol.color = "#0072BC";
+        customCol.width = 3.0;
+        assert(bu->execute(std::make_unique<ModifyLineLayoutCommand>(layU, "LINE_A", customCol),
+                           false)
+                   .success);
+        QApplication::processEvents();
+
+        // 线路管理列表 & 编辑栏均展示线路标志色，且编辑栏显示“延长线路”按钮
+        wUi.openSecondaryDrawer(DrawerPage::Lines);
+        QApplication::processEvents();
+        QTreeWidget* lineTree = wUi.secondaryDrawer()->lineTree();
+        assert(lineTree != nullptr && lineTree->topLevelItemCount() >= 2);
+        for (int i = 0; i < lineTree->topLevelItemCount(); ++i) {
+            assert(!lineTree->topLevelItem(i)->icon(0).isNull());
+        }
+        wUi.propertyDrawer()->showEntity(TreeEntityKind::Line, QStringLiteral("LINE_A"));
+        QApplication::processEvents();
+        assert(wUi.propertyDrawer()->lineColorButton() != nullptr);
+        assert(!wUi.propertyDrawer()->lineColorButton()->icon().isNull());
+        assert(wUi.propertyDrawer()->lineColorButton()->text().contains(QStringLiteral("#0072BC")));
+        assert(wUi.propertyDrawer()->lineExtendButton() != nullptr);
+
+        // 点击延长线路：进入画布延长模式，支持末端自动寻路多段延长、首端自动匹配延长及单步撤销
+        wUi.propertyDrawer()->lineExtendButton()->click();
+        QApplication::processEvents();
+        assert(su->toolMode() == EditorTool::ExtendLine);
+        assert(wUi.extendLineBar() != nullptr && wUi.extendLineBar()->isVisible());
+
+        bool extendedHead = true;
+        QString extErr;
+        assert(su->extendLineToStation("LINE_A", "U6", LineExtendEnd::Auto, &extErr, &extendedHead));
+        assert(!extendedHead);
+        const Line& lineAfterTail = bu->document().railwayNetwork.lines().at("LINE_A");
+        assert(lineAfterTail.stationIds == (std::vector<StationID>{"U1", "U2", "U3", "U5", "U6"}));
+        assert(lineAfterTail.sectionIds ==
+               (std::vector<SectionID>{"SEC_U12", "SEC_U23", "SEC_U35", "SEC_U56"}));
+
+        assert(su->extendLineToStation("LINE_A", "U0", LineExtendEnd::Auto, &extErr, &extendedHead));
+        assert(extendedHead);
+        const Line& lineAfterHead = bu->document().railwayNetwork.lines().at("LINE_A");
+        assert(lineAfterHead.stationIds ==
+               (std::vector<StationID>{"U0", "U1", "U2", "U3", "U5", "U6"}));
+        assert(lineAfterHead.sectionIds ==
+               (std::vector<SectionID>{"SEC_U01", "SEC_U12", "SEC_U23", "SEC_U35", "SEC_U56"}));
+
+        assert(bu->undo().success);
+        assert(bu->document().railwayNetwork.lines().at("LINE_A").stationIds ==
+               (std::vector<StationID>{"U1", "U2", "U3", "U5", "U6"}));
+
+        su->stopExtendLine();
+        QApplication::processEvents();
+        assert(su->toolMode() == EditorTool::Select);
+        assert(!wUi.extendLineBar()->isVisible());
+
+        // 列车种别管理表：第0列保留充足列宽、使用边缘标志色徽章（无独立挤压小图标）
+        wUi.openSecondaryDrawer(DrawerPage::TrainTypes);
+        QApplication::processEvents();
+        TrainTypesPage* ttp = wUi.secondaryDrawer()->trainTypesPage();
+        assert(ttp != nullptr && ttp->tree() != nullptr);
+        assert(ttp->tree()->columnWidth(0) >= 95);
+        assert(ttp->tree()->topLevelItemCount() >= 1);
+        QTreeWidgetItem* firstTypeItem = ttp->tree()->topLevelItem(0);
+        assert(firstTypeItem->icon(0).isNull());
+        assert(firstTypeItem->data(0, Qt::UserRole + 1).value<QColor>().isValid());
+        assert(!firstTypeItem->text(0).isEmpty());
+
+        // 18.7 信号场作为线路首端/末端或延长目标站时仍可自动寻路延长（不受列车起终点禁设信号场限制）
+        mkBiSec("SEC_U1_SBU", "U1", "SB_U");
+        mkBiSec("SEC_SBU_U2", "SB_U", "U2");
+        Line lineSb;
+        lineSb.id = "LINE_SB";
+        lineSb.name = "信号场起讫测试线";
+        lineSb.stationIds = {"SB_U", "U2", "U3"};
+        lineSb.sectionIds = {"SEC_SBU_U2", "SEC_U23"};
+        assert(bu->execute(std::make_unique<CreateLineCommand>(lineSb, layU), false).success);
+
+        su->startExtendLine("LINE_SB");
+        bool sbHead = false;
+        assert(su->extendLineToStation("LINE_SB", "U0", LineExtendEnd::Auto, &extErr, &sbHead));
+        assert(sbHead);
+        assert(bu->document().railwayNetwork.lines().at("LINE_SB").stationIds ==
+               (std::vector<StationID>{"U0", "U1", "SB_U", "U2", "U3"}));
+
+        Line lineToSb;
+        lineToSb.id = "LINE_TO_SB";
+        lineToSb.name = "延长至信号场测试线";
+        lineToSb.stationIds = {"U3", "U5"};
+        lineToSb.sectionIds = {"SEC_U35"};
+        assert(bu->execute(std::make_unique<CreateLineCommand>(lineToSb, layU), false).success);
+        assert(su->extendLineToStation("LINE_TO_SB", "SB_U", LineExtendEnd::Head, &extErr, &sbHead));
+        assert(sbHead);
+        assert(bu->document().railwayNetwork.lines().at("LINE_TO_SB").stationIds ==
+               (std::vector<StationID>{"SB_U", "U2", "U3", "U5"}));
+        su->stopExtendLine();
+
+        // 18.8 快速区间连续串联（A -> B -> C 默认以上一目标站为下段起点）及右键结束本轮
+        su->setToolMode(EditorTool::QuickSection);
+        su->setQuickSectionActionMode(QuickSectionActionMode::Create);
+        su->setQuickSectionType(QuickSectionType::Bidirectional);
+        QApplication::processEvents();
+
+        auto sendSceneClick = [&](const QPointF& pt, Qt::MouseButton btn) {
+            QGraphicsSceneMouseEvent ev(QEvent::GraphicsSceneMousePress);
+            ev.setButton(btn);
+            ev.setButtons(btn);
+            ev.setScenePos(pt);
+            ev.setLastScenePos(pt);
+            QApplication::sendEvent(su, &ev);
+            QApplication::processEvents();
+        };
+
+        const std::size_t u4u0Before =
+            bu->document().railwayNetwork.getSectionsBetween("U4", "U0").size();
+        const std::size_t u0u6Before =
+            bu->document().railwayNetwork.getSectionsBetween("U0", "U6").size();
+        const std::size_t u6u4Before =
+            bu->document().railwayNetwork.getSectionsBetween("U6", "U4").size();
+
+        sendSceneClick(QPointF(180.0, 140.0), Qt::LeftButton);  // 起点 U4
+        assert(su->pendingSectionStart() == std::optional<StationID>("U4"));
+
+        sendSceneClick(QPointF(-180.0, 0.0), Qt::LeftButton);   // 连接 U4 -> U0，起点自动切换为 U0
+        assert(bu->document().railwayNetwork.getSectionsBetween("U4", "U0").size() ==
+               u4u0Before + 1);
+        assert(su->pendingSectionStart() == std::optional<StationID>("U0"));
+
+        sendSceneClick(QPointF(720.0, 0.0), Qt::LeftButton);    // 直接连接 U0 -> U6，起点切换为 U6
+        assert(bu->document().railwayNetwork.getSectionsBetween("U0", "U6").size() ==
+               u0u6Before + 1);
+        assert(su->pendingSectionStart() == std::optional<StationID>("U6"));
+
+        sendSceneClick(QPointF(180.0, 140.0), Qt::LeftButton);  // 续接 U6 -> U4，起点切换为 U4
+        assert(bu->document().railwayNetwork.getSectionsBetween("U6", "U4").size() ==
+               u6u4Before + 1);
+        assert(su->pendingSectionStart() == std::optional<StationID>("U4"));
+
+        // 右键结束本轮快速连接（仍保留在 QuickSection 模式以便开始下一轮，且抑制右键菜单）
+        sendSceneClick(QPointF(180.0, 140.0), Qt::RightButton);
+        assert(!su->pendingSectionStart().has_value());
+        assert(su->toolMode() == EditorTool::QuickSection);
     }
 
     fs::remove_all(tempDir);

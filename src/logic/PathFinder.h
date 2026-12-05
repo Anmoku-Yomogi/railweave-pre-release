@@ -39,6 +39,7 @@ struct RouteRequest {
     bool allowRoundTripLoop = false;
     std::size_t maxCandidates = 5;
     std::size_t maxTotalHops = 500;
+    bool allowSignalBoxEndpoints = false;
 };
 
 struct RouteCandidate {

@@ -101,6 +101,53 @@ void drawTextWithHalo(QPainter* painter,
 
 }  // namespace
 
+bool isSectionHiddenByLineFilter(const core::RailwayNetwork& net,
+                                 const core::SectionID& sectionId,
+                                 const std::unordered_set<core::LineID>& hiddenLines) {
+    if (hiddenLines.empty()) {
+        return false;
+    }
+    int totalLines = 0;
+    int visibleLines = 0;
+    for (const auto& [lineId, line] : net.lines()) {
+        if (line.containsSection(sectionId)) {
+            ++totalLines;
+            if (hiddenLines.count(lineId) == 0) {
+                ++visibleLines;
+            }
+        }
+    }
+    return totalLines > 0 && visibleLines == 0;
+}
+
+bool isStationHiddenByLineFilter(const core::RailwayNetwork& net,
+                                 const core::StationID& stationId,
+                                 const std::unordered_set<core::LineID>& hiddenLines) {
+    if (hiddenLines.empty()) {
+        return false;
+    }
+    int totalLines = 0;
+    int visibleLines = 0;
+    for (const auto& [lineId, line] : net.lines()) {
+        if (std::find(line.stationIds.begin(), line.stationIds.end(), stationId) !=
+            line.stationIds.end()) {
+            ++totalLines;
+            if (hiddenLines.count(lineId) == 0) {
+                ++visibleLines;
+            }
+        }
+    }
+    if (totalLines == 0 || visibleLines > 0) {
+        return false;
+    }
+    for (const auto* sec : net.getConnectedSections(stationId)) {
+        if (sec && !isSectionHiddenByLineFilter(net, sec->id, hiddenLines)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // ============================================================================
 // StationLabelItem
 // ============================================================================
@@ -354,7 +401,12 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
 
     updatingFromModel_ = true;
     prepareGeometryChange();
-    setVisible(sl.visible);
+    const bool lineFilteredOut =
+        isStationHiddenByLineFilter(doc.railwayNetwork, stationId_, options.hiddenLines);
+    const bool hiddenBySignalBoxToggle = isSignalBox_ && !options.showSignalBoxes;
+    const bool itemVisible = sl.visible && !lineFilteredOut && !hiddenBySignalBoxToggle;
+    const bool labelAllowed = isSignalBox_ ? options.showSignalBoxNames : options.showStationNames;
+    setVisible(itemVisible);
     setZValue(isSignalBox_ ? 8.5 : 10.0);
     setPos(sl.pos.x, sl.pos.y);
 
@@ -374,7 +426,32 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
     labelItem_->setMidMaxZoom(lodConfig_.midMaxZoom);
     labelItem_->setAdaptiveLod(adaptiveLod_);
     labelItem_->setLabels(displayTitle, displaySub);
-    labelItem_->setPos(sl.labelOffset.x, sl.labelOffset.y);
+
+    QPointF labelPos(sl.labelOffset.x, sl.labelOffset.y);
+    if (isSignalBox_ && options.abbreviateSignalBoxNames && sl.labelOffset.x < 0.0) {
+        const QFontMetricsF fmTitle(signalBoxTitleFont());
+        double fullW = fmTitle.boundingRect(QStringLiteral("[信] %1").arg(baseName)).width();
+        if (!st->shortName.empty()) {
+            const QFontMetricsF fmSub(signalBoxSubtitleFont());
+            fullW = std::max(
+                fullW,
+                fmSub.boundingRect(QtSessionBridge::toQString(st->shortName)).width());
+        }
+        const double shortW = fmTitle.boundingRect(QStringLiteral("[信]")).width();
+        if (fullW > shortW + 1.0) {
+            if (sl.labelOffset.x + fullW <= 4.0) {
+                const double targetRight =
+                    std::clamp(sl.labelOffset.x + fullW, -(radius_ + 8.0), -(radius_ + 4.0));
+                labelPos.setX(targetRight - shortW);
+            } else if (sl.labelOffset.x < -shortW * 0.5) {
+                labelPos.setX(sl.labelOffset.x + (fullW - shortW) * 0.5);
+            }
+        }
+    }
+    labelItem_->setPos(labelPos);
+    if (!itemVisible || !labelAllowed) {
+        labelItem_->setVisible(false);
+    }
     updatingFromModel_ = false;
     update();
 }
@@ -650,12 +727,14 @@ void SectionGraphicsItem::syncFromModel(
 
     const core::SectionLayout& scl = layIt->second;
     const bool netHidden = options.hiddenNets.count(sec->sectionNetId) > 0;
+    const bool lineHidden =
+        isSectionHiddenByLineFilter(doc.railwayNetwork, sectionId_, options.hiddenLines);
     const auto stAIt = layout.stationLayouts.find(sec->startStationId);
     const auto stBIt = layout.stationLayouts.find(sec->endStationId);
     const bool endpointsVisible = (stAIt == layout.stationLayouts.end() || stAIt->second.visible) &&
                                   (stBIt == layout.stationLayouts.end() || stBIt->second.visible);
 
-    if (!scl.visible || netHidden || !endpointsVisible) {
+    if (!scl.visible || netHidden || lineHidden || !endpointsVisible) {
         setVisible(false);
         return;
     }
@@ -673,6 +752,7 @@ void SectionGraphicsItem::syncFromModel(
         color_ = deterministicNetColor(sec->sectionNetId);
     } else if (options.coloringMode == RenderOptions::ColoringMode::ByLine) {
         for (const auto& [lineId, line] : doc.railwayNetwork.lines()) {
+            if (options.hiddenLines.count(lineId) > 0) continue;
             if (line.containsSection(sectionId_)) {
                 auto llIt = layout.lineLayouts.find(lineId);
                 if (llIt != layout.lineLayouts.end() && llIt->second.visible) {

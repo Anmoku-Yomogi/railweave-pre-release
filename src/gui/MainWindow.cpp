@@ -16,6 +16,7 @@
 #include "gui/RoutePanel.h"
 #include "gui/SchedulingWorkbench.h"
 #include "gui/SignalBoxEditorDialog.h"
+#include "gui/StationSearchUtils.h"
 #include "gui/TimetableEditorDialog.h"
 #include "gui/TrainPanels.h"
 
@@ -70,9 +71,11 @@ QString toolHintText(EditorTool tool) {
         case EditorTool::AddSection:
             return QStringLiteral("添加区间：依次点击起点站与终点站，Esc 取消");
         case EditorTool::QuickSection:
-            return QStringLiteral("快速区间：点选起终点一键新建/修改，或拖框选区间后批量修改，Esc 退出");
+            return QStringLiteral("快速区间：依次点击车站可连续串联新建/修改（默认以上一站为新起点），右键结束本轮，Esc 退出");
         case EditorTool::BuildLine:
             return QStringLiteral("构建线路：点选起点与终点站自动寻路（也可加途径站或切逐站手选），右键撤销上段，双击/Enter 完成");
+        case EditorTool::ExtendLine:
+            return QStringLiteral("延长线路：悬停预览自动寻路延长段，左键点击目标站并入线路，也可点击上方搜索选站，右键或 Esc 退出");
         case EditorTool::SplitSection:
             return QStringLiteral("区间插站：点击既有区间插入车站并自动拆分");
         case EditorTool::PickRoute:
@@ -81,6 +84,47 @@ QString toolHintText(EditorTool tool) {
             return QStringLiteral("平移：左键或中键拖拽平移画布");
     }
     return QString();
+}
+
+/// 支持标记为 `stayOpen` 的选项在触发后保持菜单展开，便于在视图菜单中连续调节多个显示开关。
+class StayOpenMenu final : public QMenu {
+public:
+    using QMenu::QMenu;
+
+protected:
+    void mouseReleaseEvent(QMouseEvent* event) override {
+        QAction* act = activeAction();
+        if (act && act->isEnabled() && !act->menu() && act->property("stayOpen").toBool()) {
+            act->trigger();
+            event->accept();
+            return;
+        }
+        QMenu::mouseReleaseEvent(event);
+    }
+
+    void keyPressEvent(QKeyEvent* event) override {
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter ||
+            event->key() == Qt::Key_Space) {
+            QAction* act = activeAction();
+            if (act && act->isEnabled() && !act->menu() && act->property("stayOpen").toBool()) {
+                act->trigger();
+                event->accept();
+                return;
+            }
+        }
+        QMenu::keyPressEvent(event);
+    }
+};
+
+QIcon makeLineSwatchIcon(const QColor& col) {
+    QPixmap pm(12, 12);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(QColor("#CBD5E1"), 0.8));
+    p.setBrush(col.isValid() ? col : QColor("#E60033"));
+    p.drawRoundedRect(QRectF(1.0, 1.0, 10.0, 10.0), 2.5, 2.5);
+    return QIcon(pm);
 }
 
 /// 左侧栏主槽位按钮：上方图标 + 下方 2 字中文微标签，右下角可选下拉角标，右侧弹出完整子菜单。
@@ -220,6 +264,14 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         if (oud2Cache_) {
             oud2Cache_->clear();
         }
+        if (scene_) {
+            RenderOptions opts = scene_->renderOptions();
+            if (!opts.hiddenLines.empty()) {
+                opts.hiddenLines.clear();
+                scene_->setRenderOptions(opts);
+            }
+        }
+        syncViewMenuFromRenderOptions();
         if (minimap_) minimap_->invalidateCache();
     });
     connect(bridge_, &QtSessionBridge::activeLayoutChanged, this, [this]() {
@@ -254,12 +306,14 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             case EditorTool::AddSection: actAddSection_->setChecked(true); break;
             case EditorTool::QuickSection: actQuickSection_->setChecked(true); break;
             case EditorTool::BuildLine: actBuildLine_->setChecked(true); break;
+            case EditorTool::ExtendLine: break;
             case EditorTool::SplitSection: actSplitSection_->setChecked(true); break;
             case EditorTool::PickRoute: actPickRoute_->setChecked(true); break;
         }
         syncLeftRailToolSlot(tool);
         refreshQuickSectionBar();
         refreshBuildLineBar();
+        refreshExtendLineBar();
         if (RoutePanel* rp = secondaryDrawer_ ? secondaryDrawer_->routePanel() : nullptr) {
             rp->setPickModeActive(tool == EditorTool::PickRoute);
         }
@@ -338,8 +392,10 @@ void MainWindow::setupCentralWorkspace() {
     canvasLayout->setSpacing(0);
     setupQuickSectionBar();
     setupBuildLineBar();
+    setupExtendLineBar();
     canvasLayout->addWidget(quickSectionBar_);
     canvasLayout->addWidget(buildLineBar_);
+    canvasLayout->addWidget(extendLineBar_);
     canvasLayout->addWidget(view_);
     canvasContainer_->installEventFilter(this);
 
@@ -474,19 +530,18 @@ void MainWindow::setupCentralWorkspace() {
                 scene_->setRenderOptions(opts);
             });
     connect(secondaryDrawer_, &SecondaryManagerDrawer::renderOptionsUpdated, this, [this]() {
-        if (actAbbreviateSignalBoxNames_ && scene_) {
-            QSignalBlocker b(actAbbreviateSignalBoxNames_);
-            actAbbreviateSignalBoxNames_->setChecked(
-                scene_->renderOptions().abbreviateSignalBoxNames);
-        }
-        if (actAdaptiveLod_ && scene_) {
-            QSignalBlocker b(actAdaptiveLod_);
-            actAdaptiveLod_->setChecked(scene_->renderOptions().adaptiveLod);
-        }
+        syncViewMenuFromRenderOptions();
+        if (minimap_) minimap_->invalidateCache();
     });
     connect(propertyDrawer_, &FloatingPropertyDrawer::visibilityChanged, this, [this](bool vis) {
         if (vis) positionFloatingPropertyDrawer();
     });
+    connect(propertyDrawer_, &FloatingPropertyDrawer::extendLineRequested, this,
+            [this](const QString& lid) {
+                if (scene_ && !lid.isEmpty()) {
+                    scene_->startExtendLine(QtSessionBridge::fromQString(lid));
+                }
+            });
 
     connect(scene_, &NetworkScene::branchingStateChanged, this,
             [this](bool) { refreshQuickSectionBar(); });
@@ -498,9 +553,14 @@ void MainWindow::setupCentralWorkspace() {
             [this]() { refreshQuickSectionBar(); });
     connect(scene_, &NetworkScene::buildLineStateChanged, this,
             [this]() { refreshBuildLineBar(); });
+    connect(scene_, &NetworkScene::extendLineStateChanged, this,
+            [this]() { refreshExtendLineBar(); });
     connect(bridge_, &QtSessionBridge::dataChanged, this, [this]() {
         if (quickSectionBar_ && quickSectionBar_->isVisible()) {
             refreshQuickSectionBar();
+        }
+        if (extendLineBar_ && extendLineBar_->isVisible()) {
+            refreshExtendLineBar();
         }
     });
     connect(bridge_, &QtSessionBridge::documentReset, this,
@@ -784,10 +844,10 @@ void MainWindow::refreshQuickSectionBar() {
         btnQuickApplySelected_->setEnabled(!selSecs.empty());
         if (scene_->quickSectionActionMode() == QuickSectionActionMode::Create) {
             lblQuickSecHint_->setText(
-                QStringLiteral("左键点选起终点一键新建区间；拖拽框选或点选区间后点击左侧按钮可批量修改"));
+                QStringLiteral("左键依次点选车站可连续串联新建区间，右键结束本轮；也可框选区间批量修改"));
         } else {
             lblQuickSecHint_->setText(
-                QStringLiteral("点选起终点或拖拽框选区间后点击“一键修改选中区间”批量转换类型"));
+                QStringLiteral("左键连续点选车站或框选区间，批量转换选中区间类型，右键结束本轮"));
         }
     }
 
@@ -879,12 +939,128 @@ void MainWindow::refreshBuildLineBar() {
     }
 }
 
+void MainWindow::setupExtendLineBar() {
+    extendLineBar_ = new QWidget(canvasContainer_);
+    extendLineBar_->setObjectName(QStringLiteral("ExtendLineBar"));
+    extendLineBar_->setStyleSheet(QStringLiteral(
+        "QWidget#ExtendLineBar { background: #ECFDF5; border-bottom: 1px solid #A7F3D0; }"
+        "QToolButton { border: 1px solid #0F766E; border-radius: 5px; padding: 3px 9px; background: #FFFFFF; color: #115E59; }"
+        "QToolButton:checked { background: #0F766E; color: #FFFFFF; font-weight: 600; }"
+        "QPushButton { background: #0F766E; color: #FFFFFF; border: none; border-radius: 5px; padding: 4px 10px; font-weight: bold; }"
+        "QPushButton:hover { background: #0D9488; }"
+        "QPushButton#ExtendDoneBtn { background: #475569; }"
+        "QPushButton#ExtendDoneBtn:hover { background: #334155; }"));
+
+    auto* row = new QHBoxLayout(extendLineBar_);
+    row->setContentsMargins(10, 5, 10, 5);
+    row->setSpacing(8);
+
+    lblExtendLineTitle_ = new QLabel(QStringLiteral("延长线路"), extendLineBar_);
+    lblExtendLineTitle_->setStyleSheet(QStringLiteral("color: #065F46; font-weight: 600;"));
+
+    auto* endGroup = new QButtonGroup(extendLineBar_);
+    endGroup->setExclusive(true);
+    btnExtendAuto_ = new QToolButton(extendLineBar_);
+    btnExtendAuto_->setText(QStringLiteral("自动匹配端点"));
+    btnExtendAuto_->setCheckable(true);
+    btnExtendAuto_->setChecked(true);
+    btnExtendHead_ = new QToolButton(extendLineBar_);
+    btnExtendHead_->setText(QStringLiteral("从首端延长"));
+    btnExtendHead_->setCheckable(true);
+    btnExtendTail_ = new QToolButton(extendLineBar_);
+    btnExtendTail_->setText(QStringLiteral("从末端延长"));
+    btnExtendTail_->setCheckable(true);
+    endGroup->addButton(btnExtendAuto_);
+    endGroup->addButton(btnExtendHead_);
+    endGroup->addButton(btnExtendTail_);
+
+    connect(btnExtendAuto_, &QToolButton::clicked, this,
+            [this]() { if (scene_) scene_->setExtendLineEnd(LineExtendEnd::Auto); });
+    connect(btnExtendHead_, &QToolButton::clicked, this,
+            [this]() { if (scene_) scene_->setExtendLineEnd(LineExtendEnd::Head); });
+    connect(btnExtendTail_, &QToolButton::clicked, this,
+            [this]() { if (scene_) scene_->setExtendLineEnd(LineExtendEnd::Tail); });
+
+    btnExtendSearch_ = new QPushButton(QStringLiteral("搜索选站延长…"), extendLineBar_);
+    connect(btnExtendSearch_, &QPushButton::clicked, this, [this]() {
+        if (!bridge_ || !scene_ || !scene_->extendingLineId()) return;
+        StationPickerDialog dlg(bridge_->document().railwayNetwork,
+                                QStringLiteral("选择延长目标站"), {}, this, true);
+        if (dlg.exec() == QDialog::Accepted && dlg.selectedStationId()) {
+            QString err;
+            if (!scene_->extendLineToStation(*scene_->extendingLineId(),
+                                              *dlg.selectedStationId(),
+                                              scene_->extendLineEnd(), &err) &&
+                !err.isEmpty()) {
+                QMessageBox::warning(this, QStringLiteral("无法延长线路"), err);
+            }
+        }
+    });
+
+    btnExtendDone_ = new QPushButton(QStringLiteral("完成退出"), extendLineBar_);
+    btnExtendDone_->setObjectName(QStringLiteral("ExtendDoneBtn"));
+    connect(btnExtendDone_, &QPushButton::clicked, this,
+            [this]() { if (scene_) scene_->stopExtendLine(); });
+
+    lblExtendLineHint_ = new QLabel(extendLineBar_);
+    lblExtendLineHint_->setStyleSheet(QStringLiteral("color: #047857; font-size: 12px;"));
+
+    row->addWidget(lblExtendLineTitle_);
+    row->addWidget(btnExtendAuto_);
+    row->addWidget(btnExtendHead_);
+    row->addWidget(btnExtendTail_);
+    row->addWidget(btnExtendSearch_);
+    row->addWidget(btnExtendDone_);
+    row->addWidget(lblExtendLineHint_, 1);
+
+    extendLineBar_->hide();
+}
+
+void MainWindow::refreshExtendLineBar() {
+    if (!extendLineBar_ || !scene_ || !bridge_) return;
+    const bool visible =
+        (scene_->toolMode() == EditorTool::ExtendLine) && scene_->extendingLineId().has_value();
+    extendLineBar_->setVisible(visible);
+    if (visible) {
+        const core::Line* line =
+            bridge_->document().railwayNetwork.getLine(*scene_->extendingLineId());
+        if (!line || line->stationIds.empty()) {
+            scene_->stopExtendLine();
+            return;
+        }
+        const auto& net = bridge_->document().railwayNetwork;
+        const auto* stHead = net.getStation(line->stationIds.front());
+        const auto* stTail = net.getStation(line->stationIds.back());
+        const QString headName =
+            stHead ? QtSessionBridge::toQString(stHead->name)
+                   : QtSessionBridge::toQString(line->stationIds.front());
+        const QString tailName =
+            stTail ? QtSessionBridge::toQString(stTail->name)
+                   : QtSessionBridge::toQString(line->stationIds.back());
+        lblExtendLineTitle_->setText(
+            QStringLiteral("延长：%1 (%2 站)").arg(QtSessionBridge::toQString(line->name))
+                .arg(line->stationIds.size()));
+        lblExtendLineHint_->setText(
+            QStringLiteral("首端「%1」 · 末端「%2」 · 点击画布车站或搜索目标站自动寻路并入")
+                .arg(headName, tailName));
+
+        QSignalBlocker b1(btnExtendAuto_), b2(btnExtendHead_), b3(btnExtendTail_);
+        btnExtendAuto_->setChecked(scene_->extendLineEnd() == LineExtendEnd::Auto);
+        btnExtendHead_->setChecked(scene_->extendLineEnd() == LineExtendEnd::Head);
+        btnExtendTail_->setChecked(scene_->extendLineEnd() == LineExtendEnd::Tail);
+    }
+    if (propertyDrawer_ && propertyDrawer_->isVisible()) {
+        positionFloatingPropertyDrawer();
+    }
+}
+
 void MainWindow::positionFloatingPropertyDrawer() {
     if (!canvasContainer_) return;
     const int margin = 14;
     int topBarH = 0;
     if (quickSectionBar_ && quickSectionBar_->isVisible()) topBarH += quickSectionBar_->height();
     if (buildLineBar_ && buildLineBar_->isVisible()) topBarH += buildLineBar_->height();
+    if (extendLineBar_ && extendLineBar_->isVisible()) topBarH += extendLineBar_->height();
     const int topOffset = (topBarH > 0) ? (topBarH + margin) : margin;
     const int canvasW = canvasContainer_->width();
     const int canvasH = canvasContainer_->height();
@@ -998,7 +1174,8 @@ void MainWindow::syncLeftRailToolSlot(EditorTool tool) {
          tool == EditorTool::SplitSection);
     const bool isSectionGrp =
         (tool == EditorTool::QuickSection || tool == EditorTool::AddSection);
-    const bool isLineGrp = (tool == EditorTool::BuildLine || tool == EditorTool::PickRoute);
+    const bool isLineGrp = (tool == EditorTool::BuildLine || tool == EditorTool::ExtendLine ||
+                            tool == EditorTool::PickRoute);
 
     setSlotChecked(btnSlotSelect_, isSelectGrp);
     setSlotChecked(btnSlotStation_, isStationGrp);
@@ -1178,23 +1355,26 @@ void MainWindow::setupActionsMenusAndBars() {
     editMenu->addAction(QStringLiteral("配置车站规模等级名称 (0–10)..."), this,
                         &MainWindow::onConfigureStationLevels);
 
-    // 工作台切换二级菜单
-    QMenu* workMenu = menuBar()->addMenu(QStringLiteral("工作台(&W)"));
+    // 工作台切换动作（由顶部双胶囊切换栏与全局快捷键驱动，不再占用顶栏菜单栏位）
     modeGroup_ = new QActionGroup(this);
-    actModeNetwork_ = workMenu->addAction(
-        IconFactory::make(IconId::WorkspaceNetwork), QStringLiteral("线路图工作台"),
-        QKeySequence(QStringLiteral("Ctrl+1")), this,
-        [this]() { setWorkspaceMode(WorkspaceMode::Network); });
+    actModeNetwork_ = new QAction(
+        IconFactory::make(IconId::WorkspaceNetwork), QStringLiteral("线路图工作台"), this);
+    actModeNetwork_->setShortcut(QKeySequence(QStringLiteral("Ctrl+1")));
     actModeNetwork_->setCheckable(true);
     actModeNetwork_->setChecked(true);
+    connect(actModeNetwork_, &QAction::triggered, this,
+            [this]() { setWorkspaceMode(WorkspaceMode::Network); });
     modeGroup_->addAction(actModeNetwork_);
+    addAction(actModeNetwork_);
 
-    actModeScheduling_ = workMenu->addAction(
-        IconFactory::make(IconId::WorkspaceScheduling), QStringLiteral("列车排图工作台"),
-        QKeySequence(QStringLiteral("Ctrl+2")), this,
-        [this]() { setWorkspaceMode(WorkspaceMode::Scheduling); });
+    actModeScheduling_ = new QAction(
+        IconFactory::make(IconId::WorkspaceScheduling), QStringLiteral("列车排图工作台"), this);
+    actModeScheduling_->setShortcut(QKeySequence(QStringLiteral("Ctrl+2")));
     actModeScheduling_->setCheckable(true);
+    connect(actModeScheduling_, &QAction::triggered, this,
+            [this]() { setWorkspaceMode(WorkspaceMode::Scheduling); });
     modeGroup_->addAction(actModeScheduling_);
+    addAction(actModeScheduling_);
 
     // 二级菜单：管理面板入口
     QMenu* manageMenu = menuBar()->addMenu(QStringLiteral("管理(&M)"));
@@ -1378,28 +1558,120 @@ void MainWindow::setupActionsMenusAndBars() {
                 exactSizes);
         });
 
-    QMenu* viewMenu = menuBar()->addMenu(QStringLiteral("视图(&V)"));
-    QAction* actZoomIn = viewMenu->addAction(
+    viewMenu_ = new StayOpenMenu(QStringLiteral("视图(&V)"), menuBar());
+    menuBar()->addMenu(viewMenu_);
+    QAction* actZoomIn = viewMenu_->addAction(
         IconFactory::make(IconId::ZoomIn), QStringLiteral("放大"), QKeySequence::ZoomIn, view_,
         [this]() { view_->zoomBy(1.2); });
-    QAction* actZoomOut = viewMenu->addAction(
+    QAction* actZoomOut = viewMenu_->addAction(
         IconFactory::make(IconId::ZoomOut), QStringLiteral("缩小"), QKeySequence::ZoomOut, view_,
         [this]() { view_->zoomBy(1.0 / 1.2); });
-    QAction* actResetZoom =
-        viewMenu->addAction(QStringLiteral("实际大小 (100%)"), this, [this]() { view_->resetZoom100(); });
-    QAction* actZoomFit = viewMenu->addAction(
+    QAction* actResetZoom = viewMenu_->addAction(
+        QStringLiteral("实际大小 (100%)"), this, [this]() { view_->resetZoom100(); });
+    QAction* actZoomFit = viewMenu_->addAction(
         IconFactory::make(IconId::ZoomFit), QStringLiteral("适应全部内容"), this,
         [this]() { view_->fitToContent(); });
-    viewMenu->addAction(QStringLiteral("缩放到选区"), this, [this]() { view_->zoomToSelection(); });
+    viewMenu_->addAction(QStringLiteral("缩放到选区"), this, [this]() { view_->zoomToSelection(); });
     shortcutActions_.insert(QStringLiteral("view.zoomIn"), actZoomIn);
     shortcutActions_.insert(QStringLiteral("view.zoomOut"), actZoomOut);
     shortcutActions_.insert(QStringLiteral("view.resetZoom"), actResetZoom);
     shortcutActions_.insert(QStringLiteral("view.fitContent"), actZoomFit);
-    viewMenu->addSeparator();
+    viewMenu_->addSeparator();
 
-    actShowGrid_ = viewMenu->addAction(QStringLiteral("显示参考网格"));
+    auto updateRenderOpts = [this](const std::function<void(RenderOptions&)>& mutator) {
+        if (!scene_) return;
+        RenderOptions opts = scene_->renderOptions();
+        mutator(opts);
+        scene_->setRenderOptions(opts);
+        if (secondaryDrawer_) {
+            secondaryDrawer_->syncRenderOptionsToUi();
+        }
+        if (minimap_) {
+            minimap_->invalidateCache();
+        }
+    };
+
+    actShowStationNames_ = viewMenu_->addAction(QStringLiteral("显示站名"));
+    actShowStationNames_->setCheckable(true);
+    actShowStationNames_->setChecked(true);
+    actShowStationNames_->setProperty("stayOpen", true);
+    connect(actShowStationNames_, &QAction::toggled, this, [updateRenderOpts](bool on) {
+        updateRenderOpts([on](RenderOptions& opts) { opts.showStationNames = on; });
+    });
+
+    actShowSignalBoxes_ = viewMenu_->addAction(QStringLiteral("显示信号场"));
+    actShowSignalBoxes_->setCheckable(true);
+    actShowSignalBoxes_->setChecked(true);
+    actShowSignalBoxes_->setProperty("stayOpen", true);
+    connect(actShowSignalBoxes_, &QAction::toggled, this, [updateRenderOpts](bool on) {
+        updateRenderOpts([on](RenderOptions& opts) { opts.showSignalBoxes = on; });
+    });
+
+    actShowSignalBoxNames_ = viewMenu_->addAction(QStringLiteral("显示信号场名"));
+    actShowSignalBoxNames_->setCheckable(true);
+    actShowSignalBoxNames_->setChecked(true);
+    actShowSignalBoxNames_->setProperty("stayOpen", true);
+    connect(actShowSignalBoxNames_, &QAction::toggled, this, [updateRenderOpts](bool on) {
+        updateRenderOpts([on](RenderOptions& opts) { opts.showSignalBoxNames = on; });
+    });
+
+    actAbbreviateSignalBoxNames_ =
+        viewMenu_->addAction(QStringLiteral("省略信号场名称 (仅显示 [信])"));
+    actAbbreviateSignalBoxNames_->setCheckable(true);
+    actAbbreviateSignalBoxNames_->setChecked(false);
+    actAbbreviateSignalBoxNames_->setProperty("stayOpen", true);
+    connect(actAbbreviateSignalBoxNames_, &QAction::toggled, this, [updateRenderOpts](bool on) {
+        updateRenderOpts([on](RenderOptions& opts) { opts.abbreviateSignalBoxNames = on; });
+    });
+
+    viewMenu_->addSeparator();
+    lineFilterMenu_ = new StayOpenMenu(QStringLiteral("线路显示筛选"), viewMenu_);
+    viewMenu_->addMenu(lineFilterMenu_);
+    connect(lineFilterMenu_, &QMenu::aboutToShow, this, &MainWindow::rebuildLineFilterMenu);
+
+    coloringMenu_ = new StayOpenMenu(QStringLiteral("着色模式"), viewMenu_);
+    viewMenu_->addMenu(coloringMenu_);
+    coloringGroup_ = new QActionGroup(coloringMenu_);
+    coloringGroup_->setExclusive(true);
+    auto addColorMode = [&](const QString& label, RenderOptions::ColoringMode mode) {
+        QAction* act = coloringMenu_->addAction(label);
+        act->setCheckable(true);
+        act->setProperty("stayOpen", true);
+        coloringGroup_->addAction(act);
+        connect(act, &QAction::triggered, this, [updateRenderOpts, mode]() {
+            updateRenderOpts([mode](RenderOptions& opts) { opts.coloringMode = mode; });
+        });
+        return act;
+    };
+    actColorByLine_ = addColorMode(QStringLiteral("按线路着色"), RenderOptions::ColoringMode::ByLine);
+    actColorByNet_ =
+        addColorMode(QStringLiteral("按区间网着色"), RenderOptions::ColoringMode::BySectionNet);
+    actColorUniform_ =
+        addColorMode(QStringLiteral("统一颜色"), RenderOptions::ColoringMode::Uniform);
+    actColorByLine_->setChecked(true);
+
+    viewMenu_->addSeparator();
+    actAdaptiveLod_ =
+        viewMenu_->addAction(QStringLiteral("自适应缩放显示 (关闭为真实比例预览)"));
+    actAdaptiveLod_->setCheckable(true);
+    actAdaptiveLod_->setChecked(true);
+    actAdaptiveLod_->setProperty("stayOpen", true);
+    connect(actAdaptiveLod_, &QAction::toggled, this, [updateRenderOpts](bool on) {
+        updateRenderOpts([on](RenderOptions& opts) { opts.adaptiveLod = on; });
+    });
+
+    actScaleStationByLevel_ = viewMenu_->addAction(QStringLiteral("按等级缩放车站大小"));
+    actScaleStationByLevel_->setCheckable(true);
+    actScaleStationByLevel_->setChecked(true);
+    actScaleStationByLevel_->setProperty("stayOpen", true);
+    connect(actScaleStationByLevel_, &QAction::toggled, this, [updateRenderOpts](bool on) {
+        updateRenderOpts([on](RenderOptions& opts) { opts.scaleStationByLevel = on; });
+    });
+
+    actShowGrid_ = viewMenu_->addAction(QStringLiteral("显示参考网格"));
     actShowGrid_->setCheckable(true);
     actShowGrid_->setChecked(true);
+    actShowGrid_->setProperty("stayOpen", true);
     connect(actShowGrid_, &QAction::toggled, this, [this](bool on) {
         if (!bridge_ || !bridge_->activeLayout()) return;
         const auto& nl = *bridge_->activeLayout();
@@ -1411,9 +1683,10 @@ void MainWindow::setupActionsMenusAndBars() {
             false);
     });
 
-    actSnapGrid_ = viewMenu->addAction(QStringLiteral("拖动时吸附网格"));
+    actSnapGrid_ = viewMenu_->addAction(QStringLiteral("拖动时吸附网格"));
     actSnapGrid_->setCheckable(true);
     actSnapGrid_->setChecked(false);
+    actSnapGrid_->setProperty("stayOpen", true);
     connect(actSnapGrid_, &QAction::toggled, this, [this](bool on) {
         if (!bridge_ || !bridge_->activeLayout()) return;
         const auto& nl = *bridge_->activeLayout();
@@ -1423,39 +1696,6 @@ void MainWindow::setupActionsMenusAndBars() {
         bridge_->execute(
             std::make_unique<app::ModifyLayoutCommand>(nl.id, nl.name, nl.newEntityPolicy, cfg),
             false);
-    });
-
-    viewMenu->addSeparator();
-    actAbbreviateSignalBoxNames_ =
-        viewMenu->addAction(QStringLiteral("省略信号场名称 (仅显示 [信])"));
-    actAbbreviateSignalBoxNames_->setCheckable(true);
-    actAbbreviateSignalBoxNames_->setChecked(false);
-    connect(actAbbreviateSignalBoxNames_, &QAction::toggled, this, [this](bool on) {
-        if (!scene_) return;
-        RenderOptions opts = scene_->renderOptions();
-        if (opts.abbreviateSignalBoxNames != on) {
-            opts.abbreviateSignalBoxNames = on;
-            scene_->setRenderOptions(opts);
-        }
-        if (secondaryDrawer_) {
-            secondaryDrawer_->syncRenderOptionsToUi();
-        }
-    });
-
-    actAdaptiveLod_ =
-        viewMenu->addAction(QStringLiteral("自适应缩放显示 (关闭为真实比例预览)"));
-    actAdaptiveLod_->setCheckable(true);
-    actAdaptiveLod_->setChecked(true);
-    connect(actAdaptiveLod_, &QAction::toggled, this, [this](bool on) {
-        if (!scene_) return;
-        RenderOptions opts = scene_->renderOptions();
-        if (opts.adaptiveLod != on) {
-            opts.adaptiveLod = on;
-            scene_->setRenderOptions(opts);
-        }
-        if (secondaryDrawer_) {
-            secondaryDrawer_->syncRenderOptionsToUi();
-        }
     });
 
     // 独立一级菜单入口：点击直接弹出设置对话框（快捷键 Ctrl+,）
@@ -2030,6 +2270,122 @@ void MainWindow::applyAppSettings() {
     if (schedulingWorkbench_) {
         schedulingWorkbench_->applyDefaultDwellSetting(s.defaultDwellSeconds());
     }
+    syncViewMenuFromRenderOptions();
+}
+
+void MainWindow::syncViewMenuFromRenderOptions() {
+    if (!scene_) return;
+    const RenderOptions& opts = scene_->renderOptions();
+    auto syncAct = [](QAction* act, bool val) {
+        if (!act) return;
+        QSignalBlocker b(act);
+        act->setChecked(val);
+    };
+    syncAct(actShowStationNames_, opts.showStationNames);
+    syncAct(actShowSignalBoxes_, opts.showSignalBoxes);
+    syncAct(actShowSignalBoxNames_, opts.showSignalBoxNames);
+    syncAct(actAbbreviateSignalBoxNames_, opts.abbreviateSignalBoxNames);
+    syncAct(actAdaptiveLod_, opts.adaptiveLod);
+    syncAct(actScaleStationByLevel_, opts.scaleStationByLevel);
+    syncAct(actColorByLine_, opts.coloringMode == RenderOptions::ColoringMode::ByLine);
+    syncAct(actColorByNet_, opts.coloringMode == RenderOptions::ColoringMode::BySectionNet);
+    syncAct(actColorUniform_, opts.coloringMode == RenderOptions::ColoringMode::Uniform);
+}
+
+void MainWindow::rebuildLineFilterMenu() {
+    if (!lineFilterMenu_ || !bridge_ || !scene_) return;
+    lineFilterMenu_->clear();
+
+    const auto& lines = bridge_->document().railwayNetwork.lines();
+    RenderOptions opts = scene_->renderOptions();
+    bool pruned = false;
+    for (auto it = opts.hiddenLines.begin(); it != opts.hiddenLines.end();) {
+        if (lines.count(*it) == 0) {
+            it = opts.hiddenLines.erase(it);
+            pruned = true;
+        } else {
+            ++it;
+        }
+    }
+    if (pruned) {
+        scene_->setRenderOptions(opts);
+    }
+
+    if (lines.empty()) {
+        QAction* emptyAct = lineFilterMenu_->addAction(QStringLiteral("(暂无逻辑线路)"));
+        emptyAct->setEnabled(false);
+        return;
+    }
+
+    QAction* actShowAll = lineFilterMenu_->addAction(QStringLiteral("全部显示"));
+    actShowAll->setProperty("stayOpen", true);
+    QAction* actHideAll = lineFilterMenu_->addAction(QStringLiteral("全部隐藏"));
+    actHideAll->setProperty("stayOpen", true);
+    lineFilterMenu_->addSeparator();
+
+    std::vector<const core::Line*> sortedLines;
+    sortedLines.reserve(lines.size());
+    for (const auto& [lid, line] : lines) {
+        (void)lid;
+        sortedLines.push_back(&line);
+    }
+    std::sort(sortedLines.begin(), sortedLines.end(),
+              [](const core::Line* a, const core::Line* b) {
+                  if (a->name != b->name) return a->name < b->name;
+                  return a->id < b->id;
+              });
+
+    const auto* activeLayout = bridge_->activeLayout();
+    for (const core::Line* ln : sortedLines) {
+        QColor swatchColor("#E60033");
+        if (activeLayout) {
+            if (auto llIt = activeLayout->lineLayouts.find(ln->id);
+                llIt != activeLayout->lineLayouts.end()) {
+                QColor c(QtSessionBridge::toQString(llIt->second.color));
+                if (c.isValid()) swatchColor = c;
+            }
+        }
+        QAction* lineAct = lineFilterMenu_->addAction(
+            makeLineSwatchIcon(swatchColor), QtSessionBridge::toQString(ln->name));
+        lineAct->setCheckable(true);
+        lineAct->setChecked(opts.hiddenLines.count(ln->id) == 0);
+        lineAct->setData(QtSessionBridge::toQString(ln->id));
+        lineAct->setProperty("stayOpen", true);
+        const core::LineID lid = ln->id;
+        connect(lineAct, &QAction::toggled, this, [this, lid](bool checked) {
+            if (!scene_) return;
+            RenderOptions cur = scene_->renderOptions();
+            if (checked) {
+                cur.hiddenLines.erase(lid);
+            } else {
+                cur.hiddenLines.insert(lid);
+            }
+            scene_->setRenderOptions(cur);
+            if (minimap_) minimap_->invalidateCache();
+        });
+    }
+
+    auto setAllVisible = [this](bool visible) {
+        if (!scene_ || !bridge_ || !lineFilterMenu_) return;
+        RenderOptions cur = scene_->renderOptions();
+        if (visible) {
+            cur.hiddenLines.clear();
+        } else {
+            for (const auto& [lid, _] : bridge_->document().railwayNetwork.lines()) {
+                cur.hiddenLines.insert(lid);
+            }
+        }
+        scene_->setRenderOptions(cur);
+        for (QAction* a : lineFilterMenu_->actions()) {
+            if (!a->data().toString().isEmpty()) {
+                QSignalBlocker b(a);
+                a->setChecked(visible);
+            }
+        }
+        if (minimap_) minimap_->invalidateCache();
+    };
+    connect(actShowAll, &QAction::triggered, this, [setAllVisible]() { setAllVisible(true); });
+    connect(actHideAll, &QAction::triggered, this, [setAllVisible]() { setAllVisible(false); });
 }
 
 void MainWindow::openTimetableEditorForTrain(const core::TrainID& trainId,

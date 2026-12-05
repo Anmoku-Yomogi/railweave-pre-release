@@ -11,6 +11,7 @@
 #include "logic/TimetableService.h"
 
 #include <QAbstractItemView>
+#include <QApplication>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QColor>
@@ -42,6 +43,7 @@
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStyledItemDelegate>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QToolButton>
@@ -178,6 +180,80 @@ std::vector<const core::TrainNumberRange*> sortedNumberRanges(const core::Projec
               });
     return list;
 }
+
+/// 列车种别第 0 列徽章代理：将标志色作为外圈描边渲染，避免单独色块挤压名称空间或在选中高亮下失真。
+class TrainTypeBadgeDelegate final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    void paint(QPainter* painter,
+               const QStyleOptionViewItem& option,
+               const QModelIndex& index) const override {
+        QStyleOptionViewItem opt(option);
+        initStyleOption(&opt, index);
+
+        const QString text = opt.text;
+        const QColor badgeColor = index.data(Qt::UserRole + 1).value<QColor>();
+        const bool isChild = index.data(Qt::UserRole + 2).toBool();
+
+        QStyleOptionViewItem bgOpt(opt);
+        bgOpt.text.clear();
+        bgOpt.icon = QIcon();
+        QStyle* style = opt.widget ? opt.widget->style() : QApplication::style();
+        style->drawControl(QStyle::CE_ItemViewItem, &bgOpt, painter, opt.widget);
+
+        if (text.isEmpty()) {
+            return;
+        }
+
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+        painter->setRenderHint(QPainter::TextAntialiasing, true);
+
+        QFont font = opt.font;
+        font.setBold(!isChild);
+        painter->setFont(font);
+        const QFontMetrics fm(font);
+
+        const QRect cell = opt.rect.adjusted(2, 3, -4, -3);
+        const int maxBadgeW = std::max(28, cell.width());
+        const int naturalBadgeW = fm.horizontalAdvance(text) + 16;
+        const int badgeW = std::min(maxBadgeW, std::max(36, naturalBadgeW));
+        const QRectF badgeRect(cell.left(), cell.top(), badgeW, std::max(18, cell.height()));
+
+        const bool isSelected = opt.state.testFlag(QStyle::State_Selected);
+        const QColor borderCol = badgeColor.isValid() ? badgeColor : QColor("#64748B");
+        QColor fillCol("#FFFFFF");
+        if (!isSelected && badgeColor.isValid()) {
+            fillCol = QColor(badgeColor.red(), badgeColor.green(), badgeColor.blue(), 18);
+            // 在白色底上叠加淡色底纹保持可读性
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(QColor("#FFFFFF"));
+            painter->drawRoundedRect(badgeRect, 4.0, 4.0);
+        }
+
+        painter->setPen(QPen(borderCol, 1.8));
+        painter->setBrush(fillCol);
+        painter->drawRoundedRect(badgeRect.adjusted(0.8, 0.8, -0.8, -0.8), 4.0, 4.0);
+
+        const QRectF textRect = badgeRect.adjusted(7.0, 0.0, -7.0, 0.0);
+        const QString drawn = fm.elidedText(text, Qt::ElideRight,
+                                            std::max(10, static_cast<int>(textRect.width())));
+        painter->setPen(QColor("#0F172A"));
+        painter->drawText(textRect, Qt::AlignCenter, drawn);
+        painter->restore();
+    }
+
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override {
+        QStyleOptionViewItem opt(option);
+        initStyleOption(&opt, index);
+        QFont font = opt.font;
+        font.setBold(!index.data(Qt::UserRole + 2).toBool());
+        const QFontMetrics fm(font);
+        return QSize(std::max(84, fm.horizontalAdvance(opt.text) + 22),
+                     std::max(26, fm.height() + 10));
+    }
+};
 
 }  // namespace
 
@@ -1229,18 +1305,27 @@ void TrainTypesPage::buildUi() {
         QStringLiteral("种别名称"),
         QStringLiteral("简称"),
         QStringLiteral("等级"),
-        QStringLiteral("停站阈值"),
-        QStringLiteral("速度系数"),
+        QStringLiteral("停站"),
+        QStringLiteral("系数"),
         QStringLiteral("线型"),
-        QStringLiteral("关联列车数"),
+        QStringLiteral("车次"),
     });
+    tree_->setItemDelegateForColumn(0, new TrainTypeBadgeDelegate(tree_));
     tree_->setRootIsDecorated(true);
+    tree_->setIndentation(14);
     tree_->setSelectionMode(QAbstractItemView::SingleSelection);
     tree_->setAlternatingRowColors(true);
-    tree_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    for (int col = 1; col < 7; ++col) {
-        tree_->header()->setSectionResizeMode(col, QHeaderView::ResizeToContents);
-    }
+    tree_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    tree_->header()->setStretchLastSection(false);
+    tree_->header()->setMinimumSectionSize(34);
+    tree_->header()->setSectionResizeMode(QHeaderView::Interactive);
+    tree_->setColumnWidth(0, 108);
+    tree_->setColumnWidth(1, 40);
+    tree_->setColumnWidth(2, 54);
+    tree_->setColumnWidth(3, 40);
+    tree_->setColumnWidth(4, 44);
+    tree_->setColumnWidth(5, 42);
+    tree_->setColumnWidth(6, 40);
 
     connect(tree_, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem*, int) {
         onEditSelected();
@@ -1326,9 +1411,10 @@ void TrainTypesPage::refresh() {
         const core::LineStyleEnum effStyle = doc.getEffectiveTrainTypeLineStyle(tt.id);
         const std::optional<int> effLevel = doc.getEffectiveTrainTypeLevel(tt.id);
 
-        item->setIcon(0, makeColorSwatchIcon(effColor));
         item->setText(0, QtSessionBridge::toQString(tt.name));
         item->setData(0, Qt::UserRole, QtSessionBridge::toQString(tt.id));
+        item->setData(0, Qt::UserRole + 1, effColor);
+        item->setData(0, Qt::UserRole + 2, isChild);
         item->setText(1, QtSessionBridge::toQString(tt.diaName));
         item->setText(2, isChild && effLevel
                              ? QStringLiteral("%1 (继承)").arg(*effLevel)

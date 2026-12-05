@@ -70,8 +70,14 @@ public:
     void openSignalBoxEditor(const core::StationID& stationId);
     QAction* shortcutAction(const QString& id) const { return shortcutActions_.value(id, nullptr); }
     QAction* settingsAction() const { return actSettings_; }
+    QMenu* viewMenu() const { return viewMenu_; }
+    QMenu* lineFilterMenu() const { return lineFilterMenu_; }
+    QAction* showStationNamesAction() const { return actShowStationNames_; }
+    QAction* showSignalBoxesAction() const { return actShowSignalBoxes_; }
+    QAction* showSignalBoxNamesAction() const { return actShowSignalBoxNames_; }
     QAction* abbreviateSignalBoxNamesAction() const { return actAbbreviateSignalBoxNames_; }
     QAction* adaptiveLodAction() const { return actAdaptiveLod_; }
+    QAction* scaleStationByLevelAction() const { return actScaleStationByLevel_; }
     QAction* smartSnapDragAction() const { return actSmartSnapDrag_; }
     QAction* snapToNeighborsLineAction() const { return actSnapToNeighborsLine_; }
     QToolButton* alignFormatButton() const { return btnFmtAlign_; }
@@ -81,6 +87,7 @@ public:
     QToolButton* capsuleZoomButton() const { return btnCapsuleZoomPct_; }
     QToolButton* capsuleMinimapButton() const { return btnCapsuleMinimap_; }
     MinimapWidget* minimap() const { return minimap_; }
+    QWidget* extendLineBar() const { return extendLineBar_; }
     Oud2SessionCache* oud2SessionCache() const { return oud2Cache_.get(); }
 
 protected:
@@ -113,6 +120,8 @@ private:
     void refreshQuickSectionBar();
     void setupBuildLineBar();
     void refreshBuildLineBar();
+    void setupExtendLineBar();
+    void refreshExtendLineBar();
     void setupActionsMenusAndBars();
     void setupStatusBar();
     bool confirmDiscardIfDirty();
@@ -120,6 +129,8 @@ private:
     void applyFormatterCommand(std::unique_ptr<app::EditorCommand> cmd);
     void updateFormattingActionsState();
     void syncStationTimetableFromSelection();
+    void syncViewMenuFromRenderOptions();
+    void rebuildLineFilterMenu();
     void syncLeftRailToolSlot(EditorTool tool);
     void syncLeftRailDrawerButtons(std::optional<DrawerPage> activePage);
     void toggleDrawerPage(DrawerPage page);
@@ -201,13 +212,33 @@ private:
     QPushButton* btnBuildCancel_ = nullptr;
     QLabel* lblBuildLineHint_ = nullptr;
 
+    QWidget* extendLineBar_ = nullptr;
+    QLabel* lblExtendLineTitle_ = nullptr;
+    QToolButton* btnExtendAuto_ = nullptr;
+    QToolButton* btnExtendHead_ = nullptr;
+    QToolButton* btnExtendTail_ = nullptr;
+    QPushButton* btnExtendSearch_ = nullptr;
+    QPushButton* btnExtendDone_ = nullptr;
+    QLabel* lblExtendLineHint_ = nullptr;
+
     QAction* actUndo_ = nullptr;
     QAction* actRedo_ = nullptr;
     QAction* actSettings_ = nullptr;
+    QMenu* viewMenu_ = nullptr;
+    QMenu* lineFilterMenu_ = nullptr;
+    QMenu* coloringMenu_ = nullptr;
     QAction* actShowGrid_ = nullptr;
     QAction* actSnapGrid_ = nullptr;
+    QAction* actShowStationNames_ = nullptr;
+    QAction* actShowSignalBoxes_ = nullptr;
+    QAction* actShowSignalBoxNames_ = nullptr;
     QAction* actAbbreviateSignalBoxNames_ = nullptr;
     QAction* actAdaptiveLod_ = nullptr;
+    QAction* actScaleStationByLevel_ = nullptr;
+    QActionGroup* coloringGroup_ = nullptr;
+    QAction* actColorByLine_ = nullptr;
+    QAction* actColorByNet_ = nullptr;
+    QAction* actColorUniform_ = nullptr;
     QAction* actSnapToNeighborsLine_ = nullptr;
     QAction* actSmartSnapDrag_ = nullptr;
     QAction* actAlignL_ = nullptr;

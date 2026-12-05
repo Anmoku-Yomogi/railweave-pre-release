@@ -1384,7 +1384,7 @@ OperationResult<std::vector<RouteCandidate>> PathFinder::findRoutes(
             "STATION_NOT_FOUND",
             "Origin station does not exist: " + req.origin);
     }
-    if (origSt->isSignalBox()) {
+    if (!req.allowSignalBoxEndpoints && origSt->isSignalBox()) {
         return OperationResult<std::vector<RouteCandidate>>::fail(
             "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
             "SignalBox cannot be used as origin station: " + origSt->name);
@@ -1408,7 +1408,7 @@ OperationResult<std::vector<RouteCandidate>> PathFinder::findRoutes(
             "STATION_NOT_FOUND",
             "Destination station does not exist: " + req.destination);
     }
-    if (destSt->isSignalBox()) {
+    if (!req.allowSignalBoxEndpoints && destSt->isSignalBox()) {
         return OperationResult<std::vector<RouteCandidate>>::fail(
             "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
             "SignalBox cannot be used as destination station: " + destSt->name);
