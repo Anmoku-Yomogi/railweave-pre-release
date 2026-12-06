@@ -193,6 +193,7 @@ public:
 
     void setHoverHighlight(bool hover);
     void setKeyObject(bool key);
+    void setPreviewPosDirect(const QPointF& p);
 
     QRectF boundingRect() const override;
     QPainterPath shape() const override;

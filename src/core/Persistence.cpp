@@ -119,6 +119,24 @@ bool stringToDirection(const std::string& s, SectionDirection& out) {
     return false;
 }
 
+const char* branchSectionTypeToString(DefaultBranchSectionType t) {
+    switch (t) {
+        case DefaultBranchSectionType::Bidirectional: return "Bidirectional";
+        case DefaultBranchSectionType::DoubleTrack: return "DoubleTrack";
+        case DefaultBranchSectionType::ForwardOnly: return "ForwardOnly";
+        case DefaultBranchSectionType::BackwardOnly: return "BackwardOnly";
+    }
+    return "Bidirectional";
+}
+
+bool stringToBranchSectionType(const std::string& s, DefaultBranchSectionType& out) {
+    if (s == "Bidirectional") { out = DefaultBranchSectionType::Bidirectional; return true; }
+    if (s == "DoubleTrack") { out = DefaultBranchSectionType::DoubleTrack; return true; }
+    if (s == "ForwardOnly") { out = DefaultBranchSectionType::ForwardOnly; return true; }
+    if (s == "BackwardOnly") { out = DefaultBranchSectionType::BackwardOnly; return true; }
+    return false;
+}
+
 const char* traversalToString(TraversalDirection dir) {
     switch (dir) {
         case TraversalDirection::StartToEnd: return "StartToEnd";
@@ -639,6 +657,15 @@ JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
     }
     root["trainNumberRanges"] = JsonValue(std::move(nrArr));
 
+    // 7. EditorDefaults
+    JsonObject edObj;
+    edObj["defaultBranchSectionType"] =
+        JsonValue(branchSectionTypeToString(doc.editorDefaults.defaultBranchSectionType));
+    edObj["defaultNewStationLevel"] = JsonValue(static_cast<int64_t>(
+        std::clamp(doc.editorDefaults.defaultNewStationLevel, StationLevelConfig::kMinLevel,
+                   StationLevelConfig::kMaxLevel)));
+    root["editorDefaults"] = JsonValue(std::move(edObj));
+
     return JsonValue(std::move(root));
 }
 
@@ -1106,6 +1133,22 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
                 result.document.trainNumberRanges[nr.id] = std::move(nr);
             }
         }
+    }
+
+    // 7. 解析 EditorDefaults（向后兼容旧版无此字段的存档）
+    if (const auto* edObj = root.find("editorDefaults"); edObj && edObj->isObject()) {
+        if (const auto* v = edObj->find("defaultBranchSectionType"); v && v->isString()) {
+            DefaultBranchSectionType parsed = DefaultBranchSectionType::Bidirectional;
+            if (stringToBranchSectionType(v->asString(), parsed)) {
+                result.document.editorDefaults.defaultBranchSectionType = parsed;
+            }
+        }
+        if (const auto* v = edObj->find("defaultNewStationLevel"); v && v->isInt()) {
+            result.document.editorDefaults.defaultNewStationLevel =
+                std::clamp(static_cast<int>(v->asInt()), StationLevelConfig::kMinLevel,
+                           StationLevelConfig::kMaxLevel);
+        }
+        result.document.hasSavedEditorDefaults = true;
     }
 
     rebalanceOverlappingParallelSectionsOnLoad(result.document, 8.0, 2.0);

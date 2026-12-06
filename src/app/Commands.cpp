@@ -37,7 +37,7 @@ double canonicalVisualOffset(const Section& sec,
     return (sec.startStationId == pairKey.first) ? parallelOffset : -parallelOffset;
 }
 
-/// 若同一无向站对存在视觉重叠或单线偏移未归零，则对称重排所有可见区间偏移。
+/// 若同一无向站对存在视觉重叠、单线偏移未归零，或需在增删平行线后对称居中，则重排可见区间偏移。
 bool rebalanceParallelSectionPair(
     const ProjectDocument& doc,
     NetworkLayout& nl,
@@ -46,6 +46,7 @@ bool rebalanceParallelSectionPair(
     double spacing,
     double minClearance,
     bool forceRecenterSingle,
+    bool forceRecenterGroup,
     std::vector<std::pair<SectionID, double>>* outChangedPreviousOffsets) {
     const auto pairKey = canonicalStationPair(stA, stB);
     std::vector<SectionID> peers;
@@ -60,7 +61,20 @@ bool rebalanceParallelSectionPair(
     if (peers.empty()) {
         return false;
     }
-    std::sort(peers.begin(), peers.end());
+
+    auto peerVisualOffset = [&](const SectionID& secId) {
+        const Section* sec = doc.railwayNetwork.getSection(secId);
+        const double rawOff = nl.sectionLayouts.at(secId).parallelOffset;
+        return sec ? canonicalVisualOffset(*sec, rawOff, pairKey) : rawOff;
+    };
+    std::sort(peers.begin(), peers.end(), [&](const SectionID& a, const SectionID& b) {
+        const double va = peerVisualOffset(a);
+        const double vb = peerVisualOffset(b);
+        if (std::abs(va - vb) > 1e-6) {
+            return va < vb;
+        }
+        return a < b;
+    });
 
     if (peers.size() == 1) {
         if (!forceRecenterSingle) {
@@ -80,9 +94,7 @@ bool rebalanceParallelSectionPair(
     std::vector<double> visualOffsets;
     visualOffsets.reserve(peers.size());
     for (const auto& secId : peers) {
-        const Section* sec = doc.railwayNetwork.getSection(secId);
-        const double rawOff = nl.sectionLayouts.at(secId).parallelOffset;
-        visualOffsets.push_back(sec ? canonicalVisualOffset(*sec, rawOff, pairKey) : rawOff);
+        visualOffsets.push_back(peerVisualOffset(secId));
     }
     std::sort(visualOffsets.begin(), visualOffsets.end());
 
@@ -90,7 +102,7 @@ bool rebalanceParallelSectionPair(
     for (std::size_t i = 1; i < visualOffsets.size(); ++i) {
         minGap = std::min(minGap, visualOffsets[i] - visualOffsets[i - 1]);
     }
-    if (minGap >= minClearance) {
+    if (!forceRecenterGroup && minGap >= minClearance) {
         return false;
     }
 
@@ -896,6 +908,32 @@ OperationResult<void> ModifyStationLevelConfigCommand::undo(ProjectDocument& doc
     return OperationResult<void>::ok();
 }
 
+ModifyProjectEditorDefaultsCommand::ModifyProjectEditorDefaultsCommand(
+    ProjectEditorDefaults newDefaults)
+    : newDefaults_(newDefaults) {}
+
+OperationResult<void> ModifyProjectEditorDefaultsCommand::execute(ProjectDocument& doc) {
+    if (newDefaults_.defaultNewStationLevel < StationLevelConfig::kMinLevel ||
+        newDefaults_.defaultNewStationLevel > StationLevelConfig::kMaxLevel) {
+        return OperationResult<void>::fail("INVALID_DEFAULT_STATION_LEVEL",
+                                           "Default new station level must be in range 0..10.");
+    }
+    oldDefaults_ = doc.editorDefaults;
+    oldHadSaved_ = doc.hasSavedEditorDefaults;
+    doc.editorDefaults = newDefaults_;
+    doc.hasSavedEditorDefaults = true;
+    events_ = {{DataChangedEvent::EntityType::ProjectDefaults,
+                DataChangedEvent::ChangeType::Modified, "editorDefaults"}};
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> ModifyProjectEditorDefaultsCommand::undo(ProjectDocument& doc) {
+    doc.editorDefaults = oldDefaults_;
+    doc.hasSavedEditorDefaults = oldHadSaved_;
+    return OperationResult<void>::ok();
+}
+
 // ============================================================================
 // 区间命令
 // ============================================================================
@@ -934,7 +972,7 @@ OperationResult<void> CreateSectionCommand::execute(ProjectDocument& doc) {
 
             std::vector<std::pair<SectionID, double>> changedPeers;
             rebalanceParallelSectionPair(doc, nl, section_.startStationId, section_.endStationId,
-                                         8.0, 6.0, false, &changedPeers);
+                                         8.0, 6.0, false, false, &changedPeers);
             for (const auto& [peerId, oldOff] : changedPeers) {
                 if (peerId != section_.id) {
                     previousPeerOffsets_.emplace_back(lid, peerId, oldOff);
@@ -980,11 +1018,13 @@ OperationResult<void> CreateSectionCommand::undo(ProjectDocument& doc) {
 RebalanceParallelSectionsCommand::RebalanceParallelSectionsCommand(StationID stationA,
                                                                    StationID stationB,
                                                                    double spacing,
-                                                                   bool forceRecenterSingle)
+                                                                   bool forceRecenterSingle,
+                                                                   bool forceRecenterGroup)
     : stationA_(std::move(stationA)),
       stationB_(std::move(stationB)),
       spacing_(spacing),
-      forceRecenterSingle_(forceRecenterSingle) {}
+      forceRecenterSingle_(forceRecenterSingle),
+      forceRecenterGroup_(forceRecenterGroup) {}
 
 OperationResult<void> RebalanceParallelSectionsCommand::execute(ProjectDocument& doc) {
     previousOffsets_.clear();
@@ -994,7 +1034,7 @@ OperationResult<void> RebalanceParallelSectionsCommand::execute(ProjectDocument&
     for (auto& [lid, nl] : doc.networkLayouts) {
         std::vector<std::pair<SectionID, double>> changed;
         if (rebalanceParallelSectionPair(doc, nl, stationA_, stationB_, spacing_, 6.0,
-                                         forceRecenterSingle_, &changed)) {
+                                         forceRecenterSingle_, forceRecenterGroup_, &changed)) {
             for (const auto& [secId, oldOff] : changed) {
                 previousOffsets_.emplace_back(lid, secId, oldOff);
             }
@@ -2075,7 +2115,109 @@ std::unique_ptr<MacroCommand> buildCascadeDeleteSectionCommand(
     }
 
     macro->addCommand(std::make_unique<DeleteSectionRawCommand>(sectionId));
+    if (const Section* targetSec = doc.railwayNetwork.getSection(sectionId)) {
+        macro->addCommand(std::make_unique<RebalanceParallelSectionsCommand>(
+            targetSec->startStationId, targetSec->endStationId, 8.0, true, true));
+    }
     return macro;
+}
+
+StationDowngradeImpact inspectStationDowngradeImpact(const ProjectDocument& doc,
+                                                     const StationID& stationId) {
+    StationDowngradeImpact impact;
+    for (const auto& [trainId, train] : doc.trains) {
+        if (!train.route.occurrences.empty() &&
+            (train.route.occurrences.front().stationId == stationId ||
+             train.route.occurrences.back().stationId == stationId)) {
+            impact.endpointTrainIds.push_back(trainId);
+            continue;
+        }
+        bool hasStop = false;
+        for (const auto& rec : train.schedule.records) {
+            if (rec.stationId == stationId && rec.stopType == StopType::Stop) {
+                hasStop = true;
+                break;
+            }
+        }
+        if (hasStop) {
+            impact.stoppingTrainIds.push_back(trainId);
+        }
+    }
+    std::sort(impact.endpointTrainIds.begin(), impact.endpointTrainIds.end());
+    std::sort(impact.stoppingTrainIds.begin(), impact.stoppingTrainIds.end());
+    return impact;
+}
+
+OperationResult<std::unique_ptr<MacroCommand>> buildConvertStationKindCommand(
+    const ProjectDocument& doc,
+    const StationID& stationId,
+    StationKind targetKind,
+    int upgradedStationLevel,
+    bool convertStoppingTrainsToPass) {
+    const Station* st = doc.railwayNetwork.getStation(stationId);
+    if (!st) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "STATION_NOT_FOUND", "Station not found: " + stationId);
+    }
+    if (st->kind == targetKind) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "NO_KIND_CHANGE", "Target station kind matches current kind.");
+    }
+
+    if (targetKind == StationKind::Station) {
+        auto macro = std::make_unique<MacroCommand>("将信号场升级为车站");
+        Station updated = *st;
+        updated.kind = StationKind::Station;
+        updated.level = std::clamp(upgradedStationLevel, StationLevelConfig::kMinLevel,
+                                   StationLevelConfig::kMaxLevel);
+        macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updated)));
+        return OperationResult<std::unique_ptr<MacroCommand>>::ok(std::move(macro));
+    }
+
+    const StationDowngradeImpact impact = inspectStationDowngradeImpact(doc, stationId);
+    if (!impact.endpointTrainIds.empty()) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "SIGNAL_BOX_ENDPOINT_CONFLICT",
+            "Station is used as origin or destination by existing trains.");
+    }
+    if (!impact.stoppingTrainIds.empty() && !convertStoppingTrainsToPass) {
+        return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+            "SIGNAL_BOX_STOP_CONFLICT",
+            "Station has stopping trains that must be converted to Pass before downgrading.");
+    }
+
+    auto macro = std::make_unique<MacroCommand>("将车站降级为信号场");
+    for (const auto& tid : impact.stoppingTrainIds) {
+        auto it = doc.trains.find(tid);
+        if (it == doc.trains.end()) continue;
+        Schedule nextSched = it->second.schedule;
+        bool changed = false;
+        for (auto& rec : nextSched.records) {
+            if (rec.stationId == stationId && rec.stopType == StopType::Stop) {
+                rec.stopType = StopType::Pass;
+                if (!rec.departureTime.has_value() && rec.arrivalTime.has_value()) {
+                    rec.departureTime = rec.arrivalTime;
+                }
+                rec.arrivalTime = std::nullopt;
+                changed = true;
+            }
+        }
+        if (changed) {
+            macro->addCommand(std::make_unique<ModifyScheduleCommand>(tid, std::move(nextSched)));
+        }
+    }
+
+    Station updated = *st;
+    updated.kind = StationKind::SignalBox;
+    updated.level = 0;
+    updated.forbiddenTransitions.erase(
+        std::remove_if(updated.forbiddenTransitions.begin(), updated.forbiddenTransitions.end(),
+                       [](const SectionTransition& t) {
+                           return t.fromSectionId == t.toSectionId;
+                       }),
+        updated.forbiddenTransitions.end());
+    macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updated)));
+    return OperationResult<std::unique_ptr<MacroCommand>>::ok(std::move(macro));
 }
 
 std::unique_ptr<MacroCommand> buildCreateDoubleTrackCommand(
@@ -2125,7 +2267,8 @@ std::unique_ptr<MacroCommand> buildSplitSectionWithStationCommand(
     const Point2D& pos,
     const SectionID& leftSectionId,
     const SectionID& rightSectionId,
-    const LayoutID& activeLayoutId) {
+    const LayoutID& activeLayoutId,
+    int newStationLevel) {
     auto macro = std::make_unique<MacroCommand>("在区间插入车站并拆分");
     const Section* oldSec = doc.railwayNetwork.getSection(targetSectionId);
     if (!oldSec) {
@@ -2136,7 +2279,8 @@ std::unique_ptr<MacroCommand> buildSplitSectionWithStationCommand(
     Station midStation;
     midStation.id = newStationId;
     midStation.name = newStationName;
-    midStation.level = 0;
+    midStation.level = std::clamp(newStationLevel, StationLevelConfig::kMinLevel,
+                                  StationLevelConfig::kMaxLevel);
     macro->addCommand(std::make_unique<CreateStationCommand>(std::move(midStation), activeLayoutId, pos));
 
     // 2. 创建左右两段新区间，保留方向、所属 SectionNet 并平分基准运行时间

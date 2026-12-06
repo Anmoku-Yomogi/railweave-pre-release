@@ -22,6 +22,7 @@
 #include <QGraphicsSceneHoverEvent>
 #include <QGraphicsSceneMouseEvent>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QListWidget>
 #include <QMenuBar>
 #include <QMouseEvent>
@@ -230,7 +231,9 @@ int main(int argc, char* argv[]) {
     QApplication::sendEvent(scene, &escEv);
     assert(!scene->isBranchingNewStation());
 
+    scene->setTestDragModifiersOverride(Qt::ShiftModifier);
     const StationID branchedId = scene->branchNewStationFrom("A", QPointF(620.0, 240.0), false);
+    scene->setTestDragModifiersOverride(std::nullopt);
     assert(!branchedId.empty());
     assert(bridge->document().railwayNetwork.stations().size() == stBeforeBranch + 1);
     assert(bridge->document().railwayNetwork.sections().size() == secBeforeBranch + 1);
@@ -1781,6 +1784,236 @@ int main(int argc, char* argv[]) {
         sendSceneClick(QPointF(180.0, 140.0), Qt::RightButton);
         assert(!su->pendingSectionStart().has_value());
         assert(su->toolMode() == EditorTool::QuickSection);
+        su->setToolMode(EditorTool::Select);
+
+        // 18.9 引出车站智能吸附（方案 A）、连续新建车站（右键结束）与快捷键调节车站等级
+        vu->setZoomFactor(1.0);
+        vu->centerOn(180.0, 70.0);
+        QApplication::processEvents();
+
+        // 基础八向磁性吸附：靠近 U1(0,0) 的 45° 射线
+        const QPointF raySnap = su->snapBranchPositionSmart("U1", QPointF(100.0, 103.0), true);
+        assert(std::abs(raySnap.x() - 101.5) < 1e-3 && std::abs(raySnap.y() - 101.5) < 1e-3);
+        assert(su->visibleSnapGuideCount() == 1 && !su->hasSnapCrosshairVisible());
+
+        // 交点准星吸附：U1 的 45° 射线 (y=x) 与 U4(180,140) 水平对齐线 (y=140) 交于 (140,140)
+        const QPointF crossSnap = su->snapBranchPositionSmart("U1", QPointF(138.0, 142.0), true);
+        assert(std::abs(crossSnap.x() - 140.0) < 1e-3 && std::abs(crossSnap.y() - 140.0) < 1e-3);
+        assert(su->hasSnapCrosshairVisible());
+
+        // Ctrl 临时禁用全部吸附，纯自由落点
+        su->setTestDragModifiersOverride(Qt::ControlModifier);
+        const QPointF freePos = su->snapBranchPositionSmart("U1", QPointF(138.0, 142.0), true);
+        assert(std::abs(freePos.x() - 138.0) < 1e-3 && std::abs(freePos.y() - 142.0) < 1e-3);
+        assert(!su->hasSnapCrosshairVisible() && su->visibleSnapGuideCount() == 0);
+        su->setTestDragModifiersOverride(std::nullopt);
+
+        // 连续新建车站：默认启用创建时弹窗提示，自动化测试期间临时关闭以点击验证连建，随后还原
+        const bool origPromptCont =
+            AppSettings::instance().promptStationDialogOnContinuousBranch();
+        const QuickSectionType origBranchType =
+            AppSettings::instance().defaultBranchSectionType();
+        const int origDefStationLevel =
+            AppSettings::instance().defaultNewStationLevel();
+        AppSettings::instance().setPromptStationDialogOnContinuousBranch(false);
+
+        vu->centerOn(720.0, 40.0);
+        QApplication::processEvents();
+        const std::size_t stCntBeforeChain = bu->document().railwayNetwork.stations().size();
+        const std::size_t secCntBeforeChain = bu->document().railwayNetwork.sections().size();
+        su->startBranchNewStationFrom("U6", true);
+        assert(su->isBranchingContinuous());
+        sendSceneClick(QPointF(800.0, 0.0), Qt::LeftButton);
+        assert(bu->document().railwayNetwork.stations().size() == stCntBeforeChain + 1);
+        assert(bu->document().railwayNetwork.sections().size() == secCntBeforeChain + 1);
+        assert(su->isBranchingContinuous());
+        sendSceneClick(QPointF(800.0, 120.0), Qt::LeftButton);
+        assert(bu->document().railwayNetwork.stations().size() == stCntBeforeChain + 2);
+        assert(bu->document().railwayNetwork.sections().size() == secCntBeforeChain + 2);
+        assert(su->isBranchingContinuous());
+        sendSceneClick(QPointF(800.0, 120.0), Qt::RightButton);
+        assert(!su->isBranchingNewStation() && !su->isBranchingContinuous());
+
+        // 选中车站快捷键调整等级：+/-/1-9/~（10级）与信号场免疫、Ctrl 组合不误触
+        su->selectEntities({"U1", "U2", "SB_U"}, {});
+        QApplication::processEvents();
+        const int u1OrigLvl = bu->document().railwayNetwork.getStation("U1")->level;
+        const int u2OrigLvl = bu->document().railwayNetwork.getStation("U2")->level;
+        auto sendLevelKey = [&](int key, Qt::KeyboardModifiers mods = Qt::NoModifier) {
+            QKeyEvent kev(QEvent::KeyPress, key, mods);
+            QApplication::sendEvent(su, &kev);
+            QApplication::processEvents();
+        };
+        sendLevelKey(Qt::Key_Plus);
+        assert(bu->document().railwayNetwork.getStation("U1")->level ==
+               std::min(10, u1OrigLvl + 1));
+        assert(bu->document().railwayNetwork.getStation("U2")->level ==
+               std::min(10, u2OrigLvl + 1));
+        assert(bu->document().railwayNetwork.getStation("SB_U")->level == 1);
+
+        sendLevelKey(Qt::Key_Minus);
+        assert(bu->document().railwayNetwork.getStation("U1")->level == u1OrigLvl);
+        assert(bu->document().railwayNetwork.getStation("U2")->level == u2OrigLvl);
+
+        sendLevelKey(Qt::Key_7);
+        assert(bu->document().railwayNetwork.getStation("U1")->level == 7);
+        assert(bu->document().railwayNetwork.getStation("U2")->level == 7);
+
+        sendLevelKey(Qt::Key_AsciiTilde);
+        assert(bu->document().railwayNetwork.getStation("U1")->level == 10);
+        assert(bu->document().railwayNetwork.getStation("U2")->level == 10);
+
+        sendLevelKey(Qt::Key_Plus);
+        assert(bu->document().railwayNetwork.getStation("U1")->level == 10);
+
+        sendLevelKey(Qt::Key_Plus, Qt::ControlModifier);
+        assert(bu->document().railwayNetwork.getStation("U1")->level == 10);
+
+        assert(bu->undo().success);
+        assert(bu->document().railwayNetwork.getStation("U1")->level == 7);
+        assert(bu->document().railwayNetwork.getStation("U2")->level == 7);
+
+        // 18.10 副站名文案、SettingsDialog 新增开关与工程存档保存默认引出区间类型及默认车站等级
+        wUi.propertyDrawer()->showEntity(TreeEntityKind::Station, QStringLiteral("U1"));
+        QApplication::processEvents();
+        bool hasAliasLabel = false;
+        for (QLabel* lbl : wUi.propertyDrawer()->findChildren<QLabel*>()) {
+            if (lbl->text() == QStringLiteral("副站名:")) {
+                hasAliasLabel = true;
+                break;
+            }
+        }
+        assert(hasAliasLabel);
+
+        su->updateProjectEditorDefaults(QuickSectionType::DoubleTrack, 4);
+        QApplication::processEvents();
+        assert(bu->document().hasSavedEditorDefaults);
+        assert(bu->document().editorDefaults.defaultBranchSectionType ==
+               DefaultBranchSectionType::DoubleTrack);
+        assert(bu->document().editorDefaults.defaultNewStationLevel == 4);
+        assert(su->branchSectionType() == QuickSectionType::DoubleTrack);
+        assert(su->defaultNewStationLevel() == 4);
+
+        const StationID branchedLv4Id =
+            su->branchNewStationFrom("U2", QPointF(180.0, -90.0), false, true);
+        assert(!branchedLv4Id.empty());
+        const Station* branchedLv4 = bu->document().railwayNetwork.getStation(branchedLv4Id);
+        assert(branchedLv4 != nullptr && branchedLv4->level == 4);
+        assert(bu->document().railwayNetwork.getSectionsBetween("U2", branchedLv4Id).size() == 2);
+
+        {
+            SettingsDialog cfgDlg(&wUi, &bu->document().railwayNetwork.stationLevelConfig(),
+                                  &bu->document().editorDefaults);
+            assert(cfgDlg.defaultNewStationLevelCombo() != nullptr);
+            assert(cfgDlg.defaultNewStationLevelCombo()->count() == 11);
+            assert(cfgDlg.selectedDefaultNewStationLevel() == 4);
+            assert(cfgDlg.selectedBranchSectionType() == QuickSectionType::DoubleTrack);
+            assert(cfgDlg.promptContinuousBranchCheck() != nullptr);
+            assert(!cfgDlg.promptContinuousBranchCheck()->isChecked());
+        }
+
+        const QString savedProjPath =
+            QtSessionBridge::toQString((tempDir / "editor_defaults.rwproj").string());
+        assert(bu->saveAs(savedProjPath).success);
+
+        // 变更全局偏好后再加载存档，验证存档自带默认类型与默认等级覆盖全局设置并自动恢复
+        AppSettings::instance().setDefaultBranchSectionType(QuickSectionType::ForwardOnly);
+        AppSettings::instance().setDefaultNewStationLevel(1);
+        AppSettings::instance().setPromptStationDialogOnContinuousBranch(true);
+        {
+            MainWindow wReload;
+            assert(wReload.openProjectFile(savedProjPath, false));
+            QApplication::processEvents();
+            assert(wReload.scene()->branchSectionType() == QuickSectionType::DoubleTrack);
+            assert(wReload.scene()->defaultNewStationLevel() == 4);
+        }
+
+        // 撤销工程默认配置修改也应同步还原
+        assert(bu->undo().success);  // undo branchNewStationFrom
+        assert(bu->undo().success);  // undo ModifyProjectEditorDefaultsCommand
+        QApplication::processEvents();
+        assert(su->branchSectionType() == origBranchType);
+        assert(su->defaultNewStationLevel() == origDefStationLevel);
+
+        AppSettings::instance().setPromptStationDialogOnContinuousBranch(origPromptCont);
+        AppSettings::instance().setDefaultBranchSectionType(origBranchType);
+        AppSettings::instance().setDefaultNewStationLevel(origDefStationLevel);
+        AppSettings::instance().save();
+
+        // 18.11 多选车站按住区间联动拖动、引出信号场、信号场/车站互转（属性面板按钮与撤销）
+        su->setToolMode(EditorTool::Select);
+        vu->centerOn(180.0, 70.0);
+        QApplication::processEvents();
+        const Point2D u1BeforeDrag = bu->activeLayout()->stationLayouts.at("U1").pos;
+        const Point2D u2BeforeDrag = bu->activeLayout()->stationLayouts.at("U2").pos;
+        const auto prevU12Secs = bu->document().railwayNetwork.getSectionsBetween("U1", "U2");
+        assert(!prevU12Secs.empty());
+        su->selectEntities({"U1", "U2"}, {});
+        QApplication::processEvents();
+
+        auto sendSceneMouse = [&](QEvent::Type type, const QPointF& pt, Qt::MouseButton btn,
+                                  Qt::MouseButtons btns) {
+            QGraphicsSceneMouseEvent ev(type);
+            ev.setButton(btn);
+            ev.setButtons(btns);
+            ev.setScenePos(pt);
+            ev.setLastScenePos(pt);
+            QApplication::sendEvent(su, &ev);
+            QApplication::processEvents();
+        };
+
+        const QPointF secMid(0.5 * (u1BeforeDrag.x + u2BeforeDrag.x),
+                             0.5 * (u1BeforeDrag.y + u2BeforeDrag.y));
+        assert(su->findSectionItem(prevU12Secs.front()->id) != nullptr);
+        sendSceneMouse(QEvent::GraphicsSceneMousePress, secMid, Qt::LeftButton, Qt::LeftButton);
+        assert(su->selectedStationIds().size() == 2);
+        const QPointF secDragged(secMid.x() + 40.0, secMid.y() + 60.0);
+        su->setTestDragModifiersOverride(Qt::ControlModifier);
+        sendSceneMouse(QEvent::GraphicsSceneMouseMove, secDragged, Qt::NoButton, Qt::LeftButton);
+        sendSceneMouse(QEvent::GraphicsSceneMouseRelease, secDragged, Qt::LeftButton, Qt::NoButton);
+        su->setTestDragModifiersOverride(std::nullopt);
+
+        const Point2D u1AfterDrag = bu->activeLayout()->stationLayouts.at("U1").pos;
+        const Point2D u2AfterDrag = bu->activeLayout()->stationLayouts.at("U2").pos;
+        assert(std::abs((u1AfterDrag.x - u1BeforeDrag.x) - 40.0) < 1.0);
+        assert(std::abs((u1AfterDrag.y - u1BeforeDrag.y) - 60.0) < 1.0);
+        assert(std::abs((u2AfterDrag.x - u2BeforeDrag.x) - 40.0) < 1.0);
+        assert(std::abs((u2AfterDrag.y - u2BeforeDrag.y) - 60.0) < 1.0);
+        assert(bu->undo().success);  // 撤销批量拖动
+        assert(std::abs(bu->activeLayout()->stationLayouts.at("U1").pos.x - u1BeforeDrag.x) < 1e-4);
+
+        // 短点击区间仍切换选中该区间
+        sendSceneMouse(QEvent::GraphicsSceneMousePress, secMid, Qt::LeftButton, Qt::LeftButton);
+        sendSceneMouse(QEvent::GraphicsSceneMouseRelease, secMid, Qt::LeftButton, Qt::NoButton);
+        assert(su->selectedSectionIds().size() == 1);
+
+        // 从车站引出信号场 + 属性面板升级/降级按钮互转
+        su->startBranchNewStationFrom("U2", false, StationKind::SignalBox);
+        assert(su->isBranchingNewStation() && su->isBranchingSignalBox());
+        sendSceneClick(QPointF(180.0, -140.0), Qt::RightButton);  // cancel preview first
+        assert(!su->isBranchingNewStation());
+
+        const StationID branchedSbId = su->branchNewStationFrom(
+            "U2", QPointF(180.0, -140.0), false, true, StationKind::SignalBox);
+        assert(!branchedSbId.empty());
+        const Station* branchedSb = bu->document().railwayNetwork.getStation(branchedSbId);
+        assert(branchedSb != nullptr && branchedSb->isSignalBox());
+        assert(su->findStationItem(branchedSbId) != nullptr &&
+               su->findStationItem(branchedSbId)->isSignalBox());
+
+        // 属性面板转换按钮：信号场 -> 升级为普通车站 -> 降级为信号场
+        assert(wUi.propertyDrawer()->convertStationKindButton() != nullptr);
+        assert(wUi.propertyDrawer()->convertStationKindButton()->text() ==
+               QStringLiteral("升级为普通车站"));
+        wUi.propertyDrawer()->convertStationKindButton()->click();
+        QApplication::processEvents();
+        assert(!bu->document().railwayNetwork.getStation(branchedSbId)->isSignalBox());
+        assert(wUi.propertyDrawer()->convertStationKindButton()->text() ==
+               QStringLiteral("降级为信号场"));
+
+        assert(su->convertStationKind(branchedSbId, StationKind::SignalBox, false, true));
+        QApplication::processEvents();
+        assert(bu->document().railwayNetwork.getStation(branchedSbId)->isSignalBox());
     }
 
     fs::remove_all(tempDir);

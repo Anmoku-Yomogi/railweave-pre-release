@@ -520,7 +520,7 @@ void SchedulingWorkbench::buildUi() {
     auto* planFilterRow = new QHBoxLayout();
     planFilterRow->setSpacing(4);
     planStationSearchEdit_ = new QLineEdit(schedTab);
-    planStationSearchEdit_->setPlaceholderText(QStringLiteral("搜索/筛选单站（站名/简称/Lv）..."));
+    planStationSearchEdit_->setPlaceholderText(QStringLiteral("搜索/筛选单站（站名/副站名/Lv）..."));
     planStationSearchEdit_->setClearButtonEnabled(true);
     planStopFilterCombo_ = new QComboBox(schedTab);
     planStopFilterCombo_->addItem(QStringLiteral("全部站"), 0);
@@ -985,6 +985,7 @@ void SchedulingWorkbench::onDataChanged(const std::vector<core::DataChangedEvent
                 break;
             case core::DataChangedEvent::EntityType::TrainNumberRange:
             case core::DataChangedEvent::EntityType::Layout:
+            case core::DataChangedEvent::EntityType::ProjectDefaults:
                 break;
         }
     }

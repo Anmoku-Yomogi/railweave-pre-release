@@ -1,6 +1,7 @@
 #include "app/Commands.h"
 #include "app/LayoutFormatter.h"
 #include "app/ProjectSession.h"
+#include "app/TrainCommands.h"
 #include "core/Persistence.h"
 #include "core/Validation.h"
 #include "core/Validation.h"
@@ -867,6 +868,129 @@ void testLineReverseMaintenanceAndZeroDriftFormatting() {
     assert(session.document().railwayNetwork.getSection("s23_b_l") == nullptr);
 }
 
+void testQuadTrackDeletionRecenterAndStationKindConvert() {
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+
+    assert(session.execute(std::make_unique<CreateStationCommand>(
+                               Station{"Q1", "甲站", "", 3, ""}, layId, Point2D{0.0, 0.0}),
+                           false)
+               .success);
+    assert(session.execute(std::make_unique<CreateStationCommand>(
+                               Station{"Q2", "乙站", "", 5, ""}, layId, Point2D{200.0, 0.0}),
+                           false)
+               .success);
+    assert(session.execute(std::make_unique<CreateStationCommand>(
+                               Station{"Q3", "丙站", "", 3, ""}, layId, Point2D{400.0, 0.0}),
+                           false)
+               .success);
+
+    // 创建复复线（4 条平行区间：需使用两个复线 SectionNet，偏移对称排开后删剩两条或一条时自动居中）
+    assert(session.execute(std::make_unique<CreateSectionNetCommand>(
+                               SectionNet{"net_fast", "快线网", true, false}),
+                           false)
+               .success);
+    assert(session.execute(buildCreateDoubleTrackCommand(
+                               session.document(), "Q1", "Q2", RailwayNetwork::kDefaultNetId,
+                               "qf1", "qb1", "慢线", Duration{120}, layId,
+                               DoubleTrackHandedness::Left),
+                           false)
+               .success);
+    assert(session.execute(buildCreateDoubleTrackCommand(
+                               session.document(), "Q1", "Q2", "net_fast",
+                               "qf2", "qb2", "快线", Duration{90}, layId,
+                               DoubleTrackHandedness::Left),
+                           false)
+               .success);
+    assert(session.execute(std::make_unique<CreateSectionCommand>(
+                               Section{"q23", "乙丙", "Q2", "Q3", Duration{120},
+                                       SectionDirection::Bidirectional,
+                                       RailwayNetwork::kDefaultNetId, std::nullopt},
+                               layId),
+                           false)
+               .success);
+
+    auto q12Secs = session.document().railwayNetwork.getSectionsBetween("Q1", "Q2");
+    assert(q12Secs.size() == 4);
+
+    // 删掉其中 2 条复线（复复线退化回双线）：剩余两条应自动对称居中到 -4.0 与 +4.0（非 0 或保持 -12/+12）
+    assert(session.execute(buildCascadeDeleteSectionCommand(session.document(), "qf1", false), false)
+               .success);
+    assert(session.execute(buildCascadeDeleteSectionCommand(session.document(), "qb1", false), false)
+               .success);
+    assert(session.document().railwayNetwork.getSectionsBetween("Q1", "Q2").size() == 2);
+    const double offF2After = session.activeLayout()->sectionLayouts.at("qf2").parallelOffset;
+    const double offB2After = session.activeLayout()->sectionLayouts.at("qb2").parallelOffset;
+    assert(std::abs(offF2After + offB2After) < 1e-6);
+    assert(std::abs(std::abs(offF2After) - 4.0) < 1e-6);
+
+    // 再删掉一条双线 -> 唯一剩余区间归零居中
+    assert(session.execute(buildCascadeDeleteSectionCommand(session.document(), "qb2", false), false)
+               .success);
+    assert(std::abs(session.activeLayout()->sectionLayouts.at("qf2").parallelOffset) < 1e-6);
+
+    // 撤销恢复四线偏移
+    assert(session.undo().success);
+    assert(session.undo().success);
+    assert(session.undo().success);
+    assert(session.document().railwayNetwork.getSectionsBetween("Q1", "Q2").size() == 4);
+
+    // 车站 <-> 信号场互转测试
+    TrainType tt{"TTQ", "快", "快", std::nullopt, 0, 0, 1.0, "#1976D2", LineStyleEnum::Solid};
+    assert(session.execute(std::make_unique<CreateTrainTypeCommand>(tt), false).success);
+
+    // 创建一趟以 Q1 为始发、Q2 中途停靠、Q3 为终到的车次
+    Train t1;
+    t1.id = "TQ1";
+    t1.trainNumber = "K101";
+    t1.trainTypeId = "TTQ";
+    t1.route = {{{"o1", "Q1"}, {"o2", "Q2"}, {"o3", "Q3"}},
+                {"qf1", "q23"},
+                {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd},
+                {}};
+    t1.schedule = {"SC_Q1",
+                   {{"o1", "Q1", std::nullopt, ServiceTime(3600), StopType::Stop, ""},
+                    {"o2", "Q2", ServiceTime(4000), ServiceTime(4060), StopType::Stop, ""},
+                    {"o3", "Q3", ServiceTime(4500), std::nullopt, StopType::Stop, ""}}};
+    assert(session.execute(std::make_unique<CreateTrainCommand>(t1), false).success);
+
+    // Q1 作为始发站：禁止直接降级为信号场
+    const auto q1BadRes =
+        buildConvertStationKindCommand(session.document(), "Q1", StationKind::SignalBox, 0, true);
+    assert(!q1BadRes.success && q1BadRes.errorCode == "SIGNAL_BOX_ENDPOINT_CONFLICT");
+
+    // Q2 仅中途停靠：未授权转换停站时返回 SIGNAL_BOX_STOP_CONFLICT；开启自动转 Pass 后成功且无阻塞校验错误
+    const auto q2NeedPrompt =
+        buildConvertStationKindCommand(session.document(), "Q2", StationKind::SignalBox, 0, false);
+    assert(!q2NeedPrompt.success && q2NeedPrompt.errorCode == "SIGNAL_BOX_STOP_CONFLICT");
+
+    auto q2Down =
+        buildConvertStationKindCommand(session.document(), "Q2", StationKind::SignalBox, 0, true);
+    assert(q2Down.success);
+    assert(session.execute(std::move(q2Down.value), false).success);
+    const Station* q2Sb = session.document().railwayNetwork.getStation("Q2");
+    assert(q2Sb != nullptr && q2Sb->isSignalBox() && q2Sb->level == 0);
+    const auto& q2Rec = session.document().trains.at("TQ1").schedule.records[1];
+    assert(q2Rec.stopType == StopType::Pass && !q2Rec.arrivalTime.has_value() &&
+           q2Rec.departureTime == std::optional<ServiceTime>(ServiceTime(4060)));
+    assert(!ProjectValidator::hasBlockingErrors(
+        ProjectValidator::validateAll(session.document(), false)));
+
+    // 信号场升级回普通车站（使用指定等级 Lv.5）并支持 Undo 恢复
+    auto q2Up =
+        buildConvertStationKindCommand(session.document(), "Q2", StationKind::Station, 5, false);
+    assert(q2Up.success);
+    assert(session.execute(std::move(q2Up.value), false).success);
+    const Station* q2RestoredSt = session.document().railwayNetwork.getStation("Q2");
+    assert(q2RestoredSt != nullptr && !q2RestoredSt->isSignalBox() && q2RestoredSt->level == 5);
+
+    assert(session.undo().success);  // undo upgrade -> back to SignalBox
+    assert(session.document().railwayNetwork.getStation("Q2")->isSignalBox());
+    assert(session.undo().success);  // undo downgrade -> back to Station Lv.5 & Stop
+    assert(!session.document().railwayNetwork.getStation("Q2")->isSignalBox());
+    assert(session.document().trains.at("TQ1").schedule.records[1].stopType == StopType::Stop);
+}
+
 }  // namespace
 
 int main() {
@@ -881,6 +1005,7 @@ int main() {
     testAutoLayoutLabelsCommand();
     testDoubleTrackHandedness();
     testLineReverseMaintenanceAndZeroDriftFormatting();
+    testQuadTrackDeletionRecenterAndStationKindConvert();
     std::cout << "All Phase 2 App tests passed!\n";
     return 0;
 }

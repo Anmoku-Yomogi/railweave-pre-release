@@ -181,6 +181,20 @@ private:
     core::StationLevelConfig oldConfig_;
 };
 
+class ModifyProjectEditorDefaultsCommand : public EditorCommand {
+public:
+    explicit ModifyProjectEditorDefaultsCommand(core::ProjectEditorDefaults newDefaults);
+
+    std::string description() const override { return "修改工程默认编辑配置"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::ProjectEditorDefaults newDefaults_;
+    core::ProjectEditorDefaults oldDefaults_;
+    bool oldHadSaved_ = false;
+};
+
 // ============================================================================
 // 区间命令
 // ============================================================================
@@ -205,13 +219,14 @@ private:
     std::vector<std::tuple<core::LayoutID, core::SectionID, double>> previousPeerOffsets_;
 };
 
-/// 按无向站对自动重排平行区间偏移（消除视觉重叠，单线退化时归零居中）。
+/// 按无向站对自动重排平行区间偏移（消除视觉重叠，单线退化时归零居中，增删平行线时对称居中）。
 class RebalanceParallelSectionsCommand : public EditorCommand {
 public:
     RebalanceParallelSectionsCommand(core::StationID stationA,
                                      core::StationID stationB,
                                      double spacing = 8.0,
-                                     bool forceRecenterSingle = true);
+                                     bool forceRecenterSingle = true,
+                                     bool forceRecenterGroup = true);
 
     std::string description() const override { return "重排平行区间视觉偏移"; }
     core::OperationResult<void> execute(core::ProjectDocument& doc) override;
@@ -222,6 +237,7 @@ private:
     core::StationID stationB_;
     double spacing_ = 8.0;
     bool forceRecenterSingle_ = true;
+    bool forceRecenterGroup_ = true;
     std::vector<std::tuple<core::LayoutID, core::SectionID, double>> previousOffsets_;
 };
 
@@ -587,6 +603,22 @@ DeletionImpact inspectStationDeletionImpact(const core::ProjectDocument& doc,
 DeletionImpact inspectSectionDeletionImpact(const core::ProjectDocument& doc,
                                             const core::SectionID& sectionId);
 
+struct StationDowngradeImpact {
+    std::vector<core::TrainID> endpointTrainIds;  // 以该站为始发/终到站的车次（阻断降级）
+    std::vector<core::TrainID> stoppingTrainIds;  // 仅中途停靠该站的车次（可转为通过）
+};
+
+StationDowngradeImpact inspectStationDowngradeImpact(const core::ProjectDocument& doc,
+                                                     const core::StationID& stationId);
+
+/// 将信号场升级为普通车站，或在受控前提下将普通车站降级为信号场。
+core::OperationResult<std::unique_ptr<MacroCommand>> buildConvertStationKindCommand(
+    const core::ProjectDocument& doc,
+    const core::StationID& stationId,
+    core::StationKind targetKind,
+    int upgradedStationLevel = 0,
+    bool convertStoppingTrainsToPass = false);
+
 /// 根据当前路网拓扑为逻辑线路填充或清空逐跳对向复线（reverseSectionIds）。
 void populateLineReverseSections(const core::RailwayNetwork& net,
                                  core::Line& line,
@@ -642,7 +674,8 @@ std::unique_ptr<MacroCommand> buildSplitSectionWithStationCommand(
     const core::Point2D& pos,
     const core::SectionID& leftSectionId,
     const core::SectionID& rightSectionId,
-    const core::LayoutID& activeLayoutId);
+    const core::LayoutID& activeLayoutId,
+    int newStationLevel = 0);
 
 struct SplitSectionIdsSpec {
     core::SectionID targetSectionId;

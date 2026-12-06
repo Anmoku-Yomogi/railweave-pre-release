@@ -55,6 +55,11 @@ std::vector<ValidationResult> ProjectValidator::validateBasic(const ProjectDocum
         results.push_back(makeResult(ValidationSeverity::Basic, "INVALID_SCHEMA_VERSION",
                                      "Project schemaVersion must be positive."));
     }
+    if (doc.editorDefaults.defaultNewStationLevel < StationLevelConfig::kMinLevel ||
+        doc.editorDefaults.defaultNewStationLevel > StationLevelConfig::kMaxLevel) {
+        results.push_back(makeResult(ValidationSeverity::Basic, "INVALID_DEFAULT_STATION_LEVEL",
+                                     "Default new station level must be in range 0..10."));
+    }
 
     for (const auto& [mapKey, st] : net.stations()) {
         if (st.id.empty() || st.id != mapKey) {

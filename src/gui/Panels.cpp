@@ -191,7 +191,7 @@ void SecondaryManagerDrawer::buildStationsPage() {
 
     auto* topRow = new QHBoxLayout();
     stSearchEdit_ = new QLineEdit(page);
-    stSearchEdit_->setPlaceholderText(QStringLiteral("搜索车站名/简称..."));
+    stSearchEdit_->setPlaceholderText(QStringLiteral("搜索车站名/副站名..."));
     stSortCombo_ = new QComboBox(page);
     stSortCombo_->addItem(QStringLiteral("名称"), 0);
     stSortCombo_->addItem(QStringLiteral("规模↓"), 1);
@@ -1230,6 +1230,19 @@ void FloatingPropertyDrawer::buildStationPage() {
         }
     });
 
+    stConvertKindBtn_ = new QPushButton(QStringLiteral("降级为信号场"), page);
+    stConvertKindBtn_->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #F8FAFC; color: #334155; border: 1px solid #CBD5E1; border-radius: 6px; padding: 5px 10px; font-weight: 600; }"
+        "QPushButton:hover { background: #F1F5F9; border-color: #94A3B8; }"));
+    connect(stConvertKindBtn_, &QPushButton::clicked, this, [this]() {
+        if (!bridge_ || !scene_ || currentStationId_.empty()) return;
+        const core::Station* orig = bridge_->document().railwayNetwork.getStation(currentStationId_);
+        if (!orig) return;
+        const core::StationKind targetKind =
+            orig->isSignalBox() ? core::StationKind::Station : core::StationKind::SignalBox;
+        scene_->convertStationKind(currentStationId_, targetKind, true);
+    });
+
     stNotesEdit_ = new QTextEdit(page);
     stNotesEdit_->setMinimumWidth(0);
     stNotesEdit_->setMaximumHeight(64);
@@ -1264,10 +1277,11 @@ void FloatingPropertyDrawer::buildStationPage() {
 
     form->addRow(stKindBadgeLabel_);
     form->addRow(QStringLiteral("名称:"), stNameEdit_);
-    form->addRow(QStringLiteral("简称:"), stShortEdit_);
+    form->addRow(QStringLiteral("副站名:"), stShortEdit_);
     form->addRow(QStringLiteral("规模等级:"), levelRow);
     form->addRow(QStringLiteral("咽喉联锁:"), stInterlockingLabel_);
     form->addRow(QString(), stEditInterlockingBtn_);
+    form->addRow(QString(), stConvertKindBtn_);
     form->addRow(QStringLiteral("备注:"), stNotesEdit_);
     form->addRow(QStringLiteral("坐标:"), posRow);
     form->addRow(QStringLiteral("标签偏移:"), labelRow);
@@ -2002,6 +2016,13 @@ void FloatingPropertyDrawer::populateStationPage(const core::StationID& id) {
         stEditInterlockingBtn_->setToolTip(
             canInterlock ? QStringLiteral("打开 TM:PE 风格咽喉进路画线编辑器")
                          : QStringLiteral("连接至少 2 条区间后可配置站内进路"));
+    }
+    if (stConvertKindBtn_) {
+        stConvertKindBtn_->setText(
+            isSb ? QStringLiteral("升级为普通车站") : QStringLiteral("降级为信号场"));
+        stConvertKindBtn_->setToolTip(
+            isSb ? QStringLiteral("将该独立信号场转换为普通车站（恢复停站与等级配置）")
+                 : QStringLiteral("将普通车站转换为独立信号场（自动检查车次始发/停站冲突）"));
     }
 
     stNameEdit_->setText(QtSessionBridge::toQString(st->name));

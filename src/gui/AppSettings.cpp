@@ -139,6 +139,27 @@ void AppSettings::setDefaultBranchSectionType(QuickSectionType type) {
     emit settingsChanged();
 }
 
+void AppSettings::setDefaultNewStationLevel(int level) {
+    const int clamped =
+        std::clamp(level, core::StationLevelConfig::kMinLevel, core::StationLevelConfig::kMaxLevel);
+    if (defaultNewStationLevel_ == clamped) return;
+    defaultNewStationLevel_ = clamped;
+    QSettings qs = makeAppQSettings();
+    qs.setValue(QStringLiteral("preferences/defaultNewStationLevel"), defaultNewStationLevel_);
+    qs.sync();
+    emit settingsChanged();
+}
+
+void AppSettings::setPromptStationDialogOnContinuousBranch(bool enabled) {
+    if (promptStationDialogOnContinuousBranch_ == enabled) return;
+    promptStationDialogOnContinuousBranch_ = enabled;
+    QSettings qs = makeAppQSettings();
+    qs.setValue(QStringLiteral("preferences/promptStationDialogOnContinuousBranch"),
+                promptStationDialogOnContinuousBranch_);
+    qs.sync();
+    emit settingsChanged();
+}
+
 void AppSettings::setDefaultDoubleTrackHandedness(app::DoubleTrackHandedness handedness) {
     if (defaultDoubleTrackHandedness_ == handedness) return;
     defaultDoubleTrackHandedness_ = handedness;
@@ -259,6 +280,11 @@ void AppSettings::load() {
     defaultBranchSectionType_ = (brInt >= 0 && brInt <= 3)
                                     ? static_cast<QuickSectionType>(brInt)
                                     : QuickSectionType::Bidirectional;
+    defaultNewStationLevel_ = std::clamp(
+        qs.value(QStringLiteral("preferences/defaultNewStationLevel"), 0).toInt(),
+        core::StationLevelConfig::kMinLevel, core::StationLevelConfig::kMaxLevel);
+    promptStationDialogOnContinuousBranch_ =
+        qs.value(QStringLiteral("preferences/promptStationDialogOnContinuousBranch"), true).toBool();
     const int dthInt = qs.value(QStringLiteral("preferences/defaultDoubleTrackHandedness"),
                                 static_cast<int>(app::DoubleTrackHandedness::Left))
                            .toInt();
@@ -326,6 +352,9 @@ void AppSettings::save() {
     qs.setValue(QStringLiteral("preferences/defaultGridSize"), defaultGridSize_);
     qs.setValue(QStringLiteral("preferences/defaultBranchSectionType"),
                 static_cast<int>(defaultBranchSectionType_));
+    qs.setValue(QStringLiteral("preferences/defaultNewStationLevel"), defaultNewStationLevel_);
+    qs.setValue(QStringLiteral("preferences/promptStationDialogOnContinuousBranch"),
+                promptStationDialogOnContinuousBranch_);
     qs.setValue(QStringLiteral("preferences/defaultDoubleTrackHandedness"),
                 static_cast<int>(defaultDoubleTrackHandedness_));
     qs.setValue(QStringLiteral("preferences/defaultSmartSnapDrag"), defaultSmartSnapDrag_);
@@ -359,6 +388,8 @@ void AppSettings::resetToDefaults() {
     defaultSnapToGrid_ = false;
     defaultGridSize_ = 40.0;
     defaultBranchSectionType_ = QuickSectionType::Bidirectional;
+    defaultNewStationLevel_ = 0;
+    promptStationDialogOnContinuousBranch_ = true;
     defaultDoubleTrackHandedness_ = app::DoubleTrackHandedness::Left;
     defaultSmartSnapDrag_ = true;
     lodDisplayConfig_ = LodDisplayConfig{};
@@ -378,11 +409,33 @@ void AppSettings::resetShortcutsToDefaults() {
 // SettingsDialog
 // ============================================================================
 
-SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
+SettingsDialog::SettingsDialog(QWidget* parent,
+                               const core::StationLevelConfig* levelConfig,
+                               const core::ProjectEditorDefaults* projectDefaults)
+    : QDialog(parent),
+      levelConfig_(levelConfig ? *levelConfig : core::StationLevelConfig{}),
+      projectDefaults_(projectDefaults ? std::optional<core::ProjectEditorDefaults>(*projectDefaults)
+                                       : std::nullopt) {
     setWindowTitle(QStringLiteral("设置与快捷键"));
-    resize(660, 520);
+    resize(660, 560);
     buildUi();
     loadFromSettings();
+}
+
+QuickSectionType SettingsDialog::selectedBranchSectionType() const {
+    if (!branchSectionTypeCombo_) {
+        return AppSettings::instance().defaultBranchSectionType();
+    }
+    return static_cast<QuickSectionType>(branchSectionTypeCombo_->currentData().toInt());
+}
+
+int SettingsDialog::selectedDefaultNewStationLevel() const {
+    if (!defaultNewStationLevelCombo_) {
+        return AppSettings::instance().defaultNewStationLevel();
+    }
+    return std::clamp(defaultNewStationLevelCombo_->currentData().toInt(),
+                      core::StationLevelConfig::kMinLevel,
+                      core::StationLevelConfig::kMaxLevel);
 }
 
 void SettingsDialog::buildUi() {
@@ -430,6 +483,23 @@ void SettingsDialog::buildUi() {
                                      static_cast<int>(QuickSectionType::ForwardOnly));
     branchSectionTypeCombo_->addItem(quickSectionTypeLabel(QuickSectionType::BackwardOnly),
                                      static_cast<int>(QuickSectionType::BackwardOnly));
+    branchSectionTypeCombo_->setToolTip(
+        QStringLiteral("同时保存至当前工程存档与新建工程默认偏好"));
+
+    defaultNewStationLevelCombo_ = new QComboBox(generalTab);
+    for (int lvl = core::StationLevelConfig::kMinLevel;
+         lvl <= core::StationLevelConfig::kMaxLevel; ++lvl) {
+        defaultNewStationLevelCombo_->addItem(
+            QStringLiteral("Lv.%1 - %2")
+                .arg(lvl)
+                .arg(QString::fromStdString(levelConfig_.getName(lvl))),
+            lvl);
+    }
+    defaultNewStationLevelCombo_->setToolTip(
+        QStringLiteral("同时保存至当前工程存档与新建工程默认偏好"));
+
+    promptContinuousBranchCheck_ =
+        new QCheckBox(QStringLiteral("连续新建车站时每个车站均弹出快捷编辑栏"), generalTab);
 
     doubleTrackHandednessCombo_ = new QComboBox(generalTab);
     doubleTrackHandednessCombo_->addItem(
@@ -447,6 +517,8 @@ void SettingsDialog::buildUi() {
     form->addRow(QString(), showSecondsCheck_);
     form->addRow(QStringLiteral("默认网格间距:"), gridSizeSpin_);
     form->addRow(QStringLiteral("引出新车站默认区间类型:"), branchSectionTypeCombo_);
+    form->addRow(QStringLiteral("新建车站默认等级:"), defaultNewStationLevelCombo_);
+    form->addRow(QString(), promptContinuousBranchCheck_);
     form->addRow(QStringLiteral("复线默认方向:"), doubleTrackHandednessCombo_);
     form->addRow(QString(), smartSnapDragCheck_);
     form->addRow(QString(), showGridCheck_);
@@ -592,12 +664,20 @@ void SettingsDialog::loadFromSettings() {
     showGridCheck_->setChecked(s.defaultShowGrid());
     snapGridCheck_->setChecked(s.defaultSnapToGrid());
     gridSizeSpin_->setValue(s.defaultGridSize());
+    const QuickSectionType activeBranchType =
+        projectDefaults_
+            ? fromCoreBranchSectionType(projectDefaults_->defaultBranchSectionType)
+            : s.defaultBranchSectionType();
     if (branchSectionTypeCombo_) {
-        const int brIdx =
-            branchSectionTypeCombo_->findData(static_cast<int>(s.defaultBranchSectionType()));
-        if (brIdx >= 0) {
-            branchSectionTypeCombo_->setCurrentIndex(brIdx);
-        }
+        selectComboData(branchSectionTypeCombo_, static_cast<int>(activeBranchType));
+    }
+    const int activeStationLevel =
+        projectDefaults_ ? projectDefaults_->defaultNewStationLevel : s.defaultNewStationLevel();
+    if (defaultNewStationLevelCombo_) {
+        selectComboData(defaultNewStationLevelCombo_, activeStationLevel);
+    }
+    if (promptContinuousBranchCheck_) {
+        promptContinuousBranchCheck_->setChecked(s.promptStationDialogOnContinuousBranch());
     }
     if (doubleTrackHandednessCombo_) {
         const int dthIdx = doubleTrackHandednessCombo_->findData(
@@ -665,6 +745,12 @@ void SettingsDialog::onResetAllDefaults() {
     gridSizeSpin_->setValue(40.0);
     if (branchSectionTypeCombo_) {
         branchSectionTypeCombo_->setCurrentIndex(0);
+    }
+    if (defaultNewStationLevelCombo_) {
+        selectComboData(defaultNewStationLevelCombo_, 0);
+    }
+    if (promptContinuousBranchCheck_) {
+        promptContinuousBranchCheck_->setChecked(true);
     }
     if (doubleTrackHandednessCombo_) {
         doubleTrackHandednessCombo_->setCurrentIndex(0);
@@ -738,6 +824,12 @@ void SettingsDialog::onSaveClicked() {
     if (branchSectionTypeCombo_) {
         s.setDefaultBranchSectionType(
             static_cast<QuickSectionType>(branchSectionTypeCombo_->currentData().toInt()));
+    }
+    if (defaultNewStationLevelCombo_) {
+        s.setDefaultNewStationLevel(defaultNewStationLevelCombo_->currentData().toInt());
+    }
+    if (promptContinuousBranchCheck_) {
+        s.setPromptStationDialogOnContinuousBranch(promptContinuousBranchCheck_->isChecked());
     }
     if (doubleTrackHandednessCombo_) {
         s.setDefaultDoubleTrackHandedness(static_cast<app::DoubleTrackHandedness>(

@@ -13,13 +13,13 @@ class QTableWidget;
 
 namespace railweave::gui {
 
-/// 生成带站名、简称与规模等级标签的车站展示文本（便于子串模糊搜索）。
+/// 生成带站名、副站名与规模等级标签的车站展示文本（便于子串模糊搜索）。
 QString formatStationSearchLabel(const core::Station& st,
                                  const core::StationLevelConfig* levelConfig = nullptr);
 
 /// 为车站下拉框配置可编辑模糊搜索补全（保留 Qt::UserRole 中的 StationID 与安全回退）。
 void configureSearchableStationCombo(QComboBox* combo,
-                                     const QString& placeholder = QStringLiteral("输入站名/简称搜索..."));
+                                     const QString& placeholder = QStringLiteral("输入站名/副站名搜索..."));
 
 /// 多条件车站筛选与选择对话框（按关键字、所属逻辑线路、车站规模等级与排序筛选）。
 class StationPickerDialog : public QDialog {

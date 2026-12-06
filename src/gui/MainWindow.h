@@ -198,6 +198,8 @@ private:
     QToolButton* btnQuickModifyMode_ = nullptr;
     QComboBox* cmbQuickSecType_ = nullptr;
     QComboBox* cmbQuickSecNet_ = nullptr;
+    QLabel* lblBranchStationLevel_ = nullptr;
+    QComboBox* cmbBranchStationLevel_ = nullptr;
     QLabel* lblQuickSecRt_ = nullptr;
     QSpinBox* spnQuickSecRunTime_ = nullptr;
     QPushButton* btnQuickApplySelected_ = nullptr;

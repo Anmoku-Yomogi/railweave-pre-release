@@ -62,6 +62,30 @@ void drawIconShape(QPainter& p, IconId id, const QColor& fg) {
             p.drawLine(19, 3, 19, 7);
             break;
         }
+        case IconId::BranchStation: {
+            p.setBrush(fg);
+            p.drawEllipse(QPointF(6.5, 17.5), 2.5, 2.5);
+            p.drawLine(QPointF(8.5, 15.5), QPointF(14.5, 9.5));
+            p.setBrush(Qt::white);
+            p.drawEllipse(QPointF(16.5, 7.5), 3.0, 3.0);
+            p.setPen(QPen(fg, 1.5, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(16.5, 15.0), QPointF(16.5, 20.0));
+            p.drawLine(QPointF(14.0, 17.5), QPointF(19.0, 17.5));
+            break;
+        }
+        case IconId::BranchStationChain: {
+            p.drawLine(QPointF(5.5, 18.0), QPointF(11.5, 12.0));
+            p.drawLine(QPointF(11.5, 12.0), QPointF(17.5, 6.0));
+            p.setBrush(fg);
+            p.drawEllipse(QPointF(5.5, 18.0), 2.1, 2.1);
+            p.setBrush(Qt::white);
+            p.drawEllipse(QPointF(11.5, 12.0), 2.3, 2.3);
+            p.drawEllipse(QPointF(17.5, 6.0), 2.5, 2.5);
+            p.setPen(QPen(fg, 1.5, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(16.5, 15.5), QPointF(16.5, 20.0));
+            p.drawLine(QPointF(14.3, 17.75), QPointF(18.7, 17.75));
+            break;
+        }
         case IconId::AddSignalBox: {
             p.setPen(QPen(fg, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             QPolygonF diamond;
@@ -137,6 +161,60 @@ void drawIconShape(QPainter& p, IconId id, const QColor& fg) {
             p.drawPath(path);
             p.setBrush(fg);
             p.drawEllipse(QPointF(12, 9.5), 1.8, 1.8);
+            break;
+        }
+        case IconId::Rename: {
+            QPainterPath penPath;
+            penPath.moveTo(5.0, 19.0);
+            penPath.lineTo(6.5, 13.5);
+            penPath.lineTo(15.5, 4.5);
+            penPath.lineTo(19.5, 8.5);
+            penPath.lineTo(10.5, 17.5);
+            penPath.closeSubpath();
+            p.drawPath(penPath);
+            p.drawLine(QPointF(13.5, 6.5), QPointF(17.5, 10.5));
+            break;
+        }
+        case IconId::Lock: {
+            p.drawRoundedRect(QRectF(6.0, 10.5, 12.0, 9.0), 2.0, 2.0);
+            QPainterPath shackle;
+            shackle.moveTo(8.5, 10.5);
+            shackle.lineTo(8.5, 8.0);
+            shackle.arcTo(QRectF(8.5, 4.5, 7.0, 7.0), 180, -180);
+            shackle.lineTo(15.5, 10.5);
+            p.drawPath(shackle);
+            p.drawLine(QPointF(12.0, 13.5), QPointF(12.0, 16.5));
+            break;
+        }
+        case IconId::Unlock: {
+            p.drawRoundedRect(QRectF(6.0, 11.0, 12.0, 8.5), 2.0, 2.0);
+            QPainterPath shackle;
+            shackle.moveTo(8.5, 11.0);
+            shackle.lineTo(8.5, 8.0);
+            shackle.arcTo(QRectF(8.5, 4.5, 7.0, 7.0), 180, -160);
+            p.drawPath(shackle);
+            p.drawLine(QPointF(12.0, 14.0), QPointF(12.0, 16.8));
+            break;
+        }
+        case IconId::KeyAnchor: {
+            p.drawEllipse(QPointF(12.0, 12.0), 5.5, 5.5);
+            p.setBrush(fg);
+            p.drawEllipse(QPointF(12.0, 12.0), 2.0, 2.0);
+            p.setBrush(Qt::NoBrush);
+            p.drawLine(12, 3, 12, 6);
+            p.drawLine(12, 18, 12, 21);
+            p.drawLine(3, 12, 6, 12);
+            p.drawLine(18, 12, 21, 12);
+            break;
+        }
+        case IconId::Delete: {
+            p.drawLine(5, 7, 19, 7);
+            p.drawLine(9.5, 7, 9.5, 4.5);
+            p.drawLine(9.5, 4.5, 14.5, 4.5);
+            p.drawLine(14.5, 4.5, 14.5, 7);
+            p.drawRoundedRect(QRectF(7.0, 7.0, 10.0, 13.0), 1.6, 1.6);
+            p.drawLine(10.0, 10.5, 10.0, 17.0);
+            p.drawLine(14.0, 10.5, 14.0, 17.0);
             break;
         }
         case IconId::Undo: {

@@ -177,6 +177,7 @@ public:
     QPushButton* splitAllSignalBoxButton() const { return btnSplitAllSignalBox_; }
     QPushButton* splitCheckedSignalBoxButton() const { return btnSplitCheckedSignalBox_; }
     QPushButton* editInterlockingButton() const { return stEditInterlockingBtn_; }
+    QPushButton* convertStationKindButton() const { return stConvertKindBtn_; }
     QPushButton* singleSectionInsertSignalBoxButton() const {
         return secInsertSignalBoxBtn_;
     }
@@ -235,6 +236,7 @@ private:
     QLabel* stKindBadgeLabel_ = nullptr;
     QLabel* stInterlockingLabel_ = nullptr;
     QPushButton* stEditInterlockingBtn_ = nullptr;
+    QPushButton* stConvertKindBtn_ = nullptr;
     QLineEdit* stNameEdit_ = nullptr;
     QLineEdit* stShortEdit_ = nullptr;
     QComboBox* stLevelCombo_ = nullptr;

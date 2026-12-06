@@ -487,6 +487,12 @@ void StationGraphicsItem::setKeyObject(bool key) {
     }
 }
 
+void StationGraphicsItem::setPreviewPosDirect(const QPointF& p) {
+    updatingFromModel_ = true;
+    setPos(p);
+    updatingFromModel_ = false;
+}
+
 QRectF StationGraphicsItem::boundingRect() const {
     const double pad = (isSignalBox_ || hasInterlockingRules_ || locked_ || keyObject_)
                            ? (radius_ + 12.5)

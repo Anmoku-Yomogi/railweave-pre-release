@@ -489,6 +489,26 @@ struct DiagramConfig {
     DiagramViewState viewState;
 };
 
+/// 工程内“引出新车站”等快速构建默认区间类型。
+enum class DefaultBranchSectionType {
+    Bidirectional = 0,
+    DoubleTrack = 1,
+    ForwardOnly = 2,
+    BackwardOnly = 3
+};
+
+/// 随工程存档持久化的编辑器默认偏好。
+struct ProjectEditorDefaults {
+    DefaultBranchSectionType defaultBranchSectionType = DefaultBranchSectionType::Bidirectional;
+    int defaultNewStationLevel = 0;  // 0..10
+
+    bool operator==(const ProjectEditorDefaults& other) const {
+        return defaultBranchSectionType == other.defaultBranchSectionType &&
+               defaultNewStationLevel == other.defaultNewStationLevel;
+    }
+    bool operator!=(const ProjectEditorDefaults& other) const { return !(*this == other); }
+};
+
 /// 工程文件顶层聚合对象。
 struct ProjectDocument {
     int schemaVersion = 1;
@@ -498,6 +518,8 @@ struct ProjectDocument {
     std::unordered_map<LayoutID, NetworkLayout> networkLayouts;
     std::unordered_map<DiagramID, DiagramConfig> diagramConfigs;
     std::unordered_map<NumberRangeID, TrainNumberRange> trainNumberRanges;
+    ProjectEditorDefaults editorDefaults;
+    bool hasSavedEditorDefaults = false;
 
     /// 获取列车种别实际生效等级（若存在父种别则返回父种别等级）。
     std::optional<int> getEffectiveTrainTypeLevel(const TrainTypeID& typeId) const;
@@ -521,7 +543,8 @@ struct DataChangedEvent {
         Schedule,
         Layout,
         DiagramConfig,
-        TrainNumberRange
+        TrainNumberRange,
+        ProjectDefaults
     };
 
     enum class ChangeType {

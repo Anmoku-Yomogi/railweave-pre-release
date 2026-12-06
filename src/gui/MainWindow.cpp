@@ -547,6 +547,8 @@ void MainWindow::setupCentralWorkspace() {
             [this](bool) { refreshQuickSectionBar(); });
     connect(scene_, &NetworkScene::branchSectionTypeChanged, this,
             [this](QuickSectionType) { refreshQuickSectionBar(); });
+    connect(scene_, &NetworkScene::defaultNewStationLevelChanged, this,
+            [this](int) { refreshQuickSectionBar(); });
     connect(scene_, &NetworkScene::quickSectionConfigChanged, this,
             [this]() { refreshQuickSectionBar(); });
     connect(scene_, &NetworkScene::entitySelectionChanged, this,
@@ -715,8 +717,7 @@ void MainWindow::setupQuickSectionBar() {
                 if (idx < 0) return;
                 const auto t = static_cast<QuickSectionType>(cmbQuickSecType_->itemData(idx).toInt());
                 if (scene_->isBranchingNewStation()) {
-                    scene_->setBranchSectionType(t);
-                    AppSettings::instance().setDefaultBranchSectionType(t);
+                    scene_->updateProjectEditorDefaults(t, scene_->defaultNewStationLevel());
                 } else {
                     scene_->setQuickSectionType(t);
                 }
@@ -735,6 +736,16 @@ void MainWindow::setupQuickSectionBar() {
                 } else {
                     scene_->setQuickSectionNetId(netId);
                 }
+            });
+
+    lblBranchStationLevel_ = new QLabel(QStringLiteral("默认等级:"), quickSectionBar_);
+    cmbBranchStationLevel_ = new QComboBox(quickSectionBar_);
+    cmbBranchStationLevel_->setMinimumWidth(115);
+    connect(cmbBranchStationLevel_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int idx) {
+                if (idx < 0 || !scene_) return;
+                const int lvl = cmbBranchStationLevel_->itemData(idx).toInt();
+                scene_->updateProjectEditorDefaults(scene_->branchSectionType(), lvl);
             });
 
     lblQuickSecRt_ = new QLabel(QStringLiteral("基准历时:"), quickSectionBar_);
@@ -764,6 +775,8 @@ void MainWindow::setupQuickSectionBar() {
     row->addWidget(cmbQuickSecType_);
     row->addWidget(lblNet);
     row->addWidget(cmbQuickSecNet_);
+    row->addWidget(lblBranchStationLevel_);
+    row->addWidget(cmbBranchStationLevel_);
     row->addWidget(lblQuickSecRt_);
     row->addWidget(spnQuickSecRunTime_);
     row->addWidget(btnQuickApplySelected_);
@@ -792,16 +805,37 @@ void MainWindow::refreshQuickSectionBar() {
         QSignalBlocker b3(cmbQuickSecType_);
         QSignalBlocker b4(cmbQuickSecNet_);
         QSignalBlocker b5(spnQuickSecRunTime_);
+        QSignalBlocker b6(cmbBranchStationLevel_);
 
         const bool isModifyMode =
             scene_->quickSectionActionMode() == QuickSectionActionMode::Modify;
+        const bool showBranchLevel = isBranching && !scene_->isBranchingSignalBox();
         btnQuickCreateMode_->setVisible(!isBranching);
         btnQuickModifyMode_->setVisible(!isBranching);
         btnQuickCreateMode_->setChecked(!isModifyMode);
         btnQuickModifyMode_->setChecked(isModifyMode);
+        if (lblBranchStationLevel_) lblBranchStationLevel_->setVisible(showBranchLevel);
+        if (cmbBranchStationLevel_) cmbBranchStationLevel_->setVisible(showBranchLevel);
         lblQuickSecRt_->setVisible(!isBranching);
         spnQuickSecRunTime_->setVisible(!isBranching);
         btnQuickApplySelected_->setVisible(!isBranching);
+
+        if (showBranchLevel && cmbBranchStationLevel_) {
+            cmbBranchStationLevel_->clear();
+            const auto& lvlCfg = bridge_->document().railwayNetwork.stationLevelConfig();
+            for (int lvl = core::StationLevelConfig::kMinLevel;
+                 lvl <= core::StationLevelConfig::kMaxLevel; ++lvl) {
+                cmbBranchStationLevel_->addItem(
+                    QStringLiteral("Lv.%1 - %2")
+                        .arg(lvl)
+                        .arg(QString::fromStdString(lvlCfg.getName(lvl))),
+                    lvl);
+            }
+            const int lvlIdx = cmbBranchStationLevel_->findData(scene_->defaultNewStationLevel());
+            if (lvlIdx >= 0) {
+                cmbBranchStationLevel_->setCurrentIndex(lvlIdx);
+            }
+        }
 
         const QuickSectionType activeType =
             isBranching ? scene_->branchSectionType() : scene_->quickSectionType();
@@ -835,8 +869,17 @@ void MainWindow::refreshQuickSectionBar() {
     }
 
     if (isBranching) {
-        lblQuickSecHint_->setText(
-            QStringLiteral("引出新车站：固定 45° 方向，可切换连接区间默认类型与区间网"));
+        if (scene_->isBranchingSignalBox()) {
+            lblQuickSecHint_->setText(
+                scene_->isBranchingContinuous()
+                    ? QStringLiteral("连续引出信号场：支持八向/延长线/对齐吸附（Shift 锁八向 / Ctrl 自由），左键续建，右键结束")
+                    : QStringLiteral("引出新信号场：支持八向/延长线/对齐吸附（Shift 锁八向 / Ctrl 自由），左键放置，右键取消"));
+        } else {
+            lblQuickSecHint_->setText(
+                scene_->isBranchingContinuous()
+                    ? QStringLiteral("连续新建车站：支持八向/延长线/对齐吸附（Shift 锁八向 / Ctrl 自由），左键续建，右键结束")
+                    : QStringLiteral("引出新车站：支持八向/延长线/对齐吸附（Shift 锁八向 / Ctrl 自由），左键放置，右键取消"));
+        }
     } else {
         const auto selSecs = scene_->selectedSectionIds();
         btnQuickApplySelected_->setText(
@@ -2188,8 +2231,15 @@ void MainWindow::onConfigureStationLevels() {
 }
 
 void MainWindow::onOpenSettings() {
-    SettingsDialog dlg(this);
-    dlg.exec();
+    const core::StationLevelConfig* lvlCfg =
+        bridge_ ? &bridge_->document().railwayNetwork.stationLevelConfig() : nullptr;
+    const core::ProjectEditorDefaults* projDefs =
+        bridge_ ? &bridge_->document().editorDefaults : nullptr;
+    SettingsDialog dlg(this, lvlCfg, projDefs);
+    if (dlg.exec() == QDialog::Accepted && scene_) {
+        scene_->updateProjectEditorDefaults(dlg.selectedBranchSectionType(),
+                                            dlg.selectedDefaultNewStationLevel());
+    }
 }
 
 void MainWindow::onImportOud2Network() {
@@ -2247,9 +2297,12 @@ void MainWindow::applyAppSettings() {
             act->setShortcut(s.shortcut(it.key()));
         }
     }
-    // 同步当前默认停站/默认网格/默认引出区间类型等参数
+    // 同步当前默认停站/默认网格/默认引出区间类型与默认车站等级等参数
     if (scene_) {
-        scene_->setBranchSectionType(s.defaultBranchSectionType());
+        if (!bridge_ || !bridge_->document().hasSavedEditorDefaults) {
+            scene_->setBranchSectionType(s.defaultBranchSectionType());
+            scene_->setDefaultNewStationLevel(s.defaultNewStationLevel());
+        }
         scene_->setSmartSnapDragEnabled(s.defaultSmartSnapDrag());
         RenderOptions opts = scene_->renderOptions();
         if (opts.lodConfig != s.lodDisplayConfig()) {

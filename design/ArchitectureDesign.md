@@ -315,7 +315,8 @@ ProjectDocument (src/core/Data.h)
 ├── trains               (列车及时刻表集合)
 ├── networkLayouts       (多套独立线路图布局：layout_default, ...)
 ├── diagramConfigs       (多套独立运行图配置)
-└── trainNumberRanges    (自定义列车车次号段集合：unordered_map<NumberRangeID, TrainNumberRange>)
+├── trainNumberRanges    (自定义列车车次号段集合：unordered_map<NumberRangeID, TrainNumberRange>)
+└── editorDefaults       (工程默认编辑配置：ProjectEditorDefaults，含默认引出区间类型与新建车站默认等级)
 ```
 
 ---
@@ -326,7 +327,7 @@ ProjectDocument (src/core/Data.h)
 所有对核心数据或布局数据的修改统一封装为纯 C++17 命令对象 `EditorCommand`（定义于 [Commands.h](file:///d:/CODE/Project/RailWeave/src/app/Commands.h) 与 [TrainCommands.h](file:///d:/CODE/Project/RailWeave/src/app/TrainCommands.h)），由纯 C++ 会话容器 **`app::ProjectSession`**（[ProjectSession.h](file:///d:/CODE/Project/RailWeave/src/app/ProjectSession.h)，**不使用 `QUndoStack`**）直接管理撤销/重做栈（`stack_` 与 `cursor_`）、保存点游标（`savedCursor_` 与 `isDirty()`）、稳定 ID 生成器（`generateId`）、命令合并与批量更新守卫：
 
 - **代表性命令与复合命令构造器（均已实现）**：
-  - 车站与布局：`CreateStationCommand`、`ModifyStationCommand`、`MoveStationCommand`、`MoveStationLabelCommand`、`SetStationVisibleCommand`、`ModifyStationLevelConfigCommand`、`CreateLayoutCommand`、`ModifyLayoutCommand`、`DeleteLayoutCommand`、`AddStationToLayoutCommand`、`RemoveStationFromLayoutCommand`、`AddSectionToLayoutCommand`、`RemoveSectionFromLayoutCommand`
+  - 车站与布局：`CreateStationCommand`、`ModifyStationCommand`、`MoveStationCommand`、`MoveStationLabelCommand`、`SetStationVisibleCommand`、`ModifyStationLevelConfigCommand`、`ModifyProjectEditorDefaultsCommand`、`CreateLayoutCommand`、`ModifyLayoutCommand`、`DeleteLayoutCommand`、`AddStationToLayoutCommand`、`RemoveStationFromLayoutCommand`、`AddSectionToLayoutCommand`、`RemoveSectionFromLayoutCommand`
   - 区间与逻辑线：`CreateSectionCommand`、`RebalanceParallelSectionsCommand`、`DeleteSectionRawCommand`、`ModifySectionCommand`、`ChangeSectionNetCommand`、`FlipSectionDirectionCommand`、`ModifySectionLayoutCommand`、`CreateSectionNetCommand`、`ModifySectionNetCommand`、`DeleteSectionNetCommand`、`CreateLineCommand`、`EditLineCommand`、`DeleteLineCommand`、`ModifyLineLayoutCommand`
   - 级联与拓扑宏命令构造器：`buildCascadeDeleteStationCommand`、`buildCascadeDeleteSectionCommand`、`buildCreateDoubleTrackCommand`、`buildSplitSectionWithStationCommand`、`buildPasteSelectionCommand`
   - 运行图配置与车次/种别/号段：`CreateDiagramConfigCommand`、`ModifyDiagramConfigCommand`、`DeleteDiagramConfigCommand`、`CreateTrainTypeCommand`、`ModifyTrainTypeCommand`、`DeleteTrainTypeCommand`、`ResetDefaultTrainTypesCommand`、`CreateTrainCommand`、`ModifyTrainCommand`、`DeleteTrainCommand`、`SetTrainTemplateOptionsCommand`、`SetTrainRouteCommand`、`ClearTrainRouteCommand`、`CreateTrainNumberRangeCommand`、`ModifyTrainNumberRangeCommand`、`DeleteTrainNumberRangeCommand`
@@ -351,7 +352,8 @@ struct DataChangedEvent {
         Schedule,
         Layout,
         DiagramConfig,
-        TrainNumberRange
+        TrainNumberRange,
+        ProjectDefaults
     };
     enum class ChangeType { Created, Modified, Deleted };
     EntityType entity;
@@ -408,7 +410,7 @@ struct OperationResult {
 
 当前持久化实现位于 [Persistence.cpp](file:///d:/CODE/Project/RailWeave/src/core/Persistence.cpp)：
 
-1. **纯 C++17 JSON 序列化与向后兼容**：使用基于自研 `railweave::json::JsonValue` 的 `ProjectParser` 与 `ProjectWriter` 处理 `ProjectDocument`，包含 `schemaVersion` 字段（当前 `kCurrentSchemaVersion = 1`）与逐级迁移入口 `ProjectParser::migrateJsonIfNeeded`。针对扩展字段（如 `TrainRoute.anchorOccurrenceIds`、`Train.{isTemplateOnly, baseTrainId, syncWithBase, baseTimeOffsetSeconds}` 以及顶层 `trainNumberRanges` 集合）在旧存档缺省时自动安全回退默认值，确保旧工程向后兼容。
+1. **纯 C++17 JSON 序列化与向后兼容**：使用基于自研 `railweave::json::JsonValue` 的 `ProjectParser` 与 `ProjectWriter` 处理 `ProjectDocument`，包含 `schemaVersion` 字段（当前 `kCurrentSchemaVersion = 1`）与逐级迁移入口 `ProjectParser::migrateJsonIfNeeded`。针对扩展字段（如 `TrainRoute.anchorOccurrenceIds`、`Train.{isTemplateOnly, baseTrainId, syncWithBase, baseTimeOffsetSeconds}`、`trainNumberRanges` 集合以及顶层 `editorDefaults` 配置）在旧存档缺省时自动安全回退默认值，确保旧工程向后兼容。
 2. **Windows UTF-8 路径支持**：`ProjectParser` 与 `ProjectWriter` 统一使用 `std::filesystem::u8path`（`pathFromUtf8`）构造文件系统路径（`loadFromFile` 在打开失败时保留 `fs::path` 回退），原生兼容 Windows 中文及多语种目录与文件名。
 3. **原子保存与二进制流 `.bak` 覆盖写入**：`writeAtomicFile` 写入时先创建父目录并写 `<目标>.tmp` 临时文件且 `flush` 校验完整；若启用备份且目标文件已存在，通过二进制流覆盖工具 **`copyFileOverwrite`**（先移除旧 `.bak` 再以 `std::ios::binary | std::ios::trunc` 拷贝）生成 `<目标>.bak`，随后以 `fs::rename` 原子替换目标文件（跨文件系统或占用场景下移除旧目标后重试 `rename`）。
 4. **加载时平行区间重叠兼容修复**：`ProjectParser::parseFromString` 反序列化完成后自动调用 `rebalanceOverlappingParallelSectionsOnLoad`，对各 `NetworkLayout` 中可见平行区间的 `parallelOffset` 做重叠检测并自动均匀重排，防止历史工程打开后多线视觉重合。

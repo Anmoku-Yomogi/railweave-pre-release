@@ -133,7 +133,7 @@ void StationPickerDialog::buildUi() {
     filterRow->setSpacing(6);
 
     searchEdit_ = new QLineEdit(this);
-    searchEdit_->setPlaceholderText(QStringLiteral("搜索站名 / 简称 / 备注 / ID..."));
+    searchEdit_->setPlaceholderText(QStringLiteral("搜索站名 / 副站名 / 备注 / ID..."));
     searchEdit_->setClearButtonEnabled(true);
 
     lineFilterCombo_ = new QComboBox(this);
@@ -171,7 +171,7 @@ void StationPickerDialog::buildUi() {
     table_->setColumnCount(4);
     table_->setHorizontalHeaderLabels({
         QStringLiteral("车站名称"),
-        QStringLiteral("简称/站码"),
+        QStringLiteral("副站名/站码"),
         QStringLiteral("规模等级"),
         QStringLiteral("所属逻辑线路"),
     });

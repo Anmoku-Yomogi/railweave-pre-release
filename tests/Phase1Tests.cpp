@@ -575,6 +575,47 @@ void testLineReverseSectionsAndStationLockPersistence() {
     assert(hasCode(ProjectValidator::validateStructural(badDoc), "LINE_DISCONTINUOUS_SECTION"));
 }
 
+void testEditorDefaultsPersistenceAndValidation() {
+    ProjectDocument doc;
+    doc.editorDefaults.defaultBranchSectionType = DefaultBranchSectionType::DoubleTrack;
+    doc.editorDefaults.defaultNewStationLevel = 6;
+
+    auto jsonRes = ProjectWriter::serializeToString(doc, 2);
+    assert(jsonRes.success);
+    auto rtRes = ProjectParser::parseFromString(jsonRes.value);
+    assert(rtRes.success);
+    assert(rtRes.value.document.hasSavedEditorDefaults);
+    assert(rtRes.value.document.editorDefaults.defaultBranchSectionType ==
+           DefaultBranchSectionType::DoubleTrack);
+    assert(rtRes.value.document.editorDefaults.defaultNewStationLevel == 6);
+
+    // 旧版存档缺省 editorDefaults 字段时应向后兼容并保留 hasSavedEditorDefaults=false
+    JsonValue legacyVal;
+    std::string parseErr;
+    assert(JsonValue::parse(jsonRes.value, legacyVal, parseErr) && legacyVal.isObject());
+    JsonObject legacyObj = legacyVal.asObject();
+    legacyObj.erase("editorDefaults");
+    auto legacyLoad = ProjectParser::parseFromString(JsonValue(std::move(legacyObj)).dump(2));
+    assert(legacyLoad.success);
+    assert(!legacyLoad.value.document.hasSavedEditorDefaults);
+    assert(legacyLoad.value.document.editorDefaults.defaultBranchSectionType ==
+           DefaultBranchSectionType::Bidirectional);
+    assert(legacyLoad.value.document.editorDefaults.defaultNewStationLevel == 0);
+
+    // 越界默认车站等级触发 Basic 校验错误
+    ProjectDocument badLvlDoc;
+    badLvlDoc.editorDefaults.defaultNewStationLevel = 12;
+    auto basicRes = ProjectValidator::validateBasic(badLvlDoc);
+    bool hasInvalidDefLvl = false;
+    for (const auto& r : basicRes) {
+        if (r.errorCode == "INVALID_DEFAULT_STATION_LEVEL") {
+            hasInvalidDefLvl = true;
+            break;
+        }
+    }
+    assert(hasInvalidDefLvl);
+}
+
 }  // namespace
 
 int main() {
@@ -584,6 +625,7 @@ int main() {
     testJsonAndPersistenceRoundTrip();
     testSignalBoxAndInterlocking();
     testLineReverseSectionsAndStationLockPersistence();
+    testEditorDefaultsPersistenceAndValidation();
     std::cout << "All Phase 1 tests passed!\n";
     return 0;
 }

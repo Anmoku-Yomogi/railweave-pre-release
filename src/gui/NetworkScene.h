@@ -77,6 +77,12 @@ public:
     QuickSectionType branchSectionType() const { return branchSectionType_; }
     void setBranchSectionType(QuickSectionType type);
 
+    int defaultNewStationLevel() const { return defaultNewStationLevel_; }
+    void setDefaultNewStationLevel(int level);
+
+    void syncEditorDefaultsFromDocument();
+    void updateProjectEditorDefaults(QuickSectionType branchType, int defaultStationLevel);
+
     QuickSectionType quickSectionType() const { return quickSectionType_; }
     void setQuickSectionType(QuickSectionType type);
 
@@ -178,17 +184,40 @@ public:
     void addOrCycleControlPoints(const core::SectionID& sectionId);
     void resetSectionCurve(const core::SectionID& sectionId);
     void startAddSectionFrom(const core::StationID& stationId);
-    void startBranchNewStationFrom(const core::StationID& stationId);
-    core::StationID branchNewStationFrom(const core::StationID& fromStationId,
-                                         const QPointF& targetScenePos,
-                                         bool openInlineRename = true);
+    void startQuickSectionFrom(const core::StationID& stationId);
+    void startBranchNewStationFrom(
+        const core::StationID& stationId,
+        bool continuous = false,
+        core::StationKind kind = core::StationKind::Station);
+    core::StationID branchNewStationFrom(
+        const core::StationID& fromStationId,
+        const QPointF& targetScenePos,
+        bool openInlineRename = true,
+        bool alreadySnapped = false,
+        core::StationKind kind = core::StationKind::Station);
     bool isBranchingNewStation() const { return branchingFromStation_.has_value(); }
+    bool isBranchingContinuous() const {
+        return branchingFromStation_.has_value() && branchingContinuous_;
+    }
+    core::StationKind branchingKind() const { return branchingKind_; }
+    bool isBranchingSignalBox() const {
+        return branchingFromStation_.has_value() &&
+               branchingKind_ == core::StationKind::SignalBox;
+    }
+    bool convertStationKind(const core::StationID& stationId,
+                            core::StationKind targetKind,
+                            bool interactive = true,
+                            bool autoConvertStops = false);
     const std::optional<core::StationID>& pendingSectionStart() const {
         return pendingSectionStart_;
     }
     QPointF snapBranchPositionToFixedAngle(const QPointF& origin,
                                             const QPointF& rawScenePos,
                                             double* outAngleDeg = nullptr) const;
+    QPointF snapBranchPositionSmart(const core::StationID& fromStationId,
+                                    const QPointF& rawScenePos,
+                                    bool showGuides = true,
+                                    double* outAngleDeg = nullptr) const;
     bool quickCreateSectionBetween(const core::StationID& fromId, const core::StationID& toId);
     bool quickModifySections(const std::vector<core::SectionID>& sectionIds,
                              const std::optional<core::StationID>& preferredStart = std::nullopt);
@@ -214,6 +243,7 @@ signals:
     void signalBoxEditorRequested(const QString& stationId);
     void branchingStateChanged(bool active);
     void branchSectionTypeChanged(QuickSectionType type);
+    void defaultNewStationLevelChanged(int level);
     void quickSectionConfigChanged();
     void buildLineStateChanged();
     void extendLineStateChanged();
@@ -272,6 +302,7 @@ private:
     core::SectionNetID activeNetId_ = core::RailwayNetwork::kDefaultNetId;
     bool quickDoubleTrack_ = false;
     QuickSectionType branchSectionType_ = QuickSectionType::Bidirectional;
+    int defaultNewStationLevel_ = 0;
     QuickSectionType quickSectionType_ = QuickSectionType::DoubleTrack;
     QuickSectionActionMode quickSectionActionMode_ = QuickSectionActionMode::Create;
     core::SectionNetID quickSectionNetId_ = core::RailwayNetwork::kDefaultNetId;
@@ -313,12 +344,18 @@ private:
     mutable QGraphicsLineItem* snapCrosshairV_ = nullptr;
     std::optional<Qt::KeyboardModifiers> testDragModifiersOverride_;
 
-    // 关键对象（对齐基准站）与短点击跟踪
+    // 关键对象（对齐基准站）与短点击/按住区间多站拖动跟踪
     std::optional<core::StationID> keyStationId_;
     std::optional<core::StationID> pendingKeyObjectStationId_;
     QPointF pendingKeyObjectPressPos_;
     std::vector<core::StationID> preservedKeyPressStations_;
     std::vector<core::SectionID> preservedKeyPressSections_;
+    bool sectionProxyDragActive_ = false;
+    bool sectionProxyDragMoved_ = false;
+    core::SectionID sectionProxyPressedSectionId_;
+    QPointF sectionProxyPressScenePos_;
+    core::StationID sectionProxyAnchorId_;
+    QPointF sectionProxyAnchorStartPos_;
 
     // 添加区间状态
     std::optional<core::StationID> pendingSectionStart_;
@@ -326,9 +363,12 @@ private:
     StationGraphicsItem* hoveredStationItem_ = nullptr;
     QGraphicsLineItem* previewLine_ = nullptr;
 
-    // 从既有站引出新车站状态
+    // 从既有站引出新车站/信号场状态
     std::optional<core::StationID> branchingFromStation_;
+    bool branchingContinuous_ = false;
+    core::StationKind branchingKind_ = core::StationKind::Station;
     QGraphicsEllipseItem* previewStationDot_ = nullptr;
+    QGraphicsPolygonItem* previewSignalBoxDot_ = nullptr;
     std::vector<QGraphicsLineItem*> branchGuideRays_;
 
     // 交互式创建线路状态

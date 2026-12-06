@@ -3,6 +3,7 @@
 #include "app/LayoutFormatter.h"
 #include "app/TrainCommands.h"
 #include "gui/Dialogs.h"
+#include "gui/IconFactory.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/RouteOverlay.h"
 #include "logic/PathFinder.h"
@@ -11,15 +12,22 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QColor>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
 #include <QGraphicsSceneContextMenuEvent>
 #include <QGraphicsSceneMouseEvent>
 #include <QGraphicsView>
 #include <QInputDialog>
 #include <QKeyEvent>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPen>
+#include <QPushButton>
 #include <QTimer>
 #include <algorithm>
 #include <array>
@@ -30,6 +38,35 @@
 namespace railweave::gui {
 
 namespace {
+
+class StayOpenContextMenu final : public QMenu {
+public:
+    using QMenu::QMenu;
+
+protected:
+    void mouseReleaseEvent(QMouseEvent* event) override {
+        QAction* act = activeAction();
+        if (act && act->isEnabled() && !act->menu() && act->property("stayOpen").toBool()) {
+            act->trigger();
+            event->accept();
+            return;
+        }
+        QMenu::mouseReleaseEvent(event);
+    }
+
+    void keyPressEvent(QKeyEvent* event) override {
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter ||
+            event->key() == Qt::Key_Space) {
+            QAction* act = activeAction();
+            if (act && act->isEnabled() && !act->menu() && act->property("stayOpen").toBool()) {
+                act->trigger();
+                event->accept();
+                return;
+            }
+        }
+        QMenu::keyPressEvent(event);
+    }
+};
 
 QPointF unitNormalVec(const QPointF& a, const QPointF& b) {
     const double dx = b.x() - a.x();
@@ -187,6 +224,7 @@ NetworkScene::NetworkScene(QtSessionBridge* bridge, QObject* parent)
     : QGraphicsScene(parent),
       bridge_(bridge),
       branchSectionType_(AppSettings::instance().defaultBranchSectionType()),
+      defaultNewStationLevel_(AppSettings::instance().defaultNewStationLevel()),
       smartSnapDragEnabled_(AppSettings::instance().defaultSmartSnapDrag()),
       routeOverlay_(std::make_unique<RouteOverlay>(this)) {
     setSceneRect(-2500, -2500, 5000, 5000);
@@ -206,9 +244,11 @@ NetworkScene::NetworkScene(QtSessionBridge* bridge, QObject* parent)
             keyStationId_.reset();
             extendingLineId_.reset();
             hoveredExtendLineTargetId_.reset();
+            syncEditorDefaultsFromDocument();
             rebuildFromActiveLayout();
         });
         connect(bridge_, &QtSessionBridge::dataChanged, this, &NetworkScene::applyEvents);
+        syncEditorDefaultsFromDocument();
     }
     rebuildFromActiveLayout();
 }
@@ -245,10 +285,55 @@ void NetworkScene::setBranchSectionType(QuickSectionType type) {
     branchSectionType_ = type;
     emit branchSectionTypeChanged(branchSectionType_);
     if (branchingFromStation_) {
+        const QString prefix = branchingContinuous_ ? QStringLiteral("连续新建车站")
+                                                    : QStringLiteral("从此站引出新车站");
         emit reachabilityHintChanged(
-            QStringLiteral("从此站引出新车站 [%1]：固定 45° 方向，点击放置，右键或 Esc 取消")
-                .arg(quickSectionTypeLabel(branchSectionType_)),
+            QStringLiteral("%1 [%2]：移动自动吸附延长线/对齐线/八向线（Shift 锁45°、Ctrl 自由），点击放置，右键或 Esc 取消")
+                .arg(prefix, quickSectionTypeLabel(branchSectionType_)),
             false);
+    }
+}
+
+void NetworkScene::setDefaultNewStationLevel(int level) {
+    const int clamped =
+        std::clamp(level, core::StationLevelConfig::kMinLevel, core::StationLevelConfig::kMaxLevel);
+    if (defaultNewStationLevel_ == clamped) return;
+    defaultNewStationLevel_ = clamped;
+    emit defaultNewStationLevelChanged(defaultNewStationLevel_);
+}
+
+void NetworkScene::syncEditorDefaultsFromDocument() {
+    if (!bridge_) return;
+    const auto& doc = bridge_->document();
+    if (!doc.hasSavedEditorDefaults) {
+        core::ProjectEditorDefaults initial;
+        initial.defaultBranchSectionType =
+            toCoreBranchSectionType(AppSettings::instance().defaultBranchSectionType());
+        initial.defaultNewStationLevel = AppSettings::instance().defaultNewStationLevel();
+        bridge_->session().initEditorDefaultsIfUnset(initial);
+    }
+    const auto& ed = bridge_->document().editorDefaults;
+    setBranchSectionType(fromCoreBranchSectionType(ed.defaultBranchSectionType));
+    setDefaultNewStationLevel(ed.defaultNewStationLevel);
+}
+
+void NetworkScene::updateProjectEditorDefaults(QuickSectionType branchType,
+                                               int defaultStationLevel) {
+    const int clampedLvl =
+        std::clamp(defaultStationLevel, core::StationLevelConfig::kMinLevel,
+                   core::StationLevelConfig::kMaxLevel);
+    AppSettings::instance().setDefaultBranchSectionType(branchType);
+    AppSettings::instance().setDefaultNewStationLevel(clampedLvl);
+    setBranchSectionType(branchType);
+    setDefaultNewStationLevel(clampedLvl);
+    if (!bridge_) return;
+
+    core::ProjectEditorDefaults nextDefaults;
+    nextDefaults.defaultBranchSectionType = toCoreBranchSectionType(branchType);
+    nextDefaults.defaultNewStationLevel = clampedLvl;
+    if (bridge_->document().editorDefaults != nextDefaults) {
+        bridge_->execute(
+            std::make_unique<app::ModifyProjectEditorDefaultsCommand>(nextDefaults), false);
     }
 }
 
@@ -505,6 +590,12 @@ void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events
             case core::DataChangedEvent::EntityType::StationLevelConfig:
                 fullRebuild = true;
                 break;
+            case core::DataChangedEvent::EntityType::ProjectDefaults: {
+                const auto& ed = bridge_->document().editorDefaults;
+                setBranchSectionType(fromCoreBranchSectionType(ed.defaultBranchSectionType));
+                setDefaultNewStationLevel(ed.defaultNewStationLevel);
+                break;
+            }
             default:
                 break;
         }
@@ -1132,21 +1223,81 @@ void NetworkScene::requestInlineRenameStation(const core::StationID& stationId) 
     const core::Station* st = bridge_->document().railwayNetwork.getStation(stationId);
     if (!st) return;
 
-    bool ok = false;
-    const QString nextName = QInputDialog::getText(
-        nullptr, QStringLiteral("重命名车站"), QStringLiteral("车站名称:"),
-        QLineEdit::Normal, QtSessionBridge::toQString(st->name), &ok);
-    if (!ok) return;
+    QWidget* parentWidget = views().isEmpty() ? nullptr : views().first()->window();
+    QDialog dlg(parentWidget);
+    const bool isSb = st->isSignalBox();
+    dlg.setWindowTitle(isSb ? QStringLiteral("编辑信号场") : QStringLiteral("编辑车站"));
+    dlg.setMinimumWidth(340);
 
-    const QString trimmed = nextName.trimmed();
-    if (trimmed.isEmpty()) {
-        QMessageBox::warning(nullptr, QStringLiteral("名称无效"),
-                             QStringLiteral("车站名称不能为空。"));
+    auto* form = new QFormLayout(&dlg);
+    form->setContentsMargins(14, 14, 14, 12);
+    form->setSpacing(10);
+
+    auto* nameEdit = new QLineEdit(QtSessionBridge::toQString(st->name), &dlg);
+    nameEdit->selectAll();
+
+    auto* shortNameEdit = new QLineEdit(QtSessionBridge::toQString(st->shortName), &dlg);
+    shortNameEdit->setPlaceholderText(QStringLiteral("可选（副站名 / 站码）"));
+
+    QComboBox* levelCombo = nullptr;
+    if (!isSb) {
+        levelCombo = new QComboBox(&dlg);
+        const auto& lvlCfg = bridge_->document().railwayNetwork.stationLevelConfig();
+        for (int lvl = core::StationLevelConfig::kMinLevel;
+             lvl <= core::StationLevelConfig::kMaxLevel; ++lvl) {
+            levelCombo->addItem(
+                QStringLiteral("Lv.%1 - %2")
+                    .arg(lvl)
+                    .arg(QString::fromStdString(lvlCfg.getName(lvl))),
+                lvl);
+        }
+        const int curIdx = levelCombo->findData(st->level);
+        if (curIdx >= 0) {
+            levelCombo->setCurrentIndex(curIdx);
+        }
+    }
+
+    form->addRow(isSb ? QStringLiteral("信号场名称:") : QStringLiteral("车站名称:"), nameEdit);
+    form->addRow(QStringLiteral("副站名:"), shortNameEdit);
+    if (levelCombo) {
+        form->addRow(QStringLiteral("车站等级:"), levelCombo);
+    }
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    if (auto* okBtn = buttons->button(QDialogButtonBox::Ok)) {
+        okBtn->setText(QStringLiteral("确定"));
+        okBtn->setDefault(true);
+    }
+    if (auto* cancelBtn = buttons->button(QDialogButtonBox::Cancel)) {
+        cancelBtn->setText(QStringLiteral("取消"));
+    }
+    form->addRow(buttons);
+
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, [&]() {
+        if (nameEdit->text().trimmed().isEmpty()) {
+            QMessageBox::warning(&dlg, QStringLiteral("名称无效"),
+                                 QStringLiteral("车站名称不能为空。"));
+            nameEdit->setFocus();
+            return;
+        }
+        dlg.accept();
+    });
+
+    nameEdit->setFocus();
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    const std::string nextName = QtSessionBridge::fromQString(nameEdit->text().trimmed());
+    const std::string nextShortName = QtSessionBridge::fromQString(shortNameEdit->text().trimmed());
+    const int nextLevel = levelCombo ? levelCombo->currentData().toInt() : st->level;
+    if (nextName == st->name && nextShortName == st->shortName && nextLevel == st->level) {
         return;
     }
 
     core::Station updated = *st;
-    updated.name = QtSessionBridge::fromQString(trimmed);
+    updated.name = nextName;
+    updated.shortName = nextShortName;
+    updated.level = nextLevel;
     bridge_->execute(std::make_unique<app::ModifyStationCommand>(std::move(updated)), false);
 }
 
@@ -1649,6 +1800,12 @@ void NetworkScene::clearTransientPreviews() {
     const bool hadExtendLine = extendingLineId_.has_value();
     pendingSectionStart_.reset();
     branchingFromStation_.reset();
+    branchingContinuous_ = false;
+    branchingKind_ = core::StationKind::Station;
+    sectionProxyDragActive_ = false;
+    sectionProxyDragMoved_ = false;
+    sectionProxyPressedSectionId_.clear();
+    sectionProxyAnchorId_.clear();
     for (auto* ray : branchGuideRays_) {
         if (ray) {
             removeItem(ray);
@@ -1669,6 +1826,11 @@ void NetworkScene::clearTransientPreviews() {
         removeItem(previewStationDot_);
         delete previewStationDot_;
         previewStationDot_ = nullptr;
+    }
+    if (previewSignalBoxDot_) {
+        removeItem(previewSignalBoxDot_);
+        delete previewSignalBoxDot_;
+        previewSignalBoxDot_ = nullptr;
     }
     buildingLineStations_.clear();
     buildingLineSections_.clear();
@@ -1736,19 +1898,30 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
 
     if (branchingFromStation_) {
         if (event->button() == Qt::RightButton) {
+            const bool sbMode = (branchingKind_ == core::StationKind::SignalBox);
             clearTransientPreviews();
             suppressNextContextMenu_ = true;
-            emit reachabilityHintChanged(QString(), false);
+            emit reachabilityHintChanged(
+                sbMode ? QStringLiteral("已结束新建信号场") : QStringLiteral("已结束新建车站"),
+                false);
             event->accept();
             return;
         }
         if (event->button() == Qt::LeftButton) {
             const core::StationID fromId = *branchingFromStation_;
-            const QPointF sp =
-                snapBranchPositionToFixedAngle(stationCurrentPos(fromId), event->scenePos());
+            const bool wasContinuous = branchingContinuous_;
+            const core::StationKind kind = branchingKind_;
+            const QPointF sp = snapBranchPositionSmart(fromId, event->scenePos(), false);
             clearTransientPreviews();
             emit reachabilityHintChanged(QString(), false);
-            branchNewStationFrom(fromId, sp, true);
+            const bool shouldPrompt =
+                wasContinuous ? AppSettings::instance().promptStationDialogOnContinuousBranch()
+                              : true;
+            const core::StationID newId =
+                branchNewStationFrom(fromId, sp, shouldPrompt, true, kind);
+            if (wasContinuous && !newId.empty()) {
+                startBranchNewStationFrom(newId, true, kind);
+            }
             event->accept();
             return;
         }
@@ -1807,6 +1980,65 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
                     pendingKeyObjectPressPos_ = event->scenePos();
                     preservedKeyPressStations_ = curSelSt;
                     preservedKeyPressSections_ = selectedSectionIds();
+                }
+            } else {
+                bool onCpHandle = false;
+                for (auto* it : items(event->scenePos())) {
+                    if (it->type() == ControlPointHandleItem::Type) {
+                        onCpHandle = true;
+                        break;
+                    }
+                }
+                const auto curSelSt = selectedStationIds();
+                if (!onCpHandle && curSelSt.size() >= 2) {
+                    if (auto* secItem = sectionItemAt(event->scenePos())) {
+                        const core::Section* sec =
+                            bridge_->document().railwayNetwork.getSection(secItem->sectionId());
+                        std::unordered_set<core::StationID> selSet(curSelSt.begin(), curSelSt.end());
+                        const bool touchesSelection =
+                            secItem->isSelected() ||
+                            (sec && (selSet.count(sec->startStationId) > 0 ||
+                                     selSet.count(sec->endStationId) > 0));
+                        if (touchesSelection) {
+                            auto isLockedSt = [this](const core::StationID& sid) {
+                                if (!bridge_ || !bridge_->activeLayout()) return false;
+                                auto it = bridge_->activeLayout()->stationLayouts.find(sid);
+                                return it != bridge_->activeLayout()->stationLayouts.end() &&
+                                       it->second.locked;
+                            };
+                            core::StationID anchorId;
+                            double bestDist = std::numeric_limits<double>::max();
+                            auto considerCandidate = [&](const core::StationID& sid) {
+                                if (selSet.count(sid) == 0 || isLockedSt(sid)) return;
+                                const QPointF p = stationCurrentPos(sid);
+                                const double d = std::hypot(p.x() - event->scenePos().x(),
+                                                            p.y() - event->scenePos().y());
+                                if (d < bestDist) {
+                                    bestDist = d;
+                                    anchorId = sid;
+                                }
+                            };
+                            if (sec) {
+                                considerCandidate(sec->startStationId);
+                                considerCandidate(sec->endStationId);
+                            }
+                            if (anchorId.empty()) {
+                                for (const auto& sid : curSelSt) {
+                                    considerCandidate(sid);
+                                }
+                            }
+                            if (!anchorId.empty()) {
+                                sectionProxyDragActive_ = true;
+                                sectionProxyDragMoved_ = false;
+                                sectionProxyPressedSectionId_ = secItem->sectionId();
+                                sectionProxyPressScenePos_ = event->scenePos();
+                                sectionProxyAnchorId_ = anchorId;
+                                sectionProxyAnchorStartPos_ = stationCurrentPos(anchorId);
+                                event->accept();
+                                return;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1912,7 +2144,7 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
             core::Station st;
             st.id = newId;
             st.name = "新车站 " + std::to_string(bridge_->document().railwayNetwork.stations().size() + 1);
-            st.level = 0;
+            st.level = defaultNewStationLevel_;
             auto cmd = std::make_unique<app::CreateStationCommand>(
                 std::move(st), bridge_->activeLayoutId(), core::Point2D{sp.x(), sp.y()});
             if (bridge_->execute(std::move(cmd), false).success) {
@@ -2010,7 +2242,8 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
                     std::to_string(bridge_->document().railwayNetwork.stations().size() + 1);
                 auto macro = app::buildSplitSectionWithStationCommand(
                     bridge_->document(), secItem->sectionId(), stId, stName,
-                    core::Point2D{sp.x(), sp.y()}, secL, secR, bridge_->activeLayoutId());
+                    core::Point2D{sp.x(), sp.y()}, secL, secR, bridge_->activeLayoutId(),
+                    defaultNewStationLevel_);
                 if (bridge_->execute(std::move(macro), false).success) {
                     selectEntities({stId}, {});
                     requestInlineRenameStation(stId);
@@ -2139,6 +2372,27 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
 }
 
 void NetworkScene::mouseMoveEvent(QGraphicsSceneMouseEvent* event) {
+    if (sectionProxyDragActive_) {
+        const QPointF rawDelta = event->scenePos() - sectionProxyPressScenePos_;
+        if (!sectionProxyDragMoved_ && std::hypot(rawDelta.x(), rawDelta.y()) >= 2.0) {
+            sectionProxyDragMoved_ = true;
+            beginStationDrag(sectionProxyAnchorId_);
+        }
+        if (sectionProxyDragMoved_ && draggingStations_) {
+            const QPointF snappedAnchor = constrainStationDragPosition(
+                sectionProxyAnchorId_, sectionProxyAnchorStartPos_ + rawDelta);
+            const QPointF delta = snappedAnchor - sectionProxyAnchorStartPos_;
+            for (const auto& [sid, startPos] : dragStartPositions_) {
+                if (auto* item = findStationItem(sid)) {
+                    item->setPreviewPosDirect(startPos + delta);
+                    onStationPreviewMoved(sid);
+                }
+            }
+        }
+        event->accept();
+        return;
+    }
+
     if ((toolMode_ == EditorTool::AddSection || toolMode_ == EditorTool::QuickSection) &&
         pendingSectionStart_) {
         if (previewLine_) {
@@ -2166,17 +2420,27 @@ void NetworkScene::mouseMoveEvent(QGraphicsSceneMouseEvent* event) {
     } else if (branchingFromStation_) {
         const QPointF origin = stationCurrentPos(*branchingFromStation_);
         double angleDeg = 0.0;
-        const QPointF sp = snapBranchPositionToFixedAngle(origin, event->scenePos(), &angleDeg);
+        const QPointF sp =
+            snapBranchPositionSmart(*branchingFromStation_, event->scenePos(), true, &angleDeg);
         if (previewLine_) {
             previewLine_->setLine(QLineF(origin, sp));
         }
         if (previewStationDot_) {
             previewStationDot_->setPos(sp);
         }
+        if (previewSignalBoxDot_) {
+            previewSignalBoxDot_->setPos(sp);
+        }
         const double distPx = std::hypot(sp.x() - origin.x(), sp.y() - origin.y());
+        const bool isSbBranch = (branchingKind_ == core::StationKind::SignalBox);
+        const QString prefix =
+            isSbBranch ? (branchingContinuous_ ? QStringLiteral("连续引出信号场")
+                                               : QStringLiteral("从此站引出新信号场"))
+                       : (branchingContinuous_ ? QStringLiteral("连续新建车站")
+                                               : QStringLiteral("从此站引出新车站"));
         emit reachabilityHintChanged(
-            QStringLiteral("从此站引出新车站 [%1]：方向 %2° · 距离 %3px（点击放置，右键或 Esc 取消）")
-                .arg(quickSectionTypeLabel(branchSectionType_))
+            QStringLiteral("%1 [%2]：方向 %3° · 距离 %4px（Shift 锁八向 / Ctrl 自由，右键结束）")
+                .arg(prefix, quickSectionTypeLabel(branchSectionType_))
                 .arg(qRound(angleDeg))
                 .arg(qRound(distPx)),
             false);
@@ -2252,6 +2516,22 @@ void NetworkScene::mouseMoveEvent(QGraphicsSceneMouseEvent* event) {
 }
 
 void NetworkScene::mouseReleaseEvent(QGraphicsSceneMouseEvent* event) {
+    if (event->button() == Qt::LeftButton && sectionProxyDragActive_) {
+        const bool moved = sectionProxyDragMoved_;
+        const core::SectionID clickedSec = sectionProxyPressedSectionId_;
+        sectionProxyDragActive_ = false;
+        sectionProxyDragMoved_ = false;
+        sectionProxyPressedSectionId_.clear();
+        sectionProxyAnchorId_.clear();
+        if (moved) {
+            endStationDrag();
+        } else if (!clickedSec.empty()) {
+            selectEntities({}, {clickedSec});
+        }
+        event->accept();
+        return;
+    }
+
     QGraphicsScene::mouseReleaseEvent(event);
     if (event->button() == Qt::LeftButton && pendingKeyObjectStationId_) {
         const core::StationID clickedId = *pendingKeyObjectStationId_;
@@ -2414,6 +2694,78 @@ void NetworkScene::keyPressEvent(QKeyEvent* event) {
         }
     }
 
+    // 快捷键调整选中普通车站等级：+/=（+1）、-（-1）、0~9（直设 0~9 级）、~/反引号（直设 10 级）
+    const Qt::KeyboardModifiers km = event->modifiers();
+    if (bridge_ && !km.testFlag(Qt::ControlModifier) && !km.testFlag(Qt::AltModifier)) {
+        std::optional<int> deltaLvl;
+        std::optional<int> absLvl;
+        const int key = event->key();
+        if (key == Qt::Key_Plus || key == Qt::Key_Equal) {
+            deltaLvl = 1;
+        } else if (key == Qt::Key_Minus) {
+            deltaLvl = -1;
+        } else if (key >= Qt::Key_0 && key <= Qt::Key_9) {
+            absLvl = key - Qt::Key_0;
+        } else if (key == Qt::Key_AsciiTilde || key == Qt::Key_QuoteLeft) {
+            absLvl = core::StationLevelConfig::kMaxLevel;
+        }
+
+        if (deltaLvl.has_value() || absLvl.has_value()) {
+            const auto selSt = selectedStationIds();
+            if (!selSt.empty()) {
+                const auto& net = bridge_->document().railwayNetwork;
+                std::vector<core::Station> changed;
+                for (const auto& sid : selSt) {
+                    const core::Station* orig = net.getStation(sid);
+                    if (!orig || orig->isSignalBox()) continue;
+                    const int targetLvl = std::clamp(
+                        absLvl.has_value() ? *absLvl : (orig->level + *deltaLvl),
+                        core::StationLevelConfig::kMinLevel,
+                        core::StationLevelConfig::kMaxLevel);
+                    if (targetLvl == orig->level) continue;
+                    core::Station upd = *orig;
+                    upd.level = targetLvl;
+                    changed.push_back(std::move(upd));
+                }
+
+                if (!changed.empty()) {
+                    if (changed.size() == 1) {
+                        bridge_->execute(
+                            std::make_unique<app::ModifyStationCommand>(std::move(changed.front())),
+                            false);
+                    } else {
+                        auto macro = std::make_unique<app::MacroCommand>("批量调整车站等级");
+                        for (auto& upd : changed) {
+                            macro->addCommand(
+                                std::make_unique<app::ModifyStationCommand>(std::move(upd)));
+                        }
+                        bridge_->execute(std::move(macro), false);
+                    }
+                    const auto& lvlCfg = bridge_->document().railwayNetwork.stationLevelConfig();
+                    if (absLvl.has_value()) {
+                        emit reachabilityHintChanged(
+                            QStringLiteral("已将 %1 个选中车站设为 %2 级（%3）")
+                                .arg(changed.size())
+                                .arg(*absLvl)
+                                .arg(QtSessionBridge::toQString(lvlCfg.getName(*absLvl))),
+                            false);
+                    } else {
+                        emit reachabilityHintChanged(
+                            QStringLiteral("已将 %1 个选中车站等级 %2")
+                                .arg(changed.size())
+                                .arg(*deltaLvl > 0 ? QStringLiteral("+1") : QStringLiteral("-1")),
+                            false);
+                    }
+                } else {
+                    emit reachabilityHintChanged(
+                        QStringLiteral("选中车站等级已达边界或信号场不支持调整等级"), false);
+                }
+                event->accept();
+                return;
+            }
+        }
+    }
+
     QGraphicsScene::keyPressEvent(event);
 }
 
@@ -2436,54 +2788,36 @@ void NetworkScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
             st && (st->isSignalBox() ||
                    bridge_->document().railwayNetwork.getConnectedSections(sid).size() >= 2 ||
                    st->hasInterlockingRules());
-        QMenu menu;
-        menu.addAction(isSb ? QStringLiteral("重命名信号场") : QStringLiteral("重命名车站"),
-                       [this, sid]() { requestInlineRenameStation(sid); });
-        menu.addAction(QStringLiteral("沿连接区间滑动移动 (M / Alt+拖)"), [this, sid]() {
-            selectEntities({sid}, {});
-            setToolMode(EditorTool::SlideAlongSection);
-        });
-        if (app::LayoutFormatter::buildSnapStationToNeighborsLineCommand(
-                bridge_->document(), bridge_->activeLayoutId(), sid)) {
-            menu.addAction(QStringLiteral("归位至前后站连线 (G)"), [this, sid]() {
-                if (auto cmd = app::LayoutFormatter::buildSnapStationToNeighborsLineCommand(
-                        bridge_->document(), bridge_->activeLayoutId(), sid)) {
-                    bridge_->execute(std::move(cmd), false);
-                }
+        StayOpenContextMenu menu;
+
+        // 1. 最上方：车站与信号场新建与引出
+        QAction* actChainStation = menu.addAction(
+            IconFactory::make(IconId::BranchStationChain),
+            QStringLiteral("连续新建车站 (%1)").arg(quickSectionTypeLabel(branchSectionType_)),
+            [this, sid]() {
+                startBranchNewStationFrom(sid, true, core::StationKind::Station);
             });
-        }
-        const bool isLockedNow =
-            bridge_->activeLayout() &&
-            bridge_->activeLayout()->stationLayouts.count(sid) > 0 &&
-            bridge_->activeLayout()->stationLayouts.at(sid).locked;
-        menu.addAction(isLockedNow ? QStringLiteral("解锁车站坐标") : QStringLiteral("锁定车站坐标"),
-                       [this, sid, isLockedNow]() {
-                           bridge_->execute(std::make_unique<app::SetStationLockedCommand>(
-                                                bridge_->activeLayoutId(), sid, !isLockedNow),
-                                            false);
-                       });
-        if (selectedStationIds().size() >= 2) {
-            menu.addAction(QStringLiteral("设为对齐基准站 (关键对象)"), [this, sid]() {
-                setKeyStationId(sid);
-            });
-        }
-        QAction* actInterlock = menu.addAction(
-            isSb ? QStringLiteral("编辑信号场进路…") : QStringLiteral("编辑站内信号场…"),
-            [this, sid]() { requestOpenSignalBoxEditor(sid); });
-        actInterlock->setEnabled(canEditInterlocking);
-        menu.addAction(QStringLiteral("重置标签位置"), [this, sid]() {
-            bridge_->execute(std::make_unique<app::MoveStationLabelCommand>(
-                                 bridge_->activeLayoutId(), sid, core::Offset2D{10.0, -28.0}),
-                             false);
-        });
-        menu.addAction(isSb ? QStringLiteral("从此信号场创建区间") : QStringLiteral("从此站创建区间"),
-                       [this, sid]() { startAddSectionFrom(sid); });
-        menu.addAction(
+        QAction* actBranchStation = menu.addAction(
+            IconFactory::make(IconId::BranchStation),
             (isSb ? QStringLiteral("从此信号场引出新车站 (%1)")
                   : QStringLiteral("从此站引出新车站 (%1)"))
                 .arg(quickSectionTypeLabel(branchSectionType_)),
-            [this, sid]() { startBranchNewStationFrom(sid); });
-        QMenu* branchTypeMenu = menu.addMenu(QStringLiteral("引出新车站默认区间类型"));
+            [this, sid]() {
+                startBranchNewStationFrom(sid, false, core::StationKind::Station);
+            });
+        QAction* actBranchSignalBox = menu.addAction(
+            IconFactory::make(IconId::AddSignalBox),
+            (isSb ? QStringLiteral("从此信号场引出信号场 (%1)")
+                  : QStringLiteral("从此站引出信号场 (%1)"))
+                .arg(quickSectionTypeLabel(branchSectionType_)),
+            [this, sid]() {
+                startBranchNewStationFrom(sid, false, core::StationKind::SignalBox);
+            });
+
+        auto* branchTypeMenu = new StayOpenContextMenu(
+            QStringLiteral("引出新车站默认区间类型"), &menu);
+        branchTypeMenu->setIcon(IconFactory::make(IconId::QuickSection));
+        menu.addMenu(branchTypeMenu);
         auto* branchTypeGroup = new QActionGroup(branchTypeMenu);
         branchTypeGroup->setExclusive(true);
         const QuickSectionType allTypes[] = {
@@ -2496,22 +2830,162 @@ void NetworkScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
             QAction* act = branchTypeMenu->addAction(quickSectionTypeLabel(t));
             act->setCheckable(true);
             act->setChecked(branchSectionType_ == t);
+            act->setProperty("stayOpen", true);
             branchTypeGroup->addAction(act);
-            connect(act, &QAction::triggered, this, [this, t]() {
-                setBranchSectionType(t);
-                AppSettings::instance().setDefaultBranchSectionType(t);
+            connect(act, &QAction::triggered, this,
+                    [this, t, isSb, actChainStation, actBranchStation, actBranchSignalBox]() {
+                        updateProjectEditorDefaults(t, defaultNewStationLevel_);
+                        const QString typeLabel = quickSectionTypeLabel(t);
+                        actChainStation->setText(
+                            QStringLiteral("连续新建车站 (%1)").arg(typeLabel));
+                        actBranchStation->setText(
+                            (isSb ? QStringLiteral("从此信号场引出新车站 (%1)")
+                                  : QStringLiteral("从此站引出新车站 (%1)"))
+                                .arg(typeLabel));
+                        actBranchSignalBox->setText(
+                            (isSb ? QStringLiteral("从此信号场引出信号场 (%1)")
+                                  : QStringLiteral("从此站引出信号场 (%1)"))
+                                .arg(typeLabel));
+                    });
+        }
+        auto* defaultLvlMenu = new StayOpenContextMenu(
+            QStringLiteral("新建车站默认等级 (Lv.%1)").arg(defaultNewStationLevel_), &menu);
+        menu.addMenu(defaultLvlMenu);
+        auto* defaultLvlGroup = new QActionGroup(defaultLvlMenu);
+        defaultLvlGroup->setExclusive(true);
+        const auto& lvlCfg = bridge_->document().railwayNetwork.stationLevelConfig();
+        for (int lvl = core::StationLevelConfig::kMinLevel;
+             lvl <= core::StationLevelConfig::kMaxLevel; ++lvl) {
+            QAction* act = defaultLvlMenu->addAction(
+                QStringLiteral("Lv.%1 - %2")
+                    .arg(lvl)
+                    .arg(QString::fromStdString(lvlCfg.getName(lvl))));
+            act->setCheckable(true);
+            act->setChecked(defaultNewStationLevel_ == lvl);
+            act->setProperty("stayOpen", true);
+            defaultLvlGroup->addAction(act);
+            connect(act, &QAction::triggered, this, [this, lvl, defaultLvlMenu]() {
+                updateProjectEditorDefaults(branchSectionType_, lvl);
+                defaultLvlMenu->setTitle(
+                    QStringLiteral("新建车站默认等级 (Lv.%1)").arg(lvl));
             });
         }
-        menu.addAction(isSb ? QStringLiteral("从此信号场构建线路") : QStringLiteral("从此站构建线路"),
-                       [this, sid]() { startBuildLineWithStation(sid); });
-        if (!isSb) {
-            menu.addAction(QStringLiteral("查看车站时刻表"), [this, sid]() {
-                emit stationTimetableRequested(QtSessionBridge::toQString(sid));
-            });
-        }
+
+        // 2. 紧接车站下方：区间与线路构建
         menu.addSeparator();
-        menu.addAction(isSb ? QStringLiteral("删除信号场...") : QStringLiteral("删除车站..."),
-                       [this]() { deleteSelectedEntities(); });
+        menu.addAction(
+            IconFactory::make(IconId::QuickSection),
+            isSb ? QStringLiteral("从此信号场快速连接区间") : QStringLiteral("从此站快速连接区间"),
+            [this, sid]() { startQuickSectionFrom(sid); });
+        menu.addAction(
+            IconFactory::make(IconId::AddSection),
+            isSb ? QStringLiteral("从此信号场创建区间") : QStringLiteral("从此站创建区间"),
+            [this, sid]() { startAddSectionFrom(sid); });
+        menu.addAction(
+            IconFactory::make(IconId::BuildLine),
+            isSb ? QStringLiteral("从此信号场构建线路") : QStringLiteral("从此站构建线路"),
+            [this, sid]() { startBuildLineWithStation(sid); });
+
+        // 3. 编辑、联锁、转换、排版与时刻表
+        menu.addSeparator();
+        menu.addAction(
+            IconFactory::make(IconId::Rename),
+            isSb ? QStringLiteral("重命名信号场...") : QStringLiteral("编辑名称与等级..."),
+            [this, sid]() { requestInlineRenameStation(sid); });
+        if (!isSb) {
+            menu.addAction(
+                IconFactory::make(IconId::DrawerStationTimetable),
+                QStringLiteral("查看车站时刻表"), [this, sid]() {
+                    emit stationTimetableRequested(QtSessionBridge::toQString(sid));
+                });
+        }
+        menu.addAction(
+            IconFactory::make(isSb ? IconId::AddStation : IconId::AddSignalBox),
+            isSb ? QStringLiteral("升级为普通车站") : QStringLiteral("降级为信号场..."),
+            [this, sid, isSb]() {
+                convertStationKind(
+                    sid, isSb ? core::StationKind::Station : core::StationKind::SignalBox, true);
+            });
+        QAction* actInterlock = menu.addAction(
+            IconFactory::make(IconId::AddSignalBox),
+            isSb ? QStringLiteral("编辑信号场进路…") : QStringLiteral("编辑站内信号场…"),
+            [this, sid]() { requestOpenSignalBoxEditor(sid); });
+        actInterlock->setEnabled(canEditInterlocking);
+        menu.addAction(
+            IconFactory::make(IconId::SlideAlongSection),
+            QStringLiteral("沿连接区间滑动移动 (M / Alt+拖)"), [this, sid]() {
+                selectEntities({sid}, {});
+                setToolMode(EditorTool::SlideAlongSection);
+            });
+        if (app::LayoutFormatter::buildSnapStationToNeighborsLineCommand(
+                bridge_->document(), bridge_->activeLayoutId(), sid)) {
+            menu.addAction(
+                IconFactory::make(IconId::Straighten),
+                QStringLiteral("归位至前后站连线 (G)"), [this, sid]() {
+                    if (auto cmd = app::LayoutFormatter::buildSnapStationToNeighborsLineCommand(
+                            bridge_->document(), bridge_->activeLayoutId(), sid)) {
+                        bridge_->execute(std::move(cmd), false);
+                    }
+                });
+        }
+        const bool isLockedNow =
+            bridge_->activeLayout() &&
+            bridge_->activeLayout()->stationLayouts.count(sid) > 0 &&
+            bridge_->activeLayout()->stationLayouts.at(sid).locked;
+        QAction* actLock = menu.addAction(
+            IconFactory::make(isLockedNow ? IconId::Unlock : IconId::Lock),
+            isLockedNow ? QStringLiteral("解锁车站坐标") : QStringLiteral("锁定车站坐标"));
+        actLock->setCheckable(true);
+        actLock->setChecked(isLockedNow);
+        actLock->setProperty("stayOpen", true);
+        connect(actLock, &QAction::triggered, this, [this, sid, actLock]() {
+            const bool curLocked =
+                bridge_ && bridge_->activeLayout() &&
+                bridge_->activeLayout()->stationLayouts.count(sid) > 0 &&
+                bridge_->activeLayout()->stationLayouts.at(sid).locked;
+            const bool nextLocked = !curLocked;
+            if (bridge_ && bridge_->execute(std::make_unique<app::SetStationLockedCommand>(
+                                                bridge_->activeLayoutId(), sid, nextLocked),
+                                            false)
+                               .success) {
+                actLock->setChecked(nextLocked);
+                actLock->setIcon(IconFactory::make(nextLocked ? IconId::Unlock : IconId::Lock));
+                actLock->setText(
+                    nextLocked ? QStringLiteral("解锁车站坐标") : QStringLiteral("锁定车站坐标"));
+            }
+        });
+        if (selectedStationIds().size() >= 2) {
+            const bool isKeyNow = (keyStationId_ == sid);
+            QAction* actKey = menu.addAction(
+                IconFactory::make(IconId::KeyAnchor),
+                QStringLiteral("设为对齐基准站 (关键对象)"));
+            actKey->setCheckable(true);
+            actKey->setChecked(isKeyNow);
+            actKey->setProperty("stayOpen", true);
+            connect(actKey, &QAction::triggered, this, [this, sid, actKey]() {
+                if (keyStationId_ == sid) {
+                    setKeyStationId(std::nullopt);
+                    actKey->setChecked(false);
+                } else {
+                    setKeyStationId(sid);
+                    actKey->setChecked(keyStationId_ == sid);
+                }
+            });
+        }
+        menu.addAction(
+            IconFactory::make(IconId::AutoLayoutLabels),
+            QStringLiteral("重置标签位置"), [this, sid]() {
+                bridge_->execute(std::make_unique<app::MoveStationLabelCommand>(
+                                     bridge_->activeLayoutId(), sid, core::Offset2D{10.0, -28.0}),
+                                 false);
+            });
+
+        // 4. 最底部：危险操作（删除）
+        menu.addSeparator();
+        menu.addAction(
+            IconFactory::make(IconId::Delete, QColor("#DC2626")),
+            isSb ? QStringLiteral("删除信号场...") : QStringLiteral("删除车站..."),
+            [this]() { deleteSelectedEntities(); });
         menu.exec(event->screenPos());
         event->accept();
         return;
@@ -2543,7 +3017,7 @@ void NetworkScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
             const QPointF p = constrainStationDragPosition(event->scenePos());
             auto macro = app::buildSplitSectionWithStationCommand(
                 bridge_->document(), secId, stId, stName, core::Point2D{p.x(), p.y()}, secL, secR,
-                bridge_->activeLayoutId());
+                bridge_->activeLayoutId(), defaultNewStationLevel_);
             if (bridge_->execute(std::move(macro), false).success) {
                 selectEntities({stId}, {});
                 requestInlineRenameStation(stId);
@@ -2568,6 +3042,7 @@ void NetworkScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
         core::Station st;
         st.id = newId;
         st.name = "新车站 " + std::to_string(bridge_->document().railwayNetwork.stations().size() + 1);
+        st.level = defaultNewStationLevel_;
         auto cmd = std::make_unique<app::CreateStationCommand>(
             std::move(st), bridge_->activeLayoutId(), core::Point2D{sp.x(), sp.y()});
         if (bridge_->execute(std::move(cmd), false).success) {
@@ -2629,8 +3104,18 @@ void NetworkScene::deleteSelectedEntities() {
     if (dlg.exec() != QDialog::Accepted) return;
 
     const auto action = dlg.chosenAction();
+    auto addUniquePair = [](std::vector<std::pair<core::StationID, core::StationID>>& pairs,
+                            const core::StationID& a,
+                            const core::StationID& b) {
+        const auto pk = (a <= b) ? std::make_pair(a, b) : std::make_pair(b, a);
+        if (std::find(pairs.begin(), pairs.end(), pk) == pairs.end()) {
+            pairs.push_back(pk);
+        }
+    };
+
     if (action == DeleteConfirmDialog::Action::HideFromLayout) {
         auto macro = std::make_unique<app::MacroCommand>("从当前布局隐藏元素");
+        std::vector<std::pair<core::StationID, core::StationID>> rebalancePairs;
         for (const auto& sid : stIds) {
             macro->addCommand(std::make_unique<app::SetStationVisibleCommand>(
                 bridge_->activeLayoutId(), sid, false));
@@ -2643,8 +3128,15 @@ void NetworkScene::deleteSelectedEntities() {
                     next.visible = false;
                     macro->addCommand(std::make_unique<app::ModifySectionLayoutCommand>(
                         bridge_->activeLayoutId(), secId, std::move(next), "隐藏区间"));
+                    if (const core::Section* sec = doc.railwayNetwork.getSection(secId)) {
+                        addUniquePair(rebalancePairs, sec->startStationId, sec->endStationId);
+                    }
                 }
             }
+        }
+        for (const auto& [stA, stB] : rebalancePairs) {
+            macro->addCommand(std::make_unique<app::RebalanceParallelSectionsCommand>(
+                stA, stB, 8.0, true, true));
         }
         bridge_->execute(std::move(macro), false);
     } else if (action == DeleteConfirmDialog::Action::DeleteEntity) {
@@ -2744,8 +3236,19 @@ void NetworkScene::deleteSelectedEntities() {
                     macro->addCommand(std::make_unique<app::EditLineCommand>(std::move(cleaned)));
                 }
             }
+            std::vector<std::pair<core::StationID, core::StationID>> rebalancePairs;
             for (const auto& secId : allSecs) {
+                if (const core::Section* sec = doc.railwayNetwork.getSection(secId)) {
+                    if (stSet.count(sec->startStationId) == 0 &&
+                        stSet.count(sec->endStationId) == 0) {
+                        addUniquePair(rebalancePairs, sec->startStationId, sec->endStationId);
+                    }
+                }
                 macro->addCommand(std::make_unique<app::DeleteSectionRawCommand>(secId));
+            }
+            for (const auto& [stA, stB] : rebalancePairs) {
+                macro->addCommand(std::make_unique<app::RebalanceParallelSectionsCommand>(
+                    stA, stB, 8.0, true, true));
             }
             for (const auto& sid : stIds) {
                 macro->addCommand(app::buildCascadeDeleteStationCommand(doc, sid, false));
@@ -2844,6 +3347,19 @@ void NetworkScene::startAddSectionFrom(const core::StationID& stationId) {
     previewLine_->setZValue(5.0);
 }
 
+void NetworkScene::startQuickSectionFrom(const core::StationID& stationId) {
+    if (!bridge_ || !bridge_->document().railwayNetwork.getStation(stationId)) return;
+    setToolMode(EditorTool::QuickSection);
+    pendingSectionStart_ = stationId;
+    const QPointF p = stationCurrentPos(stationId);
+    const QColor lineCol =
+        (quickSectionActionMode_ == QuickSectionActionMode::Modify)
+            ? QColor("#F59E0B")
+            : QColor("#2563EB");
+    previewLine_ = addLine(QLineF(p, p), QPen(lineCol, 2.2, Qt::DashLine));
+    previewLine_->setZValue(5.0);
+}
+
 QPointF NetworkScene::snapBranchPositionToFixedAngle(const QPointF& origin,
                                                       const QPointF& rawScenePos,
                                                       double* outAngleDeg) const {
@@ -2879,11 +3395,250 @@ QPointF NetworkScene::snapBranchPositionToFixedAngle(const QPointF& origin,
                    origin.y() + dist * std::sin(snappedRad));
 }
 
-void NetworkScene::startBranchNewStationFrom(const core::StationID& stationId) {
+QPointF NetworkScene::snapBranchPositionSmart(const core::StationID& fromStationId,
+                                              const QPointF& rawScenePos,
+                                              bool showGuides,
+                                              double* outAngleDeg) const {
+    const QPointF origin = stationCurrentPos(fromStationId);
+    auto finishWithAngle = [&](const QPointF& pt) {
+        if (outAngleDeg) {
+            double deg = std::atan2(pt.y() - origin.y(), pt.x() - origin.x()) / kSnapDegToRad;
+            while (deg < 0.0) deg += 360.0;
+            while (deg >= 360.0) deg -= 360.0;
+            *outAngleDeg = deg;
+        }
+        return pt;
+    };
+
+    const Qt::KeyboardModifiers mods =
+        testDragModifiersOverride_.has_value()
+            ? *testDragModifiersOverride_
+            : QApplication::keyboardModifiers();
+
+    if (mods.testFlag(Qt::ControlModifier)) {
+        if (showGuides) clearSnapGuides();
+        return finishWithAngle(rawScenePos);
+    }
+
+    const double zoom = activeViewZoom();
+    const double pointSnapRadiusScene = 10.0 / zoom;
+    const double lineSnapRadiusScene = 7.0 / zoom;
+    const QRectF vpScene = activeViewportSceneRect();
+    const QRectF paddedVp =
+        vpScene.isNull()
+            ? QRectF()
+            : vpScene.adjusted(-400.0 / zoom, -400.0 / zoom, 400.0 / zoom, 400.0 / zoom);
+    auto isInsideViewport = [&](const QPointF& pt) {
+        return vpScene.isNull() || vpScene.contains(pt);
+    };
+
+    struct BranchSnapLine {
+        int groupId = 0;
+        bool isOriginRay = false;
+        QPointF origin;
+        QPointF dir;
+    };
+    std::vector<BranchSnapLine> lines;
+    lines.reserve(64);
+
+    // 组 0：起点基础八方向射线（0/45/90/135° 对称直线）
+    static constexpr std::array<double, 4> kBaseAnglesDeg = {0.0, 45.0, 90.0, 135.0};
+    for (double deg : kBaseAnglesDeg) {
+        const double rad = deg * kSnapDegToRad;
+        lines.push_back({0, true, origin, QPointF(std::cos(rad), std::sin(rad))});
+    }
+
+    // 组 0：起点已连接区间的自然延长线（自动去重共线方向）
+    if (bridge_) {
+        const auto& net = bridge_->document().railwayNetwork;
+        std::vector<core::StationID> uniqueNeighbors;
+        for (const core::Section* sec : net.getConnectedSections(fromStationId)) {
+            if (!sec) continue;
+            const core::StationID nbId =
+                (sec->startStationId == fromStationId) ? sec->endStationId : sec->startStationId;
+            if (nbId != fromStationId &&
+                std::find(uniqueNeighbors.begin(), uniqueNeighbors.end(), nbId) ==
+                    uniqueNeighbors.end()) {
+                uniqueNeighbors.push_back(nbId);
+            }
+        }
+        for (const auto& nbId : uniqueNeighbors) {
+            const QPointF vec = origin - stationCurrentPos(nbId);
+            const double len = std::hypot(vec.x(), vec.y());
+            if (len < 1e-4) continue;
+            const QPointF u = vec / len;
+            bool dup = false;
+            for (const auto& existing : lines) {
+                if (existing.groupId == 0 &&
+                    std::abs(u.x() * existing.dir.y() - u.y() * existing.dir.x()) < 1e-3) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                lines.push_back({0, true, origin, u});
+            }
+        }
+
+        // 组 1..N：视口内其他可见车站的水平/垂直对齐基准线（与移动车站同步）
+        if (const core::NetworkLayout* lay = bridge_->activeLayout()) {
+            int grp = 1;
+            for (const auto& [sid, sl] : lay->stationLayouts) {
+                if (sid == fromStationId || !sl.visible || !net.getStation(sid)) continue;
+                const QPointF p(sl.pos.x, sl.pos.y);
+                if (!paddedVp.isNull() && !paddedVp.contains(p)) continue;
+                lines.push_back({grp, false, p, QPointF(1.0, 0.0)});
+                lines.push_back({grp, false, p, QPointF(0.0, 1.0)});
+                ++grp;
+            }
+        }
+    }
+
+    // Shift：强制锁定在基础八方向射线（仍可与他站水平/垂直线求交精确对齐）
+    if (mods.testFlag(Qt::ShiftModifier)) {
+        double bestInterDist = pointSnapRadiusScene;
+        bool hasInterHit = false;
+        QPointF bestHitPt;
+        BranchSnapLine hitL1{}, hitL2{};
+        for (std::size_t i = 0; i < 4 && i < lines.size(); ++i) {
+            for (std::size_t j = 0; j < lines.size(); ++j) {
+                if (lines[j].groupId == 0) continue;
+                auto hit = intersectLinesWithMinAngle(lines[i].origin, lines[i].dir,
+                                                      lines[j].origin, lines[j].dir, 10.0);
+                if (!hit || !isInsideViewport(*hit)) continue;
+                const double d = std::hypot(hit->x() - rawScenePos.x(), hit->y() - rawScenePos.y());
+                if (d < bestInterDist) {
+                    bestInterDist = d;
+                    bestHitPt = *hit;
+                    hitL1 = lines[i];
+                    hitL2 = lines[j];
+                    hasInterHit = true;
+                }
+            }
+        }
+        if (hasInterHit) {
+            if (showGuides) {
+                showIntersectionSnapGuides(hitL1.origin - hitL1.dir * 4000.0,
+                                           hitL1.origin + hitL1.dir * 4000.0,
+                                           hitL2.origin - hitL2.dir * 4000.0,
+                                           hitL2.origin + hitL2.dir * 4000.0,
+                                           bestHitPt);
+            }
+            return finishWithAngle(bestHitPt);
+        }
+
+        double bestDist = std::numeric_limits<double>::infinity();
+        QPointF bestProj = rawScenePos;
+        BranchSnapLine bestRay{};
+        for (std::size_t i = 0; i < 4 && i < lines.size(); ++i) {
+            const double d = distPointToLine(rawScenePos, lines[i].origin, lines[i].dir);
+            if (d < bestDist) {
+                bestDist = d;
+                bestProj = projectPointOntoLine(rawScenePos, lines[i].origin, lines[i].dir);
+                bestRay = lines[i];
+            }
+        }
+        if (std::isfinite(bestDist)) {
+            if (showGuides) {
+                showSingleSnapGuide(bestRay.origin - bestRay.dir * 4000.0,
+                                    bestRay.origin + bestRay.dir * 4000.0);
+            }
+            return finishWithAngle(bestProj);
+        }
+    }
+
+    if (!smartSnapDragEnabled_) {
+        if (showGuides) clearSnapGuides();
+        return finishWithAngle(constrainStationDragPosition(rawScenePos));
+    }
+
+    // 默认（方案 A）：点吸附交点 -> 线吸附（基础八向 + 延长线 + 他站水平/垂直对齐线） -> 网格/自由放置
+    std::vector<std::pair<double, std::size_t>> nearLines;
+    const double candThresh = pointSnapRadiusScene * 2.5;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const double d = distPointToLine(rawScenePos, lines[i].origin, lines[i].dir);
+        if (d <= candThresh) {
+            nearLines.emplace_back(d, i);
+        }
+    }
+    std::sort(nearLines.begin(), nearLines.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+    const std::size_t lim = std::min<std::size_t>(12, nearLines.size());
+
+    double bestInterDist = pointSnapRadiusScene;
+    bool hasInterHit = false;
+    bool bestHasOriginRay = false;
+    QPointF bestHitPt;
+    BranchSnapLine hitL1{}, hitL2{};
+    for (std::size_t i = 0; i < lim; ++i) {
+        for (std::size_t j = i + 1; j < lim; ++j) {
+            const auto& l1 = lines[nearLines[i].second];
+            const auto& l2 = lines[nearLines[j].second];
+            if (l1.groupId == l2.groupId) continue;
+            auto hit = intersectLinesWithMinAngle(l1.origin, l1.dir, l2.origin, l2.dir, 10.0);
+            if (!hit || !isInsideViewport(*hit)) continue;
+            const double d = std::hypot(hit->x() - rawScenePos.x(), hit->y() - rawScenePos.y());
+            const bool involvesOrigin = l1.isOriginRay || l2.isOriginRay;
+            if (d < bestInterDist - 1e-4 ||
+                (involvesOrigin && !bestHasOriginRay && d <= pointSnapRadiusScene &&
+                 d <= bestInterDist + 2.0 / zoom)) {
+                bestInterDist = d;
+                bestHasOriginRay = involvesOrigin;
+                bestHitPt = *hit;
+                hitL1 = l1;
+                hitL2 = l2;
+                hasInterHit = true;
+            }
+        }
+    }
+    if (hasInterHit) {
+        if (showGuides) {
+            showIntersectionSnapGuides(hitL1.origin - hitL1.dir * 4000.0,
+                                       hitL1.origin + hitL1.dir * 4000.0,
+                                       hitL2.origin - hitL2.dir * 4000.0,
+                                       hitL2.origin + hitL2.dir * 4000.0,
+                                       bestHitPt);
+        }
+        return finishWithAngle(bestHitPt);
+    }
+
+    double bestLineScore = lineSnapRadiusScene;
+    bool hasLineHit = false;
+    QPointF bestLineProj = rawScenePos;
+    BranchSnapLine bestLine{};
+    for (const auto& [rawDist, idx] : nearLines) {
+        if (rawDist >= lineSnapRadiusScene) continue;
+        const auto& l = lines[idx];
+        const double score = rawDist - (l.isOriginRay ? (0.6 / zoom) : 0.0);
+        if (!hasLineHit || score < bestLineScore) {
+            bestLineScore = score;
+            bestLineProj = projectPointOntoLine(rawScenePos, l.origin, l.dir);
+            bestLine = l;
+            hasLineHit = true;
+        }
+    }
+    if (hasLineHit) {
+        if (showGuides) {
+            showSingleSnapGuide(bestLine.origin - bestLine.dir * 4000.0,
+                                bestLine.origin + bestLine.dir * 4000.0);
+        }
+        return finishWithAngle(bestLineProj);
+    }
+
+    if (showGuides) clearSnapGuides();
+    return finishWithAngle(constrainStationDragPosition(rawScenePos));
+}
+
+void NetworkScene::startBranchNewStationFrom(const core::StationID& stationId,
+                                             bool continuous,
+                                             core::StationKind kind) {
     if (!bridge_ || !bridge_->document().railwayNetwork.getStation(stationId)) return;
     setToolMode(EditorTool::Select);
     clearTransientPreviews();
     branchingFromStation_ = stationId;
+    branchingContinuous_ = continuous;
+    branchingKind_ = kind;
 
     const QPointF p = stationCurrentPos(stationId);
     constexpr double kPi = 3.14159265358979323846;
@@ -2899,33 +3654,55 @@ void NetworkScene::startBranchNewStationFrom(const core::StationID& stationId) {
     }
 
     const QPointF initialTarget(p.x() + 120.0, p.y());
-    previewLine_ = addLine(QLineF(p, initialTarget), QPen(QColor("#2563EB"), 2.0, Qt::DashLine));
+    const bool isSb = (kind == core::StationKind::SignalBox);
+    const QColor lineCol = isSb ? QColor("#0F766E") : QColor("#2563EB");
+    previewLine_ = addLine(QLineF(p, initialTarget), QPen(lineCol, 2.0, Qt::DashLine));
     previewLine_->setZValue(5.0);
 
-    previewStationDot_ = addEllipse(QRectF(-6.0, -6.0, 12.0, 12.0),
-                                    QPen(QColor("#2563EB"), 2.0),
-                                    QBrush(QColor(255, 255, 255, 220)));
-    previewStationDot_->setPos(initialTarget);
-    previewStationDot_->setZValue(6.0);
+    if (isSb) {
+        QPolygonF diamond;
+        diamond << QPointF(0.0, -7.0) << QPointF(7.0, 0.0)
+                << QPointF(0.0, 7.0) << QPointF(-7.0, 0.0);
+        previewSignalBoxDot_ = addPolygon(diamond, QPen(lineCol, 2.0),
+                                          QBrush(QColor(204, 251, 241, 230)));
+        previewSignalBoxDot_->setPos(initialTarget);
+        previewSignalBoxDot_->setZValue(6.0);
+    } else {
+        previewStationDot_ = addEllipse(QRectF(-6.0, -6.0, 12.0, 12.0),
+                                        QPen(lineCol, 2.0),
+                                        QBrush(QColor(255, 255, 255, 220)));
+        previewStationDot_->setPos(initialTarget);
+        previewStationDot_->setZValue(6.0);
+    }
 
     emit branchingStateChanged(true);
+    const QString prefix =
+        isSb ? (continuous ? QStringLiteral("连续引出信号场")
+                           : QStringLiteral("从此站引出新信号场"))
+             : (continuous ? QStringLiteral("连续新建车站")
+                           : QStringLiteral("从此站引出新车站"));
     emit reachabilityHintChanged(
-        QStringLiteral("从此站引出新车站 [%1]：固定 45° 方向，点击放置，右键或 Esc 取消")
-            .arg(quickSectionTypeLabel(branchSectionType_)),
+        QStringLiteral("%1 [%2]：保留八向/延长线/对齐吸附（Shift 锁八向 / Ctrl 自由），右键结束")
+            .arg(prefix, quickSectionTypeLabel(branchSectionType_)),
         false);
 }
 
 core::StationID NetworkScene::branchNewStationFrom(const core::StationID& fromStationId,
                                                      const QPointF& targetScenePos,
-                                                     bool openInlineRename) {
+                                                     bool openInlineRename,
+                                                     bool alreadySnapped,
+                                                     core::StationKind kind) {
     if (!bridge_) return {};
     const auto& doc = bridge_->document();
     const auto& net = doc.railwayNetwork;
     if (!net.getStation(fromStationId)) return {};
 
-    const QPointF origin = stationCurrentPos(fromStationId);
-    const QPointF sp = snapBranchPositionToFixedAngle(origin, targetScenePos);
-    const core::StationID newId = bridge_->session().generateId("st");
+    const QPointF sp =
+        alreadySnapped ? targetScenePos
+                       : snapBranchPositionSmart(fromStationId, targetScenePos, false);
+    const bool isSb = (kind == core::StationKind::SignalBox);
+    const core::StationID newId =
+        bridge_->session().generateId(isSb ? "sb" : "st");
 
     core::SectionNetID netId = activeNetId_;
     const core::SectionNet* chosenNet = net.getSectionNet(netId);
@@ -2944,12 +3721,23 @@ core::StationID NetworkScene::branchNewStationFrom(const core::StationID& fromSt
         return {};
     }
 
-    auto macro = std::make_unique<app::MacroCommand>("从此站引出新车站");
+    auto macro = std::make_unique<app::MacroCommand>(
+        isSb ? "从此站引出信号场" : "从此站引出新车站");
 
     core::Station st;
     st.id = newId;
-    st.name = "新车站 " + std::to_string(net.stations().size() + 1);
-    st.level = 0;
+    st.kind = kind;
+    if (isSb) {
+        int sbCount = 0;
+        for (const auto& [_, existing] : net.stations()) {
+            if (existing.isSignalBox()) ++sbCount;
+        }
+        st.name = "信号场 " + std::to_string(sbCount + 1);
+        st.level = 0;
+    } else {
+        st.name = "新车站 " + std::to_string(net.stations().size() + 1);
+        st.level = defaultNewStationLevel_;
+    }
     macro->addCommand(std::make_unique<app::CreateStationCommand>(
         std::move(st), bridge_->activeLayoutId(), core::Point2D{sp.x(), sp.y()}));
 
@@ -3005,6 +3793,77 @@ core::StationID NetworkScene::branchNewStationFrom(const core::StationID& fromSt
         return newId;
     }
     return {};
+}
+
+bool NetworkScene::convertStationKind(const core::StationID& stationId,
+                                        core::StationKind targetKind,
+                                        bool interactive,
+                                        bool autoConvertStops) {
+    if (!bridge_) return false;
+    const auto& doc = bridge_->document();
+    const core::Station* st = doc.railwayNetwork.getStation(stationId);
+    if (!st || st->kind == targetKind) return false;
+
+    if (targetKind == core::StationKind::Station) {
+        auto cmdRes = app::buildConvertStationKindCommand(
+            doc, stationId, core::StationKind::Station, defaultNewStationLevel_, false);
+        if (!cmdRes.success) return false;
+        return bridge_->execute(std::move(cmdRes.value), false).success;
+    }
+
+    const app::StationDowngradeImpact impact =
+        app::inspectStationDowngradeImpact(doc, stationId);
+    if (!impact.endpointTrainIds.empty()) {
+        QStringList trainNums;
+        const std::size_t limit = std::min<std::size_t>(impact.endpointTrainIds.size(), 6);
+        for (std::size_t i = 0; i < limit; ++i) {
+            const auto& tid = impact.endpointTrainIds[i];
+            auto it = doc.trains.find(tid);
+            trainNums.push_back(it != doc.trains.end()
+                                    ? QtSessionBridge::toQString(it->second.trainNumber)
+                                    : QtSessionBridge::toQString(tid));
+        }
+        QString msg = QStringLiteral(
+                          "无法降级为信号场：以下 %1 趟列车以此站作为始发或终到站（信号场不可作为运行路径首末站）：\n%2%3\n\n请先修改这些列车的径路后再尝试降级。")
+                          .arg(impact.endpointTrainIds.size())
+                          .arg(trainNums.join(QStringLiteral("、")),
+                               impact.endpointTrainIds.size() > limit ? QStringLiteral(" 等")
+                                                                      : QString());
+        if (interactive) {
+            QWidget* parentWidget = views().isEmpty() ? nullptr : views().first()->window();
+            QMessageBox::warning(parentWidget, QStringLiteral("无法降级为信号场"), msg);
+        }
+        emit reachabilityHintChanged(
+            QStringLiteral("有 %1 趟列车以此站为始发/终到站，无法降级为信号场")
+                .arg(impact.endpointTrainIds.size()),
+            true);
+        return false;
+    }
+
+    bool convertStops = autoConvertStops;
+    if (!impact.stoppingTrainIds.empty() && !convertStops) {
+        if (!interactive) return false;
+        QWidget* parentWidget = views().isEmpty() ? nullptr : views().first()->window();
+        const auto ans = QMessageBox::question(
+            parentWidget, QStringLiteral("降级为信号场"),
+            QStringLiteral("有 %1 趟列车在该站办理客运/技术停靠（Stop）。\n信号场不允许安排停站，是否将这些车次在此站的记录自动转为「通过 (Pass)」并完成降级？")
+                .arg(impact.stoppingTrainIds.size()),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        if (ans != QMessageBox::Yes) return false;
+        convertStops = true;
+    }
+
+    auto cmdRes = app::buildConvertStationKindCommand(
+        doc, stationId, core::StationKind::SignalBox, 0, convertStops);
+    if (!cmdRes.success) {
+        if (interactive) {
+            QWidget* parentWidget = views().isEmpty() ? nullptr : views().first()->window();
+            QMessageBox::warning(parentWidget, QStringLiteral("降级失败"),
+                                 QtSessionBridge::toQString(cmdRes.errorMessage));
+        }
+        return false;
+    }
+    return bridge_->execute(std::move(cmdRes.value), false).success;
 }
 
 bool NetworkScene::quickCreateSectionBetween(const core::StationID& fromId,

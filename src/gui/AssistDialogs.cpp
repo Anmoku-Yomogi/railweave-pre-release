@@ -1258,6 +1258,7 @@ void GlobalConflictPanel::onDataChanged(const std::vector<core::DataChangedEvent
             case core::DataChangedEvent::EntityType::Layout:
             case core::DataChangedEvent::EntityType::DiagramConfig:
             case core::DataChangedEvent::EntityType::TrainNumberRange:
+            case core::DataChangedEvent::EntityType::ProjectDefaults:
                 break;
         }
         if (needFullScan) {

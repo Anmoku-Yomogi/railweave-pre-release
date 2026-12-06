@@ -3696,7 +3696,7 @@ void StationTimetablePage::buildUi() {
     stationCombo_ = new QComboBox(this);
     stationCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     stationCombo_->setMinimumContentsLength(6);
-    configureSearchableStationCombo(stationCombo_, QStringLiteral("搜索站名/简称..."));
+    configureSearchableStationCombo(stationCombo_, QStringLiteral("搜索站名/副站名..."));
     stationPickBtn_ = new QToolButton(this);
     stationPickBtn_->setText(QStringLiteral("筛选"));
     stationPickBtn_->setToolTip(QStringLiteral("按关键字/线路/规模筛选车站"));

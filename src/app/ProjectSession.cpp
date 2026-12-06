@@ -289,6 +289,16 @@ std::vector<ValidationResult> ProjectSession::validateAll(bool includeBusinessWa
     return validation::ProjectValidator::validateAll(doc_, includeBusinessWarnings);
 }
 
+void ProjectSession::initEditorDefaultsIfUnset(const ProjectEditorDefaults& defaults) {
+    if (doc_.hasSavedEditorDefaults) {
+        return;
+    }
+    doc_.editorDefaults = defaults;
+    doc_.editorDefaults.defaultNewStationLevel =
+        std::clamp(doc_.editorDefaults.defaultNewStationLevel,
+                   StationLevelConfig::kMinLevel, StationLevelConfig::kMaxLevel);
+}
+
 void ProjectSession::ensureValidActiveLayout() {
     if (doc_.networkLayouts.find(activeLayoutId_) != doc_.networkLayouts.end()) {
         return;

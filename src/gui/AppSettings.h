@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/Commands.h"
+#include "core/Data.h"
 #include "gui/GraphicsItems.h"
 #include "logic/TimeUtils.h"
 
@@ -10,6 +11,7 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <optional>
 #include <vector>
 
 class QCheckBox;
@@ -26,6 +28,26 @@ enum class QuickSectionType {
     ForwardOnly = 2,
     BackwardOnly = 3
 };
+
+inline core::DefaultBranchSectionType toCoreBranchSectionType(QuickSectionType type) {
+    switch (type) {
+        case QuickSectionType::Bidirectional: return core::DefaultBranchSectionType::Bidirectional;
+        case QuickSectionType::DoubleTrack: return core::DefaultBranchSectionType::DoubleTrack;
+        case QuickSectionType::ForwardOnly: return core::DefaultBranchSectionType::ForwardOnly;
+        case QuickSectionType::BackwardOnly: return core::DefaultBranchSectionType::BackwardOnly;
+    }
+    return core::DefaultBranchSectionType::Bidirectional;
+}
+
+inline QuickSectionType fromCoreBranchSectionType(core::DefaultBranchSectionType type) {
+    switch (type) {
+        case core::DefaultBranchSectionType::Bidirectional: return QuickSectionType::Bidirectional;
+        case core::DefaultBranchSectionType::DoubleTrack: return QuickSectionType::DoubleTrack;
+        case core::DefaultBranchSectionType::ForwardOnly: return QuickSectionType::ForwardOnly;
+        case core::DefaultBranchSectionType::BackwardOnly: return QuickSectionType::BackwardOnly;
+    }
+    return QuickSectionType::Bidirectional;
+}
 
 inline QString quickSectionTypeLabel(QuickSectionType type) {
     switch (type) {
@@ -79,6 +101,14 @@ public:
     QuickSectionType defaultBranchSectionType() const { return defaultBranchSectionType_; }
     void setDefaultBranchSectionType(QuickSectionType type);
 
+    int defaultNewStationLevel() const { return defaultNewStationLevel_; }
+    void setDefaultNewStationLevel(int level);
+
+    bool promptStationDialogOnContinuousBranch() const {
+        return promptStationDialogOnContinuousBranch_;
+    }
+    void setPromptStationDialogOnContinuousBranch(bool enabled);
+
     app::DoubleTrackHandedness defaultDoubleTrackHandedness() const {
         return defaultDoubleTrackHandedness_;
     }
@@ -119,6 +149,8 @@ private:
     bool defaultSnapToGrid_ = false;
     double defaultGridSize_ = 40.0;
     QuickSectionType defaultBranchSectionType_ = QuickSectionType::Bidirectional;
+    int defaultNewStationLevel_ = 0;
+    bool promptStationDialogOnContinuousBranch_ = true;
     app::DoubleTrackHandedness defaultDoubleTrackHandedness_ = app::DoubleTrackHandedness::Left;
     bool defaultSmartSnapDrag_ = true;
     LodDisplayConfig lodDisplayConfig_;
@@ -132,9 +164,16 @@ class SettingsDialog : public QDialog {
     Q_OBJECT
 
 public:
-    explicit SettingsDialog(QWidget* parent = nullptr);
+    explicit SettingsDialog(QWidget* parent = nullptr,
+                            const core::StationLevelConfig* levelConfig = nullptr,
+                            const core::ProjectEditorDefaults* projectDefaults = nullptr);
 
     QSpinBox* defaultDwellSpin() const { return defaultDwellSpin_; }
+    QComboBox* branchSectionTypeCombo() const { return branchSectionTypeCombo_; }
+    QComboBox* defaultNewStationLevelCombo() const { return defaultNewStationLevelCombo_; }
+    QCheckBox* promptContinuousBranchCheck() const { return promptContinuousBranchCheck_; }
+    QuickSectionType selectedBranchSectionType() const;
+    int selectedDefaultNewStationLevel() const;
     QComboBox* doubleTrackHandednessCombo() const { return doubleTrackHandednessCombo_; }
     QCheckBox* smartSnapDragCheck() const { return smartSnapDragCheck_; }
     QComboBox* lodOverviewMinLevelCombo() const { return lodOverviewMinLevelCombo_; }
@@ -163,8 +202,13 @@ private:
     QCheckBox* snapGridCheck_ = nullptr;
     QDoubleSpinBox* gridSizeSpin_ = nullptr;
     QComboBox* branchSectionTypeCombo_ = nullptr;
+    QComboBox* defaultNewStationLevelCombo_ = nullptr;
+    QCheckBox* promptContinuousBranchCheck_ = nullptr;
     QComboBox* doubleTrackHandednessCombo_ = nullptr;
     QCheckBox* smartSnapDragCheck_ = nullptr;
+
+    core::StationLevelConfig levelConfig_;
+    std::optional<core::ProjectEditorDefaults> projectDefaults_;
 
     QComboBox* lodOverviewMinLevelCombo_ = nullptr;
     QComboBox* lodMidMinLevelCombo_ = nullptr;
