@@ -78,6 +78,7 @@ public:
     QPushButton* clearLineHighlightButton() const { return clearLineHighlightBtn_; }
     QPushButton* clearNetHighlightButton() const { return clearNetHighlightBtn_; }
     QTreeWidget* lineTree() const { return lineTree_; }
+    bool reparentLine(const core::LineID& childId, const std::optional<core::LineID>& newParentId);
 
 public slots:
     void refreshAll();
@@ -183,6 +184,7 @@ public:
     }
     QPushButton* lineExtendButton() const { return lineExtendBtn_; }
     QPushButton* lineColorButton() const { return lineColorBtn_; }
+    QCheckBox* lineUseParentColorCheck() const { return lineUseParentColorCheck_; }
 
 public slots:
     void refreshFromSceneSelection();
@@ -271,6 +273,7 @@ private:
     QLineEdit* lineNameEdit_ = nullptr;
     QComboBox* lineParentCombo_ = nullptr;
     QPushButton* lineColorBtn_ = nullptr;
+    QCheckBox* lineUseParentColorCheck_ = nullptr;
     QPushButton* lineExtendBtn_ = nullptr;
     QDoubleSpinBox* lineWidthSpin_ = nullptr;
     QCheckBox* lineVisibleCheck_ = nullptr;

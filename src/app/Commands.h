@@ -373,11 +373,15 @@ private:
 // 逻辑线路（Line）命令
 // ============================================================================
 
+/// 为新建逻辑线路挑选一个与当前工程已有线路标志色不重复的醒目颜色（#RRGGBB）。
+std::string pickNextDistinctLineColor(const core::ProjectDocument& doc,
+                                      const core::LayoutID& activeLayoutId);
+
 class CreateLineCommand : public EditorCommand {
 public:
     CreateLineCommand(core::Line line,
                       core::LayoutID activeLayoutId,
-                      std::string color = "#1976D2",
+                      std::string color = "",
                       double width = 3.0);
 
     std::string description() const override { return "创建线路: " + line_.name; }
@@ -388,6 +392,7 @@ private:
     core::Line line_;
     core::LayoutID activeLayoutId_;
     std::string color_;
+    std::string resolvedColor_;
     double width_ = 3.0;
     std::vector<core::LayoutID> modifiedLayoutIds_;
 };

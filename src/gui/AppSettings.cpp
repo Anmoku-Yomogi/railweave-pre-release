@@ -28,7 +28,17 @@ namespace {
 
 QSettings makeAppQSettings() {
     return QSettings(QSettings::defaultFormat(), QSettings::UserScope,
+                     QStringLiteral("NetDia"), QStringLiteral("NetDia"));
+}
+
+bool shouldReadLegacyRailWeaveSettings() {
+    QSettings netDia = makeAppQSettings();
+    if (!netDia.allKeys().isEmpty()) {
+        return false;
+    }
+    QSettings legacy(QSettings::defaultFormat(), QSettings::UserScope,
                      QStringLiteral("RailWeave"), QStringLiteral("RailWeave"));
+    return !legacy.allKeys().isEmpty();
 }
 
 void populateMinLevelCombo(QComboBox* combo) {
@@ -82,7 +92,7 @@ const std::vector<ShortcutSpec>& AppSettings::defaultShortcutSpecs() {
         {QStringLiteral("tool.select"), QStringLiteral("工具"), QStringLiteral("选择与移动工具"), QStringLiteral("V")},
         {QStringLiteral("tool.slideAlongSection"), QStringLiteral("工具"), QStringLiteral("沿区间延长线移动车站工具"), QStringLiteral("M")},
         {QStringLiteral("tool.pan"), QStringLiteral("工具"), QStringLiteral("平移画布工具"), QStringLiteral("H")},
-        {QStringLiteral("tool.addStation"), QStringLiteral("工具"), QStringLiteral("添加车站工具"), QStringLiteral("S")},
+        {QStringLiteral("tool.addStation"), QStringLiteral("工具"), QStringLiteral("添加车站工具"), QStringLiteral("T")},
         {QStringLiteral("tool.addSignalBox"), QStringLiteral("工具"), QStringLiteral("添加信号场工具"), QStringLiteral("B")},
         {QStringLiteral("tool.addSection"), QStringLiteral("工具"), QStringLiteral("添加区间工具"), QStringLiteral("E")},
         {QStringLiteral("tool.quickSection"), QStringLiteral("工具"), QStringLiteral("快速新增/修改区间工具"), QStringLiteral("Q")},
@@ -260,7 +270,10 @@ void AppSettings::clearIgnoredConflictKeys() {
 }
 
 void AppSettings::load() {
-    QSettings qs = makeAppQSettings();
+    const bool useLegacy = shouldReadLegacyRailWeaveSettings();
+    QSettings qs(QSettings::defaultFormat(), QSettings::UserScope,
+                 useLegacy ? QStringLiteral("RailWeave") : QStringLiteral("NetDia"),
+                 useLegacy ? QStringLiteral("RailWeave") : QStringLiteral("NetDia"));
     defaultDwellSeconds_ =
         std::clamp(qs.value(QStringLiteral("preferences/defaultDwellSeconds"), 60).toInt(), 0, 3600);
     const int cmInt = qs.value(QStringLiteral("preferences/defaultCrossMidnightStyle"),
@@ -321,7 +334,12 @@ void AppSettings::load() {
     qs.beginGroup(QStringLiteral("shortcuts"));
     for (const auto& spec : defaultShortcutSpecs()) {
         if (qs.contains(spec.id)) {
-            const QString raw = qs.value(spec.id).toString();
+            QString raw = qs.value(spec.id).toString();
+            // 释放 S 键以支持线路图 WASD 四向平移，自动迁移旧版 tool.addStation 默认键
+            if (spec.id == QStringLiteral("tool.addStation") &&
+                raw.compare(QStringLiteral("S"), Qt::CaseInsensitive) == 0) {
+                raw = spec.defaultSequence;
+            }
             shortcuts_.insert(spec.id, QKeySequence::fromString(raw, QKeySequence::PortableText));
         } else {
             shortcuts_.insert(

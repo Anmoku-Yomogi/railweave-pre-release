@@ -367,16 +367,17 @@ struct Schedule {
     std::vector<ScheduleRecord> records;
 };
 
-/// 自定义列车车次号段（前缀必须为纯字母，后跟起止数字范围，如 G1-G499 / 高铁）。
+/// 自定义列车车次号段（支持多层级父子号段嵌套，如 K1-K999 快速列车 下设 K1-K199 快速、K200-K399 特快）。
 struct TrainNumberRange {
     NumberRangeID id;
-    std::string label;                              // 用途/名称描述，如 "高铁"
-    std::string prefix;                             // 纯字母前缀（允许为空表示纯数字，如 "G"、"D"）
+    std::string label;                              // 用途/名称描述，如 "高铁" / "快速"
+    std::string prefix;                             // 纯字母前缀（允许为空表示纯数字，如 "G"、"D"、"K"）
     int startNumber = 1;
     int endNumber = 499;
     int step = 1;
     int zeroPadWidth = 0;                           // 0 表示不补零；>0 表示最小数字位宽
-    std::optional<TrainTypeID> defaultTrainTypeId;  // 可选关联默认种别
+    std::optional<TrainTypeID> defaultTrainTypeId;  // 可选关联默认种别（未指定时沿父链继承）
+    std::optional<NumberRangeID> parentRangeId;     // 可选父号段 ID（支持任意深度嵌套）
 };
 
 /// 独立列车实体（已移除 Vehicle 实体，编组信息退化为纯文本备注）。
@@ -428,6 +429,7 @@ struct LineLayout {
     std::string color = "#000000";
     double width = 2.0;
     bool visible = true;
+    bool useParentColor = false;  // true 时（且所属 Line 存在 parentLineId）继承父线路标志色，保留自身 color 便于取消后恢复
 };
 
 struct LayoutConfig {
@@ -525,6 +527,19 @@ struct ProjectDocument {
     std::optional<int> getEffectiveTrainTypeLevel(const TrainTypeID& typeId) const;
     std::string getEffectiveTrainTypeColor(const TrainTypeID& typeId) const;
     LineStyleEnum getEffectiveTrainTypeLineStyle(const TrainTypeID& typeId) const;
+
+    /// 多层级车次号段辅助查询（沿 parentRangeId 继承与最深最窄子号段匹配）。
+    std::optional<TrainTypeID> getEffectiveNumberRangeTrainTypeId(
+        const NumberRangeID& rangeId) const;
+    int getNumberRangeDepth(const NumberRangeID& rangeId) const;
+    bool isNumberRangeDescendantOf(const NumberRangeID& candidateId,
+                                   const NumberRangeID& ancestorId) const;
+    std::optional<NumberRangeID> findMostSpecificNumberRange(const std::string& trainNumber) const;
+
+    /// 逻辑线路层级与标志色继承辅助查询。
+    bool isLineDescendantOf(const LineID& candidateId, const LineID& ancestorId) const;
+    std::string getEffectiveLineColor(const NetworkLayout& layout, const LineID& lineId) const;
+    std::string getEffectiveLineColor(const LayoutID& layoutId, const LineID& lineId) const;
 };
 
 // ============================================================================

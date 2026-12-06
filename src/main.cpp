@@ -1,3 +1,4 @@
+#include "gui/IconFactory.h"
 #include "gui/MainWindow.h"
 
 #include <QApplication>
@@ -6,8 +7,9 @@
 
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
-    app.setApplicationName(QStringLiteral("RailWeave"));
-    app.setOrganizationName(QStringLiteral("RailWeave"));
+    app.setApplicationName(QStringLiteral("NetDia"));
+    app.setOrganizationName(QStringLiteral("NetDia"));
+    app.setWindowIcon(railweave::gui::IconFactory::makeAppIcon());
     app.setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
 
     QFont font = app.font();

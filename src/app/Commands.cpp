@@ -2,7 +2,9 @@
 #include "app/TrainCommands.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdio>
 #include <map>
 #include <unordered_set>
 #include <utility>
@@ -1385,6 +1387,105 @@ OperationResult<void> DeleteSectionNetCommand::undo(ProjectDocument& doc) {
 // Line 命令
 // ============================================================================
 
+namespace {
+
+std::string normalizeHexColorUpper(const std::string& raw) {
+    if (raw.size() != 7 || raw[0] != '#') {
+        return {};
+    }
+    std::string out = "#";
+    out.reserve(7);
+    for (std::size_t i = 1; i < 7; ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')) {
+            out.push_back(static_cast<char>(c));
+        } else if (c >= 'a' && c <= 'f') {
+            out.push_back(static_cast<char>(c - 'a' + 'A'));
+        } else {
+            return {};
+        }
+    }
+    return out;
+}
+
+std::string hslToHexUpper(double hDeg, double sat, double light) {
+    const double h = std::fmod(std::fmod(hDeg, 360.0) + 360.0, 360.0) / 60.0;
+    const double c = (1.0 - std::abs(2.0 * light - 1.0)) * sat;
+    const double x = c * (1.0 - std::abs(std::fmod(h, 2.0) - 1.0));
+    const double m = light - c * 0.5;
+    double r1 = 0.0, g1 = 0.0, b1 = 0.0;
+    if (h < 1.0) {
+        r1 = c; g1 = x;
+    } else if (h < 2.0) {
+        r1 = x; g1 = c;
+    } else if (h < 3.0) {
+        g1 = c; b1 = x;
+    } else if (h < 4.0) {
+        g1 = x; b1 = c;
+    } else if (h < 5.0) {
+        r1 = x; b1 = c;
+    } else {
+        r1 = c; b1 = x;
+    }
+    auto toByte = [](double v) {
+        return std::clamp(static_cast<int>(std::lround(v * 255.0)), 0, 255);
+    };
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "#%02X%02X%02X",
+                  toByte(r1 + m), toByte(g1 + m), toByte(b1 + m));
+    return std::string(buf);
+}
+
+}  // namespace
+
+std::string pickNextDistinctLineColor(const ProjectDocument& doc,
+                                      const LayoutID& activeLayoutId) {
+    std::unordered_set<std::string> usedColors;
+    auto record = [&](const std::string& hex) {
+        const std::string norm = normalizeHexColorUpper(hex);
+        if (!norm.empty()) {
+            usedColors.insert(norm);
+        }
+    };
+
+    if (auto layIt = doc.networkLayouts.find(activeLayoutId); layIt != doc.networkLayouts.end()) {
+        for (const auto& [lid, ll] : layIt->second.lineLayouts) {
+            record(ll.color);
+            record(doc.getEffectiveLineColor(layIt->second, lid));
+        }
+    }
+    for (const auto& [nid, nl] : doc.networkLayouts) {
+        if (nid == activeLayoutId) continue;
+        for (const auto& [lid, ll] : nl.lineLayouts) {
+            (void)lid;
+            record(ll.color);
+        }
+    }
+
+    static constexpr std::array<const char*, 24> kLinePalette = {
+        "#0072CE", "#E60033", "#009A44", "#F59E0B", "#7C3AED", "#0891B2",
+        "#EA580C", "#DB2777", "#16A34A", "#2563EB", "#9333EA", "#0D9488",
+        "#D97706", "#DC2626", "#4F46E5", "#65A30D", "#C026D3", "#0284C7",
+        "#B45309", "#059669", "#E11D48", "#6366F1", "#84CC16", "#0E7490"
+    };
+    for (const char* hex : kLinePalette) {
+        if (usedColors.count(hex) == 0) {
+            return std::string(hex);
+        }
+    }
+
+    for (std::size_t idx = 0; idx < 4096; ++idx) {
+        const double hue = std::fmod(210.0 + static_cast<double>(idx) * 137.50776405, 360.0);
+        const double sat = (idx % 2 == 0) ? 0.74 : 0.62;
+        const double light = (idx % 3 == 0) ? 0.40 : ((idx % 3 == 1) ? 0.48 : 0.34);
+        const std::string cand = hslToHexUpper(hue, sat, light);
+        if (usedColors.count(cand) == 0) {
+            return cand;
+        }
+    }
+    return "#0072CE";
+}
+
 CreateLineCommand::CreateLineCommand(Line line,
                                      LayoutID activeLayoutId,
                                      std::string color,
@@ -1398,6 +1499,10 @@ OperationResult<void> CreateLineCommand::execute(ProjectDocument& doc) {
     auto valid = validateLineTopology(doc.railwayNetwork, line_);
     if (!valid.success) return valid;
 
+    if (resolvedColor_.empty()) {
+        resolvedColor_ = color_.empty() ? pickNextDistinctLineColor(doc, activeLayoutId_) : color_;
+    }
+
     auto res = doc.railwayNetwork.addLine(line_);
     if (!res.success) return res;
 
@@ -1405,15 +1510,17 @@ OperationResult<void> CreateLineCommand::execute(ProjectDocument& doc) {
     events_.clear();
     undoEvents_.clear();
 
+    const bool inheritParent = line_.parentLineId.has_value();
     for (auto& [lid, nl] : doc.networkLayouts) {
         const bool shouldAdd =
             (lid == activeLayoutId_) || (nl.newEntityPolicy == NewEntityPolicy::AutoAdd);
         if (shouldAdd && nl.lineLayouts.find(line_.id) == nl.lineLayouts.end()) {
             LineLayout ll;
             ll.lineId = line_.id;
-            ll.color = color_;
+            ll.color = resolvedColor_;
             ll.width = width_;
             ll.visible = true;
+            ll.useParentColor = inheritParent;
             nl.lineLayouts.emplace(line_.id, std::move(ll));
             modifiedLayoutIds_.push_back(lid);
         }

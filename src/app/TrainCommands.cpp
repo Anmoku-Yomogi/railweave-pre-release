@@ -1,6 +1,7 @@
 #include "app/TrainCommands.h"
 
 #include <algorithm>
+#include <functional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -61,7 +62,33 @@ bool isAsciiLettersOnly(const std::string& s) {
     return true;
 }
 
-OperationResult<void> validateNumberRangeCandidate(const TrainNumberRange& r) {
+bool equalsAsciiInsensitive(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    auto asciiLower = [](unsigned char c) {
+        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a') : c;
+    };
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (asciiLower(static_cast<unsigned char>(a[i])) !=
+            asciiLower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string toAsciiUpper(const std::string& s) {
+    std::string out = s;
+    for (char& ch : out) {
+        if (ch >= 'a' && ch <= 'z') {
+            ch = static_cast<char>(ch - 'a' + 'A');
+        }
+    }
+    return out;
+}
+
+OperationResult<void> validateNumberRangeCandidate(const ProjectDocument& doc,
+                                                   const TrainNumberRange& r,
+                                                   bool isModify) {
     if (r.id.empty()) {
         return OperationResult<void>::fail("INVALID_NUMBER_RANGE_ID",
                                            "TrainNumberRange ID cannot be empty.");
@@ -79,6 +106,53 @@ OperationResult<void> validateNumberRangeCandidate(const TrainNumberRange& r) {
     if (r.step <= 0) {
         return OperationResult<void>::fail("INVALID_NUMBER_RANGE_STEP",
                                            "号段递增步长必须为正整数。");
+    }
+    if (r.parentRangeId && !r.parentRangeId->empty()) {
+        if (*r.parentRangeId == r.id) {
+            return OperationResult<void>::fail("SELF_PARENT_NUMBER_RANGE",
+                                               "号段不能将自身设为父号段。");
+        }
+        auto pIt = doc.trainNumberRanges.find(*r.parentRangeId);
+        if (pIt == doc.trainNumberRanges.end()) {
+            return OperationResult<void>::fail("MISSING_PARENT_NUMBER_RANGE",
+                                               "指定的父号段不存在: " + *r.parentRangeId);
+        }
+        if (isModify && doc.isNumberRangeDescendantOf(*r.parentRangeId, r.id)) {
+            return OperationResult<void>::fail(
+                "NUMBER_RANGE_CYCLE",
+                "不能将当前号段的子孙号段设为父号段（会形成循环继承）。");
+        }
+        const TrainNumberRange& parent = pIt->second;
+        if (!equalsAsciiInsensitive(r.prefix, parent.prefix)) {
+            return OperationResult<void>::fail(
+                "NUMBER_RANGE_PARENT_PREFIX_MISMATCH",
+                "子号段前缀必须与父号段前缀一致（" + parent.prefix + "）。");
+        }
+        if (r.startNumber < parent.startNumber || r.endNumber > parent.endNumber) {
+            return OperationResult<void>::fail(
+                "NUMBER_RANGE_OUTSIDE_PARENT_BOUNDS",
+                "子号段编号范围必须位于父号段区间 [" + std::to_string(parent.startNumber) + ", " +
+                    std::to_string(parent.endNumber) + "] 之内。");
+        }
+    }
+    if (isModify) {
+        for (const auto& [cid, child] : doc.trainNumberRanges) {
+            if (cid == r.id || !child.parentRangeId || *child.parentRangeId != r.id) {
+                continue;
+            }
+            if (!equalsAsciiInsensitive(child.prefix, r.prefix)) {
+                return OperationResult<void>::fail(
+                    "NUMBER_RANGE_CHILD_PREFIX_MISMATCH",
+                    "无法修改前缀：子号段 \"" + child.label + "\" 的前缀与新前缀冲突。");
+            }
+            if (child.startNumber < r.startNumber || child.endNumber > r.endNumber) {
+                return OperationResult<void>::fail(
+                    "NUMBER_RANGE_CHILD_OUTSIDE_BOUNDS",
+                    "无法收缩编号范围：子号段 \"" + child.label + "\" (" +
+                        std::to_string(child.startNumber) + "-" +
+                        std::to_string(child.endNumber) + ") 超出了新的父号段范围。");
+            }
+        }
     }
     return OperationResult<void>::ok();
 }
@@ -1050,7 +1124,7 @@ CreateTrainNumberRangeCommand::CreateTrainNumberRangeCommand(TrainNumberRange ra
     : range_(std::move(range)) {}
 
 OperationResult<void> CreateTrainNumberRangeCommand::execute(ProjectDocument& doc) {
-    auto v = validateNumberRangeCandidate(range_);
+    auto v = validateNumberRangeCandidate(doc, range_, false);
     if (!v.success) return v;
     if (doc.trainNumberRanges.count(range_.id) > 0) {
         return OperationResult<void>::fail("DUPLICATE_NUMBER_RANGE_ID",
@@ -1078,7 +1152,7 @@ OperationResult<void> ModifyTrainNumberRangeCommand::execute(ProjectDocument& do
         return OperationResult<void>::fail("NUMBER_RANGE_NOT_FOUND",
                                            "TrainNumberRange not found: " + updated_.id);
     }
-    auto v = validateNumberRangeCandidate(updated_);
+    auto v = validateNumberRangeCandidate(doc, updated_, true);
     if (!v.success) return v;
 
     previous_ = it->second;
@@ -1107,11 +1181,30 @@ OperationResult<void> DeleteTrainNumberRangeCommand::execute(ProjectDocument& do
                                            "TrainNumberRange not found: " + rangeId_);
     }
     previous_ = it->second;
+    const std::optional<NumberRangeID> promotedParent = previous_->parentRangeId;
+    reparentedChildIds_.clear();
+
+    events_.clear();
+    undoEvents_.clear();
+    for (auto& [cid, child] : doc.trainNumberRanges) {
+        if (cid != rangeId_ && child.parentRangeId && *child.parentRangeId == rangeId_) {
+            reparentedChildIds_.push_back(cid);
+            child.parentRangeId = promotedParent;
+            events_.push_back({DataChangedEvent::EntityType::TrainNumberRange,
+                               DataChangedEvent::ChangeType::Modified, cid});
+        }
+    }
+    std::sort(reparentedChildIds_.begin(), reparentedChildIds_.end());
+
     doc.trainNumberRanges.erase(it);
-    events_ = {{DataChangedEvent::EntityType::TrainNumberRange,
-                DataChangedEvent::ChangeType::Deleted, rangeId_}};
-    undoEvents_ = {{DataChangedEvent::EntityType::TrainNumberRange,
-                    DataChangedEvent::ChangeType::Created, rangeId_}};
+    events_.push_back({DataChangedEvent::EntityType::TrainNumberRange,
+                       DataChangedEvent::ChangeType::Deleted, rangeId_});
+    undoEvents_.push_back({DataChangedEvent::EntityType::TrainNumberRange,
+                           DataChangedEvent::ChangeType::Created, rangeId_});
+    for (const auto& cid : reparentedChildIds_) {
+        undoEvents_.push_back({DataChangedEvent::EntityType::TrainNumberRange,
+                               DataChangedEvent::ChangeType::Modified, cid});
+    }
     return OperationResult<void>::ok();
 }
 
@@ -1120,6 +1213,12 @@ OperationResult<void> DeleteTrainNumberRangeCommand::undo(ProjectDocument& doc) 
         return OperationResult<void>::fail("CANNOT_UNDO", "Missing TrainNumberRange snapshot.");
     }
     doc.trainNumberRanges.emplace(rangeId_, *previous_);
+    for (const auto& cid : reparentedChildIds_) {
+        auto cIt = doc.trainNumberRanges.find(cid);
+        if (cIt != doc.trainNumberRanges.end()) {
+            cIt->second.parentRangeId = rangeId_;
+        }
+    }
     return OperationResult<void>::ok();
 }
 
@@ -1212,6 +1311,81 @@ std::string formatTrainNumberRangeDisplay(const TrainNumberRange& range) {
         return span;
     }
     return span + " / " + range.label;
+}
+
+std::vector<const core::TrainNumberRange*> sortedNumberRangesHierarchical(
+    const core::ProjectDocument& doc) {
+    auto lessRange = [](const TrainNumberRange* a, const TrainNumberRange* b) {
+        const std::string pa = toAsciiUpper(a->prefix);
+        const std::string pb = toAsciiUpper(b->prefix);
+        if (pa != pb) return pa < pb;
+        if (a->startNumber != b->startNumber) return a->startNumber < b->startNumber;
+        if (a->endNumber != b->endNumber) return a->endNumber < b->endNumber;
+        if (a->label != b->label) return a->label < b->label;
+        return a->id < b->id;
+    };
+
+    std::vector<const TrainNumberRange*> roots;
+    std::unordered_map<NumberRangeID, std::vector<const TrainNumberRange*>> children;
+    for (const auto& [rid, r] : doc.trainNumberRanges) {
+        (void)rid;
+        const bool hasValidParent = r.parentRangeId && !r.parentRangeId->empty() &&
+                                    *r.parentRangeId != r.id &&
+                                    doc.trainNumberRanges.count(*r.parentRangeId) > 0;
+        if (hasValidParent) {
+            children[*r.parentRangeId].push_back(&r);
+        } else {
+            roots.push_back(&r);
+        }
+    }
+    std::sort(roots.begin(), roots.end(), lessRange);
+    for (auto& [pid, vec] : children) {
+        (void)pid;
+        std::sort(vec.begin(), vec.end(), lessRange);
+    }
+
+    std::vector<const TrainNumberRange*> ordered;
+    ordered.reserve(doc.trainNumberRanges.size());
+    std::unordered_set<NumberRangeID> visited;
+
+    std::function<void(const TrainNumberRange*)> dfs = [&](const TrainNumberRange* node) {
+        if (!node || !visited.insert(node->id).second) {
+            return;
+        }
+        ordered.push_back(node);
+        auto cIt = children.find(node->id);
+        if (cIt != children.end()) {
+            for (const TrainNumberRange* ch : cIt->second) {
+                dfs(ch);
+            }
+        }
+    };
+    for (const TrainNumberRange* r : roots) {
+        dfs(r);
+    }
+    if (ordered.size() < doc.trainNumberRanges.size()) {
+        std::vector<const TrainNumberRange*> remaining;
+        for (const auto& [rid, r] : doc.trainNumberRanges) {
+            if (visited.count(rid) == 0) {
+                remaining.push_back(&r);
+            }
+        }
+        std::sort(remaining.begin(), remaining.end(), lessRange);
+        for (const TrainNumberRange* r : remaining) {
+            dfs(r);
+        }
+    }
+    return ordered;
+}
+
+std::string formatTrainNumberRangeTreeLabel(const core::ProjectDocument& doc,
+                                            const core::TrainNumberRange& range) {
+    const int depth = doc.getNumberRangeDepth(range.id);
+    if (depth <= 0) {
+        return formatTrainNumberRangeDisplay(range);
+    }
+    return std::string(static_cast<std::size_t>((depth - 1) * 2), ' ') + "└ " +
+           formatTrainNumberRangeDisplay(range);
 }
 
 OperationResult<std::vector<std::string>> allocateUnusedTrainNumbers(

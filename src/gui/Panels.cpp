@@ -12,6 +12,9 @@
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QFormLayout>
 #include <QGraphicsDropShadowEffect>
 #include <QGroupBox>
@@ -35,20 +38,101 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <unordered_set>
 
 namespace railweave::gui {
 
 namespace {
 
-QColor resolveLineColor(const core::NetworkLayout* layout, const core::LineID& lineId) {
+QColor resolveLineColor(const core::ProjectDocument& doc,
+                       const core::NetworkLayout* layout,
+                       const core::LineID& lineId) {
     if (layout) {
-        if (auto it = layout->lineLayouts.find(lineId); it != layout->lineLayouts.end()) {
-            const QColor c(QtSessionBridge::toQString(it->second.color));
-            if (c.isValid()) return c;
-        }
+        const QColor c(QtSessionBridge::toQString(doc.getEffectiveLineColor(*layout, lineId)));
+        if (c.isValid()) return c;
     }
     return QColor("#E60033");
 }
+
+/// 支持拖动线路到目标线路上以划归为支线（或拖至空白处升为主线）的逻辑线路树。
+class LineHierarchyTreeWidget final : public QTreeWidget {
+public:
+    using ReparentCallback =
+        std::function<void(const core::LineID&, const std::optional<core::LineID>&)>;
+
+    explicit LineHierarchyTreeWidget(ReparentCallback onDropReparent, QWidget* parent = nullptr)
+        : QTreeWidget(parent), onDropReparent_(std::move(onDropReparent)) {
+        setHeaderHidden(true);
+        setDragEnabled(true);
+        setAcceptDrops(true);
+        setDropIndicatorShown(true);
+        setDragDropMode(QAbstractItemView::InternalMove);
+        setDefaultDropAction(Qt::MoveAction);
+        setSelectionMode(QAbstractItemView::SingleSelection);
+    }
+
+protected:
+    void dragEnterEvent(QDragEnterEvent* event) override {
+        if (event->source() == this) {
+            event->acceptProposedAction();
+            return;
+        }
+        QTreeWidget::dragEnterEvent(event);
+    }
+
+    void dragMoveEvent(QDragMoveEvent* event) override {
+        if (event->source() == this) {
+            QTreeWidget::dragMoveEvent(event);
+            event->acceptProposedAction();
+            return;
+        }
+        QTreeWidget::dragMoveEvent(event);
+    }
+
+    void dropEvent(QDropEvent* event) override {
+        if (event->source() != this || !currentItem()) {
+            QTreeWidget::dropEvent(event);
+            return;
+        }
+        const core::LineID draggedId =
+            QtSessionBridge::fromQString(currentItem()->data(0, Qt::UserRole).toString());
+        if (draggedId.empty()) {
+            event->ignore();
+            return;
+        }
+
+        const QPoint pos = event->position().toPoint();
+        QTreeWidgetItem* targetItem = itemAt(pos);
+        const DropIndicatorPosition indicator = dropIndicatorPosition();
+        std::optional<core::LineID> newParentId;
+        if (targetItem) {
+            if (indicator == QAbstractItemView::OnItem) {
+                const core::LineID targetId =
+                    QtSessionBridge::fromQString(targetItem->data(0, Qt::UserRole).toString());
+                if (!targetId.empty()) {
+                    newParentId = targetId;
+                }
+            } else if (QTreeWidgetItem* targetParent = targetItem->parent()) {
+                const core::LineID parentId =
+                    QtSessionBridge::fromQString(targetParent->data(0, Qt::UserRole).toString());
+                if (!parentId.empty()) {
+                    newParentId = parentId;
+                }
+            }
+        }
+
+        event->ignore();
+        if (onDropReparent_) {
+            QTimer::singleShot(0, this, [cb = onDropReparent_, draggedId, newParentId]() {
+                cb(draggedId, newParentId);
+            });
+        }
+    }
+
+private:
+    ReparentCallback onDropReparent_;
+};
 
 QIcon makeLineColorSwatch(const QColor& col, int sizePx = 12) {
     QPixmap pm(sizePx, sizePx);
@@ -276,8 +360,17 @@ void SecondaryManagerDrawer::buildLinesPage() {
     topRow->addWidget(clearLineHighlightBtn_);
     layout->addLayout(topRow);
 
-    lineTree_ = new QTreeWidget(page);
-    lineTree_->setHeaderHidden(true);
+    auto* dragHint = new QLabel(
+        QStringLiteral("拖动线路至另一条线路上可设为支线并继承其标志色，拖至空白处升为主线"), page);
+    dragHint->setWordWrap(true);
+    dragHint->setStyleSheet(QStringLiteral("color: #64748B; font-size: 11px; padding: 2px 2px;"));
+    layout->addWidget(dragHint);
+
+    lineTree_ = new LineHierarchyTreeWidget(
+        [this](const core::LineID& childId, const std::optional<core::LineID>& newParentId) {
+            reparentLine(childId, newParentId);
+        },
+        page);
     layout->addWidget(lineTree_, 1);
 
     connect(buildBtn, &QPushButton::clicked, this, [this]() {
@@ -757,38 +850,111 @@ void SecondaryManagerDrawer::refreshSections() {
     }
 }
 
+bool SecondaryManagerDrawer::reparentLine(const core::LineID& childId,
+                                          const std::optional<core::LineID>& newParentId) {
+    if (!bridge_ || childId.empty()) return false;
+    const auto& doc = bridge_->document();
+    const core::Line* orig = doc.railwayNetwork.getLine(childId);
+    if (!orig) return false;
+    if (newParentId.has_value()) {
+        if (*newParentId == childId || doc.isLineDescendantOf(*newParentId, childId)) {
+            return false;
+        }
+        if (!doc.railwayNetwork.getLine(*newParentId)) {
+            return false;
+        }
+    }
+    if (orig->parentLineId == newParentId) {
+        return false;
+    }
+
+    auto macro = std::make_unique<app::MacroCommand>(
+        newParentId ? ("划归支线: " + orig->name) : ("提升为主线: " + orig->name));
+
+    core::Line updated = *orig;
+    updated.parentLineId = newParentId;
+    macro->addCommand(std::make_unique<app::EditLineCommand>(std::move(updated)));
+
+    if (const auto* activeLay = bridge_->activeLayout()) {
+        core::LineLayout ll;
+        ll.lineId = childId;
+        if (auto llIt = activeLay->lineLayouts.find(childId);
+            llIt != activeLay->lineLayouts.end()) {
+            ll = llIt->second;
+        } else {
+            ll.color = "#E60033";
+            ll.width = 3.0;
+            ll.visible = true;
+        }
+        ll.useParentColor = newParentId.has_value();
+        macro->addCommand(std::make_unique<app::ModifyLineLayoutCommand>(
+            bridge_->activeLayoutId(), childId, std::move(ll)));
+    }
+
+    const bool ok = bridge_->execute(std::move(macro), false).success;
+    if (ok) {
+        emit entitySelected(TreeEntityKind::Line, QtSessionBridge::toQString(childId));
+    }
+    return ok;
+}
+
 void SecondaryManagerDrawer::refreshLines() {
     if (!bridge_) return;
     lineTree_->clear();
-    const auto& net = bridge_->document().railwayNetwork;
+    const auto& doc = bridge_->document();
+    const auto& net = doc.railwayNetwork;
 
     std::vector<const core::Line*> lines;
+    lines.reserve(net.lines().size());
     for (const auto& [_, l] : net.lines()) lines.push_back(&l);
     std::sort(lines.begin(), lines.end(), [](const core::Line* a, const core::Line* b) {
-        return a->name < b->name;
+        if (a->name != b->name) return a->name < b->name;
+        return a->id < b->id;
     });
 
-    const core::NetworkLayout* activeLay = bridge_->activeLayout();
-    QHash<QString, QTreeWidgetItem*> itemMap;
+    std::vector<const core::Line*> roots;
+    std::unordered_map<core::LineID, std::vector<const core::Line*>> childrenByParent;
     for (const auto* l : lines) {
-        if (l->parentLineId.has_value()) continue;
-        auto* item = new QTreeWidgetItem(
-            lineTree_,
-            {QStringLiteral("%1 (%2站)").arg(QtSessionBridge::toQString(l->name)).arg(l->stationIds.size())});
-        item->setIcon(0, makeLineColorSwatch(resolveLineColor(activeLay, l->id), 12));
-        item->setData(0, Qt::UserRole, QtSessionBridge::toQString(l->id));
-        itemMap.insert(QtSessionBridge::toQString(l->id), item);
+        if (l->parentLineId && !l->parentLineId->empty() && *l->parentLineId != l->id &&
+            net.getLine(*l->parentLineId) != nullptr) {
+            childrenByParent[*l->parentLineId].push_back(l);
+        } else {
+            roots.push_back(l);
+        }
+    }
+
+    const core::NetworkLayout* activeLay = bridge_->activeLayout();
+    std::unordered_set<core::LineID> visited;
+    std::function<void(const core::Line*, QTreeWidgetItem*)> addNode =
+        [&](const core::Line* l, QTreeWidgetItem* parentItem) {
+            if (!l || !visited.insert(l->id).second) return;
+            const QString text = QStringLiteral("%1 (%2站)")
+                                     .arg(QtSessionBridge::toQString(l->name))
+                                     .arg(l->stationIds.size());
+            auto* item = parentItem ? new QTreeWidgetItem(parentItem, {text})
+                                    : new QTreeWidgetItem(lineTree_, {text});
+            item->setIcon(0, makeLineColorSwatch(resolveLineColor(doc, activeLay, l->id), 12));
+            item->setData(0, Qt::UserRole, QtSessionBridge::toQString(l->id));
+            if (!parentItem) {
+                QFont f = item->font(0);
+                f.setBold(true);
+                item->setFont(0, f);
+            }
+            auto chIt = childrenByParent.find(l->id);
+            if (chIt != childrenByParent.end()) {
+                for (const core::Line* ch : chIt->second) {
+                    addNode(ch, item);
+                }
+            }
+        };
+
+    for (const auto* r : roots) {
+        addNode(r, nullptr);
     }
     for (const auto* l : lines) {
-        if (!l->parentLineId.has_value()) continue;
-        QTreeWidgetItem* parentItem =
-            itemMap.value(QtSessionBridge::toQString(*l->parentLineId), nullptr);
-        const QString text =
-            QStringLiteral("%1 (%2站)").arg(QtSessionBridge::toQString(l->name)).arg(l->stationIds.size());
-        auto* item = parentItem ? new QTreeWidgetItem(parentItem, {text})
-                                : new QTreeWidgetItem(lineTree_, {text});
-        item->setIcon(0, makeLineColorSwatch(resolveLineColor(activeLay, l->id), 12));
-        item->setData(0, Qt::UserRole, QtSessionBridge::toQString(l->id));
+        if (visited.count(l->id) == 0) {
+            addNode(l, nullptr);
+        }
     }
     lineTree_->expandAll();
 }
@@ -1575,7 +1741,14 @@ void FloatingPropertyDrawer::buildLinePage() {
     lineNameEdit_->setMinimumWidth(0);
     lineParentCombo_ = new QComboBox(page);
     configureCompactCombo(lineParentCombo_);
-    lineColorBtn_ = new QPushButton(QStringLiteral("选择线路颜色"), page);
+    auto* lineColorRow = new QWidget(page);
+    auto* lineColorLayout = new QHBoxLayout(lineColorRow);
+    lineColorLayout->setContentsMargins(0, 0, 0, 0);
+    lineColorLayout->setSpacing(6);
+    lineColorBtn_ = new QPushButton(QStringLiteral("选择线路颜色"), lineColorRow);
+    lineUseParentColorCheck_ = new QCheckBox(QStringLiteral("使用父线路颜色"), lineColorRow);
+    lineColorLayout->addWidget(lineColorBtn_, 1);
+    lineColorLayout->addWidget(lineUseParentColorCheck_, 0);
     lineWidthSpin_ = new QDoubleSpinBox(page);
     lineWidthSpin_->setRange(1.0, 12.0);
     lineWidthSpin_->setSingleStep(0.5);
@@ -1585,7 +1758,7 @@ void FloatingPropertyDrawer::buildLinePage() {
 
     form->addRow(QStringLiteral("线路名称:"), lineNameEdit_);
     form->addRow(QStringLiteral("归属主线:"), lineParentCombo_);
-    form->addRow(QStringLiteral("线路颜色:"), lineColorBtn_);
+    form->addRow(QStringLiteral("线路颜色:"), lineColorRow);
     form->addRow(QStringLiteral("线宽倍率:"), lineWidthSpin_);
     form->addRow(QString(), lineVisibleCheck_);
     form->addRow(QString(), lineIncludeReverseCheck_);
@@ -1623,7 +1796,29 @@ void FloatingPropertyDrawer::buildLinePage() {
         updated.parentLineId =
             parentData.isEmpty() ? std::nullopt
                                  : std::optional<core::LineID>(QtSessionBridge::fromQString(parentData));
-        bridge_->execute(std::make_unique<app::EditLineCommand>(std::move(updated)), false);
+
+        if (updated.parentLineId != orig->parentLineId && bridge_->activeLayout()) {
+            auto macro = std::make_unique<app::MacroCommand>("修改线路归属与配色");
+            const bool attachParent = updated.parentLineId.has_value();
+            macro->addCommand(std::make_unique<app::EditLineCommand>(std::move(updated)));
+            core::LineLayout ll;
+            ll.lineId = currentLineId_;
+            if (auto it = bridge_->activeLayout()->lineLayouts.find(currentLineId_);
+                it != bridge_->activeLayout()->lineLayouts.end()) {
+                ll = it->second;
+            } else {
+                ll.color = "#E60033";
+                ll.width = 3.0;
+                ll.visible = true;
+            }
+            ll.useParentColor = attachParent;
+            macro->addCommand(std::make_unique<app::ModifyLineLayoutCommand>(
+                bridge_->activeLayoutId(), currentLineId_, std::move(ll)));
+            bridge_->execute(std::move(macro), false);
+        } else {
+            bridge_->execute(std::make_unique<app::EditLineCommand>(std::move(updated)), false);
+        }
+        populateLinePage(currentLineId_);
     };
     connect(lineNameEdit_, &QLineEdit::editingFinished, this, commitLineProps);
     connect(lineParentCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, commitLineProps);
@@ -1644,6 +1839,24 @@ void FloatingPropertyDrawer::buildLinePage() {
     };
     connect(lineWidthSpin_, &QDoubleSpinBox::editingFinished, this, commitLineLayout);
     connect(lineVisibleCheck_, &QCheckBox::toggled, this, commitLineLayout);
+    connect(lineUseParentColorCheck_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (populating_ || !bridge_ || currentLineId_.empty() || !bridge_->activeLayout()) return;
+        core::LineLayout ll;
+        ll.lineId = currentLineId_;
+        if (auto it = bridge_->activeLayout()->lineLayouts.find(currentLineId_);
+            it != bridge_->activeLayout()->lineLayouts.end()) {
+            ll = it->second;
+        } else {
+            ll.color = "#E60033";
+            ll.width = 3.0;
+            ll.visible = true;
+        }
+        ll.useParentColor = checked;
+        bridge_->execute(std::make_unique<app::ModifyLineLayoutCommand>(
+                             bridge_->activeLayoutId(), currentLineId_, std::move(ll)),
+                         false);
+        populateLinePage(currentLineId_);
+    });
     connect(lineIncludeReverseCheck_, &QCheckBox::toggled, this, [this](bool checked) {
         if (populating_ || !bridge_ || currentLineId_.empty()) return;
         const auto& net = bridge_->document().railwayNetwork;
@@ -1662,13 +1875,16 @@ void FloatingPropertyDrawer::buildLinePage() {
             it != bridge_->activeLayout()->lineLayouts.end()) {
             ll = it->second;
         }
-        const QColor chosen =
-            QColorDialog::getColor(QColor(QtSessionBridge::toQString(ll.color)), this);
+        const QColor initCol =
+            resolveLineColor(bridge_->document(), bridge_->activeLayout(), currentLineId_);
+        const QColor chosen = QColorDialog::getColor(initCol, this);
         if (!chosen.isValid()) return;
         ll.color = QtSessionBridge::fromQString(chosen.name());
+        ll.useParentColor = false;
         bridge_->execute(std::make_unique<app::ModifyLineLayoutCommand>(
                              bridge_->activeLayoutId(), currentLineId_, std::move(ll)),
                          false);
+        populateLinePage(currentLineId_);
     });
 
     connect(lineExtendBtn_, &QPushButton::clicked, this, [this]() {
@@ -2244,7 +2460,8 @@ void FloatingPropertyDrawer::populateSectionPickerPage(const core::SectionID& cl
 
 void FloatingPropertyDrawer::populateLinePage(const core::LineID& id) {
     if (!bridge_) return;
-    const auto& net = bridge_->document().railwayNetwork;
+    const auto& doc = bridge_->document();
+    const auto& net = doc.railwayNetwork;
     const core::Line* line = net.getLine(id);
     if (!line) {
         dismiss();
@@ -2258,22 +2475,47 @@ void FloatingPropertyDrawer::populateLinePage(const core::LineID& id) {
     lineParentCombo_->addItem(QStringLiteral("(无 / 主线)"), QString());
     int parentIdx = 0;
     const core::NetworkLayout* activeLay = bridge_->activeLayout();
+    std::vector<const core::Line*> candidateParents;
+    candidateParents.reserve(net.lines().size());
     for (const auto& [otherId, other] : net.lines()) {
-        if (otherId == id) continue;
-        lineParentCombo_->addItem(makeLineColorSwatch(resolveLineColor(activeLay, otherId), 12),
-                                  QtSessionBridge::toQString(other.name),
-                                  QtSessionBridge::toQString(otherId));
-        if (line->parentLineId && *line->parentLineId == otherId) {
+        if (otherId == id || doc.isLineDescendantOf(otherId, id)) continue;
+        candidateParents.push_back(&other);
+    }
+    std::sort(candidateParents.begin(), candidateParents.end(),
+              [](const core::Line* a, const core::Line* b) {
+                  if (a->name != b->name) return a->name < b->name;
+                  return a->id < b->id;
+              });
+    for (const core::Line* other : candidateParents) {
+        lineParentCombo_->addItem(makeLineColorSwatch(resolveLineColor(doc, activeLay, other->id), 12),
+                                  QtSessionBridge::toQString(other->name),
+                                  QtSessionBridge::toQString(other->id));
+        if (line->parentLineId && *line->parentLineId == other->id) {
             parentIdx = lineParentCombo_->count() - 1;
         }
     }
     lineParentCombo_->setCurrentIndex(parentIdx);
 
-    const QColor lineCol = resolveLineColor(activeLay, id);
+    bool inheritChecked = false;
+    if (activeLay) {
+        auto it = activeLay->lineLayouts.find(id);
+        if (it != activeLay->lineLayouts.end()) {
+            inheritChecked = line->parentLineId.has_value() && it->second.useParentColor;
+        }
+    }
+    if (lineUseParentColorCheck_) {
+        lineUseParentColorCheck_->setEnabled(line->parentLineId.has_value());
+        lineUseParentColorCheck_->setChecked(inheritChecked);
+    }
+
+    const QColor lineCol = resolveLineColor(doc, activeLay, id);
     if (lineColorBtn_) {
+        lineColorBtn_->setEnabled(!inheritChecked);
         lineColorBtn_->setIcon(makeLineColorSwatch(lineCol, 14));
         lineColorBtn_->setIconSize(QSize(14, 14));
-        lineColorBtn_->setText(QStringLiteral("%1  选择颜色").arg(lineCol.name().toUpper()));
+        lineColorBtn_->setText(
+            inheritChecked ? QStringLiteral("%1 (父线色)").arg(lineCol.name().toUpper())
+                           : QStringLiteral("%1  选择颜色").arg(lineCol.name().toUpper()));
         lineColorBtn_->setStyleSheet(
             QStringLiteral("QPushButton { text-align: left; border: 1.5px solid %1; "
                            "background: rgba(%2, %3, %4, 24); border-radius: 6px; padding: 4px 10px; "

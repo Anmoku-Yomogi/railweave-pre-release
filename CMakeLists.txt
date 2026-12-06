@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(RailWeave VERSION 0.2.0 LANGUAGES CXX)
+project(NetDia VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -85,6 +85,8 @@ add_library(railweave_import STATIC
     src/import/CrossFileTrainLinker.h
     src/import/MultiOud2Stitcher.cpp
     src/import/MultiOud2Stitcher.h
+    src/import/NimbySaveStationImporter.cpp
+    src/import/NimbySaveStationImporter.h
     src/import/Oud2Parser.cpp
     src/import/Oud2Parser.h
     src/import/Oud2TopologyBuilder.cpp
@@ -95,6 +97,9 @@ add_library(railweave_import STATIC
 )
 
 target_link_libraries(railweave_import PUBLIC railweave_app)
+if(UNIX)
+    target_link_libraries(railweave_import PUBLIC ${CMAKE_DL_LIBS})
+endif()
 railweave_apply_warnings(railweave_import)
 
 # 3. Qt 6 GUI 可执行程序
@@ -125,6 +130,8 @@ add_library(railweave_gui STATIC
     src/gui/NimbyOcrClient.h
     src/gui/NimbyOcrDialog.cpp
     src/gui/NimbyOcrDialog.h
+    src/gui/NimbySaveImportDialog.cpp
+    src/gui/NimbySaveImportDialog.h
     src/gui/Oud2ImportDialogs.cpp
     src/gui/Oud2ImportDialogs.h
     src/gui/Panels.cpp
@@ -153,11 +160,18 @@ set_target_properties(railweave_gui PROPERTIES AUTOMOC ON)
 target_link_libraries(railweave_gui PUBLIC railweave_app railweave_import Qt6::Widgets)
 railweave_apply_warnings(railweave_gui)
 
-add_executable(RailWeave WIN32
+set(NETDIA_EXE_SOURCES
     src/main.cpp
 )
-target_link_libraries(RailWeave PRIVATE railweave_gui)
-railweave_apply_warnings(RailWeave)
+if(WIN32)
+    list(APPEND NETDIA_EXE_SOURCES src/netdia.rc)
+endif()
+
+add_executable(NetDia WIN32
+    ${NETDIA_EXE_SOURCES}
+)
+target_link_libraries(NetDia PRIVATE railweave_gui)
+railweave_apply_warnings(NetDia)
 
 # 4. 单元测试与 GUI 冒烟测试
 enable_testing()
@@ -239,3 +253,12 @@ target_compile_definitions(stage56_gui_smoke_test PRIVATE
 railweave_apply_warnings(stage56_gui_smoke_test)
 add_test(NAME Stage56GuiSmokeTest COMMAND stage56_gui_smoke_test)
 set_tests_properties(Stage56GuiSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(nimby_save_import_tests tests/NimbySaveImportTests.cpp)
+target_link_libraries(nimby_save_import_tests PRIVATE railweave_import)
+target_compile_definitions(nimby_save_import_tests PRIVATE
+    RAILWEAVE_NIMBY_TEST_SAVE="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5"
+    RAILWEAVE_NIMBY_ZSTD_HINT="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/src/libzstd.dll"
+)
+railweave_apply_warnings(nimby_save_import_tests)
+add_test(NAME NimbySaveImportTests COMMAND nimby_save_import_tests)

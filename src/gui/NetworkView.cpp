@@ -4,11 +4,18 @@
 #include "gui/NetworkScene.h"
 #include "gui/QtSessionBridge.h"
 
+#include <QAbstractSpinBox>
+#include <QApplication>
+#include <QFocusEvent>
 #include <QKeyEvent>
+#include <QLineEdit>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPlainTextEdit>
 #include <QResizeEvent>
 #include <QScrollBar>
+#include <QTextEdit>
+#include <QTimer>
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
@@ -19,6 +26,22 @@ namespace {
 
 constexpr double kMinZoom = 0.015;
 constexpr double kMaxZoom = 8.0;
+
+bool isWasdPanKey(int key) {
+    return key == Qt::Key_W || key == Qt::Key_A || key == Qt::Key_S || key == Qt::Key_D;
+}
+
+bool isTextInputFocused() {
+    QWidget* fw = QApplication::focusWidget();
+    while (fw) {
+        if (qobject_cast<QLineEdit*>(fw) || qobject_cast<QTextEdit*>(fw) ||
+            qobject_cast<QPlainTextEdit*>(fw) || qobject_cast<QAbstractSpinBox*>(fw)) {
+            return true;
+        }
+        fw = fw->parentWidget();
+    }
+    return false;
+}
 
 }  // namespace
 
@@ -32,6 +55,10 @@ NetworkView::NetworkView(NetworkScene* scene, QtSessionBridge* bridge, QWidget* 
     setDragMode(RubberBandDrag);
     setMouseTracking(true);
     setBackgroundBrush(QColor("#FFFFFF"));
+
+    panTimer_ = new QTimer(this);
+    panTimer_->setInterval(16);
+    connect(panTimer_, &QTimer::timeout, this, &NetworkView::onKeyboardPanTick);
 
     connect(horizontalScrollBar(), &QScrollBar::valueChanged, this, [this](int) {
         if (networkScene_) networkScene_->scheduleAdaptiveLodRefresh();
@@ -210,6 +237,115 @@ void NetworkView::ensureViewportWithinScene() {
     }
 }
 
+void NetworkView::panByViewportPixels(double dx, double dy) {
+    if (std::abs(dx) < 1e-6 && std::abs(dy) < 1e-6) {
+        return;
+    }
+    const QPointF oldCenter =
+        0.5 * (mapToScene(QPoint(0, 0)) +
+               mapToScene(QPoint(viewport()->width(), viewport()->height())));
+    const double z = std::max(0.001, currentZoom());
+    const QPointF nextCenter(oldCenter.x() + dx / z, oldCenter.y() + dy / z);
+    if (networkScene_) {
+        const QSizeF viewSize(static_cast<double>(viewport()->width()) / z,
+                              static_cast<double>(viewport()->height()) / z);
+        const QRectF targetRect(nextCenter.x() - viewSize.width() * 0.5,
+                                nextCenter.y() - viewSize.height() * 0.5,
+                                viewSize.width(), viewSize.height());
+        networkScene_->ensureSceneCoversRect(targetRect, 1200.0);
+    }
+    centerOn(nextCenter);
+    if (networkScene_) {
+        networkScene_->scheduleAdaptiveLodRefresh();
+    }
+    emit viewportChanged();
+}
+
+void NetworkView::stopKeyboardPanning() {
+    pressedPanKeys_.clear();
+    panShiftHeld_ = false;
+    if (panTimer_ && panTimer_->isActive()) {
+        panTimer_->stop();
+    }
+}
+
+void NetworkView::onKeyboardPanTick() {
+    if (pressedPanKeys_.isEmpty()) {
+        stopKeyboardPanning();
+        return;
+    }
+    double vx = 0.0;
+    double vy = 0.0;
+    if (pressedPanKeys_.contains(Qt::Key_A)) vx -= 1.0;
+    if (pressedPanKeys_.contains(Qt::Key_D)) vx += 1.0;
+    if (pressedPanKeys_.contains(Qt::Key_W)) vy -= 1.0;
+    if (pressedPanKeys_.contains(Qt::Key_S)) vy += 1.0;
+    if (vx == 0.0 && vy == 0.0) {
+        stopKeyboardPanning();
+        return;
+    }
+    const double len = std::hypot(vx, vy);
+    const double speed = panShiftHeld_ ? 24.0 : 10.0;
+    panByViewportPixels((vx / len) * speed, (vy / len) * speed);
+}
+
+bool NetworkView::handlePanKeyPress(QKeyEvent* event) {
+    if (!event) return false;
+    if (event->key() == Qt::Key_Shift) {
+        panShiftHeld_ = true;
+        return false;
+    }
+    if (!isWasdPanKey(event->key())) {
+        return false;
+    }
+    if (event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) {
+        return false;
+    }
+    if (isTextInputFocused()) {
+        return false;
+    }
+    panShiftHeld_ = event->modifiers().testFlag(Qt::ShiftModifier);
+    if (!event->isAutoRepeat()) {
+        pressedPanKeys_.insert(event->key());
+        double vx = 0.0;
+        double vy = 0.0;
+        if (pressedPanKeys_.contains(Qt::Key_A)) vx -= 1.0;
+        if (pressedPanKeys_.contains(Qt::Key_D)) vx += 1.0;
+        if (pressedPanKeys_.contains(Qt::Key_W)) vy -= 1.0;
+        if (pressedPanKeys_.contains(Qt::Key_S)) vy += 1.0;
+        const double len = std::max(1.0, std::hypot(vx, vy));
+        const double step = panShiftHeld_ ? 32.0 : 14.0;
+        panByViewportPixels((vx / len) * step, (vy / len) * step);
+        if (panTimer_ && !panTimer_->isActive()) {
+            panTimer_->start();
+        }
+    } else if (panTimer_ && !panTimer_->isActive()) {
+        pressedPanKeys_.insert(event->key());
+        panTimer_->start();
+    }
+    event->accept();
+    return true;
+}
+
+bool NetworkView::handlePanKeyRelease(QKeyEvent* event) {
+    if (!event) return false;
+    if (event->key() == Qt::Key_Shift) {
+        panShiftHeld_ = false;
+        return false;
+    }
+    if (!isWasdPanKey(event->key())) {
+        return false;
+    }
+    if (!event->isAutoRepeat()) {
+        pressedPanKeys_.remove(event->key());
+        if (pressedPanKeys_.isEmpty() && panTimer_ && panTimer_->isActive()) {
+            panTimer_->stop();
+        }
+    }
+    event->accept();
+    return true;
+}
+
 void NetworkView::wheelEvent(QWheelEvent* event) {
     const double angle = event->angleDelta().y();
     if (angle != 0.0) {
@@ -296,6 +432,9 @@ void NetworkView::mouseReleaseEvent(QMouseEvent* event) {
 }
 
 void NetworkView::keyPressEvent(QKeyEvent* event) {
+    if (handlePanKeyPress(event)) {
+        return;
+    }
     if (event->key() == Qt::Key_Space && !event->isAutoRepeat()) {
         spacePressed_ = true;
         setDragMode(NoDrag);
@@ -307,6 +446,9 @@ void NetworkView::keyPressEvent(QKeyEvent* event) {
 }
 
 void NetworkView::keyReleaseEvent(QKeyEvent* event) {
+    if (handlePanKeyRelease(event)) {
+        return;
+    }
     if (event->key() == Qt::Key_Alt && networkScene_ && networkScene_->isDraggingStations()) {
         event->accept();
         return;
@@ -320,6 +462,12 @@ void NetworkView::keyReleaseEvent(QKeyEvent* event) {
         return;
     }
     QGraphicsView::keyReleaseEvent(event);
+}
+
+void NetworkView::focusOutEvent(QFocusEvent* event) {
+    stopKeyboardPanning();
+    spacePressed_ = false;
+    QGraphicsView::focusOutEvent(event);
 }
 
 void NetworkView::resizeEvent(QResizeEvent* event) {

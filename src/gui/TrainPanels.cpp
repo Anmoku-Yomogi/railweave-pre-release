@@ -161,26 +161,6 @@ std::optional<core::ServiceTime> findTrainDepartureAnchor(const core::Train& tr)
     return std::nullopt;
 }
 
-std::vector<const core::TrainNumberRange*> sortedNumberRanges(const core::ProjectDocument& doc) {
-    std::vector<const core::TrainNumberRange*> list;
-    list.reserve(doc.trainNumberRanges.size());
-    for (const auto& [id, r] : doc.trainNumberRanges) {
-        (void)id;
-        list.push_back(&r);
-    }
-    std::sort(list.begin(), list.end(),
-              [](const core::TrainNumberRange* a, const core::TrainNumberRange* b) {
-                  if (a->prefix != b->prefix) {
-                      return a->prefix < b->prefix;
-                  }
-                  if (a->startNumber != b->startNumber) {
-                      return a->startNumber < b->startNumber;
-                  }
-                  return a->id < b->id;
-              });
-    return list;
-}
-
 /// 列车种别第 0 列徽章代理：将标志色作为外圈描边渲染，避免单独色块挤压名称空间或在选中高亮下失真。
 class TrainTypeBadgeDelegate final : public QStyledItemDelegate {
 public:
@@ -276,8 +256,8 @@ TrainNumberRangeDialog::TrainNumberRangeDialog(QtSessionBridge* bridge, QWidget*
 }
 
 void TrainNumberRangeDialog::buildUi() {
-    setWindowTitle(QStringLiteral("自定义车次号段管理"));
-    setMinimumSize(640, 380);
+    setWindowTitle(QStringLiteral("自定义车次号段管理（支持多层级）"));
+    setMinimumSize(700, 420);
 
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(10, 10, 10, 10);
@@ -285,52 +265,54 @@ void TrainNumberRangeDialog::buildUi() {
 
     auto* toolbar = new QHBoxLayout();
     toolbar->setSpacing(6);
-    addBtn_ = new QPushButton(QStringLiteral("新建号段"), this);
+    addBtn_ = new QPushButton(QStringLiteral("新建顶层号段"), this);
+    addChildBtn_ = new QPushButton(QStringLiteral("新建子号段"), this);
     editBtn_ = new QPushButton(QStringLiteral("编辑号段"), this);
     deleteBtn_ = new QPushButton(QStringLiteral("删除号段"), this);
     defaultsBtn_ = new QPushButton(QStringLiteral("载入默认号段"), this);
 
     connect(addBtn_, &QPushButton::clicked, this, &TrainNumberRangeDialog::onAddRange);
+    connect(addChildBtn_, &QPushButton::clicked, this, &TrainNumberRangeDialog::onAddChildRange);
     connect(editBtn_, &QPushButton::clicked, this, &TrainNumberRangeDialog::onEditRange);
     connect(deleteBtn_, &QPushButton::clicked, this, &TrainNumberRangeDialog::onDeleteRange);
     connect(defaultsBtn_, &QPushButton::clicked, this, &TrainNumberRangeDialog::onLoadDefaults);
 
     toolbar->addWidget(addBtn_);
+    toolbar->addWidget(addChildBtn_);
     toolbar->addWidget(editBtn_);
     toolbar->addWidget(deleteBtn_);
     toolbar->addStretch(1);
     toolbar->addWidget(defaultsBtn_);
     root->addLayout(toolbar);
 
-    table_ = new QTableWidget(this);
-    table_->setColumnCount(7);
-    table_->setHorizontalHeaderLabels({
-        QStringLiteral("号段展示"),
-        QStringLiteral("前缀"),
-        QStringLiteral("起始编号"),
-        QStringLiteral("结束编号"),
-        QStringLiteral("步长"),
-        QStringLiteral("补零位宽"),
-        QStringLiteral("默认种别"),
+    tree_ = new QTreeWidget(this);
+    tree_->setColumnCount(4);
+    tree_->setHeaderLabels({
+        QStringLiteral("号段名称"),
+        QStringLiteral("前缀与编号范围"),
+        QStringLiteral("步长 / 补零位宽"),
+        QStringLiteral("默认列车种别"),
     });
-    table_->verticalHeader()->setVisible(false);
-    table_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table_->setSelectionMode(QAbstractItemView::SingleSelection);
-    table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table_->setAlternatingRowColors(true);
+    tree_->setSelectionMode(QAbstractItemView::SingleSelection);
+    tree_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    tree_->setAlternatingRowColors(true);
+    tree_->setUniformRowHeights(true);
+    tree_->setIndentation(18);
 
-    auto* hdr = table_->horizontalHeader();
+    auto* hdr = tree_->header();
     hdr->setSectionResizeMode(0, QHeaderView::Stretch);
-    for (int col = 1; col < 7; ++col) {
-        hdr->setSectionResizeMode(col, QHeaderView::ResizeToContents);
-    }
+    hdr->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    hdr->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    hdr->setSectionResizeMode(3, QHeaderView::ResizeToContents);
 
-    connect(table_, &QTableWidget::itemSelectionChanged,
+    connect(tree_, &QTreeWidget::currentItemChanged,
+            this, [this](QTreeWidgetItem*, QTreeWidgetItem*) { updateButtonStates(); });
+    connect(tree_, &QTreeWidget::itemSelectionChanged,
             this, [this]() { updateButtonStates(); });
-    connect(table_, &QTableWidget::cellDoubleClicked,
-            this, [this](int, int) { onEditRange(); });
+    connect(tree_, &QTreeWidget::itemDoubleClicked,
+            this, [this](QTreeWidgetItem*, int) { onEditRange(); });
 
-    root->addWidget(table_, 1);
+    root->addWidget(tree_, 1);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
@@ -348,22 +330,21 @@ void TrainNumberRangeDialog::onDataChanged(const std::vector<core::DataChangedEv
 }
 
 core::NumberRangeID TrainNumberRangeDialog::selectedRangeId() const {
-    if (!table_) {
+    if (!tree_) {
         return {};
     }
-    const int row = table_->currentRow();
-    if (row < 0) {
-        return {};
-    }
-    QTableWidgetItem* item = table_->item(row, 0);
+    QTreeWidgetItem* item = tree_->currentItem();
     if (!item) {
         return {};
     }
-    return QtSessionBridge::fromQString(item->data(Qt::UserRole).toString());
+    return QtSessionBridge::fromQString(item->data(0, Qt::UserRole).toString());
 }
 
 void TrainNumberRangeDialog::updateButtonStates() {
     const bool hasSel = !selectedRangeId().empty();
+    if (addChildBtn_) {
+        addChildBtn_->setEnabled(hasSel);
+    }
     if (editBtn_) {
         editBtn_->setEnabled(hasSel);
     }
@@ -373,62 +354,75 @@ void TrainNumberRangeDialog::updateButtonStates() {
 }
 
 void TrainNumberRangeDialog::refresh() {
-    if (!bridge_ || !table_) {
+    if (!bridge_ || !tree_) {
         return;
     }
     const core::NumberRangeID prevId = selectedRangeId();
     ScopedBoolGuard guard(populating_);
 
     const auto& doc = bridge_->document();
-    const auto ranges = sortedNumberRanges(doc);
+    const auto ranges = app::sortedNumberRangesHierarchical(doc);
 
-    table_->setRowCount(static_cast<int>(ranges.size()));
-    int rowToSelect = -1;
-    for (int row = 0; row < static_cast<int>(ranges.size()); ++row) {
-        const core::TrainNumberRange& r = *ranges[static_cast<std::size_t>(row)];
-        if (r.id == prevId) {
-            rowToSelect = row;
+    tree_->clear();
+    std::unordered_map<core::NumberRangeID, QTreeWidgetItem*> itemById;
+    itemById.reserve(ranges.size());
+    QTreeWidgetItem* itemToSelect = nullptr;
+
+    for (const core::TrainNumberRange* rPtr : ranges) {
+        const core::TrainNumberRange& r = *rPtr;
+        const bool isRoot = !r.parentRangeId || r.parentRangeId->empty() ||
+                            itemById.count(*r.parentRangeId) == 0;
+
+        auto* item = new QTreeWidgetItem();
+        const QString title = r.label.empty()
+                                  ? QtSessionBridge::toQString(app::formatTrainNumberRangeDisplay(r))
+                                  : QtSessionBridge::toQString(r.label);
+        item->setText(0, title);
+        item->setData(0, Qt::UserRole, QtSessionBridge::toQString(r.id));
+        if (isRoot) {
+            QFont f = item->font(0);
+            f.setBold(true);
+            item->setFont(0, f);
         }
 
-        auto* dispItem = new QTableWidgetItem(
-            QtSessionBridge::toQString(app::formatTrainNumberRangeDisplay(r)));
-        dispItem->setData(Qt::UserRole, QtSessionBridge::toQString(r.id));
-        table_->setItem(row, 0, dispItem);
+        const QString spanText = QStringLiteral("%1-%2")
+                                     .arg(QtSessionBridge::toQString(
+                                         app::formatTrainNumberInRange(r, r.startNumber)))
+                                     .arg(QtSessionBridge::toQString(
+                                         app::formatTrainNumberInRange(r, r.endNumber)));
+        item->setText(1, spanText);
 
-        auto* prefixItem = new QTableWidgetItem(QtSessionBridge::toQString(r.prefix));
-        prefixItem->setTextAlignment(Qt::AlignCenter);
-        table_->setItem(row, 1, prefixItem);
-
-        auto* startItem = new QTableWidgetItem(QString::number(r.startNumber));
-        startItem->setTextAlignment(Qt::AlignCenter);
-        table_->setItem(row, 2, startItem);
-
-        auto* endItem = new QTableWidgetItem(QString::number(r.endNumber));
-        endItem->setTextAlignment(Qt::AlignCenter);
-        table_->setItem(row, 3, endItem);
-
-        auto* stepItem = new QTableWidgetItem(QString::number(r.step));
-        stepItem->setTextAlignment(Qt::AlignCenter);
-        table_->setItem(row, 4, stepItem);
-
-        auto* padItem = new QTableWidgetItem(QString::number(r.zeroPadWidth));
-        padItem->setTextAlignment(Qt::AlignCenter);
-        table_->setItem(row, 5, padItem);
+        item->setText(2, QStringLiteral("步长 %1 · 补零 %2").arg(r.step).arg(r.zeroPadWidth));
+        item->setTextAlignment(2, Qt::AlignCenter);
 
         QString typeName = QStringLiteral("—");
+        auto resolveTypeName = [&](const core::TrainTypeID& tid) {
+            auto ttIt = doc.trainTypes.find(tid);
+            return (ttIt != doc.trainTypes.end())
+                       ? QtSessionBridge::toQString(ttIt->second.name)
+                       : QtSessionBridge::toQString(tid);
+        };
         if (r.defaultTrainTypeId && !r.defaultTrainTypeId->empty()) {
-            auto ttIt = doc.trainTypes.find(*r.defaultTrainTypeId);
-            if (ttIt != doc.trainTypes.end()) {
-                typeName = QtSessionBridge::toQString(ttIt->second.name);
-            } else {
-                typeName = QtSessionBridge::toQString(*r.defaultTrainTypeId);
-            }
+            typeName = resolveTypeName(*r.defaultTrainTypeId);
+        } else if (const auto inherited = doc.getEffectiveNumberRangeTrainTypeId(r.id)) {
+            typeName = QStringLiteral("%1 (继承)").arg(resolveTypeName(*inherited));
         }
-        table_->setItem(row, 6, new QTableWidgetItem(typeName));
+        item->setText(3, typeName);
+
+        if (isRoot) {
+            tree_->addTopLevelItem(item);
+        } else {
+            itemById[*r.parentRangeId]->addChild(item);
+        }
+        itemById.emplace(r.id, item);
+        if (r.id == prevId) {
+            itemToSelect = item;
+        }
     }
 
-    if (rowToSelect >= 0) {
-        table_->selectRow(rowToSelect);
+    tree_->expandAll();
+    if (itemToSelect) {
+        tree_->setCurrentItem(itemToSelect);
     }
     updateButtonStates();
 }
@@ -442,14 +436,35 @@ bool TrainNumberRangeDialog::openRangeEditorDialog(bool isNew,
 
     QDialog dlg(this);
     dlg.setWindowTitle(isNew ? QStringLiteral("新建车次号段") : QStringLiteral("编辑车次号段"));
-    dlg.setMinimumWidth(380);
+    dlg.setMinimumWidth(420);
     auto* form = new QFormLayout(&dlg);
 
+    auto* parentCombo = new QComboBox(&dlg);
+    parentCombo->addItem(QStringLiteral("（无 - 顶层号段）"), QString());
+    for (const core::TrainNumberRange* r : app::sortedNumberRangesHierarchical(doc)) {
+        if (!isNew && (r->id == initial.id || doc.isNumberRangeDescendantOf(r->id, initial.id))) {
+            continue;
+        }
+        parentCombo->addItem(
+            QtSessionBridge::toQString(app::formatTrainNumberRangeTreeLabel(doc, *r)),
+            QtSessionBridge::toQString(r->id));
+    }
+    if (initial.parentRangeId && !initial.parentRangeId->empty()) {
+        const int pIdx = parentCombo->findData(QtSessionBridge::toQString(*initial.parentRangeId));
+        if (pIdx >= 0) {
+            parentCombo->setCurrentIndex(pIdx);
+        }
+    }
+
+    auto* parentHintLabel = new QLabel(&dlg);
+    parentHintLabel->setStyleSheet(QStringLiteral("color: #64748B; font-size: 11px;"));
+    parentHintLabel->setWordWrap(true);
+
     auto* labelEdit = new QLineEdit(QtSessionBridge::toQString(initial.label), &dlg);
-    labelEdit->setPlaceholderText(QStringLiteral("例如 高铁 / 动车 / 城际"));
+    labelEdit->setPlaceholderText(QStringLiteral("例如 快速列车 / 快速 / 特快"));
 
     auto* prefixEdit = new QLineEdit(QtSessionBridge::toQString(initial.prefix), &dlg);
-    prefixEdit->setPlaceholderText(QStringLiteral("仅限英文字母，如 G / D / C"));
+    prefixEdit->setPlaceholderText(QStringLiteral("仅限英文字母，如 G / D / K"));
 
     auto* startSpin = new QSpinBox(&dlg);
     startSpin->setRange(0, 999999);
@@ -503,14 +518,61 @@ bool TrainNumberRangeDialog::openRangeEditorDialog(bool isNew,
         cand.zeroPadWidth = padSpin->value();
         previewLabel->setText(QtSessionBridge::toQString(app::formatTrainNumberRangeDisplay(cand)));
     };
+
+    auto syncParentConstraints = [&]() {
+        const core::NumberRangeID pid =
+            QtSessionBridge::fromQString(parentCombo->currentData().toString());
+        const auto pIt = (!pid.empty()) ? doc.trainNumberRanges.find(pid) : doc.trainNumberRanges.end();
+        if (pIt != doc.trainNumberRanges.end()) {
+            const core::TrainNumberRange& parent = pIt->second;
+            prefixEdit->setText(QtSessionBridge::toQString(parent.prefix));
+            prefixEdit->setReadOnly(true);
+            startSpin->setRange(parent.startNumber, parent.endNumber);
+            endSpin->setRange(parent.startNumber, parent.endNumber);
+            if (startSpin->value() < parent.startNumber || startSpin->value() > parent.endNumber) {
+                startSpin->setValue(parent.startNumber);
+            }
+            if (endSpin->value() < parent.startNumber || endSpin->value() > parent.endNumber) {
+                endSpin->setValue(parent.endNumber);
+            }
+            parentHintLabel->setText(
+                QStringLiteral("子号段须继承前缀“%1”，编号范围须位于 %2–%3 之内")
+                    .arg(QtSessionBridge::toQString(parent.prefix))
+                    .arg(parent.startNumber)
+                    .arg(parent.endNumber));
+            parentHintLabel->setVisible(true);
+
+            QString inheritedText = QStringLiteral("跟随父号段（未指定）");
+            if (const auto effTypeId = doc.getEffectiveNumberRangeTrainTypeId(parent.id)) {
+                auto ttIt = doc.trainTypes.find(*effTypeId);
+                if (ttIt != doc.trainTypes.end()) {
+                    inheritedText = QStringLiteral("跟随父号段（%1）")
+                                        .arg(QtSessionBridge::toQString(ttIt->second.name));
+                }
+            }
+            typeCombo->setItemText(0, inheritedText);
+        } else {
+            prefixEdit->setReadOnly(false);
+            startSpin->setRange(0, 999999);
+            endSpin->setRange(0, 999999);
+            parentHintLabel->setVisible(false);
+            typeCombo->setItemText(0, QStringLiteral("不指定"));
+        }
+        updatePreview();
+    };
+
+    connect(parentCombo, qOverload<int>(&QComboBox::currentIndexChanged),
+            &dlg, [&](int) { syncParentConstraints(); });
     connect(labelEdit, &QLineEdit::textChanged, &dlg, [&](const QString&) { updatePreview(); });
     connect(prefixEdit, &QLineEdit::textChanged, &dlg, [&](const QString&) { updatePreview(); });
     connect(startSpin, qOverload<int>(&QSpinBox::valueChanged), &dlg, [&](int) { updatePreview(); });
     connect(endSpin, qOverload<int>(&QSpinBox::valueChanged), &dlg, [&](int) { updatePreview(); });
     connect(stepSpin, qOverload<int>(&QSpinBox::valueChanged), &dlg, [&](int) { updatePreview(); });
     connect(padSpin, qOverload<int>(&QSpinBox::valueChanged), &dlg, [&](int) { updatePreview(); });
-    updatePreview();
+    syncParentConstraints();
 
+    form->addRow(QStringLiteral("所属父号段:"), parentCombo);
+    form->addRow(QString(), parentHintLabel);
     form->addRow(QStringLiteral("号段用途/名称:"), labelEdit);
     form->addRow(QStringLiteral("字母前缀 *:"), prefixEdit);
     form->addRow(QStringLiteral("起始编号:"), startSpin);
@@ -524,8 +586,13 @@ bool TrainNumberRangeDialog::openRangeEditorDialog(bool isNew,
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, &dlg, [&]() {
         const QString prefix = prefixEdit->text().trimmed();
+        const bool hasParent = !parentCombo->currentData().toString().isEmpty();
         static const QRegularExpression alphaRe(QStringLiteral("^[A-Za-z]+$"));
-        if (prefix.isEmpty() || !alphaRe.match(prefix).hasMatch()) {
+        static const QRegularExpression alphaOrEmptyRe(QStringLiteral("^[A-Za-z]*$"));
+        const bool prefixOk =
+            hasParent ? alphaOrEmptyRe.match(prefix).hasMatch()
+                      : (!prefix.isEmpty() && alphaRe.match(prefix).hasMatch());
+        if (!prefixOk) {
             QMessageBox::warning(&dlg, QStringLiteral("校验失败"),
                                  QStringLiteral("前缀不能为空，且只能包含英文字母（如 G、D、C）。"));
             return;
@@ -550,6 +617,10 @@ bool TrainNumberRangeDialog::openRangeEditorDialog(bool isNew,
 
     core::TrainNumberRange result;
     result.id = initial.id;
+    const QString parentQ = parentCombo->currentData().toString();
+    if (!parentQ.isEmpty()) {
+        result.parentRangeId = QtSessionBridge::fromQString(parentQ);
+    }
     result.label = QtSessionBridge::fromQString(labelEdit->text().trimmed());
     result.prefix = QtSessionBridge::fromQString(prefixEdit->text().trimmed());
     result.startNumber = startSpin->value();
@@ -591,6 +662,32 @@ void TrainNumberRangeDialog::onAddRange() {
     openRangeEditorDialog(true, nr);
 }
 
+void TrainNumberRangeDialog::onAddChildRange() {
+    if (!bridge_) {
+        return;
+    }
+    const core::NumberRangeID parentId = selectedRangeId();
+    if (parentId.empty()) {
+        return;
+    }
+    const auto& ranges = bridge_->document().trainNumberRanges;
+    auto it = ranges.find(parentId);
+    if (it == ranges.end()) {
+        return;
+    }
+    const core::TrainNumberRange& parent = it->second;
+    core::TrainNumberRange child;
+    child.id = bridge_->session().generateId("nr");
+    child.parentRangeId = parent.id;
+    child.label = parent.label.empty() ? "子号段" : (parent.label + "细分");
+    child.prefix = parent.prefix;
+    child.startNumber = parent.startNumber;
+    child.endNumber = parent.endNumber;
+    child.step = parent.step;
+    child.zeroPadWidth = parent.zeroPadWidth;
+    openRangeEditorDialog(true, child);
+}
+
 void TrainNumberRangeDialog::onEditRange() {
     if (!bridge_) {
         return;
@@ -620,9 +717,20 @@ void TrainNumberRangeDialog::onDeleteRange() {
     if (it == ranges.end()) {
         return;
     }
+    int childCount = 0;
+    for (const auto& [cid, cand] : ranges) {
+        if (cid != id && cand.parentRangeId && *cand.parentRangeId == id) {
+            ++childCount;
+        }
+    }
     const QString disp = QtSessionBridge::toQString(app::formatTrainNumberRangeDisplay(it->second));
-    if (QMessageBox::question(this, QStringLiteral("确认删除号段"),
-                              QStringLiteral("确定删除号段“%1”吗？").arg(disp)) != QMessageBox::Yes) {
+    const QString prompt =
+        (childCount > 0)
+            ? QStringLiteral("确定删除号段“%1”吗？其名下 %2 个直接子号段将自动上提一级。")
+                  .arg(disp)
+                  .arg(childCount)
+            : QStringLiteral("确定删除号段“%1”吗？").arg(disp);
+    if (QMessageBox::question(this, QStringLiteral("确认删除号段"), prompt) != QMessageBox::Yes) {
         return;
     }
     const auto res = bridge_->execute(std::make_unique<app::DeleteTrainNumberRangeCommand>(id), false);
@@ -880,12 +988,13 @@ void BatchGenerateTrainsDialog::populateNumberRanges() {
     ScopedBoolGuard guard(populating_);
     const QString prevId = rangeCombo_->currentData().toString();
     const auto& doc = bridge_->document();
-    const auto ranges = sortedNumberRanges(doc);
+    const auto ranges = app::sortedNumberRangesHierarchical(doc);
 
     rangeCombo_->clear();
     for (const core::TrainNumberRange* r : ranges) {
-        rangeCombo_->addItem(QtSessionBridge::toQString(app::formatTrainNumberRangeDisplay(*r)),
-                             QtSessionBridge::toQString(r->id));
+        rangeCombo_->addItem(
+            QtSessionBridge::toQString(app::formatTrainNumberRangeTreeLabel(doc, *r)),
+            QtSessionBridge::toQString(r->id));
     }
     const int idx = rangeCombo_->findData(prevId);
     if (idx >= 0) {
@@ -2794,10 +2903,12 @@ void TrainsPage::onNewTrain() {
         const QString prev = rangeCombo->currentData().toString();
         QSignalBlocker b(rangeCombo);
         rangeCombo->clear();
-        const auto ranges = sortedNumberRanges(bridge_->document());
+        const auto& curDoc = bridge_->document();
+        const auto ranges = app::sortedNumberRangesHierarchical(curDoc);
         for (const core::TrainNumberRange* r : ranges) {
-            rangeCombo->addItem(QtSessionBridge::toQString(app::formatTrainNumberRangeDisplay(*r)),
-                                QtSessionBridge::toQString(r->id));
+            rangeCombo->addItem(
+                QtSessionBridge::toQString(app::formatTrainNumberRangeTreeLabel(curDoc, *r)),
+                QtSessionBridge::toQString(r->id));
         }
         const int idx = rangeCombo->findData(prev);
         if (idx >= 0) {
@@ -2830,10 +2941,8 @@ void TrainsPage::onNewTrain() {
             QMessageBox::warning(&dlg, QStringLiteral("号段分配失败"),
                                  QtSessionBridge::toQString(allocRes.errorMessage));
         }
-        auto rIt = curDoc.trainNumberRanges.find(rangeId);
-        if (rIt != curDoc.trainNumberRanges.end() && rIt->second.defaultTrainTypeId) {
-            const int tIdx = typeCombo->findData(
-                QtSessionBridge::toQString(*rIt->second.defaultTrainTypeId));
+        if (const auto effTypeId = curDoc.getEffectiveNumberRangeTrainTypeId(rangeId)) {
+            const int tIdx = typeCombo->findData(QtSessionBridge::toQString(*effTypeId));
             if (tIdx >= 0) {
                 typeCombo->setCurrentIndex(tIdx);
             }

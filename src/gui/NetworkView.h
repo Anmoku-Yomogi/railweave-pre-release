@@ -4,6 +4,10 @@
 
 #include <QGraphicsView>
 #include <QPointF>
+#include <QSet>
+
+class QFocusEvent;
+class QTimer;
 
 namespace railweave::gui {
 
@@ -32,6 +36,12 @@ public:
     void restoreViewStateFromLayout();
     void ensureViewportWithinScene();
 
+    /// 按视口像素偏移平移画布，以及支持 WASD 四向键盘平移（Shift 加速）。
+    void panByViewportPixels(double dx, double dy);
+    bool handlePanKeyPress(QKeyEvent* event);
+    bool handlePanKeyRelease(QKeyEvent* event);
+    void stopKeyboardPanning();
+
 signals:
     void mouseScenePosChanged(const QPointF& scenePos);
     void zoomChanged(double zoom);
@@ -44,13 +54,19 @@ protected:
     void mouseReleaseEvent(QMouseEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void keyReleaseEvent(QKeyEvent* event) override;
+    void focusOutEvent(QFocusEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
 
 private:
+    void onKeyboardPanTick();
+
     NetworkScene* networkScene_ = nullptr;
     QtSessionBridge* bridge_ = nullptr;
     bool panning_ = false;
     bool spacePressed_ = false;
+    bool panShiftHeld_ = false;
+    QSet<int> pressedPanKeys_;
+    QTimer* panTimer_ = nullptr;
     QPoint panStartPos_;
     int panStartHScroll_ = 0;
     int panStartVScroll_ = 0;

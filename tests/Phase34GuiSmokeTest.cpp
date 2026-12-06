@@ -20,6 +20,8 @@
 #include <QPushButton>
 #include <QTableWidget>
 #include <QTemporaryDir>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
 #include <cassert>
 #include <iostream>
 #include <memory>
@@ -346,6 +348,34 @@ int main(int argc, char* argv[]) {
         assert(!sbTtDlg.rightClickToggleStopPass(sbRow));
 
         assert(win.bridge()->undo().success);  // 撤销 sb_cd 插入
+    }
+
+    // 9. NetDia 主窗口标题与多层级车次号段树形弹窗验证
+    {
+        assert(win.windowTitle().startsWith(QStringLiteral("NetDia - ")));
+        TrainNumberRange kRoot{"nr_gui_k", "快速列车", "K", 1, 999, 1, 0,
+                               std::string("tt_local"), std::nullopt};
+        TrainNumberRange kChild{"nr_gui_kf", "快速", "K", 1, 199, 1, 0,
+                                std::nullopt, std::string("nr_gui_k")};
+        assert(win.bridge()->execute(std::make_unique<CreateTrainNumberRangeCommand>(kRoot), false).success);
+        assert(win.bridge()->execute(std::make_unique<CreateTrainNumberRangeCommand>(kChild), false).success);
+
+        TrainNumberRangeDialog nrDlg(win.bridge(), &win);
+        nrDlg.show();
+        QApplication::processEvents();
+        QTreeWidget* tree = nrDlg.rangeTree();
+        assert(tree != nullptr);
+        QTreeWidgetItem* kRootItem = nullptr;
+        for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+            QTreeWidgetItem* top = tree->topLevelItem(i);
+            if (top->data(0, Qt::UserRole).toString() == QStringLiteral("nr_gui_k")) {
+                kRootItem = top;
+                break;
+            }
+        }
+        assert(kRootItem != nullptr && kRootItem->childCount() == 1);
+        assert(kRootItem->child(0)->data(0, Qt::UserRole).toString() == QStringLiteral("nr_gui_kf"));
+        assert(kRootItem->child(0)->text(3).contains(QStringLiteral("(继承)")));
     }
 
     std::cout << "Phase34GuiSmokeTest: ALL PASSED\n";

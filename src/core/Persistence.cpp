@@ -604,6 +604,7 @@ JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
             llo["color"] = JsonValue(ll.color);
             llo["width"] = JsonValue(ll.width);
             llo["visible"] = JsonValue(ll.visible);
+            llo["useParentColor"] = JsonValue(ll.useParentColor);
             lineLayouts.push_back(JsonValue(std::move(llo)));
         }
         o["lineLayouts"] = JsonValue(std::move(lineLayouts));
@@ -645,6 +646,8 @@ JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
         const auto& nr = doc.trainNumberRanges.at(id);
         JsonObject o;
         o["id"] = JsonValue(nr.id);
+        o["parentRangeId"] =
+            nr.parentRangeId ? JsonValue(*nr.parentRangeId) : JsonValue(nullptr);
         o["label"] = JsonValue(nr.label);
         o["prefix"] = JsonValue(nr.prefix);
         o["startNumber"] = JsonValue(static_cast<int64_t>(nr.startNumber));
@@ -687,7 +690,7 @@ OperationResult<void> ProjectWriter::saveToFile(const ProjectDocument& doc,
 }
 
 std::string ProjectWriter::recoveryFilePath(const std::string& projectFilePath) {
-    return projectFilePath + ".rwrecovery";
+    return projectFilePath + ".ndrecovery";
 }
 
 OperationResult<void> ProjectWriter::saveRecoverySnapshot(const ProjectDocument& doc,
@@ -745,7 +748,7 @@ OperationResult<int> ProjectParser::migrateJsonIfNeeded(JsonValue& root) {
         return OperationResult<int>::fail(
             "UNSUPPORTED_FUTURE_SCHEMA",
             "Schema version " + std::to_string(version) +
-                " was created by a newer version of RailWeave.");
+                " was created by a newer version of NetDia.");
     }
 
     // 预留逐级向后兼容迁移入口：
@@ -1070,6 +1073,9 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
                     ll.color = getString(llItem, "color", "#000000");
                     if (const auto* v = llItem.find("width"); v && v->isNumber()) ll.width = v->asDouble();
                     if (const auto* v = llItem.find("visible"); v && v->isBool()) ll.visible = v->asBool();
+                    if (const auto* v = llItem.find("useParentColor"); v && v->isBool()) {
+                        ll.useParentColor = v->asBool();
+                    }
                     nl.lineLayouts[ll.lineId] = std::move(ll);
                 }
             }
@@ -1111,6 +1117,10 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
             if (!item.isObject()) continue;
             TrainNumberRange nr;
             nr.id = getString(item, "id");
+            if (const auto* v = item.find("parentRangeId");
+                v && v->isString() && !v->asString().empty()) {
+                nr.parentRangeId = v->asString();
+            }
             nr.label = getString(item, "label");
             nr.prefix = getString(item, "prefix");
             if (const auto* v = item.find("startNumber"); v && v->isInt()) {

@@ -591,4 +591,202 @@ LineStyleEnum ProjectDocument::getEffectiveTrainTypeLineStyle(const TrainTypeID&
     return it->second.lineStyle;
 }
 
+std::optional<TrainTypeID> ProjectDocument::getEffectiveNumberRangeTrainTypeId(
+    const NumberRangeID& rangeId) const {
+    std::unordered_set<NumberRangeID> visited;
+    NumberRangeID cur = rangeId;
+    while (!cur.empty() && visited.insert(cur).second) {
+        auto it = trainNumberRanges.find(cur);
+        if (it == trainNumberRanges.end()) {
+            break;
+        }
+        const TrainNumberRange& nr = it->second;
+        if (nr.defaultTrainTypeId && !nr.defaultTrainTypeId->empty() &&
+            trainTypes.count(*nr.defaultTrainTypeId) > 0) {
+            return nr.defaultTrainTypeId;
+        }
+        if (!nr.parentRangeId || nr.parentRangeId->empty()) {
+            break;
+        }
+        cur = *nr.parentRangeId;
+    }
+    return std::nullopt;
+}
+
+int ProjectDocument::getNumberRangeDepth(const NumberRangeID& rangeId) const {
+    std::unordered_set<NumberRangeID> visited;
+    int depth = 0;
+    NumberRangeID cur = rangeId;
+    while (!cur.empty() && visited.insert(cur).second) {
+        auto it = trainNumberRanges.find(cur);
+        if (it == trainNumberRanges.end() || !it->second.parentRangeId ||
+            it->second.parentRangeId->empty()) {
+            break;
+        }
+        if (trainNumberRanges.count(*it->second.parentRangeId) == 0) {
+            break;
+        }
+        ++depth;
+        cur = *it->second.parentRangeId;
+    }
+    return depth;
+}
+
+bool ProjectDocument::isNumberRangeDescendantOf(const NumberRangeID& candidateId,
+                                                const NumberRangeID& ancestorId) const {
+    if (candidateId.empty() || ancestorId.empty() || candidateId == ancestorId) {
+        return false;
+    }
+    std::unordered_set<NumberRangeID> visited;
+    NumberRangeID cur = candidateId;
+    while (!cur.empty() && visited.insert(cur).second) {
+        auto it = trainNumberRanges.find(cur);
+        if (it == trainNumberRanges.end() || !it->second.parentRangeId ||
+            it->second.parentRangeId->empty()) {
+            break;
+        }
+        if (*it->second.parentRangeId == ancestorId) {
+            return true;
+        }
+        cur = *it->second.parentRangeId;
+    }
+    return false;
+}
+
+std::optional<NumberRangeID> ProjectDocument::findMostSpecificNumberRange(
+    const std::string& trainNumber) const {
+    auto trimAscii = [](const std::string& s) {
+        std::size_t b = 0;
+        while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) {
+            ++b;
+        }
+        std::size_t e = s.size();
+        while (e > b &&
+               (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) {
+            --e;
+        }
+        return s.substr(b, e - b);
+    };
+    auto asciiLower = [](unsigned char c) {
+        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a') : c;
+    };
+    auto iequals = [&](const std::string& a, const std::string& b) {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (asciiLower(static_cast<unsigned char>(a[i])) !=
+                asciiLower(static_cast<unsigned char>(b[i]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const std::string trimmed = trimAscii(trainNumber);
+    if (trimmed.empty()) {
+        return std::nullopt;
+    }
+
+    std::optional<NumberRangeID> bestId;
+    int bestDepth = -1;
+    int bestSpan = 0;
+
+    for (const auto& [rid, r] : trainNumberRanges) {
+        if (trimmed.size() <= r.prefix.size()) continue;
+        if (!iequals(trimmed.substr(0, r.prefix.size()), r.prefix)) continue;
+        const std::string numPart = trimmed.substr(r.prefix.size());
+        bool allDigits = !numPart.empty();
+        for (unsigned char ch : numPart) {
+            if (ch < '0' || ch > '9') {
+                allDigits = false;
+                break;
+            }
+        }
+        if (!allDigits) continue;
+
+        int64_t val = 0;
+        bool overflow = false;
+        for (unsigned char ch : numPart) {
+            val = val * 10 + (ch - '0');
+            if (val > 100000000LL) {
+                overflow = true;
+                break;
+            }
+        }
+        if (overflow) continue;
+        const int num = static_cast<int>(val);
+        const int lo = std::min(r.startNumber, r.endNumber);
+        const int hi = std::max(r.startNumber, r.endNumber);
+        if (num < lo || num > hi) continue;
+        if (r.step > 1 && ((num - r.startNumber) % r.step) != 0) continue;
+
+        const int depth = getNumberRangeDepth(rid);
+        const int span = hi - lo;
+        const bool better =
+            !bestId.has_value() || depth > bestDepth ||
+            (depth == bestDepth && (span < bestSpan || (span == bestSpan && rid < *bestId)));
+        if (better) {
+            bestId = rid;
+            bestDepth = depth;
+            bestSpan = span;
+        }
+    }
+    return bestId;
+}
+
+bool ProjectDocument::isLineDescendantOf(const LineID& candidateId, const LineID& ancestorId) const {
+    if (candidateId.empty() || ancestorId.empty() || candidateId == ancestorId) {
+        return false;
+    }
+    std::unordered_set<LineID> visited;
+    LineID cur = candidateId;
+    while (!cur.empty() && visited.insert(cur).second) {
+        const Line* line = railwayNetwork.getLine(cur);
+        if (!line || !line->parentLineId || line->parentLineId->empty()) {
+            break;
+        }
+        if (*line->parentLineId == ancestorId) {
+            return true;
+        }
+        cur = *line->parentLineId;
+    }
+    return false;
+}
+
+std::string ProjectDocument::getEffectiveLineColor(const NetworkLayout& layout,
+                                                   const LineID& lineId) const {
+    std::unordered_set<LineID> visited;
+    std::string ownFallbackColor;
+    LineID cur = lineId;
+    while (!cur.empty() && visited.insert(cur).second) {
+        auto llIt = layout.lineLayouts.find(cur);
+        const Line* line = railwayNetwork.getLine(cur);
+        if (llIt != layout.lineLayouts.end() && !llIt->second.color.empty() &&
+            ownFallbackColor.empty()) {
+            ownFallbackColor = llIt->second.color;
+        }
+        const bool inheritParent =
+            (llIt != layout.lineLayouts.end() && llIt->second.useParentColor) &&
+            (line && line->parentLineId && !line->parentLineId->empty() &&
+             railwayNetwork.getLine(*line->parentLineId) != nullptr);
+        if (inheritParent) {
+            cur = *line->parentLineId;
+            continue;
+        }
+        if (llIt != layout.lineLayouts.end() && !llIt->second.color.empty()) {
+            return llIt->second.color;
+        }
+        break;
+    }
+    return ownFallbackColor.empty() ? std::string("#E60033") : ownFallbackColor;
+}
+
+std::string ProjectDocument::getEffectiveLineColor(const LayoutID& layoutId,
+                                                   const LineID& lineId) const {
+    auto it = networkLayouts.find(layoutId);
+    if (it == networkLayouts.end()) {
+        return "#E60033";
+    }
+    return getEffectiveLineColor(it->second, lineId);
+}
+
 }  // namespace railweave::core

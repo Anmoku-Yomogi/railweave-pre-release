@@ -2040,19 +2040,12 @@ void SchedulingWorkbench::onQuickNewTrain() {
         const QString prev = rangeCombo->currentData().toString();
         QSignalBlocker b(rangeCombo);
         rangeCombo->clear();
-        std::vector<const core::TrainNumberRange*> ranges;
-        for (const auto& [rid, r] : bridge_->document().trainNumberRanges) {
-            (void)rid;
-            ranges.push_back(&r);
-        }
-        std::sort(ranges.begin(), ranges.end(),
-                  [](const core::TrainNumberRange* a, const core::TrainNumberRange* b) {
-                      if (a->prefix != b->prefix) return a->prefix < b->prefix;
-                      return a->id < b->id;
-                  });
+        const auto& curDoc = bridge_->document();
+        const auto ranges = app::sortedNumberRangesHierarchical(curDoc);
         for (const core::TrainNumberRange* r : ranges) {
-            rangeCombo->addItem(QtSessionBridge::toQString(app::formatTrainNumberRangeDisplay(*r)),
-                                QtSessionBridge::toQString(r->id));
+            rangeCombo->addItem(
+                QtSessionBridge::toQString(app::formatTrainNumberRangeTreeLabel(curDoc, *r)),
+                QtSessionBridge::toQString(r->id));
         }
         const int idx = rangeCombo->findData(prev);
         if (idx >= 0) {
@@ -2085,10 +2078,8 @@ void SchedulingWorkbench::onQuickNewTrain() {
             QMessageBox::warning(&dlg, QStringLiteral("号段分配失败"),
                                  QtSessionBridge::toQString(allocRes.errorMessage));
         }
-        auto rIt = curDoc.trainNumberRanges.find(rangeId);
-        if (rIt != curDoc.trainNumberRanges.end() && rIt->second.defaultTrainTypeId) {
-            const int tIdx = typeCombo->findData(
-                QtSessionBridge::toQString(*rIt->second.defaultTrainTypeId));
+        if (const auto effTypeId = curDoc.getEffectiveNumberRangeTrainTypeId(rangeId)) {
+            const int tIdx = typeCombo->findData(QtSessionBridge::toQString(*effTypeId));
             if (tIdx >= 0) {
                 typeCombo->setCurrentIndex(tIdx);
             }
@@ -2229,19 +2220,11 @@ void SchedulingWorkbench::onDuplicateCurrentTrain() {
             QtSessionBridge::fromQString(rangeCombo->currentData().toString());
         QSignalBlocker b(rangeCombo);
         rangeCombo->clear();
-        std::vector<const core::TrainNumberRange*> ranges;
-        for (const auto& [rid, range] : bridge_->document().trainNumberRanges) {
-            (void)rid;
-            ranges.push_back(&range);
-        }
-        std::sort(ranges.begin(), ranges.end(),
-                  [](const core::TrainNumberRange* a, const core::TrainNumberRange* b) {
-                      if (a->prefix != b->prefix) return a->prefix < b->prefix;
-                      return a->id < b->id;
-                  });
+        const auto& curDoc = bridge_->document();
+        const auto ranges = app::sortedNumberRangesHierarchical(curDoc);
         for (const core::TrainNumberRange* r : ranges) {
             rangeCombo->addItem(
-                QtSessionBridge::toQString(app::formatTrainNumberRangeDisplay(*r)),
+                QtSessionBridge::toQString(app::formatTrainNumberRangeTreeLabel(curDoc, *r)),
                 QtSessionBridge::toQString(r->id));
         }
         if (!prevId.empty()) {

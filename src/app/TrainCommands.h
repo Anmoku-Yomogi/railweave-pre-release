@@ -345,6 +345,7 @@ public:
 private:
     core::NumberRangeID rangeId_;
     std::optional<core::TrainNumberRange> previous_;
+    std::vector<core::NumberRangeID> reparentedChildIds_;
 };
 
 // ============================================================================
@@ -356,6 +357,14 @@ std::vector<core::TrainNumberRange> defaultTrainNumberRanges();
 
 std::string formatTrainNumberInRange(const core::TrainNumberRange& range, int num);
 std::string formatTrainNumberRangeDisplay(const core::TrainNumberRange& range);
+
+/// 按多层级树形先序排列所有车次号段（顶层按前缀/起止排序，子号段紧随其父号段之后）。
+std::vector<const core::TrainNumberRange*> sortedNumberRangesHierarchical(
+    const core::ProjectDocument& doc);
+
+/// 生成带缩进前缀的多层级号段展示文案（例如 "  └ K1-K199 / 快速"）。
+std::string formatTrainNumberRangeTreeLabel(const core::ProjectDocument& doc,
+                                            const core::TrainNumberRange& range);
 
 /// 从指定号段中按顺序扫描并分配 count 个尚未被现有列车占用的车次号。
 core::OperationResult<std::vector<std::string>> allocateUnusedTrainNumbers(

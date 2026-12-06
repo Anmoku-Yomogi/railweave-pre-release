@@ -523,6 +523,7 @@ void NetworkScene::rebuildFromActiveLayout() {
     clear();
     stationItems_.clear();
     sectionItems_.clear();
+    lineBadgeItems_.clear();
 
     if (!bridge_) return;
     const core::NetworkLayout* layout = bridge_->activeLayout();
@@ -549,6 +550,7 @@ void NetworkScene::rebuildFromActiveLayout() {
         sectionItems_.insert(QtSessionBridge::toQString(secId), item);
     }
 
+    rebuildLineBadges();
     syncRouteOverlay();
     updateDynamicSceneRect();
     blocker.unblock();
@@ -616,6 +618,9 @@ void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events
     }
     for (const auto& secId : dirtySections) {
         syncSingleSection(secId);
+    }
+    if (!dirtyStations.empty() || !dirtySections.empty()) {
+        rebuildLineBadges();
     }
     refreshControlPointHandles();
     if (overlayDirty) {
@@ -1437,6 +1442,136 @@ void NetworkScene::scheduleAdaptiveLodRefresh() {
     }
 }
 
+void NetworkScene::rebuildLineBadges() {
+    for (auto it = lineBadgeItems_.begin(); it != lineBadgeItems_.end(); ++it) {
+        if (it.value()) {
+            removeItem(it.value());
+            delete it.value();
+        }
+    }
+    lineBadgeItems_.clear();
+
+    if (!bridge_ || !renderOptions_.showLineNames ||
+        renderOptions_.coloringMode != RenderOptions::ColoringMode::ByLine) {
+        return;
+    }
+    const core::NetworkLayout* layout = bridge_->activeLayout();
+    if (!layout) return;
+    const auto& doc = bridge_->document();
+    const auto& net = doc.railwayNetwork;
+
+    // 统计每条物理区间被多少可见线路使用，优先把线路标志放在独享区间上避免多线牌叠加在共线主干
+    std::unordered_map<core::SectionID, int> secUseCount;
+    for (const auto& [lid, ln] : net.lines()) {
+        if (renderOptions_.hiddenLines.count(lid) > 0) continue;
+        auto llIt = layout->lineLayouts.find(lid);
+        if (llIt != layout->lineLayouts.end() && !llIt->second.visible) continue;
+        for (const auto& sid : ln.sectionIds) {
+            ++secUseCount[sid];
+        }
+    }
+
+    std::vector<const core::Line*> lines;
+    lines.reserve(net.lines().size());
+    for (const auto& [lid, ln] : net.lines()) {
+        (void)lid;
+        lines.push_back(&ln);
+    }
+    std::sort(lines.begin(), lines.end(), [](const core::Line* a, const core::Line* b) {
+        if (a->name != b->name) return a->name < b->name;
+        return a->id < b->id;
+    });
+
+    for (const core::Line* line : lines) {
+        if (!line || line->name.empty() || line->sectionIds.empty()) continue;
+        if (renderOptions_.hiddenLines.count(line->id) > 0) continue;
+        auto llIt = layout->lineLayouts.find(line->id);
+        if (llIt != layout->lineLayouts.end() && !llIt->second.visible) continue;
+
+        auto pickBestAnchor = [&](bool exclusiveOnly) -> const core::Section* {
+            const core::Section* best = nullptr;
+            double bestLen = -1.0;
+            for (const auto& secId : line->sectionIds) {
+                SectionGraphicsItem* secItem = findSectionItem(secId);
+                if (!secItem || !secItem->isVisible()) continue;
+                if (exclusiveOnly && secUseCount[secId] > 1) continue;
+                const core::Section* sec = net.getSection(secId);
+                if (!sec) continue;
+                const QPointF a = stationCurrentPos(sec->startStationId);
+                const QPointF b = stationCurrentPos(sec->endStationId);
+                const double len = std::hypot(b.x() - a.x(), b.y() - a.y());
+                if (len > bestLen) {
+                    bestLen = len;
+                    best = sec;
+                }
+            }
+            return best;
+        };
+
+        const core::Section* anchorSec = pickBestAnchor(true);
+        if (!anchorSec) {
+            anchorSec = pickBestAnchor(false);
+        }
+        if (!anchorSec) continue;
+
+        const QPointF rawA = stationCurrentPos(anchorSec->startStationId);
+        const QPointF rawB = stationCurrentPos(anchorSec->endStationId);
+        double dx = rawB.x() - rawA.x();
+        double dy = rawB.y() - rawA.y();
+        const double len = std::hypot(dx, dy);
+        QPointF nrm(0.0, -1.0);
+        if (len > 1e-4) {
+            dx /= len;
+            dy /= len;
+            nrm = QPointF(dy, -dx);
+            if (nrm.y() > 0.35) {
+                nrm = -nrm;  // 优先向线上方偏移
+            }
+        }
+
+        double parallelOffset = 0.0;
+        std::vector<core::Offset2D> cps;
+        if (auto sclIt = layout->sectionLayouts.find(anchorSec->id);
+            sclIt != layout->sectionLayouts.end()) {
+            parallelOffset = sclIt->second.parallelOffset;
+            cps = sclIt->second.controlPoints;
+        }
+        const QPointF unitNormRaw = (len > 1e-4) ? QPointF(-dy, dx) : QPointF(0.0, 1.0);
+        const QPointF p0 = rawA + unitNormRaw * parallelOffset;
+        const QPointF p1 = rawB + unitNormRaw * parallelOffset;
+        QPointF midPt = 0.5 * (p0 + p1);
+        if (cps.size() == 1) {
+            const QPointF ctrl = midPt + QPointF(cps[0].x, cps[0].y);
+            midPt = 0.25 * p0 + 0.5 * ctrl + 0.25 * p1;
+        } else if (cps.size() >= 2) {
+            const QPointF c1 = p0 + (p1 - p0) / 3.0 + QPointF(cps[0].x, cps[0].y);
+            const QPointF c2 = p0 + 2.0 * (p1 - p0) / 3.0 + QPointF(cps[1].x, cps[1].y);
+            midPt = 0.125 * p0 + 0.375 * c1 + 0.375 * c2 + 0.125 * p1;
+        }
+
+        const QColor effCol(
+            QtSessionBridge::toQString(doc.getEffectiveLineColor(*layout, line->id)));
+        const bool hl =
+            renderOptions_.highlightedLineId && *renderOptions_.highlightedLineId == line->id;
+        const bool dim =
+            (renderOptions_.highlightedLineId && *renderOptions_.highlightedLineId != line->id) ||
+            renderOptions_.highlightedNetId.has_value();
+
+        QString parentLineName;
+        if (line->parentLineId && !line->parentLineId->empty()) {
+            if (const core::Line* parentLine = net.getLine(*line->parentLineId)) {
+                parentLineName = QtSessionBridge::toQString(parentLine->name);
+            }
+        }
+
+        auto* badge = new LineBadgeGraphicsItem(line->id);
+        badge->syncBadge(QtSessionBridge::toQString(line->name), effCol, midPt, nrm, hl, dim,
+                         renderOptions_.adaptiveLod, parentLineName);
+        addItem(badge);
+        lineBadgeItems_.insert(QtSessionBridge::toQString(line->id), badge);
+    }
+}
+
 void NetworkScene::refreshAdaptiveLodNow() {
     if (lodRefreshTimer_) {
         lodRefreshTimer_->stop();
@@ -1458,6 +1593,167 @@ void NetworkScene::refreshAdaptiveLodNow() {
                    : renderOptions_.showStationNames;
     };
 
+    auto segmentIntersectsRect = [](const QPointF& a, const QPointF& b, const QRectF& r) {
+        if (std::max(a.x(), b.x()) < r.left() || std::min(a.x(), b.x()) > r.right() ||
+            std::max(a.y(), b.y()) < r.top() || std::min(a.y(), b.y()) > r.bottom()) {
+            return false;
+        }
+        double t0 = 0.0;
+        double t1 = 1.0;
+        const double dx = b.x() - a.x();
+        const double dy = b.y() - a.y();
+        auto clip = [&](double p, double q) {
+            if (std::abs(p) < 1e-9) {
+                return q >= 0.0;
+            }
+            const double t = q / p;
+            if (p < 0.0) {
+                if (t > t1) return false;
+                if (t > t0) t0 = t;
+            } else {
+                if (t < t0) return false;
+                if (t < t1) t1 = t;
+            }
+            return true;
+        };
+        return clip(-dx, a.x() - r.left()) && clip(dx, r.right() - a.x()) &&
+               clip(-dy, a.y() - r.top()) && clip(dy, r.bottom() - a.y());
+    };
+
+    auto positionLineBadges = [&](const std::vector<QRectF>& occupiedScreenRects) {
+        if (lineBadgeItems_.isEmpty()) return;
+
+        std::vector<QRectF> allObstacles = occupiedScreenRects;
+        allObstacles.reserve(allObstacles.size() + static_cast<std::size_t>(stationItems_.size()) * 2);
+        const bool gatherVisibleLabels = allObstacles.empty();
+        for (auto it = stationItems_.cbegin(); it != stationItems_.cend(); ++it) {
+            const StationGraphicsItem* stItem = it.value();
+            if (!stItem || !stItem->isVisible()) continue;
+            const QPointF stScreen = stItem->pos() * zoom;
+            const qreal rDot =
+                (geomAdaptive ? stItem->dampedScreenRadius(zoom) : (8.0 * zoom)) + 7.0;
+            allObstacles.emplace_back(stScreen.x() - rDot, stScreen.y() - rDot,
+                                      rDot * 2.0, rDot * 2.0);
+            if (gatherVisibleLabels && stItem->labelItem() && stItem->labelItem()->isVisible()) {
+                const StationLabelItem* lbl = stItem->labelItem();
+                const QRectF br = lbl->boundingRect();
+                const QPointF lblScreen = (stItem->pos() + lbl->pos()) * zoom;
+                allObstacles.emplace_back(lblScreen.x() + br.x() * zoom - 3.0,
+                                          lblScreen.y() + br.y() * zoom - 3.0,
+                                          br.width() * zoom + 6.0, br.height() * zoom + 6.0);
+            }
+        }
+
+        std::vector<std::pair<QPointF, QPointF>> screenTrackSegs;
+        if (bridge_ && bridge_->activeLayout()) {
+            const auto& net = bridge_->document().railwayNetwork;
+            const auto& layout = *bridge_->activeLayout();
+            screenTrackSegs.reserve(static_cast<std::size_t>(sectionItems_.size()));
+            for (auto it = sectionItems_.cbegin(); it != sectionItems_.cend(); ++it) {
+                const SectionGraphicsItem* secItem = it.value();
+                if (!secItem || !secItem->isVisible()) continue;
+                const core::Section* sec = net.getSection(secItem->sectionId());
+                if (!sec) continue;
+                const QPointF a = stationCurrentPos(sec->startStationId);
+                const QPointF b = stationCurrentPos(sec->endStationId);
+                QPointF segA = a;
+                QPointF segB = b;
+                const double len = std::hypot(b.x() - a.x(), b.y() - a.y());
+                if (len > 1e-4) {
+                    if (auto sclIt = layout.sectionLayouts.find(sec->id);
+                        sclIt != layout.sectionLayouts.end()) {
+                        const double off = sclIt->second.parallelOffset;
+                        const QPointF nrm(-(b.y() - a.y()) / len, (b.x() - a.x()) / len);
+                        segA += nrm * off;
+                        segB += nrm * off;
+                    }
+                }
+                screenTrackSegs.emplace_back(segA * zoom, segB * zoom);
+            }
+        }
+
+        std::vector<LineBadgeGraphicsItem*> badges;
+        badges.reserve(static_cast<std::size_t>(lineBadgeItems_.size()));
+        for (auto it = lineBadgeItems_.begin(); it != lineBadgeItems_.end(); ++it) {
+            if (it.value()) badges.push_back(it.value());
+        }
+        std::sort(badges.begin(), badges.end(),
+                  [](const LineBadgeGraphicsItem* a, const LineBadgeGraphicsItem* b) {
+                      return a->lineId() < b->lineId();
+                  });
+
+        std::vector<QRectF> placedBadges;
+        for (LineBadgeGraphicsItem* badge : badges) {
+            badge->setCurrentZoom(zoom);
+            const QRectF br = badge->badgeRect();
+            const bool ignoreTx = badge->isEffectiveAdaptiveLod();
+            const QPointF n = badge->unitNormal();
+            const QPointF t(-n.y(), n.x());
+
+            // 根据线路走向与标志牌宽高计算沿法线方向的最小完全脱离距离
+            const qreal halfExtent =
+                std::abs(n.x()) * (br.width() * 0.5) + std::abs(n.y()) * (br.height() * 0.5);
+            const qreal clearPx = halfExtent + 18.0;
+            const qreal distScene = ignoreTx ? (clearPx / zoom) : clearPx;
+            const qreal tangScene =
+                ignoreTx ? ((br.width() * 0.35) / zoom) : (br.width() * 0.35);
+
+            auto makeScreenRect = [&](const QPointF& sceneCenter) {
+                const QPointF sc = sceneCenter * zoom;
+                if (ignoreTx) {
+                    return QRectF(sc.x() + br.x() - 3.0, sc.y() + br.y() - 3.0,
+                                  br.width() + 6.0, br.height() + 6.0);
+                }
+                return QRectF(sc.x() + br.x() * zoom - 3.0, sc.y() + br.y() * zoom - 3.0,
+                              br.width() * zoom + 6.0, br.height() * zoom + 6.0);
+            };
+            auto hitScore = [&](const QRectF& r) {
+                int score = 0;
+                for (const QRectF& occ : allObstacles) {
+                    if (occ.intersects(r)) score += 2;
+                }
+                for (const QRectF& pb : placedBadges) {
+                    if (pb.intersects(r)) score += 4;
+                }
+                for (const auto& seg : screenTrackSegs) {
+                    if (segmentIntersectsRect(seg.first, seg.second, r)) {
+                        score += 3;
+                    }
+                }
+                return score;
+            };
+
+            const std::array<qreal, 6> normalMults = {1.0, -1.0, 1.45, -1.45, 2.0, -2.0};
+            const std::array<qreal, 3> tangentMults = {0.0, 1.0, -1.0};
+
+            QPointF bestPos = badge->anchorPos() + n * distScene;
+            QRectF bestRect = makeScreenRect(bestPos);
+            int bestScore = std::numeric_limits<int>::max();
+
+            bool foundClean = false;
+            for (qreal nm : normalMults) {
+                for (qreal tm : tangentMults) {
+                    const QPointF cand =
+                        badge->anchorPos() + n * (distScene * nm) + t * (tangScene * tm);
+                    const QRectF candRect = makeScreenRect(cand);
+                    const int sc = hitScore(candRect);
+                    if (sc < bestScore) {
+                        bestScore = sc;
+                        bestPos = cand;
+                        bestRect = candRect;
+                        if (sc == 0) {
+                            foundClean = true;
+                            break;
+                        }
+                    }
+                }
+                if (foundClean) break;
+            }
+            badge->setPos(bestPos);
+            placedBadges.push_back(bestRect);
+        }
+    };
+
     if (!geomAdaptive && !labelLodActive) {
         for (auto it = stationItems_.cbegin(); it != stationItems_.cend(); ++it) {
             StationGraphicsItem* stItem = it.value();
@@ -1465,6 +1761,7 @@ void NetworkScene::refreshAdaptiveLodNow() {
             stItem->labelItem()->setCurrentZoom(zoom);
             stItem->labelItem()->setVisible(stItem->isVisible() && isLabelAllowed(stItem));
         }
+        positionLineBadges({});
         return;
     }
 
@@ -1547,6 +1844,7 @@ void NetworkScene::refreshAdaptiveLodNow() {
     }
 
     if (!geomAdaptive) {
+        positionLineBadges({});
         return;
     }
 
@@ -1588,6 +1886,7 @@ void NetworkScene::refreshAdaptiveLodNow() {
             placedScreenRects.push_back(testRect);
         }
     }
+    positionLineBadges(placedScreenRects);
 }
 
 void NetworkScene::drawBackground(QPainter* painter, const QRectF& rect) {

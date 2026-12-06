@@ -11,6 +11,7 @@
 #include "gui/NetworkScene.h"
 #include "gui/NetworkView.h"
 #include "gui/NimbyOcrDialog.h"
+#include "gui/NimbySaveImportDialog.h"
 #include "gui/Oud2ImportDialogs.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/RoutePanel.h"
@@ -81,7 +82,7 @@ QString toolHintText(EditorTool tool) {
         case EditorTool::PickRoute:
             return QStringLiteral("选点构路：在画布点选起终点或途经站以生成路径，Esc 退出");
         case EditorTool::Pan:
-            return QStringLiteral("平移：左键或中键拖拽平移画布");
+            return QStringLiteral("移动：左键或中键拖拽平移画布，也可使用 WASD 键四向移动（Shift 加速）");
     }
     return QString();
 }
@@ -139,6 +140,11 @@ public:
         setFixedSize(56, 48);
         setCheckable(true);
         setCursor(Qt::PointingHandCursor);
+        connect(this, &QToolButton::clicked, this, [this](bool) {
+            if (smartSelectSlot_ && onPrimaryClick_) {
+                onPrimaryClick_();
+            }
+        });
     }
 
     void setOnPrimaryClick(std::function<void()> cb) { onPrimaryClick_ = std::move(cb); }
@@ -200,6 +206,7 @@ private:
 }  // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
+    setWindowIcon(IconFactory::makeAppIcon());
     resize(1360, 860);
 
     setStyleSheet(QStringLiteral(
@@ -1164,6 +1171,9 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void MainWindow::keyPressEvent(QKeyEvent* event) {
+    if (workspaceMode_ == WorkspaceMode::Network && view_ && view_->handlePanKeyPress(event)) {
+        return;
+    }
     if (event->key() == Qt::Key_Escape && secondaryDrawer_ && secondaryDrawer_->isVisible() &&
         scene_ && scene_->toolMode() == EditorTool::Select) {
         closeSecondaryDrawer();
@@ -1171,6 +1181,13 @@ void MainWindow::keyPressEvent(QKeyEvent* event) {
         return;
     }
     QMainWindow::keyPressEvent(event);
+}
+
+void MainWindow::keyReleaseEvent(QKeyEvent* event) {
+    if (workspaceMode_ == WorkspaceMode::Network && view_ && view_->handlePanKeyRelease(event)) {
+        return;
+    }
+    QMainWindow::keyReleaseEvent(event);
 }
 
 void MainWindow::setWorkspaceMode(WorkspaceMode mode) {
@@ -1209,9 +1226,9 @@ void MainWindow::syncLeftRailToolSlot(EditorTool tool) {
             btn->setChecked(on);
         }
     };
+    const bool isPanGrp = (tool == EditorTool::Pan);
     const bool isSelectGrp =
-        (tool == EditorTool::Select || tool == EditorTool::SlideAlongSection ||
-         tool == EditorTool::Pan);
+        (tool == EditorTool::Select || tool == EditorTool::SlideAlongSection);
     const bool isStationGrp =
         (tool == EditorTool::AddStation || tool == EditorTool::AddSignalBox ||
          tool == EditorTool::SplitSection);
@@ -1220,6 +1237,7 @@ void MainWindow::syncLeftRailToolSlot(EditorTool tool) {
     const bool isLineGrp = (tool == EditorTool::BuildLine || tool == EditorTool::ExtendLine ||
                             tool == EditorTool::PickRoute);
 
+    setSlotChecked(btnSlotPan_, isPanGrp);
     setSlotChecked(btnSlotSelect_, isSelectGrp);
     setSlotChecked(btnSlotStation_, isStationGrp);
     setSlotChecked(btnSlotSection_, isSectionGrp);
@@ -1227,15 +1245,15 @@ void MainWindow::syncLeftRailToolSlot(EditorTool tool) {
 
     const QColor normalCol("#475569");
     const QColor activeCol("#E60033");
+    if (btnSlotPan_) {
+        btnSlotPan_->setIcon(IconFactory::make(IconId::Pan, normalCol, activeCol));
+    }
     if (btnSlotSelect_) {
         IconId ic = IconId::Select;
-        QString tip = QStringLiteral("选择与移动 (Esc) — 单击/框选元素并智能吸附移动；点击右下角展开子工具");
+        QString tip = QStringLiteral("选择 (Esc) — 单击/框选元素并智能吸附移动；点击右下角展开沿区间滑动");
         if (tool == EditorTool::SlideAlongSection) {
             ic = IconId::SlideAlongSection;
             tip = QStringLiteral("沿区间滑动 (M) — 锁定车站沿相连区间延长线移动");
-        } else if (tool == EditorTool::Pan) {
-            ic = IconId::Pan;
-            tip = QStringLiteral("平移画布 (空格/中键) — 拖拽平移画布");
         }
         btnSlotSelect_->setIcon(IconFactory::make(ic, normalCol, activeCol));
         btnSlotSelect_->setToolTip(tip);
@@ -1359,6 +1377,9 @@ void MainWindow::setupActionsMenusAndBars() {
                         &MainWindow::onImportOud2Network);
     fileMenu->addAction(QStringLiteral("导入 .oud2 车次与跨线合成..."), this,
                         &MainWindow::onImportOud2Trains);
+    actImportNimbyStations_ = fileMenu->addAction(
+        QStringLiteral("由 NIMBY Rails 导入车站..."), this,
+        &MainWindow::onImportNimbyStations);
     fileMenu->addAction(QStringLiteral("NIMBY Rails 截图 OCR 导入..."), this,
                         &MainWindow::onImportNimbyOcr);
     fileMenu->addSeparator();
@@ -1642,6 +1663,14 @@ void MainWindow::setupActionsMenusAndBars() {
         updateRenderOpts([on](RenderOptions& opts) { opts.showStationNames = on; });
     });
 
+    actShowLineNames_ = viewMenu_->addAction(QStringLiteral("显示线路名称"));
+    actShowLineNames_->setCheckable(true);
+    actShowLineNames_->setChecked(true);
+    actShowLineNames_->setProperty("stayOpen", true);
+    connect(actShowLineNames_, &QAction::toggled, this, [updateRenderOpts](bool on) {
+        updateRenderOpts([on](RenderOptions& opts) { opts.showLineNames = on; });
+    });
+
     actShowSignalBoxes_ = viewMenu_->addAction(QStringLiteral("显示信号场"));
     actShowSignalBoxes_->setCheckable(true);
     actShowSignalBoxes_->setChecked(true);
@@ -1776,15 +1805,15 @@ void MainWindow::setupActionsMenusAndBars() {
         return act;
     };
 
-    actSelect_ = makeTool(IconId::Select, QStringLiteral("选择与移动"),
-                          QStringLiteral("选择与移动 (Esc) — 单击/框选元素并智能吸附移动"),
+    actSelect_ = makeTool(IconId::Select, QStringLiteral("选择工具"),
+                          QStringLiteral("选择 (Esc) — 单击/框选元素并智能吸附移动"),
                           EditorTool::Select);
     actSlideAlongSection_ =
         makeTool(IconId::SlideAlongSection, QStringLiteral("沿区间滑动"),
                  QStringLiteral("沿区间滑动 (M) — 锁定车站沿连接区间延长线移动"),
                  EditorTool::SlideAlongSection);
-    actPan_ = makeTool(IconId::Pan, QStringLiteral("平移画布"),
-                       QStringLiteral("平移画布 (空格/中键) — 左键拖拽平移画布"), EditorTool::Pan);
+    actPan_ = makeTool(IconId::Pan, QStringLiteral("移动画布"),
+                       QStringLiteral("移动画布 (H / 空格 / 中键 / WASD) — 左键拖拽平移画布"), EditorTool::Pan);
     actAddStation_ = makeTool(IconId::AddStation, QStringLiteral("添加车站"),
                               QStringLiteral("添加车站 — 在画布单击放置新普通/枢纽车站"),
                               EditorTool::AddStation);
@@ -1840,16 +1869,29 @@ void MainWindow::setupActionsMenusAndBars() {
     const QColor railNormal("#475569");
     const QColor railActive("#E60033");
 
+    auto* slotPanBtn = new RailSlotButton(false, false, leftRail_);
+    slotPanBtn->setText(QStringLiteral("移动"));
+    slotPanBtn->setIcon(IconFactory::make(IconId::Pan, railNormal, railActive));
+    slotPanBtn->setToolTip(QStringLiteral("移动画布 (H / 空格 / 中键 / WASD) — 左键拖拽平移画布"));
+    connect(slotPanBtn, &QToolButton::clicked, this, [this]() {
+        actPan_->trigger();
+        if (view_) view_->setFocus();
+    });
+    btnSlotPan_ = slotPanBtn;
+    leftLayout->addWidget(btnSlotPan_, 0, Qt::AlignHCenter);
+
     auto* drawMenuSelect = new QMenu(leftRail_);
     drawMenuSelect->addAction(actSelect_);
     drawMenuSelect->addAction(actSlideAlongSection_);
-    drawMenuSelect->addAction(actPan_);
 
     auto* slotSelectBtn = new RailSlotButton(true, true, leftRail_);
     slotSelectBtn->setText(QStringLiteral("选择"));
     slotSelectBtn->setIcon(IconFactory::make(IconId::Select, railNormal, railActive));
     slotSelectBtn->setMenu(drawMenuSelect);
-    slotSelectBtn->setOnPrimaryClick([this]() { actSelect_->trigger(); });
+    slotSelectBtn->setOnPrimaryClick([this]() {
+        actSelect_->trigger();
+        if (view_) view_->setFocus();
+    });
     btnSlotSelect_ = slotSelectBtn;
     leftLayout->addWidget(btnSlotSelect_, 0, Qt::AlignHCenter);
 
@@ -2052,7 +2094,7 @@ void MainWindow::updateWindowTitleAndActions() {
             ? QStringLiteral("未命名工程")
             : QFileInfo(QtSessionBridge::toQString(sess.filePath())).fileName();
     const QString dirtyMark = sess.isDirty() ? QStringLiteral("*") : QString();
-    setWindowTitle(QStringLiteral("RailWeave - %1%2").arg(fileTitle, dirtyMark));
+    setWindowTitle(QStringLiteral("NetDia - %1%2").arg(fileTitle, dirtyMark));
 
     actUndo_->setEnabled(sess.canUndo());
     actUndo_->setToolTip(sess.canUndo()
@@ -2114,8 +2156,8 @@ void MainWindow::onNewProject() {
 void MainWindow::onOpenProject() {
     if (!confirmDiscardIfDirty()) return;
     const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("打开 RailWeave 工程"), QString(),
-        QStringLiteral("RailWeave 工程 (*.rwproj *.json);;所有文件 (*.*)"));
+        this, QStringLiteral("打开 NetDia 工程"), QString(),
+        QStringLiteral("NetDia 工程 (*.ndproj *.rwproj *.json);;所有文件 (*.*)"));
     if (path.isEmpty()) return;
     openProjectFile(path);
 }
@@ -2124,14 +2166,19 @@ bool MainWindow::openProjectFile(const QString& filePath, bool promptForRecovery
     QString pathToLoad = filePath;
     const QString recoveryPath = QtSessionBridge::toQString(
         persistence::ProjectWriter::recoveryFilePath(QtSessionBridge::fromQString(filePath)));
+    const QString legacyRecoveryPath = filePath + QStringLiteral(".rwrecovery");
+    const QString activeRecoveryPath = QFileInfo::exists(recoveryPath)
+                                           ? recoveryPath
+                                           : (QFileInfo::exists(legacyRecoveryPath) ? legacyRecoveryPath
+                                                                                     : QString());
     if (promptForRecovery && QGuiApplication::platformName() != QStringLiteral("offscreen") &&
-        QFileInfo::exists(recoveryPath)) {
+        !activeRecoveryPath.isEmpty()) {
         const auto ans = QMessageBox::question(
             this, QStringLiteral("发现自动恢复快照"),
             QStringLiteral("检测到该工程存在未清理的自动恢复文件，是否恢复上次未保存的快照？"),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
         if (ans == QMessageBox::Yes) {
-            pathToLoad = recoveryPath;
+            pathToLoad = activeRecoveryPath;
         }
     }
 
@@ -2141,7 +2188,7 @@ bool MainWindow::openProjectFile(const QString& filePath, bool promptForRecovery
                               QtSessionBridge::toQString(res.errorMessage));
         return false;
     }
-    if (pathToLoad == recoveryPath) {
+    if (!activeRecoveryPath.isEmpty() && pathToLoad == activeRecoveryPath) {
         bridge_->session().setFilePath(QtSessionBridge::fromQString(filePath));
         bridge_->session().markDirty();
     }
@@ -2170,8 +2217,8 @@ bool MainWindow::onSaveProject() {
 
 bool MainWindow::onSaveProjectAs() {
     const QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("另存为 RailWeave 工程"), QStringLiteral("project.rwproj"),
-        QStringLiteral("RailWeave 工程 (*.rwproj);;JSON 文件 (*.json)"));
+        this, QStringLiteral("另存为 NetDia 工程"), QStringLiteral("project.ndproj"),
+        QStringLiteral("NetDia 工程 (*.ndproj);;兼容旧版工程 (*.rwproj);;JSON 文件 (*.json)"));
     if (path.isEmpty()) return false;
     view_->saveViewStateToLayout();
     auto res = bridge_->saveAs(path);
@@ -2257,6 +2304,23 @@ void MainWindow::onImportOud2Trains() {
     }
 }
 
+void MainWindow::onImportNimbyStations() {
+    if (!bridge_ || !scene_ || !view_) return;
+    const bool wasEmpty = bridge_->document().railwayNetwork.stations().empty();
+    const QPointF center = view_->viewport()
+                               ? view_->mapToScene(view_->viewport()->rect().center())
+                               : QPointF(0.0, 0.0);
+    NimbySaveImportDialog dlg(bridge_, scene_->defaultNewStationLevel(), center, this);
+    if (dlg.exec() == QDialog::Accepted) {
+        if (wasEmpty) {
+            view_->fitToContent();
+        }
+        statusBar()->showMessage(
+            QStringLiteral("已由 NIMBY Rails 导入 %1 座增量车站").arg(dlg.importedStationCount()),
+            4500);
+    }
+}
+
 void MainWindow::onImportNimbyOcr() {
     NimbyOcrReviewDialog dlg(bridge_, this);
     if (dlg.exec() == QDialog::Accepted) {
@@ -2335,6 +2399,7 @@ void MainWindow::syncViewMenuFromRenderOptions() {
         act->setChecked(val);
     };
     syncAct(actShowStationNames_, opts.showStationNames);
+    syncAct(actShowLineNames_, opts.showLineNames);
     syncAct(actShowSignalBoxes_, opts.showSignalBoxes);
     syncAct(actShowSignalBoxNames_, opts.showSignalBoxNames);
     syncAct(actAbbreviateSignalBoxNames_, opts.abbreviateSignalBoxNames);
@@ -2392,11 +2457,9 @@ void MainWindow::rebuildLineFilterMenu() {
     for (const core::Line* ln : sortedLines) {
         QColor swatchColor("#E60033");
         if (activeLayout) {
-            if (auto llIt = activeLayout->lineLayouts.find(ln->id);
-                llIt != activeLayout->lineLayouts.end()) {
-                QColor c(QtSessionBridge::toQString(llIt->second.color));
-                if (c.isValid()) swatchColor = c;
-            }
+            const QColor c(QtSessionBridge::toQString(
+                bridge_->document().getEffectiveLineColor(*activeLayout, ln->id)));
+            if (c.isValid()) swatchColor = c;
         }
         QAction* lineAct = lineFilterMenu_->addAction(
             makeLineSwatchIcon(swatchColor), QtSessionBridge::toQString(ln->name));
@@ -2479,8 +2542,12 @@ void MainWindow::openSignalBoxEditor(const core::StationID& stationId) {
 }
 
 void MainWindow::addRecentFile(const QString& filePath) {
-    QSettings settings(QStringLiteral("RailWeave"), QStringLiteral("RailWeaveEditor"));
+    QSettings settings(QStringLiteral("NetDia"), QStringLiteral("NetDia"));
     QStringList files = settings.value(QStringLiteral("recentFiles")).toStringList();
+    if (files.isEmpty()) {
+        QSettings legacy(QStringLiteral("RailWeave"), QStringLiteral("RailWeaveEditor"));
+        files = legacy.value(QStringLiteral("recentFiles")).toStringList();
+    }
     files.removeAll(filePath);
     files.prepend(filePath);
     while (files.size() > 8) files.removeLast();
@@ -2491,8 +2558,12 @@ void MainWindow::addRecentFile(const QString& filePath) {
 void MainWindow::updateRecentFilesMenu() {
     if (!recentFilesMenu_) return;
     recentFilesMenu_->clear();
-    QSettings settings(QStringLiteral("RailWeave"), QStringLiteral("RailWeaveEditor"));
-    const QStringList files = settings.value(QStringLiteral("recentFiles")).toStringList();
+    QSettings settings(QStringLiteral("NetDia"), QStringLiteral("NetDia"));
+    QStringList files = settings.value(QStringLiteral("recentFiles")).toStringList();
+    if (files.isEmpty()) {
+        QSettings legacy(QStringLiteral("RailWeave"), QStringLiteral("RailWeaveEditor"));
+        files = legacy.value(QStringLiteral("recentFiles")).toStringList();
+    }
     if (files.isEmpty()) {
         recentFilesMenu_->addAction(QStringLiteral("(无)"))->setEnabled(false);
         return;

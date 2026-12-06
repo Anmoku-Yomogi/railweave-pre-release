@@ -73,6 +73,7 @@ public:
     QMenu* viewMenu() const { return viewMenu_; }
     QMenu* lineFilterMenu() const { return lineFilterMenu_; }
     QAction* showStationNamesAction() const { return actShowStationNames_; }
+    QAction* showLineNamesAction() const { return actShowLineNames_; }
     QAction* showSignalBoxesAction() const { return actShowSignalBoxes_; }
     QAction* showSignalBoxNamesAction() const { return actShowSignalBoxNames_; }
     QAction* abbreviateSignalBoxNamesAction() const { return actAbbreviateSignalBoxNames_; }
@@ -89,17 +90,22 @@ public:
     MinimapWidget* minimap() const { return minimap_; }
     QWidget* extendLineBar() const { return extendLineBar_; }
     Oud2SessionCache* oud2SessionCache() const { return oud2Cache_.get(); }
+    QAction* importNimbyStationsAction() const { return actImportNimbyStations_; }
+    QToolButton* panToolSlotButton() const { return btnSlotPan_; }
+    QToolButton* selectToolSlotButton() const { return btnSlotSelect_; }
 
 protected:
     void closeEvent(QCloseEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
+    void keyReleaseEvent(QKeyEvent* event) override;
 
 private slots:
     void onNewProject();
     void onOpenProject();
     void onImportOud2Network();
     void onImportOud2Trains();
+    void onImportNimbyStations();
     void onImportNimbyOcr();
     void onCalibrateRunTimes();
     void onShowGlobalConflicts();
@@ -160,6 +166,7 @@ private:
     QHash<QString, QPointer<TimetableEditorDialog>> openTimetableDialogs_;
 
     QFrame* leftRail_ = nullptr;
+    QToolButton* btnSlotPan_ = nullptr;
     QToolButton* btnSlotSelect_ = nullptr;
     QToolButton* btnSlotStation_ = nullptr;
     QToolButton* btnSlotSection_ = nullptr;
@@ -225,6 +232,7 @@ private:
 
     QAction* actUndo_ = nullptr;
     QAction* actRedo_ = nullptr;
+    QAction* actImportNimbyStations_ = nullptr;
     QAction* actSettings_ = nullptr;
     QMenu* viewMenu_ = nullptr;
     QMenu* lineFilterMenu_ = nullptr;
@@ -232,6 +240,7 @@ private:
     QAction* actShowGrid_ = nullptr;
     QAction* actSnapGrid_ = nullptr;
     QAction* actShowStationNames_ = nullptr;
+    QAction* actShowLineNames_ = nullptr;
     QAction* actShowSignalBoxes_ = nullptr;
     QAction* actShowSignalBoxNames_ = nullptr;
     QAction* actAbbreviateSignalBoxNames_ = nullptr;

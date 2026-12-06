@@ -2,6 +2,7 @@
 
 #include <QColor>
 #include <QIcon>
+#include <QString>
 
 namespace railweave::gui {
 
@@ -74,6 +75,12 @@ public:
     static QIcon make(IconId id,
                       const QColor& normalColor = QColor("#334155"),
                       const QColor& onColor = QColor("#FFFFFF"));
+
+    /// 生成 NetDia 清新浅色系应用图标（含多尺寸位图，用于主窗口/任务栏）。
+    static QIcon makeAppIcon();
+
+    /// 将当前应用图标导出为 Windows 多分辨率 .ico 文件（16~256 px PNG 帧封装）。
+    static bool writeAppIcoFile(const QString& filePath);
 };
 
 }  // namespace railweave::gui

@@ -1,9 +1,19 @@
 #include "gui/IconFactory.h"
 
+#include <QBuffer>
+#include <QByteArray>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QImage>
+#include <QLinearGradient>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
 #include <QPolygonF>
+#include <QtEndian>
+#include <array>
+#include <vector>
 
 namespace railweave::gui {
 
@@ -17,12 +27,22 @@ void drawIconShape(QPainter& p, IconId id, const QColor& fg) {
 
     switch (id) {
         case IconId::Select: {
+            // 鼠标顶部矩形框 + 右下斜指鼠标箭头（框选/选择）
+            QPen boxPen(fg, 1.55, Qt::CustomDashLine, Qt::RoundCap, Qt::RoundJoin);
+            boxPen.setDashPattern({2.8, 2.2});
+            p.setPen(boxPen);
+            p.setBrush(QColor(fg.red(), fg.green(), fg.blue(), 18));
+            p.drawRoundedRect(QRectF(3.5, 3.0, 14.0, 9.5), 1.5, 1.5);
+
             QPolygonF arrow;
-            arrow << QPointF(6, 4) << QPointF(6, 18) << QPointF(10, 14.5)
-                  << QPointF(13.5, 20) << QPointF(15.5, 19) << QPointF(12, 13.5)
-                  << QPointF(17, 13.5);
+            arrow << QPointF(11.5, 9.5) << QPointF(11.5, 20.0) << QPointF(14.3, 17.4)
+                  << QPointF(16.8, 21.5) << QPointF(18.5, 20.6) << QPointF(16.0, 16.5)
+                  << QPointF(19.8, 16.5);
+            p.setPen(QPen(Qt::white, 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.setBrush(Qt::NoBrush);
+            p.drawPolygon(arrow);
             p.setBrush(fg);
-            p.setPen(QPen(fg, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.setPen(QPen(fg, 1.1, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             p.drawPolygon(arrow);
             break;
         }
@@ -43,16 +63,14 @@ void drawIconShape(QPainter& p, IconId id, const QColor& fg) {
             break;
         }
         case IconId::Pan: {
-            p.drawLine(12, 4, 12, 20);
-            p.drawLine(4, 12, 20, 12);
-            p.drawLine(9.5, 6.5, 12, 4);
-            p.drawLine(14.5, 6.5, 12, 4);
-            p.drawLine(9.5, 17.5, 12, 20);
-            p.drawLine(14.5, 17.5, 12, 20);
-            p.drawLine(6.5, 9.5, 4, 12);
-            p.drawLine(6.5, 14.5, 4, 12);
-            p.drawLine(17.5, 9.5, 20, 12);
-            p.drawLine(17.5, 14.5, 20, 12);
+            // 直接使用纯鼠标箭头图标作为“移动”工具图标
+            QPolygonF arrow;
+            arrow << QPointF(6, 4) << QPointF(6, 18) << QPointF(10, 14.5)
+                  << QPointF(13.5, 20) << QPointF(15.5, 19) << QPointF(12, 13.5)
+                  << QPointF(17, 13.5);
+            p.setBrush(fg);
+            p.setPen(QPen(fg, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawPolygon(arrow);
             break;
         }
         case IconId::AddStation: {
@@ -559,6 +577,151 @@ QIcon IconFactory::make(IconId id, const QColor& normalColor, const QColor& onCo
     icon.addPixmap(renderPixmap(id, onColor), QIcon::Normal, QIcon::On);
     icon.addPixmap(renderPixmap(id, QColor("#CBD5E1")), QIcon::Disabled, QIcon::Off);
     return icon;
+}
+
+namespace {
+
+void drawNetDiaAppLogo(QPainter& p, int pixelSize) {
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const qreal s = static_cast<qreal>(pixelSize) / 64.0;
+    p.scale(s, s);
+
+    // 1. 清新浅色圆角底卡（纯白 -> 晴空淡蓝渐层 + 天蓝轻描边）
+    const QRectF cardRect(3.0, 3.0, 58.0, 58.0);
+    QPainterPath cardPath;
+    cardPath.addRoundedRect(cardRect, 14.5, 14.5);
+
+    QLinearGradient bgGrad(3.0, 3.0, 61.0, 61.0);
+    bgGrad.setColorAt(0.0, QColor("#FFFFFF"));
+    bgGrad.setColorAt(0.55, QColor("#F5FAFF"));
+    bgGrad.setColorAt(1.0, QColor("#E6F4FE"));
+    p.setPen(QPen(QColor("#BAE6FD"), 2.0));
+    p.setBrush(bgGrad);
+    p.drawPath(cardPath);
+
+    // 2. 内部极淡运行图底纹横线
+    p.save();
+    p.setClipPath(cardPath);
+    p.setPen(QPen(QColor("#E0F2FE"), 1.3));
+    p.drawLine(QPointF(4.0, 20.0), QPointF(60.0, 20.0));
+    p.drawLine(QPointF(4.0, 32.0), QPointF(60.0, 32.0));
+    p.drawLine(QPointF(4.0, 44.0), QPointF(60.0, 44.0));
+    p.restore();
+
+    // 3. “N” 字铁路路网 + 运行图斜线意象（天蓝 / 柔粉平行副线 / 薄荷青 / 亮珊瑚红）
+    // 左竖线：#0EA5E9 天蓝
+    p.setPen(QPen(QColor("#0EA5E9"), 5.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.drawLine(QPointF(18.0, 47.5), QPointF(18.0, 16.5));
+
+    // 右竖线：#14B8A6 清新薄荷青
+    p.setPen(QPen(QColor("#14B8A6"), 5.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.drawLine(QPointF(46.0, 47.5), QPointF(46.0, 16.5));
+
+    // 平行副运行线：淡粉 #FDA4AF，呼应列车平行运行带感
+    p.setPen(QPen(QColor("#FDA4AF"), 2.6, Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(QPointF(24.0, 17.0), QPointF(45.5, 41.0));
+
+    // 主对角运行斜线：亮珊瑚红 #E60033
+    p.setPen(QPen(QColor("#E60033"), 5.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.drawLine(QPointF(18.0, 16.5), QPointF(46.0, 47.5));
+
+    // 4. 站点圆环节点（白芯彩边，清新通透）
+    auto drawNode = [&](QPointF c, qreal r, const QColor& ring, qreal w) {
+        p.setPen(QPen(ring, w, Qt::SolidLine, Qt::RoundCap));
+        p.setBrush(QColor("#FFFFFF"));
+        p.drawEllipse(c, r, r);
+    };
+    drawNode(QPointF(18.0, 47.5), 4.2, QColor("#0EA5E9"), 2.5);
+    drawNode(QPointF(46.0, 16.5), 4.2, QColor("#14B8A6"), 2.5);
+    drawNode(QPointF(32.0, 32.0), 3.1, QColor("#E60033"), 2.2);
+    drawNode(QPointF(18.0, 16.5), 5.0, QColor("#E60033"), 2.8);
+    drawNode(QPointF(46.0, 47.5), 5.0, QColor("#E60033"), 2.8);
+}
+
+QImage renderAppLogoImage(int pixelSize) {
+    QImage img(pixelSize, pixelSize, QImage::Format_ARGB32);
+    img.fill(Qt::transparent);
+    QPainter p(&img);
+    drawNetDiaAppLogo(p, pixelSize);
+    return img;
+}
+
+}  // namespace
+
+QIcon IconFactory::makeAppIcon() {
+    static constexpr std::array<int, 7> kSizes = {16, 24, 32, 48, 64, 128, 256};
+    QIcon icon;
+    for (int sz : kSizes) {
+        icon.addPixmap(QPixmap::fromImage(renderAppLogoImage(sz)));
+    }
+    return icon;
+}
+
+bool IconFactory::writeAppIcoFile(const QString& filePath) {
+    static constexpr std::array<int, 7> kSizes = {16, 24, 32, 48, 64, 128, 256};
+    struct Frame {
+        int size = 0;
+        QByteArray pngBytes;
+    };
+    std::vector<Frame> frames;
+    frames.reserve(kSizes.size());
+
+    for (int sz : kSizes) {
+        QByteArray bytes;
+        QBuffer buf(&bytes);
+        if (!buf.open(QIODevice::WriteOnly)) {
+            return false;
+        }
+        const QImage img = renderAppLogoImage(sz);
+        if (!img.save(&buf, "PNG")) {
+            return false;
+        }
+        frames.push_back(Frame{sz, std::move(bytes)});
+    }
+
+    QFileInfo fi(filePath);
+    if (!fi.dir().exists()) {
+        QDir().mkpath(fi.dir().absolutePath());
+    }
+
+    QFile f(filePath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+
+    auto writeU16 = [&](quint16 v) {
+        uchar b[2];
+        qToLittleEndian(v, b);
+        f.write(reinterpret_cast<const char*>(b), 2);
+    };
+    auto writeU32 = [&](quint32 v) {
+        uchar b[4];
+        qToLittleEndian(v, b);
+        f.write(reinterpret_cast<const char*>(b), 4);
+    };
+
+    const quint16 count = static_cast<quint16>(frames.size());
+    writeU16(0);      // Reserved
+    writeU16(1);      // Type: 1 = ICO
+    writeU16(count);  // Image count
+
+    quint32 offset = 6u + static_cast<quint32>(count) * 16u;
+    for (const Frame& fr : frames) {
+        const uchar dim = (fr.size >= 256) ? 0 : static_cast<uchar>(fr.size);
+        const char wh[2] = {static_cast<char>(dim), static_cast<char>(dim)};
+        f.write(wh, 2);
+        const char palRes[2] = {0, 0};
+        f.write(palRes, 2);
+        writeU16(1);   // Color planes
+        writeU16(32);  // Bits per pixel
+        writeU32(static_cast<quint32>(fr.pngBytes.size()));
+        writeU32(offset);
+        offset += static_cast<quint32>(fr.pngBytes.size());
+    }
+    for (const Frame& fr : frames) {
+        f.write(fr.pngBytes);
+    }
+    return f.flush();
 }
 
 }  // namespace railweave::gui

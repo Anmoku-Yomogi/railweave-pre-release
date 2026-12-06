@@ -140,6 +140,7 @@ public:
 
     StationGraphicsItem* findStationItem(const core::StationID& id) const;
     SectionGraphicsItem* findSectionItem(const core::SectionID& id) const;
+    const QHash<QString, LineBadgeGraphicsItem*>& lineBadgeItems() const { return lineBadgeItems_; }
 
     std::vector<core::StationID> selectedStationIds() const;
     std::vector<core::SectionID> selectedSectionIds() const;
@@ -265,6 +266,7 @@ private:
     void syncSingleStation(const core::StationID& id);
     void syncSingleSection(const core::SectionID& id);
     void syncConnectedSectionsForStation(const core::StationID& stationId);
+    void rebuildLineBadges();
     void syncRouteOverlay();
     void refreshControlPointHandles();
     void clearTransientPreviews();
@@ -313,6 +315,7 @@ private:
 
     QHash<QString, StationGraphicsItem*> stationItems_;
     QHash<QString, SectionGraphicsItem*> sectionItems_;
+    QHash<QString, LineBadgeGraphicsItem*> lineBadgeItems_;
     std::vector<ControlPointHandleItem*> cpHandles_;
     std::unique_ptr<RouteOverlay> routeOverlay_;
     std::optional<core::TrainID> highlightedTrainId_;

@@ -215,11 +215,12 @@ void MinimapWidget::rebuildCacheIfNeeded(const QSize& canvasSize) {
 
     // 预构建 区间 -> 首条可见线路颜色 映射，与主画布默认按线路着色保持一致
     std::unordered_map<core::SectionID, QColor> secLineColor;
+    const auto& doc = bridge_->document();
     for (const auto& [lineId, line] : net.lines()) {
         if (hiddenLines && hiddenLines->count(lineId) > 0) continue;
         auto llIt = nl->lineLayouts.find(lineId);
         if (llIt == nl->lineLayouts.end() || !llIt->second.visible) continue;
-        const QColor lc(QtSessionBridge::toQString(llIt->second.color));
+        const QColor lc(QtSessionBridge::toQString(doc.getEffectiveLineColor(*nl, lineId)));
         if (!lc.isValid()) continue;
         for (const auto& sid : line.sectionIds) {
             secLineColor.emplace(sid, lc);

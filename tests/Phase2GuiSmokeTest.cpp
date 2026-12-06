@@ -4,10 +4,12 @@
 #include "core/Validation.h"
 #include "gui/AppSettings.h"
 #include "gui/GraphicsItems.h"
+#include "gui/IconFactory.h"
 #include "gui/MainWindow.h"
 #include "gui/MinimapWidget.h"
 #include "gui/NetworkScene.h"
 #include "gui/NetworkView.h"
+#include "gui/NimbySaveImportDialog.h"
 #include "gui/Panels.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/SignalBoxEditorDialog.h"
@@ -18,6 +20,8 @@
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDropEvent>
+#include <QFile>
 #include <QFileInfo>
 #include <QGraphicsSceneHoverEvent>
 #include <QGraphicsSceneMouseEvent>
@@ -25,13 +29,16 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QMenuBar>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSpinBox>
+#include <QTableWidget>
 #include <QToolButton>
 #include <QTreeWidget>
+#include <QUrl>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -2014,6 +2021,206 @@ int main(int argc, char* argv[]) {
         assert(su->convertStationKind(branchedSbId, StationKind::SignalBox, false, true));
         QApplication::processEvents();
         assert(bu->document().railwayNetwork.getStation(branchedSbId)->isSignalBox());
+
+        // 18.12 由 NIMBY Rails 导入车站菜单入口、NetDia 标题、图标与预览弹窗初始化冒烟验证
+        assert(wUi.windowTitle().startsWith(QStringLiteral("NetDia - ")));
+        assert(!IconFactory::makeAppIcon().isNull());
+        assert(!wUi.windowIcon().isNull());
+        {
+            const QString testIco = QtSessionBridge::toQString((tempDir / "netdia_test.ico").string());
+            assert(IconFactory::writeAppIcoFile(testIco));
+            QFile icoFile(testIco);
+            assert(icoFile.open(QIODevice::ReadOnly));
+            const QByteArray hdr = icoFile.read(6);
+            assert(hdr.size() == 6 && hdr[0] == 0 && hdr[1] == 0 && hdr[2] == 1 && hdr[3] == 0 &&
+                   hdr[4] == 7 && hdr[5] == 0);
+        }
+
+        // 18.13 左侧“移动”与“选择”工具拆分 + WASD 四向平移 + 弹窗拖入文件加载验证
+        assert(wUi.panToolSlotButton() != nullptr);
+        assert(wUi.panToolSlotButton()->text() == QStringLiteral("移动"));
+        assert(wUi.selectToolSlotButton() != nullptr);
+        assert(wUi.selectToolSlotButton()->text() == QStringLiteral("选择"));
+        wUi.panToolSlotButton()->click();
+        QApplication::processEvents();
+        assert(su->toolMode() == EditorTool::Pan);
+        wUi.selectToolSlotButton()->click();
+        QApplication::processEvents();
+        assert(su->toolMode() == EditorTool::Select);
+
+        // tool.addStation 默认快捷键已从 S 改为 T，释放 S 给 WASD 四向平移
+        QString defaultAddStationSeq;
+        for (const auto& sp : AppSettings::defaultShortcutSpecs()) {
+            if (sp.id == QStringLiteral("tool.addStation")) {
+                defaultAddStationSeq = sp.defaultSequence;
+                break;
+            }
+        }
+        assert(defaultAddStationSeq == QStringLiteral("T"));
+
+        {
+            NetworkView* nv = wUi.view();
+            assert(nv != nullptr);
+            auto centerScenePt = [nv]() {
+                return 0.5 * (nv->mapToScene(QPoint(0, 0)) +
+                              nv->mapToScene(QPoint(nv->viewport()->width(),
+                                                    nv->viewport()->height())));
+            };
+            const QPointF c0 = centerScenePt();
+            QKeyEvent pressD(QEvent::KeyPress, Qt::Key_D, Qt::NoModifier);
+            assert(nv->handlePanKeyPress(&pressD));
+            QKeyEvent relD(QEvent::KeyRelease, Qt::Key_D, Qt::NoModifier);
+            assert(nv->handlePanKeyRelease(&relD));
+            const QPointF cAfterD = centerScenePt();
+            assert(cAfterD.x() > c0.x() + 1.0);
+
+            QKeyEvent pressW(QEvent::KeyPress, Qt::Key_W, Qt::NoModifier);
+            assert(nv->handlePanKeyPress(&pressW));
+            QKeyEvent relW(QEvent::KeyRelease, Qt::Key_W, Qt::NoModifier);
+            assert(nv->handlePanKeyRelease(&relW));
+            const QPointF cAfterW = centerScenePt();
+            assert(cAfterW.y() < cAfterD.y() - 1.0);
+
+            QKeyEvent ctrlS(QEvent::KeyPress, Qt::Key_S, Qt::ControlModifier);
+            assert(!nv->handlePanKeyPress(&ctrlS));
+            nv->stopKeyboardPanning();
+        }
+
+        assert(wUi.importNimbyStationsAction() != nullptr);
+        assert(wUi.importNimbyStationsAction()->text() ==
+               QStringLiteral("由 NIMBY Rails 导入车站..."));
+        {
+            NimbySaveImportDialog nimbyDlg(bu, su->defaultNewStationLevel(), QPointF(0.0, 0.0),
+                                           &wUi);
+            assert(nimbyDlg.acceptDrops());
+            assert(nimbyDlg.scaleMultiplierSpin() != nullptr);
+            assert(nimbyDlg.minSpacingSpin() != nullptr);
+            assert(nimbyDlg.autoInferLevelCheck() != nullptr);
+            assert(nimbyDlg.autoInferLevelCheck()->isChecked());
+            assert(nimbyDlg.previewTable() != nullptr);
+            assert(nimbyDlg.previewTable()->columnCount() == 7);
+            assert(nimbyDlg.previewTable()->horizontalHeaderItem(4)->text() ==
+                   QStringLiteral("等级 (股道)"));
+
+            // 模拟有效 .nimbyrails5 存档拖放加载（非合法测试环境有文件则验证完整加载）
+            const QString sampleNimby = QStringLiteral(
+                "src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5");
+            if (QFileInfo::exists(sampleNimby)) {
+                QMimeData mime;
+                mime.setUrls({QUrl::fromLocalFile(QFileInfo(sampleNimby).absoluteFilePath())});
+                QDragEnterEvent dragEv(QPoint(20, 20), Qt::CopyAction, &mime, Qt::LeftButton,
+                                       Qt::NoModifier);
+                QApplication::sendEvent(&nimbyDlg, &dragEv);
+                assert(dragEv.isAccepted());
+
+                QDropEvent dropEv(QPointF(20.0, 20.0), Qt::CopyAction, &mime, Qt::LeftButton,
+                                  Qt::NoModifier);
+                QApplication::sendEvent(&nimbyDlg, &dropEv);
+                assert(nimbyDlg.currentPlan().totalParsed == 1562);
+            }
+        }
+
+        // 18.14 线路树拖动划归支线、父子继承配色复选框、防重复默认色与按线路标志牌
+        {
+            const LayoutID lid = bu->activeLayoutId();
+            Station stL1{"SL_1", "旗站1", "旗1", 3, ""};
+            Station stL2{"SL_2", "旗站2", "旗2", 3, ""};
+            Station stL3{"SL_3", "旗站3", "旗3", 3, ""};
+            assert(bu->execute(std::make_unique<CreateStationCommand>(stL1, lid, Point2D{500.0, 200.0}),
+                               false)
+                       .success);
+            assert(bu->execute(std::make_unique<CreateStationCommand>(stL2, lid, Point2D{760.0, 200.0}),
+                               false)
+                       .success);
+            assert(bu->execute(std::make_unique<CreateStationCommand>(stL3, lid, Point2D{920.0, 320.0}),
+                               false)
+                       .success);
+            Section sec12{"sl_sec12", "1-2", "SL_1", "SL_2", Duration(120),
+                          SectionDirection::Bidirectional, RailwayNetwork::kDefaultNetId, std::nullopt};
+            Section sec23{"sl_sec23", "2-3", "SL_2", "SL_3", Duration(120),
+                          SectionDirection::Bidirectional, RailwayNetwork::kDefaultNetId, std::nullopt};
+            assert(bu->execute(std::make_unique<CreateSectionCommand>(sec12, lid), false).success);
+            assert(bu->execute(std::make_unique<CreateSectionCommand>(sec23, lid), false).success);
+
+            Line lnMain{"LN_MAIN", "主干线", {"SL_1", "SL_2"}, {"sl_sec12"}, std::nullopt, {}};
+            Line lnBranch{"LN_BR", "空港支线", {"SL_2", "SL_3"}, {"sl_sec23"}, std::nullopt, {}};
+            assert(bu->execute(std::make_unique<CreateLineCommand>(lnMain, lid), false).success);
+            assert(bu->execute(std::make_unique<CreateLineCommand>(lnBranch, lid), false).success);
+
+            const std::string mainCol = bu->activeLayout()->lineLayouts.at("LN_MAIN").color;
+            const std::string branchOrigCol = bu->activeLayout()->lineLayouts.at("LN_BR").color;
+            assert(mainCol != branchOrigCol);
+
+            // 模拟线路管理界面拖动归属为支线 -> 自动继承父线颜色
+            wUi.openSecondaryDrawer(DrawerPage::Lines);
+            QApplication::processEvents();
+            assert(wUi.secondaryDrawer()->reparentLine("LN_BR", std::string("LN_MAIN")));
+            QApplication::processEvents();
+            assert(bu->activeLayout()->lineLayouts.at("LN_BR").useParentColor);
+            assert(bu->document().getEffectiveLineColor(lid, "LN_BR") == mainCol);
+
+            // 属性编辑栏“使用父线路颜色”勾选与取消恢复先前的颜色
+            wUi.propertyDrawer()->showEntity(TreeEntityKind::Line, QStringLiteral("LN_BR"));
+            QApplication::processEvents();
+            assert(wUi.propertyDrawer()->lineUseParentColorCheck() != nullptr);
+            assert(wUi.propertyDrawer()->lineUseParentColorCheck()->isEnabled());
+            assert(wUi.propertyDrawer()->lineUseParentColorCheck()->isChecked());
+            assert(!wUi.propertyDrawer()->lineColorButton()->isEnabled());
+
+            wUi.propertyDrawer()->lineUseParentColorCheck()->setChecked(false);
+            QApplication::processEvents();
+            assert(!bu->activeLayout()->lineLayouts.at("LN_BR").useParentColor);
+            assert(bu->document().getEffectiveLineColor(lid, "LN_BR") == branchOrigCol);
+            assert(wUi.propertyDrawer()->lineColorButton()->isEnabled());
+
+            // 按线路着色时自动绘制线路名称圆角标志牌；支线更紧凑且标注主线名；支持视图菜单“显示线路名称”开关
+            assert(wUi.showLineNamesAction() != nullptr);
+            assert(wUi.showLineNamesAction()->isChecked());
+            RenderOptions lineOpts = su->renderOptions();
+            lineOpts.coloringMode = RenderOptions::ColoringMode::ByLine;
+            su->setRenderOptions(lineOpts);
+            QApplication::processEvents();
+            assert(su->lineBadgeItems().contains(QStringLiteral("LN_MAIN")));
+            assert(su->lineBadgeItems().contains(QStringLiteral("LN_BR")));
+            LineBadgeGraphicsItem* mainBadge = su->lineBadgeItems().value(QStringLiteral("LN_MAIN"));
+            LineBadgeGraphicsItem* branchBadge = su->lineBadgeItems().value(QStringLiteral("LN_BR"));
+            assert(mainBadge != nullptr && !mainBadge->isBranchBadge());
+            assert(branchBadge != nullptr && branchBadge->isBranchBadge());
+            assert(branchBadge->parentLineName() == QStringLiteral("主干线"));
+            assert(branchBadge->badgeRect().height() < mainBadge->badgeRect().height());
+            assert(wUi.view() != nullptr);
+            wUi.view()->setZoomFactor(0.07);
+            su->refreshAdaptiveLodNow();
+            QApplication::processEvents();
+            assert(mainBadge->flags().testFlag(QGraphicsItem::ItemIgnoresTransformations));
+            assert(mainBadge->badgeRect().height() >= 16.0);
+            // 确认标志牌在低缩放下明显偏离锚点线路中点，不遮挡线路本体
+            const QRectF mainScreenRectLow(
+                mainBadge->pos().x() * 0.07 + mainBadge->badgeRect().x(),
+                mainBadge->pos().y() * 0.07 + mainBadge->badgeRect().y(),
+                mainBadge->badgeRect().width(), mainBadge->badgeRect().height());
+            assert(!mainScreenRectLow.contains(mainBadge->anchorPos() * 0.07));
+            wUi.view()->setZoomFactor(1.0);
+            su->refreshAdaptiveLodNow();
+            QApplication::processEvents();
+            assert(!mainBadge->flags().testFlag(QGraphicsItem::ItemIgnoresTransformations));
+            const QRectF mainSceneRect = mainBadge->badgeRect().translated(mainBadge->pos());
+            assert(!mainSceneRect.contains(mainBadge->anchorPos()));
+
+            wUi.showLineNamesAction()->setChecked(false);
+            QApplication::processEvents();
+            assert(su->lineBadgeItems().isEmpty());
+            wUi.showLineNamesAction()->setChecked(true);
+            QApplication::processEvents();
+            assert(su->lineBadgeItems().contains(QStringLiteral("LN_MAIN")));
+            assert(su->lineBadgeItems().contains(QStringLiteral("LN_BR")));
+
+            RenderOptions uniformOpts = su->renderOptions();
+            uniformOpts.coloringMode = RenderOptions::ColoringMode::Uniform;
+            su->setRenderOptions(uniformOpts);
+            QApplication::processEvents();
+            assert(su->lineBadgeItems().isEmpty());
+        }
     }
 
     fs::remove_all(tempDir);

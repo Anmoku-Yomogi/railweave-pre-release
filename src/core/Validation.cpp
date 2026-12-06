@@ -210,6 +210,67 @@ std::vector<ValidationResult> ProjectValidator::validateBasic(const ProjectDocum
                                          "TrainNumberRange start/end/step bounds are invalid.",
                                          {nr.id}));
         }
+        if (nr.parentRangeId && !nr.parentRangeId->empty()) {
+            if (*nr.parentRangeId == nr.id) {
+                results.push_back(makeResult(ValidationSeverity::Basic, "SELF_PARENT_NUMBER_RANGE",
+                                             "TrainNumberRange cannot be its own parent.",
+                                             {nr.id}));
+            } else {
+                auto pIt = doc.trainNumberRanges.find(*nr.parentRangeId);
+                if (pIt == doc.trainNumberRanges.end()) {
+                    results.push_back(makeResult(ValidationSeverity::Basic,
+                                                 "MISSING_PARENT_NUMBER_RANGE",
+                                                 "Parent TrainNumberRange does not exist.",
+                                                 {nr.id, *nr.parentRangeId}));
+                } else {
+                    auto eqAscii = [](const std::string& a, const std::string& b) {
+                        if (a.size() != b.size()) return false;
+                        for (std::size_t k = 0; k < a.size(); ++k) {
+                            const unsigned char ca = static_cast<unsigned char>(a[k]);
+                            const unsigned char cb = static_cast<unsigned char>(b[k]);
+                            const unsigned char la =
+                                (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca - 'A' + 'a') : ca;
+                            const unsigned char lb =
+                                (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb - 'A' + 'a') : cb;
+                            if (la != lb) return false;
+                        }
+                        return true;
+                    };
+                    if (!eqAscii(nr.prefix, pIt->second.prefix)) {
+                        results.push_back(makeResult(
+                            ValidationSeverity::Basic, "NUMBER_RANGE_PARENT_PREFIX_MISMATCH",
+                            "Child TrainNumberRange prefix must match parent prefix.",
+                            {nr.id, *nr.parentRangeId}));
+                    }
+                    if (nr.startNumber < pIt->second.startNumber ||
+                        nr.endNumber > pIt->second.endNumber) {
+                        results.push_back(makeResult(
+                            ValidationSeverity::Basic, "NUMBER_RANGE_OUTSIDE_PARENT_BOUNDS",
+                            "Child TrainNumberRange bounds must stay within parent bounds.",
+                            {nr.id, *nr.parentRangeId}));
+                    }
+
+                    std::unordered_set<NumberRangeID> visited;
+                    visited.insert(nr.id);
+                    NumberRangeID cur = *nr.parentRangeId;
+                    while (!cur.empty()) {
+                        if (!visited.insert(cur).second) {
+                            results.push_back(makeResult(
+                                ValidationSeverity::Basic, "NUMBER_RANGE_CYCLE",
+                                "TrainNumberRange parent hierarchy contains a cycle.",
+                                {nr.id, cur}));
+                            break;
+                        }
+                        auto cIt = doc.trainNumberRanges.find(cur);
+                        if (cIt == doc.trainNumberRanges.end() || !cIt->second.parentRangeId ||
+                            cIt->second.parentRangeId->empty()) {
+                            break;
+                        }
+                        cur = *cIt->second.parentRangeId;
+                    }
+                }
+            }
+        }
     }
 
     return results;
@@ -711,6 +772,49 @@ std::vector<ValidationResult> ProjectValidator::validateBusinessWarnings(
             results.push_back(makeResult(
                 ValidationSeverity::BusinessWarning, "DUPLICATE_TRAIN_NUMBER",
                 "Multiple trains share train number: " + trainNo, ids));
+        }
+    }
+
+    // 3. 同级车次号段区间重叠提示（同一父号段且前缀相同的兄弟号段）
+    std::vector<const TrainNumberRange*> rangePtrs;
+    rangePtrs.reserve(doc.trainNumberRanges.size());
+    for (const auto& [rid, r] : doc.trainNumberRanges) {
+        (void)rid;
+        rangePtrs.push_back(&r);
+    }
+    std::sort(rangePtrs.begin(), rangePtrs.end(),
+              [](const TrainNumberRange* a, const TrainNumberRange* b) { return a->id < b->id; });
+    auto eqAscii = [](const std::string& a, const std::string& b) {
+        if (a.size() != b.size()) return false;
+        for (std::size_t k = 0; k < a.size(); ++k) {
+            const unsigned char ca = static_cast<unsigned char>(a[k]);
+            const unsigned char cb = static_cast<unsigned char>(b[k]);
+            const unsigned char la =
+                (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca - 'A' + 'a') : ca;
+            const unsigned char lb =
+                (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb - 'A' + 'a') : cb;
+            if (la != lb) return false;
+        }
+        return true;
+    };
+    for (std::size_t i = 0; i < rangePtrs.size(); ++i) {
+        for (std::size_t j = i + 1; j < rangePtrs.size(); ++j) {
+            const TrainNumberRange* a = rangePtrs[i];
+            const TrainNumberRange* b = rangePtrs[j];
+            const NumberRangeID pa = a->parentRangeId ? *a->parentRangeId : NumberRangeID{};
+            const NumberRangeID pb = b->parentRangeId ? *b->parentRangeId : NumberRangeID{};
+            if (pa != pb || !eqAscii(a->prefix, b->prefix)) {
+                continue;
+            }
+            const int aLo = std::min(a->startNumber, a->endNumber);
+            const int aHi = std::max(a->startNumber, a->endNumber);
+            const int bLo = std::min(b->startNumber, b->endNumber);
+            const int bHi = std::max(b->startNumber, b->endNumber);
+            if (std::max(aLo, bLo) <= std::min(aHi, bHi)) {
+                results.push_back(makeResult(
+                    ValidationSeverity::BusinessWarning, "NUMBER_RANGE_SIBLING_OVERLAP",
+                    "Sibling TrainNumberRanges overlap in number span.", {a->id, b->id}));
+            }
         }
     }
 

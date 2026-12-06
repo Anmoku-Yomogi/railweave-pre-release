@@ -1,4 +1,5 @@
 #include "gui/TrainPickerWidget.h"
+#include "app/TrainCommands.h"
 #include "gui/IconFactory.h"
 #include "gui/QtSessionBridge.h"
 
@@ -315,26 +316,14 @@ void populateTrainFilterMenu(QMenu* menu,
         });
         rangeMenu->addSeparator();
 
-        std::vector<const core::TrainNumberRange*> ranges;
-        for (const auto& [rid, r] : doc.trainNumberRanges) {
-            (void)rid;
-            ranges.push_back(&r);
-        }
-        std::sort(ranges.begin(), ranges.end(),
-                  [](const core::TrainNumberRange* a, const core::TrainNumberRange* b) {
-                      if (a->label != b->label) return a->label < b->label;
-                      return a->id < b->id;
-                  });
+        const auto ranges = app::sortedNumberRangesHierarchical(doc);
         if (ranges.empty()) {
             QAction* emptyAct = rangeMenu->addAction(QStringLiteral("(暂无号段定义)"));
             emptyAct->setEnabled(false);
         } else {
             for (const core::TrainNumberRange* r : ranges) {
-                const QString label = QStringLiteral("%1 (%2%3–%4)")
-                                          .arg(QtSessionBridge::toQString(r->label))
-                                          .arg(QtSessionBridge::toQString(r->prefix))
-                                          .arg(r->startNumber)
-                                          .arg(r->endNumber);
+                const QString label = QtSessionBridge::toQString(
+                    app::formatTrainNumberRangeTreeLabel(doc, *r));
                 QAction* act = rangeMenu->addAction(label);
                 act->setCheckable(true);
                 act->setChecked(current.numberRangeId.has_value() && *current.numberRangeId == r->id);

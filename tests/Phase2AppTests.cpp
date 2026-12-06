@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 using namespace railweave::core;
@@ -991,6 +992,99 @@ void testQuadTrackDeletionRecenterAndStationKindConvert() {
     assert(session.document().trains.at("TQ1").schedule.records[1].stopType == StopType::Stop);
 }
 
+void testDistinctLineColorsParentInheritanceAndPersistence() {
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+
+    assert(session.execute(
+               std::make_unique<CreateStationCommand>(Station{"LC_A", "甲站", "甲", 4, ""}, layId,
+                                                      Point2D{0.0, 0.0}),
+               false)
+               .success);
+    assert(session.execute(
+               std::make_unique<CreateStationCommand>(Station{"LC_B", "乙站", "乙", 4, ""}, layId,
+                                                      Point2D{300.0, 0.0}),
+               false)
+               .success);
+    assert(session.execute(
+               std::make_unique<CreateSectionCommand>(
+                   Section{"lc_sec", "AB", "LC_A", "LC_B", Duration(180),
+                           SectionDirection::Bidirectional, RailwayNetwork::kDefaultNetId, std::nullopt},
+                   layId),
+               false)
+               .success);
+
+    // 1. 连续创建 30 条默认颜色线路，颜色不得重复
+    std::unordered_set<std::string> seenColors;
+    for (int i = 0; i < 30; ++i) {
+        const LineID lid = "ln_d_" + std::to_string(i);
+        Line ln{lid, "线路" + std::to_string(i), {"LC_A", "LC_B"}, {"lc_sec"}, std::nullopt, {}};
+        assert(session.execute(std::make_unique<CreateLineCommand>(std::move(ln), layId), false)
+                   .success);
+        const std::string& col = session.activeLayout()->lineLayouts.at(lid).color;
+        assert(col.size() == 7 && col[0] == '#');
+        assert(seenColors.insert(col).second);
+    }
+
+    // 2. 支线继承父线路颜色，取消继承后恢复原色，改母线色时子线联动，防环拦截
+    const std::string parentId = "ln_d_0";
+    const std::string childId = "ln_d_1";
+    const std::string parentColor = session.activeLayout()->lineLayouts.at(parentId).color;
+    const std::string childOrigColor = session.activeLayout()->lineLayouts.at(childId).color;
+    assert(parentColor != childOrigColor);
+
+    Line childEdit = *session.document().railwayNetwork.getLine(childId);
+    childEdit.parentLineId = parentId;
+    assert(session.execute(std::make_unique<EditLineCommand>(childEdit), false).success);
+
+    LineLayout childLl = session.activeLayout()->lineLayouts.at(childId);
+    childLl.useParentColor = true;
+    assert(session.execute(
+               std::make_unique<ModifyLineLayoutCommand>(layId, childId, childLl), false)
+               .success);
+    assert(session.document().isLineDescendantOf(childId, parentId));
+    assert(!session.document().isLineDescendantOf(parentId, childId));
+    assert(session.document().getEffectiveLineColor(layId, childId) == parentColor);
+
+    // 母线改色 -> 子线同步呈现新颜色
+    LineLayout parentLl = session.activeLayout()->lineLayouts.at(parentId);
+    parentLl.color = "#123456";
+    assert(session.execute(
+               std::make_unique<ModifyLineLayoutCommand>(layId, parentId, parentLl), false)
+               .success);
+    assert(session.document().getEffectiveLineColor(layId, childId) == "#123456");
+
+    // 取消继承 -> 立刻恢复子线原有颜色
+    childLl.useParentColor = false;
+    assert(session.execute(
+               std::make_unique<ModifyLineLayoutCommand>(layId, childId, childLl), false)
+               .success);
+    assert(session.document().getEffectiveLineColor(layId, childId) == childOrigColor);
+
+    // 禁止把父线设为子线的下级导致成环
+    Line cycEdit = *session.document().railwayNetwork.getLine(parentId);
+    cycEdit.parentLineId = childId;
+    auto cycRes = session.execute(std::make_unique<EditLineCommand>(cycEdit), false);
+    assert(!cycRes.success && cycRes.errorCode == "LINE_PARENT_CYCLE");
+
+    // 持久化往返保留 useParentColor
+    childLl.useParentColor = true;
+    assert(session.execute(
+               std::make_unique<ModifyLineLayoutCommand>(layId, childId, childLl), false)
+               .success);
+    const fs::path tempDir = fs::temp_directory_path() / "netdia_line_inherit_test";
+    fs::create_directories(tempDir);
+    const std::string projPath = (tempDir / "inherit.ndproj").string();
+    assert(session.saveAs(projPath).success);
+    ProjectSession reloaded;
+    assert(reloaded.loadFromFile(projPath).success);
+    fs::remove_all(tempDir);
+    assert(reloaded.activeLayout()->lineLayouts.at(childId).useParentColor);
+    assert(reloaded.activeLayout()->lineLayouts.at(childId).color == childOrigColor);
+    assert(reloaded.document().getEffectiveLineColor(reloaded.activeLayoutId(), childId) ==
+           "#123456");
+}
+
 }  // namespace
 
 int main() {
@@ -1006,6 +1100,7 @@ int main() {
     testDoubleTrackHandedness();
     testLineReverseMaintenanceAndZeroDriftFormatting();
     testQuadTrackDeletionRecenterAndStationKindConvert();
+    testDistinctLineColorsParentInheritanceAndPersistence();
     std::cout << "All Phase 2 App tests passed!\n";
     return 0;
 }

@@ -51,8 +51,12 @@ NimbyOcrProcessClient::~NimbyOcrProcessClient() {
 QString NimbyOcrProcessClient::findOcrRoot() {
     QStringList candidates;
 
-    const QSettings qs(QStringLiteral("RailWeave"), QStringLiteral("RailWeave"));
-    const QString settingsPath = qs.value(QStringLiteral("ocr/homePath")).toString().trimmed();
+    QSettings qs(QStringLiteral("NetDia"), QStringLiteral("NetDia"));
+    QString settingsPath = qs.value(QStringLiteral("ocr/homePath")).toString().trimmed();
+    if (settingsPath.isEmpty()) {
+        const QSettings legacyQs(QStringLiteral("RailWeave"), QStringLiteral("RailWeave"));
+        settingsPath = legacyQs.value(QStringLiteral("ocr/homePath")).toString().trimmed();
+    }
     if (!settingsPath.isEmpty()) {
         candidates.append(settingsPath);
     }

@@ -290,14 +290,14 @@ void testNumberRangeValidationAllocationAndBatchGenerateSyncUndo() {
     // Invalid custom range rejected by basic validator
     {
         ProjectDocument badDoc = session.document();
-        TrainNumberRange badRange{"nr_bad", "Bad", "G1", 10, 5, 1, 0, "tt_express"};
+        TrainNumberRange badRange{"nr_bad", "Bad", "G1", 10, 5, 1, 0, "tt_express", std::nullopt};
         badDoc.trainNumberRanges.emplace(badRange.id, badRange);
         auto diags = ProjectValidator::validateBasic(badDoc);
         assert(ProjectValidator::hasBlockingErrors(diags));
     }
 
     // Create/Modify/Delete TrainNumberRange + Undo
-    TrainNumberRange customRange{"nr_s", "市域S", "S", 10, 20, 1, 2, "tt_rapid"};
+    TrainNumberRange customRange{"nr_s", "市域S", "S", 10, 20, 1, 2, "tt_rapid", std::nullopt};
     assert(session.execute(std::make_unique<CreateTrainNumberRangeCommand>(customRange)).success);
     assert(session.document().trainNumberRanges.count("nr_s") == 1);
     customRange.label = "市域S改";
@@ -409,6 +409,130 @@ void testNumberRangeValidationAllocationAndBatchGenerateSyncUndo() {
     assert(reloaded.document().trains.at("tr_child_1").baseTrainId == "tr_base");
     assert(reloaded.document().trains.at("tr_child_1").syncWithBase);
     assert(reloaded.document().trains.at("tr_child_1").baseTimeOffsetSeconds == 3600);
+    std::cout << "  [OK] testNumberRangeValidationAllocationAndBatchGenerateSyncUndo\n";
+}
+
+void testMultiLevelNumberRangeHierarchyPersistenceAndValidation() {
+    ProjectSession session;
+    for (const auto& tt : defaultTrainTypePresets()) {
+        if (session.document().trainTypes.count(tt.id) == 0) {
+            assert(session.execute(std::make_unique<CreateTrainTypeCommand>(tt), false).success);
+        }
+    }
+
+    // 1. 构建三级号段: K1-999 快速列车(tt_local) -> K1-199 快速(继承) & K200-399 特快(tt_express) -> K201-250 直特(继承)
+    TrainNumberRange kRoot{"nr_k_root", "快速列车", "K", 1, 999, 1, 0,
+                           std::string("tt_local"), std::nullopt};
+    assert(session.execute(std::make_unique<CreateTrainNumberRangeCommand>(kRoot), false).success);
+
+    TrainNumberRange kChild1{"nr_k_fast", "快速", "K", 1, 199, 1, 0,
+                             std::nullopt, std::string("nr_k_root")};
+    assert(session.execute(std::make_unique<CreateTrainNumberRangeCommand>(kChild1), false).success);
+
+    TrainNumberRange kChild2{"nr_k_exp", "特快", "K", 200, 399, 1, 0,
+                             std::string("tt_express"), std::string("nr_k_root")};
+    assert(session.execute(std::make_unique<CreateTrainNumberRangeCommand>(kChild2), false).success);
+
+    TrainNumberRange kGrand{"nr_k_dir", "直达特快", "K", 201, 250, 1, 0,
+                            std::nullopt, std::string("nr_k_exp")};
+    assert(session.execute(std::make_unique<CreateTrainNumberRangeCommand>(kGrand), false).success);
+
+    const auto& doc = session.document();
+    assert(doc.getNumberRangeDepth("nr_k_root") == 0);
+    assert(doc.getNumberRangeDepth("nr_k_fast") == 1);
+    assert(doc.getNumberRangeDepth("nr_k_dir") == 2);
+    assert(doc.isNumberRangeDescendantOf("nr_k_dir", "nr_k_root"));
+    assert(!doc.isNumberRangeDescendantOf("nr_k_root", "nr_k_dir"));
+
+    // 有效默认列车种别继承检查
+    assert(doc.getEffectiveNumberRangeTrainTypeId("nr_k_fast") == std::optional<TrainTypeID>("tt_local"));
+    assert(doc.getEffectiveNumberRangeTrainTypeId("nr_k_dir") == std::optional<TrainTypeID>("tt_express"));
+
+    // 最深最窄匹配检查
+    assert(doc.findMostSpecificNumberRange("K150") == std::optional<NumberRangeID>("nr_k_fast"));
+    assert(doc.findMostSpecificNumberRange("K210") == std::optional<NumberRangeID>("nr_k_dir"));
+    assert(doc.findMostSpecificNumberRange("K500") == std::optional<NumberRangeID>("nr_k_root"));
+
+    // 树形先序排列顺序检查（包含默认 nr_c / nr_d / nr_g 预设 + 本测试新增的 4 个 K 系列层级）
+    const auto ordered = sortedNumberRangesHierarchical(doc);
+    assert(ordered.size() == doc.trainNumberRanges.size() && ordered.size() >= 4);
+    std::size_t kPos = ordered.size();
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+        if (ordered[i]->id == "nr_k_root") {
+            kPos = i;
+            break;
+        }
+    }
+    assert(kPos + 3 < ordered.size());
+    assert(ordered[kPos + 0]->id == "nr_k_root");
+    assert(ordered[kPos + 1]->id == "nr_k_fast");
+    assert(ordered[kPos + 2]->id == "nr_k_exp");
+    assert(ordered[kPos + 3]->id == "nr_k_dir");
+
+    // 2. 约束防错: 前缀不一致、超父区间、修改形成环、收缩父区间导致子区间越界均应拦截
+    TrainNumberRange badPrefix{"nr_bad_p", "错前缀", "G", 10, 20, 1, 0,
+                               std::nullopt, std::string("nr_k_root")};
+    assert(!session.execute(std::make_unique<CreateTrainNumberRangeCommand>(badPrefix), false).success);
+
+    TrainNumberRange badBounds{"nr_bad_b", "越界", "K", 150, 250, 1, 0,
+                               std::nullopt, std::string("nr_k_exp")};
+    assert(!session.execute(std::make_unique<CreateTrainNumberRangeCommand>(badBounds), false).success);
+
+    TrainNumberRange cycleRoot = kRoot;
+    cycleRoot.parentRangeId = std::string("nr_k_dir");
+    assert(!session.execute(std::make_unique<ModifyTrainNumberRangeCommand>(cycleRoot), false).success);
+
+    TrainNumberRange shrunkParent = kRoot;
+    shrunkParent.endNumber = 300;
+    assert(!session.execute(std::make_unique<ModifyTrainNumberRangeCommand>(shrunkParent), false).success);
+
+    // 3. 删除中间父号段时，子号段自动上提一级，撤销恢复原父子关系
+    assert(session.execute(std::make_unique<DeleteTrainNumberRangeCommand>("nr_k_exp"), false).success);
+    assert(session.document().trainNumberRanges.count("nr_k_exp") == 0);
+    assert(session.document().trainNumberRanges.at("nr_k_dir").parentRangeId ==
+           std::optional<NumberRangeID>("nr_k_root"));
+    assert(session.undo().success);
+    assert(session.document().trainNumberRanges.at("nr_k_dir").parentRangeId ==
+           std::optional<NumberRangeID>("nr_k_exp"));
+
+    // 4. 校验器对同级重叠给出 BusinessWarning，对坏结构给出 Basic Error
+    assert(!ProjectValidator::hasBlockingErrors(ProjectValidator::validateAll(session.document(), true)));
+    TrainNumberRange overlapSib{"nr_k_exp2", "特快重叠", "K", 350, 450, 1, 0,
+                                std::nullopt, std::string("nr_k_root")};
+    assert(session.execute(std::make_unique<CreateTrainNumberRangeCommand>(overlapSib), false).success);
+    const auto warnRes = ProjectValidator::validateBusinessWarnings(session.document());
+    bool hasSibWarn = false;
+    for (const auto& w : warnRes) {
+        if (w.errorCode == "NUMBER_RANGE_SIBLING_OVERLAP") {
+            hasSibWarn = true;
+        }
+    }
+    assert(hasSibWarn);
+
+    ProjectDocument brokenDoc = session.document();
+    brokenDoc.trainNumberRanges["nr_k_dir"].startNumber = 450;  // 超过 nr_k_exp [200,399]
+    brokenDoc.trainNumberRanges["nr_k_dir"].endNumber = 500;
+    const auto basicErrs = ProjectValidator::validateBasic(brokenDoc);
+    bool hasParentBoundsErr = false;
+    for (const auto& e : basicErrs) {
+        if (e.errorCode == "NUMBER_RANGE_OUTSIDE_PARENT_BOUNDS") {
+            hasParentBoundsErr = true;
+        }
+    }
+    assert(hasParentBoundsErr);
+
+    // 5. JSON 持久化往返保留 parentRangeId（使用新扩展名 .ndproj）
+    const std::string ndPath = "phase34_multilevel_range.ndproj";
+    assert(session.saveAs(ndPath).success);
+    ProjectSession reloaded;
+    auto loadRes = reloaded.loadFromFile(ndPath);
+    std::remove(ndPath.c_str());
+    assert(loadRes.success);
+    assert(reloaded.document().trainNumberRanges.at("nr_k_fast").parentRangeId ==
+           std::optional<NumberRangeID>("nr_k_root"));
+    assert(reloaded.document().trainNumberRanges.at("nr_k_dir").parentRangeId ==
+           std::optional<NumberRangeID>("nr_k_exp"));
+    std::cout << "  [OK] testMultiLevelNumberRangeHierarchyPersistenceAndValidation\n";
 }
 
 }  // namespace
@@ -418,6 +542,7 @@ int main() {
     testRouteScheduleValidationAndRoundTrip();
     testCascadeDeletionClearsTrainRoutesAtomically();
     testNumberRangeValidationAllocationAndBatchGenerateSyncUndo();
+    testMultiLevelNumberRangeHierarchyPersistenceAndValidation();
     // Stage 7A M3: 拆入信号场同步迁移既有车次与时刻表 + 禁停/进路命令行拦截
     {
         ProjectSession session;
