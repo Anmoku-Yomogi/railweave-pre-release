@@ -12,7 +12,6 @@
 #include "gui/NetworkView.h"
 #include "gui/NimbyOcrDialog.h"
 #include "gui/NimbySaveImportDialog.h"
-#include "gui/Oud2ImportDialogs.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/RoutePanel.h"
 #include "gui/SchedulingWorkbench.h"
@@ -257,7 +256,6 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         "QFrame#ViewCapsule QToolButton:checked { background: rgba(230, 0, 51, 24); color: #E60033; font-weight: 600; }"));
 
     bridge_ = new QtSessionBridge(this);
-    oud2Cache_ = std::make_unique<Oud2SessionCache>();
     scene_ = new NetworkScene(bridge_, this);
     view_ = new NetworkView(scene_, bridge_, this);
 
@@ -268,9 +266,6 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(bridge_, &QtSessionBridge::sessionStateChanged, this,
             &MainWindow::updateWindowTitleAndActions);
     connect(bridge_, &QtSessionBridge::documentReset, this, [this]() {
-        if (oud2Cache_) {
-            oud2Cache_->clear();
-        }
         if (scene_) {
             RenderOptions opts = scene_->renderOptions();
             if (!opts.hiddenLines.empty()) {
@@ -1373,12 +1368,8 @@ void MainWindow::setupActionsMenusAndBars() {
         IconFactory::make(IconId::FileOpen), QStringLiteral("打开工程(&O)..."), QKeySequence::Open,
         this, &MainWindow::onOpenProject);
     recentFilesMenu_ = fileMenu->addMenu(QStringLiteral("最近打开的文件"));
-    fileMenu->addAction(QStringLiteral("导入 .oud2 路网与拼接..."), this,
-                        &MainWindow::onImportOud2Network);
-    fileMenu->addAction(QStringLiteral("导入 .oud2 车次与跨线合成..."), this,
-                        &MainWindow::onImportOud2Trains);
     actImportNimbyStations_ = fileMenu->addAction(
-        QStringLiteral("由 NIMBY Rails 导入车站..."), this,
+        QStringLiteral("导入NimbyRails存档..."), this,
         &MainWindow::onImportNimbyStations);
     fileMenu->addAction(QStringLiteral("NIMBY Rails 截图 OCR 导入..."), this,
                         &MainWindow::onImportNimbyOcr);
@@ -2289,35 +2280,43 @@ void MainWindow::onOpenSettings() {
     }
 }
 
-void MainWindow::onImportOud2Network() {
-    Oud2NetworkStitchDialog dlg(bridge_, oud2Cache_.get(), this);
-    if (dlg.exec() == QDialog::Accepted) {
-        view_->fitToContent();
-        statusBar()->showMessage(QStringLiteral("已完成 .oud2 路网与拓扑拼接导入"), 4500);
-    }
-}
-
-void MainWindow::onImportOud2Trains() {
-    Oud2TrainMergeWizard dlg(bridge_, oud2Cache_.get(), this);
-    if (dlg.exec() == QDialog::Accepted) {
-        statusBar()->showMessage(QStringLiteral("已完成 .oud2 车次与时刻表导入"), 4500);
-    }
-}
-
 void MainWindow::onImportNimbyStations() {
     if (!bridge_ || !scene_ || !view_) return;
     const bool wasEmpty = bridge_->document().railwayNetwork.stations().empty();
     const QPointF center = view_->viewport()
                                ? view_->mapToScene(view_->viewport()->rect().center())
                                : QPointF(0.0, 0.0);
-    NimbySaveImportDialog dlg(bridge_, scene_->defaultNewStationLevel(), center, this);
+    NimbySaveImportDialog dlg(bridge_, scene_->defaultNewStationLevel(), center, this,
+                              AppSettings::instance().defaultDoubleTrackHandedness());
     if (dlg.exec() == QDialog::Accepted) {
         if (wasEmpty) {
             view_->fitToContent();
         }
-        statusBar()->showMessage(
-            QStringLiteral("已由 NIMBY Rails 导入 %1 座增量车站").arg(dlg.importedStationCount()),
-            4500);
+        QStringList parts;
+        if (dlg.importedStationCount() > 0) {
+            parts << QStringLiteral("%1 座车站").arg(dlg.importedStationCount());
+        }
+        if (dlg.importedSignalBoxCount() > 0) {
+            parts << QStringLiteral("%1 座分叉信号场").arg(dlg.importedSignalBoxCount());
+        }
+        if (dlg.importedSectionCount() > 0) {
+            parts << QStringLiteral("%1 条区间").arg(dlg.importedSectionCount());
+        }
+        if (dlg.importedTrainTypeCount() > 0) {
+            parts << QStringLiteral("%1 种列车种别").arg(dlg.importedTrainTypeCount());
+        }
+        if (dlg.importedTemplateTrainCount() > 0) {
+            parts << QStringLiteral("%1 个运行模板").arg(dlg.importedTemplateTrainCount());
+        }
+        if (dlg.importedDispatchedTrainCount() > 0) {
+            parts << QStringLiteral("%1 趟全天班次").arg(dlg.importedDispatchedTrainCount());
+        }
+        if (parts.isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("已完成 NimbyRails 存档导入"), 4500);
+        } else {
+            statusBar()->showMessage(
+                QStringLiteral("已导入 NimbyRails 存档：") + parts.join(QStringLiteral("、")), 6000);
+        }
     }
 }
 

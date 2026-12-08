@@ -274,13 +274,13 @@ void testNimbyLineParserSingleStitchAndBatch() {
 }
 
 void testNimbyRouteMatcherStitchedNetworkAndDiagnostics() {
-    // 构造跨两张 .oud2 拼接的路网：
+    // 构造跨两张子路网拼接的路网：
     // Net 1 (日丰本线): 小倉(st_kokura) -> 亀川(st_kamegawa) -> 別府(st_beppu) -> 大分(st_oita)
     // Net 2 (久大/长崎接续线): 大分(st_oita) -> 豊後高田(st_bt) -> 諫早(st_isahaya) -> 長崎(st_nagasaki)
     // 含单向区间测试（仅允许正向通行）、中间跳站自动填 Pass、种别启发匹配
     ProjectDocument doc;
-    addNetChecked(doc.railwayNetwork, "oud_nippo", "日豊本線.oud2", true);
-    addNetChecked(doc.railwayNetwork, "oud_nishi", "西九州線.oud2", false);
+    addNetChecked(doc.railwayNetwork, "net_nippo", "日豊本線", true);
+    addNetChecked(doc.railwayNetwork, "net_nishi", "西九州線", false);
 
     addStationChecked(doc.railwayNetwork, "st_kokura", "小倉", "Kokura", 9);
     addStationChecked(doc.railwayNetwork, "st_nakatsu", "中津", "Nakatsu", 5);
@@ -294,19 +294,19 @@ void testNimbyRouteMatcherStitchedNetworkAndDiagnostics() {
 
     // 拼接路网区间：小倉 -> 中津(跳过) -> 亀川 -> 別府 -> 大分 -> 豊後高田(跳过) -> 諫早 -> 長崎
     addSectionChecked(doc.railwayNetwork, "sec1", "st_kokura", "st_nakatsu",
-                      SectionDirection::ForwardOnly, "oud_nippo");
+                      SectionDirection::ForwardOnly, "net_nippo");
     addSectionChecked(doc.railwayNetwork, "sec2", "st_nakatsu", "st_kamegawa",
-                      SectionDirection::ForwardOnly, "oud_nippo");
+                      SectionDirection::ForwardOnly, "net_nippo");
     addSectionChecked(doc.railwayNetwork, "sec3", "st_kamegawa", "st_beppu",
-                      SectionDirection::Bidirectional, "oud_nippo");
+                      SectionDirection::Bidirectional, "net_nippo");
     addSectionChecked(doc.railwayNetwork, "sec4", "st_beppu", "st_oita",
-                      SectionDirection::Bidirectional, "oud_nippo");
+                      SectionDirection::Bidirectional, "net_nippo");
     addSectionChecked(doc.railwayNetwork, "sec5", "st_oita", "st_bt",
-                      SectionDirection::Bidirectional, "oud_nishi");
+                      SectionDirection::Bidirectional, "net_nishi");
     addSectionChecked(doc.railwayNetwork, "sec6", "st_bt", "st_isahaya",
-                      SectionDirection::Bidirectional, "oud_nishi");
+                      SectionDirection::Bidirectional, "net_nishi");
     addSectionChecked(doc.railwayNetwork, "sec7", "st_isahaya", "st_nagasaki",
-                      SectionDirection::ForwardOnly, "oud_nishi");
+                      SectionDirection::ForwardOnly, "net_nishi");
 
     TrainType ttLocal;
     ttLocal.id = "tt_local";
@@ -323,7 +323,7 @@ void testNimbyRouteMatcherStitchedNetworkAndDiagnostics() {
     doc.trainTypes.emplace(ttLocal.id, ttLocal);
     doc.trainTypes.emplace(ttLtd.id, ttLtd);
 
-    // 1. 跨 .oud2 正常匹配 + CJK 变体 + 跳过 中津 与 豊後高田 自动填 Pass + 站台与种别匹配
+    // 1. 跨多网正常匹配 + CJK 变体 + 跳过 中津 与 豊後高田 自动填 Pass + 站台与种别匹配
     const std::string ocrText =
         "特急西海 / 223V\n"
         "下り\n"

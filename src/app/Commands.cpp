@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <unordered_set>
 #include <utility>
@@ -52,12 +53,11 @@ bool rebalanceParallelSectionPair(
     std::vector<std::pair<SectionID, double>>* outChangedPreviousOffsets) {
     const auto pairKey = canonicalStationPair(stA, stB);
     std::vector<SectionID> peers;
-    for (const auto& [secId, scl] : nl.sectionLayouts) {
-        if (!scl.visible) continue;
-        const Section* sec = doc.railwayNetwork.getSection(secId);
+    for (const Section* sec : doc.railwayNetwork.getSectionsBetween(stA, stB)) {
         if (!sec) continue;
-        if (canonicalStationPair(sec->startStationId, sec->endStationId) == pairKey) {
-            peers.push_back(secId);
+        auto it = nl.sectionLayouts.find(sec->id);
+        if (it != nl.sectionLayouts.end() && it->second.visible) {
+            peers.push_back(sec->id);
         }
     }
     if (peers.empty()) {
@@ -943,11 +943,13 @@ OperationResult<void> ModifyProjectEditorDefaultsCommand::undo(ProjectDocument& 
 CreateSectionCommand::CreateSectionCommand(Section section,
                                            LayoutID activeLayoutId,
                                            double parallelOffset,
-                                           std::string color)
+                                           std::string color,
+                                           std::vector<Point2D> waypoints)
     : section_(std::move(section)),
       activeLayoutId_(std::move(activeLayoutId)),
       parallelOffset_(parallelOffset),
-      color_(std::move(color)) {}
+      color_(std::move(color)),
+      waypoints_(std::move(waypoints)) {}
 
 OperationResult<void> CreateSectionCommand::execute(ProjectDocument& doc) {
     auto res = doc.railwayNetwork.addSection(section_);
@@ -966,6 +968,9 @@ OperationResult<void> CreateSectionCommand::execute(ProjectDocument& doc) {
         if (shouldAdd && nl.sectionLayouts.find(section_.id) == nl.sectionLayouts.end()) {
             SectionLayout scl;
             scl.sectionId = section_.id;
+            if (lid == activeLayoutId_ && !waypoints_.empty()) {
+                scl.waypoints = waypoints_;
+            }
             scl.parallelOffset = parallelOffset_;
             scl.color = color_;
             scl.visible = true;
@@ -2401,12 +2406,50 @@ std::unique_ptr<MacroCommand> buildSplitSectionWithStationCommand(
 
     double offset = 0.0;
     std::string color = "#E60033";
+    std::vector<Point2D> leftWaypoints;
+    std::vector<Point2D> rightWaypoints;
     auto layIt = doc.networkLayouts.find(activeLayoutId);
     if (layIt != doc.networkLayouts.end()) {
         auto slIt = layIt->second.sectionLayouts.find(targetSectionId);
         if (slIt != layIt->second.sectionLayouts.end()) {
             offset = slIt->second.parallelOffset;
             color = slIt->second.color;
+            const auto& wps = slIt->second.waypoints;
+            if (!wps.empty()) {
+                auto itA = layIt->second.stationLayouts.find(oldSec->startStationId);
+                auto itB = layIt->second.stationLayouts.find(oldSec->endStationId);
+                const Point2D pA =
+                    (itA != layIt->second.stationLayouts.end()) ? itA->second.pos : Point2D{};
+                const Point2D pB =
+                    (itB != layIt->second.stationLayouts.end()) ? itB->second.pos : Point2D{};
+                std::vector<Point2D> chain;
+                chain.reserve(wps.size() + 2);
+                chain.push_back(pA);
+                chain.insert(chain.end(), wps.begin(), wps.end());
+                chain.push_back(pB);
+                std::size_t bestSeg = 0;
+                double bestD2 = std::numeric_limits<double>::max();
+                for (std::size_t si = 0; si + 1 < chain.size(); ++si) {
+                    const double dx = chain[si + 1].x - chain[si].x;
+                    const double dy = chain[si + 1].y - chain[si].y;
+                    const double l2 = dx * dx + dy * dy;
+                    double t = 0.0;
+                    if (l2 > 1e-9) {
+                        t = std::clamp(
+                            ((pos.x - chain[si].x) * dx + (pos.y - chain[si].y) * dy) / l2, 0.0,
+                            1.0);
+                    }
+                    const double px = chain[si].x + t * dx - pos.x;
+                    const double py = chain[si].y + t * dy - pos.y;
+                    const double d2 = px * px + py * py;
+                    if (d2 < bestD2) {
+                        bestD2 = d2;
+                        bestSeg = si;
+                    }
+                }
+                leftWaypoints.assign(wps.begin(), wps.begin() + static_cast<std::ptrdiff_t>(bestSeg));
+                rightWaypoints.assign(wps.begin() + static_cast<std::ptrdiff_t>(bestSeg), wps.end());
+            }
         }
     }
 
@@ -2430,8 +2473,10 @@ std::unique_ptr<MacroCommand> buildSplitSectionWithStationCommand(
     rightSec.sectionNetId = oldSec->sectionNetId;
     rightSec.minHeadway = oldSec->minHeadway;
 
-    macro->addCommand(std::make_unique<CreateSectionCommand>(std::move(leftSec), activeLayoutId, offset, color));
-    macro->addCommand(std::make_unique<CreateSectionCommand>(std::move(rightSec), activeLayoutId, offset, color));
+    macro->addCommand(std::make_unique<CreateSectionCommand>(
+        std::move(leftSec), activeLayoutId, offset, color, std::move(leftWaypoints)));
+    macro->addCommand(std::make_unique<CreateSectionCommand>(
+        std::move(rightSec), activeLayoutId, offset, color, std::move(rightWaypoints)));
 
     // 3. 更新引用了原区间的所有 Line
     for (const auto& [lineId, origLine] : doc.railwayNetwork.lines()) {

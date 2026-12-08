@@ -1,5 +1,6 @@
 #include "app/Commands.h"
 #include "app/ProjectSession.h"
+#include "core/Persistence.h"
 #include "core/Validation.h"
 #include "import/NimbySaveStationImporter.h"
 
@@ -7,7 +8,9 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -257,7 +260,986 @@ void testRealNimbySaveFileIfPresent() {
         session.document(), session.activeLayoutId(), parsed.value.stations, opts);
     assert(secondPlan.existingMatchedCount == 1562);
     assert(secondPlan.incrementalNewCount == 0);
+
+    // 验证实测存档（59231 已建节点 / 10614 蓝图节点）的方案 A 物理轨道归约生成区间
+    assert(parsed.value.builtTrackNodeCount == 59231);
+    assert(parsed.value.plannedTrackNodeCount == 10614);
+    assert(parsed.value.trackNodes.size() == 59231 + 10614);
+
+    {
+        ProjectSession trackSession;
+        NimbyStationImportOptions fullOpts;
+        fullOpts.minStationSpacingPx = 32.0;
+        fullOpts.defaultStationLevel = 2;
+        fullOpts.autoInferLevelFromPlatforms = true;
+        fullOpts.importTrackSections = true;
+        fullOpts.includePlannedTracks = false;
+        fullOpts.importTrackWaypoints = true;
+
+        const auto fullPlan = NimbySaveStationImporter::buildImportPlan(
+            trackSession.document(), trackSession.activeLayoutId(), parsed.value, fullOpts);
+        std::cout << "[RealSave Plan] pairs=" << fullPlan.plannedNewSectionPairCount
+                  << " single=" << fullPlan.plannedSingleTrackPairs
+                  << " double=" << fullPlan.plannedDoubleTrackPairs
+                  << " sb=" << fullPlan.plannedSignalBoxCount
+                  << " forb=" << fullPlan.plannedForbiddenTransitionPairCount << "\n";
+        assert(fullPlan.plannedNewSectionPairCount > 1000);
+        assert(fullPlan.plannedDoubleTrackPairs > 800);
+        assert(fullPlan.plannedNewSectionEntityCount ==
+               fullPlan.plannedSingleTrackPairs + fullPlan.plannedDoubleTrackPairs * 2);
+        assert(fullPlan.plannedSignalBoxCount > 0);
+        assert(fullPlan.plannedForbiddenTransitionPairCount > 0);
+
+        // 1. 校验附近独立车站（雁ノ巣駅前）不会错误吸附并连接 雁ノ巣 / 奈多
+        for (const auto& edge : fullPlan.plannedSections) {
+            if (edge.stationAName == "雁ノ巣駅前" || edge.stationBName == "雁ノ巣駅前") {
+                const std::string& other =
+                    (edge.stationAName == "雁ノ巣駅前") ? edge.stationBName : edge.stationAName;
+                assert(other != "雁ノ巣" && other != "奈多");
+            }
+        }
+
+        // 2. 诊断并校验所有信号场的连通死腿数与 上町信号场 关键通达进路
+        std::unordered_map<StationID, std::string> planNameMap;
+        for (const auto& it : fullPlan.items) planNameMap[it.targetStationId] = it.mainName;
+        for (const auto& psb : fullPlan.plannedSignalBoxes) {
+            planNameMap[psb.signalBoxId] = psb.name;
+        }
+        int totalDeadLegs = 0;
+        for (const auto& psb : fullPlan.plannedSignalBoxes) {
+            std::set<StationID> legs;
+            for (const auto& e : fullPlan.plannedSections) {
+                if (e.stationAId == psb.signalBoxId) legs.insert(e.stationBId);
+                if (e.stationBId == psb.signalBoxId) legs.insert(e.stationAId);
+            }
+            std::set<std::pair<StationID, StationID>> forbSet(
+                psb.forbiddenLegPairs.begin(), psb.forbiddenLegPairs.end());
+            int deadLegs = 0;
+            for (const auto& l1 : legs) {
+                bool hasAnyOut = false;
+                for (const auto& l2 : legs) {
+                    if (l1 == l2) continue;
+                    if (forbSet.count({l1, l2}) == 0) {
+                        hasAnyOut = true;
+                        break;
+                    }
+                }
+                if (!hasAnyOut) ++deadLegs;
+            }
+            totalDeadLegs += deadLegs;
+            if (psb.name == "上町信号场") {
+                std::cout << "[上町信号场] legs=" << legs.size()
+                          << " forbiddenPairs=" << psb.forbiddenLegPairs.size()
+                          << " deadLegs=" << deadLegs << "\n";
+                for (const auto& l1 : legs) {
+                    for (const auto& l2 : legs) {
+                        if (l1 == l2 || forbSet.count({l1, l2}) > 0) continue;
+                        std::cout << "  ALLOW: " << planNameMap[l1] << " -> " << planNameMap[l2]
+                                  << "\n";
+                    }
+                }
+                auto checkAllowedIfPresent = [&](const std::string& nameA,
+                                                 const std::string& nameB) {
+                    StationID idA, idB;
+                    for (const auto& leg : legs) {
+                        if (planNameMap[leg] == nameA) idA = leg;
+                        if (planNameMap[leg] == nameB) idB = leg;
+                    }
+                    if (!idA.empty() && !idB.empty()) {
+                        assert(forbSet.count({idA, idB}) == 0);
+                        assert(forbSet.count({idB, idA}) == 0);
+                    }
+                };
+                checkAllowedIfPresent("西鉄大牟田", "手鎌");
+                checkAllowedIfPresent("上町", "手鎌");
+                checkAllowedIfPresent("上町", "通町");
+                assert(deadLegs == 0);
+            }
+        }
+        std::cout << "[RealSave SB Summary] totalSignalBoxes=" << fullPlan.plannedSignalBoxes.size()
+                  << " totalDeadLegs=" << totalDeadLegs << "\n";
+        assert(totalDeadLegs == 0);
+        assert(fullPlan.plannedSingleTrackPairs == 0);
+
+        auto fullCmd = NimbySaveStationImporter::buildImportCommand(
+            trackSession.document(), trackSession.activeLayoutId(), fullPlan, fullOpts);
+        assert(trackSession.execute(std::move(fullCmd), false).success);
+        assert(trackSession.document().railwayNetwork.stations().size() ==
+               1562 + fullPlan.plannedSignalBoxCount);
+        assert(trackSession.document().railwayNetwork.sections().size() ==
+               fullPlan.plannedNewSectionEntityCount);
+        assert(trackSession.document().railwayNetwork.sectionNets().size() == 1);
+        bool anySbWithForbidden = false;
+        for (const auto& [sid, st] : trackSession.document().railwayNetwork.stations()) {
+            (void)sid;
+            if (st.isSignalBox() && !st.forbiddenTransitions.empty()) {
+                anySbWithForbidden = true;
+                break;
+            }
+        }
+        assert(anySbWithForbidden);
+        assert(!ProjectValidator::hasBlockingErrors(
+            ProjectValidator::validateAll(trackSession.document(), false)));
+
+        // 验证存在提取出的路径点
+        bool anyWaypoints = false;
+        const auto& lay = trackSession.document().networkLayouts.at(trackSession.activeLayoutId());
+        for (const auto& [sid, scl] : lay.sectionLayouts) {
+            (void)sid;
+            if (!scl.waypoints.empty()) {
+                anyWaypoints = true;
+                break;
+            }
+        }
+        assert(anyWaypoints);
+
+        assert(trackSession.undo().success);
+        assert(trackSession.document().railwayNetwork.stations().empty());
+        assert(trackSession.document().railwayNetwork.sections().empty());
+        assert(trackSession.document().railwayNetwork.sectionNets().size() == 1);
+
+        // 切换包含蓝图规划轨道（stateCode=1）重算并校验全网执行与撤销
+        fullOpts.includePlannedTracks = true;
+        auto bpPlan = fullPlan;
+        NimbySaveStationImporter::rebuildPlannedSections(
+            trackSession.document(), trackSession.activeLayoutId(), parsed.value.trackNodes,
+            fullOpts, bpPlan);
+        int bpDeadLegs = 0;
+        for (const auto& psb : bpPlan.plannedSignalBoxes) {
+            std::set<StationID> legs;
+            for (const auto& e : bpPlan.plannedSections) {
+                if (e.stationAId == psb.signalBoxId) legs.insert(e.stationBId);
+                if (e.stationBId == psb.signalBoxId) legs.insert(e.stationAId);
+            }
+            std::set<std::pair<StationID, StationID>> forbSet(
+                psb.forbiddenLegPairs.begin(), psb.forbiddenLegPairs.end());
+            for (const auto& l1 : legs) {
+                bool hasAnyOut = false;
+                for (const auto& l2 : legs) {
+                    if (l1 != l2 && forbSet.count({l1, l2}) == 0) {
+                        hasAnyOut = true;
+                        break;
+                    }
+                }
+                if (!hasAnyOut) ++bpDeadLegs;
+            }
+        }
+        std::cout << "[RealSave WithBlueprint] pairs=" << bpPlan.plannedNewSectionPairCount
+                  << " single=" << bpPlan.plannedSingleTrackPairs
+                  << " double=" << bpPlan.plannedDoubleTrackPairs
+                  << " sb=" << bpPlan.plannedSignalBoxCount
+                  << " forb=" << bpPlan.plannedForbiddenTransitionPairCount
+                  << " deadLegs=" << bpDeadLegs << "\n";
+        assert(bpDeadLegs == 0);
+        for (const auto& edge : bpPlan.plannedSections) {
+            if (edge.physicalTrackCount == 1) {
+                const bool touchesSagaOrYanagawa =
+                    edge.stationAName.find("佐賀(新)") != std::string::npos ||
+                    edge.stationBName.find("佐賀(新)") != std::string::npos ||
+                    edge.stationAName.find("柳川(新)") != std::string::npos ||
+                    edge.stationBName.find("柳川(新)") != std::string::npos;
+                assert(!touchesSagaOrYanagawa);
+            }
+        }
+        assert(bpPlan.plannedNewSectionPairCount > fullPlan.plannedNewSectionPairCount);
+        assert(bpPlan.plannedNewSectionPairCount > 1500);
+
+        auto bpCmd = NimbySaveStationImporter::buildImportCommand(
+            trackSession.document(), trackSession.activeLayoutId(), bpPlan, fullOpts);
+        assert(trackSession.execute(std::move(bpCmd), false).success);
+        assert(trackSession.document().railwayNetwork.sections().size() ==
+               bpPlan.plannedNewSectionEntityCount);
+        assert(!ProjectValidator::hasBlockingErrors(
+            ProjectValidator::validateAll(trackSession.document(), false)));
+        assert(trackSession.undo().success);
+        assert(trackSession.document().railwayNetwork.sections().empty());
+
+        // 验证实测存档（九州聯合客運鉄道.nimbyrails5）时刻表完整直读、重映射、全天展开与单步撤销
+        assert(parsed.value.timetables.lineTimetables.size() >= 90);
+        assert(parsed.value.timetables.operatingGroups.size() >= 150);
+        assert(parsed.value.timetables.assignments.size() >= 50);
+
+        NimbyTimetableImportOptions ttOpts;
+        ttOpts.importTimetables = true;
+        ttOpts.expandScheduledDispatches = true;
+        ttOpts.splitRoundTripsAtTurnback = true;
+        ttOpts.operatingDayBit = 0;
+        ttOpts.allowIgnoreDirectionFallback = true;
+
+        const auto effNet = NimbySaveStationImporter::buildEffectiveNetworkPreview(
+            trackSession.document(), trackSession.activeLayoutId(), fullPlan, fullOpts);
+        const auto ttPlan = NimbySaveTimetableImporter::buildTimetablePlan(
+            trackSession.document(), effNet, parsed.value.timetables, ttOpts);
+        std::cout << "[RealSave Timetable] parsedLines=" << ttPlan.totalParsedLines
+                  << " routable=" << ttPlan.routableLineCount
+                  << " selected=" << ttPlan.selectedLineCount
+                  << " newTypes=" << ttPlan.plannedNewTrainTypeCount
+                  << " templates=" << ttPlan.plannedTemplateTrainCount
+                  << " dispatched=" << ttPlan.plannedDispatchedTrainCount << "\n";
+        assert(ttPlan.routableLineCount >= 50);
+        assert(ttPlan.plannedTemplateTrainCount > 0);
+        assert(ttPlan.plannedDispatchedTrainCount > 100);
+        bool sawZeroSakurajima = false;
+        for (const auto& item : ttPlan.items) {
+            if (item.selectedForImport) {
+                assert(item.hasSimulatedTimings);
+            }
+            if (item.scheduleId == "0x6000000480001") {
+                sawZeroSakurajima = true;
+                assert(!item.hasSimulatedTimings);
+                assert(!item.selectedForImport);
+            }
+        }
+        assert(sawZeroSakurajima);
+
+        const std::size_t initTypeCount = trackSession.document().trainTypes.size();
+        auto combinedCmd = NimbySaveStationImporter::buildImportCommand(
+            trackSession.document(), trackSession.activeLayoutId(), fullPlan, fullOpts);
+        int outTypes = 0, outTpls = 0, outRuns = 0;
+        NimbySaveTimetableImporter::appendImportCommands(
+            trackSession.document(), ttPlan, ttOpts, *combinedCmd, &outTypes, &outTpls, &outRuns);
+        assert(outTypes == static_cast<int>(ttPlan.plannedNewTrainTypeCount));
+        assert(outTpls == static_cast<int>(ttPlan.plannedTemplateTrainCount));
+        assert(outRuns == static_cast<int>(ttPlan.plannedDispatchedTrainCount));
+        assert(trackSession.execute(std::move(combinedCmd), false).success);
+        assert(trackSession.document().railwayNetwork.lines().empty());  // 绝不乱建逻辑线路
+        assert(trackSession.document().trains.size() ==
+               static_cast<std::size_t>(outTpls + outRuns));
+        assert(!ProjectValidator::hasBlockingErrors(
+            ProjectValidator::validateAll(trackSession.document(), false)));
+
+        assert(trackSession.undo().success);
+        assert(trackSession.document().railwayNetwork.stations().empty());
+        assert(trackSession.document().railwayNetwork.sections().empty());
+        assert(trackSession.document().trains.empty());
+        assert(trackSession.document().trainTypes.size() == initTypeCount);
+    }
 #endif
+}
+
+void testSyntheticPlanATrackGraphAndWaypoints() {
+    using namespace railweave::persistence;
+
+    NimbySaveParseResult parsed;
+    parsed.saveRelease = "1.19.10";
+    // 构造 4 座车站：S1(0), S2(1), S3(2), S4(3，仅蓝图轨道连接)
+    parsed.stations = {
+        {"0x2000000010001", "甲站/Alpha", "甲站", "Alpha", false, 14500000.0, 3900000.0, 130.2557, 32.9999, 2, 1, 0},
+        {"0x2000000020001", "乙站/Beta", "乙站", "Beta", false, 14506000.0, 3900000.0, 130.3096, 32.9999, 4, 2, 1},
+        {"0x2000000030001", "丙站/Gamma", "丙站", "Gamma", false, 14512000.0, 3900000.0, 130.3635, 32.9999, 6, 3, 2},
+        {"0x2000000040001", "丁站/Delta", "丁站", "Delta", false, 14512000.0, 3904000.0, 130.3635, 33.0300, 2, 1, 0},
+    };
+
+    auto makeNode = [&](uint64_t tid, double mx, double my, uint64_t cA, uint64_t cB,
+                        uint64_t sid = 0, uint8_t state = 0, uint64_t branchParent = 0) {
+        NimbyRawTrackNode nd;
+        nd.trackId = tid;
+        nd.stateCode = state;
+        nd.mercatorX = mx;
+        nd.mercatorY = my;
+        nd.lon = (mx / 6378137.0) * (180.0 / 3.14159265358979323846);
+        nd.lat = (2.0 * std::atan(std::exp(my / 6378137.0)) - 3.14159265358979323846 * 0.5) *
+                 (180.0 / 3.14159265358979323846);
+        nd.connA = cA;
+        nd.connB = cB;
+        nd.stationId = sid;
+        nd.branchParentId = branchParent;
+        if (state == 0) ++parsed.builtTrackNodeCount;
+        else ++parsed.plannedTrackNodeCount;
+        parsed.trackNodes.push_back(std::move(nd));
+    };
+
+    // 1. 甲<->乙：1 条单线带大幅度弧形绕行中间节点（验证保留 waypoints + 单线）
+    makeNode(0x1000000010001ULL, 14500000.0, 3900000.0, 0, 0x1000000010002ULL, 0x2000000010001ULL);
+    makeNode(0x1000000010002ULL, 14503000.0, 3901800.0, 0x1000000010001ULL, 0x1000000010003ULL, 0);
+    makeNode(0x1000000010003ULL, 14506000.0, 3900000.0, 0x1000000010002ULL, 0, 0x2000000020001ULL);
+
+    // 2. 乙<->丙：6 条平行已建股道（默认复线封顶，自动归并为 1 对标准双线，不创建“复复线网络”）
+    for (int lane = 0; lane < 6; ++lane) {
+        const uint64_t base = 0x1000000100000ULL + static_cast<uint64_t>(lane) * 0x10000ULL;
+        const double yOff = static_cast<double>(lane) * 5.0;
+        makeNode(base + 1, 14506000.0, 3900000.0 + yOff, 0, base + 2, 0x2000000020001ULL);
+        makeNode(base + 2, 14509000.0, 3900000.0 + yOff, base + 1, base + 3, 0);
+        makeNode(base + 3, 14512000.0, 3900000.0 + yOff, base + 2, 0, 0x2000000030001ULL);
+    }
+
+    // 3. 丙<->丁：1 对复线蓝图轨道（state=1），其中一条经由 branchParent 道岔挂接验证道岔连通
+    makeNode(0x1000000900001ULL, 14512000.0, 3900000.0, 0, 0x1000000900002ULL, 0x2000000030001ULL, 1);
+    makeNode(0x1000000900002ULL, 14512000.0, 3902000.0, 0x1000000900001ULL, 0x1000000900003ULL, 0, 1);
+    makeNode(0x1000000900003ULL, 14512000.0, 3904000.0, 0x1000000900002ULL, 0, 0x2000000040001ULL, 1);
+    // 第二条通过 branchParentId 接入丙站台节点
+    makeNode(0x1000000910001ULL, 14512020.0, 3902000.0, 0, 0x1000000910002ULL, 0, 1, 0x1000000900001ULL);
+    makeNode(0x1000000910002ULL, 14512020.0, 3904000.0, 0x1000000910001ULL, 0, 0x2000000040001ULL, 1);
+
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+
+    // 默认不含蓝图轨道
+    NimbyStationImportOptions optsNoPlan;
+    optsNoPlan.importTrackSections = true;
+    optsNoPlan.includePlannedTracks = false;
+    optsNoPlan.importTrackWaypoints = true;
+    const auto planBuiltOnly = NimbySaveStationImporter::buildImportPlan(
+        session.document(), layId, parsed, optsNoPlan);
+    assert(planBuiltOnly.plannedSingleTrackPairs == 1);
+    assert(planBuiltOnly.plannedDoubleTrackPairs == 1);
+    assert(planBuiltOnly.plannedNewSectionEntityCount == 3);  // 1 + 2
+
+    // 勾选包含蓝图规划轨道后，多出 丙<->丁 1 对双线
+    NimbyStationImportOptions optsWithPlan = optsNoPlan;
+    optsWithPlan.includePlannedTracks = true;
+    const auto planAll = NimbySaveStationImporter::buildImportPlan(
+        session.document(), layId, parsed, optsWithPlan);
+    assert(planAll.plannedSingleTrackPairs == 1);
+    assert(planAll.plannedDoubleTrackPairs == 2);
+    assert(planAll.plannedNewSectionEntityCount == 5);  // 1 + 2 + 2
+
+    auto cmd = NimbySaveStationImporter::buildImportCommand(
+        session.document(), layId, planAll, optsWithPlan);
+    assert(session.execute(std::move(cmd), false).success);
+    assert(session.document().railwayNetwork.stations().size() == 4);
+    assert(session.document().railwayNetwork.sections().size() == 5);
+    assert(session.document().railwayNetwork.sectionNets().size() == 1);
+    for (const auto& [secId, sec] : session.document().railwayNetwork.sections()) {
+        (void)secId;
+        assert(sec.sectionNetId == RailwayNetwork::kDefaultNetId);
+    }
+    assert(!ProjectValidator::hasBlockingErrors(
+        ProjectValidator::validateAll(session.document(), false)));
+
+    // 校验 甲<->乙 弯曲区间提取了 waypoints 且 JSON 往返持久化无损
+    const auto& lay = session.document().networkLayouts.at(layId);
+    bool foundCurvedSectionWithWp = false;
+    for (const auto& [secId, sec] : session.document().railwayNetwork.sections()) {
+        const auto& scl = lay.sectionLayouts.at(secId);
+        if (sec.direction == SectionDirection::Bidirectional && !scl.waypoints.empty()) {
+            foundCurvedSectionWithWp = true;
+        }
+    }
+    assert(foundCurvedSectionWithWp);
+
+    const auto serialized = ProjectWriter::serializeToString(session.document());
+    assert(serialized.success);
+    const auto reparsed = ProjectParser::parseFromString(serialized.value, true);
+    assert(reparsed.success);
+    const auto& rLay = reparsed.value.document.networkLayouts.at(layId);
+    bool reparsedWp = false;
+    for (const auto& [secId, scl] : rLay.sectionLayouts) {
+        (void)secId;
+        if (!scl.waypoints.empty()) reparsedWp = true;
+    }
+    assert(reparsedWp);
+
+    // 撤销应完整清空车站、区间及新建的“复复线网络”
+    assert(session.undo().success);
+    assert(session.document().railwayNetwork.stations().empty());
+    assert(session.document().railwayNetwork.sections().empty());
+    assert(session.document().railwayNetwork.sectionNets().size() == 1);
+}
+
+void testYJunctionSignalBoxAndInterlocking() {
+    NimbySaveParseResult parsed;
+    parsed.saveRelease = "1.19.10";
+    // 还原鹿部-本別-駒見型 Y 形道岔（本別比鹿部更近分叉口，駒見从鹿部侧顺向引出）
+    parsed.stations = {
+        {"0x2000000010001", "鹿部/Shikabe", "鹿部", "Shikabe", false, 14510000.0, 3900000.0, 130.3455, 32.9999, 2, 1, 0},
+        {"0x2000000020001", "本別/Honbetsu", "本別", "Honbetsu", false, 14509300.0, 3901050.0, 130.3392, 33.0078, 2, 1, 0},
+        {"0x2000000030001", "駒見/Komami", "駒見", "Komami", false, 14507000.0, 3900000.0, 130.3186, 32.9999, 2, 1, 0},
+    };
+
+    auto addTrack = [&](uint64_t tid, double mx, double my, uint64_t cA, uint64_t cB,
+                        uint64_t sid = 0, uint64_t branchParent = 0, uint8_t branchSide = 0) {
+        NimbyRawTrackNode nd;
+        nd.trackId = tid;
+        nd.stateCode = 0;
+        nd.mercatorX = mx;
+        nd.mercatorY = my;
+        nd.lon = (mx / 6378137.0) * (180.0 / 3.14159265358979323846);
+        nd.lat = (2.0 * std::atan(std::exp(my / 6378137.0)) - 3.14159265358979323846 * 0.5) *
+                 (180.0 / 3.14159265358979323846);
+        nd.connA = cA;
+        nd.connB = cB;
+        nd.stationId = sid;
+        nd.branchParentId = branchParent;
+        nd.branchSide = branchSide;
+        ++parsed.builtTrackNodeCount;
+        parsed.trackNodes.push_back(std::move(nd));
+    };
+
+    // 主线：鹿部(t1) <-> t2(分叉口, dist鹿部=721m, dist本別=541m) <-> t3 <-> 本別(t4)
+    addTrack(0x1000000010001ULL, 14510000.0, 3900000.0, 0, 0x1000000010002ULL, 0x2000000010001ULL);
+    addTrack(0x1000000010002ULL, 14509600.0, 3900600.0, 0x1000000010001ULL, 0x1000000010003ULL, 0);
+    addTrack(0x1000000010003ULL, 14509450.0, 3900825.0, 0x1000000010002ULL, 0x1000000010004ULL, 0);
+    addTrack(0x1000000010004ULL, 14509300.0, 3901050.0, 0x1000000010003ULL, 0, 0x2000000020001ULL);
+    // 支线：从 t2 Port 1 (branchSide=2，面向鹿部侧顺向岔出) 连往 駒見(t6)
+    addTrack(0x1000000020001ULL, 14509500.0, 3900550.0, 0x1000000020002ULL, 0, 0,
+             0x1000000010002ULL, 2);
+    addTrack(0x1000000020002ULL, 14507000.0, 3900000.0, 0x1000000020001ULL, 0, 0x2000000030001ULL);
+
+    const StationID idShikabe = NimbySaveStationImporter::makeStableStationId("0x2000000010001");
+    const StationID idHonbetsu = NimbySaveStationImporter::makeStableStationId("0x2000000020001");
+    const StationID idKomami = NimbySaveStationImporter::makeStableStationId("0x2000000030001");
+
+    // 1. 开启信号场自动识别：生成单站命名的“鹿部信号场”并自动禁止 本別<->駒見 通行
+    {
+        ProjectSession session;
+        const LayoutID layId = session.activeLayoutId();
+        NimbyStationImportOptions opts;
+        opts.importTrackSections = true;
+        opts.autoCreateSignalBoxes = true;
+        const auto plan =
+            NimbySaveStationImporter::buildImportPlan(session.document(), layId, parsed, opts);
+        assert(plan.plannedSignalBoxCount == 1);
+        assert(plan.plannedSignalBoxes.size() == 1);
+        assert(plan.plannedSignalBoxes[0].name == "鹿部信号场");
+        assert(plan.plannedForbiddenTransitionPairCount == 2);
+
+        auto cmd = NimbySaveStationImporter::buildImportCommand(session.document(), layId, plan, opts);
+        assert(session.execute(std::move(cmd), false).success);
+        const auto& net = session.document().railwayNetwork;
+        assert(net.stations().size() == 4);
+        assert(net.sections().size() == 3);
+        assert(net.getSectionsBetween(idHonbetsu, idKomami).empty());
+        assert(!ProjectValidator::hasBlockingErrors(
+            ProjectValidator::validateAll(session.document(), false)));
+
+        const StationID sbId = plan.plannedSignalBoxes[0].signalBoxId;
+        const Station* sb = net.getStation(sbId);
+        assert(sb && sb->isSignalBox() && sb->forbiddenTransitions.size() == 2);
+
+        auto secTo = [&](const StationID& other) -> SectionID {
+            auto secs = net.getSectionsBetween(sbId, other);
+            assert(secs.size() == 1);
+            return secs[0]->id;
+        };
+        const SectionID sShikabe = secTo(idShikabe);
+        const SectionID sHonbetsu = secTo(idHonbetsu);
+        const SectionID sKomami = secTo(idKomami);
+
+        assert(!net.isNodeTransitionAllowed(sbId, sHonbetsu, sKomami));
+        assert(!net.isNodeTransitionAllowed(sbId, sKomami, sHonbetsu));
+        assert(net.isNodeTransitionAllowed(sbId, sShikabe, sHonbetsu));
+        assert(net.isNodeTransitionAllowed(sbId, sHonbetsu, sShikabe));
+        assert(net.isNodeTransitionAllowed(sbId, sShikabe, sKomami));
+        assert(net.isNodeTransitionAllowed(sbId, sKomami, sShikabe));
+
+        assert(session.undo().success);
+        assert(net.stations().empty() && net.sections().empty());
+    }
+
+    // 2. 关闭信号场自动识别：2-Port Voronoi 仍绝不把 本別 与 駒見 错连在一起
+    {
+        ProjectSession session;
+        const LayoutID layId = session.activeLayoutId();
+        NimbyStationImportOptions opts;
+        opts.importTrackSections = true;
+        opts.autoCreateSignalBoxes = false;
+        const auto plan =
+            NimbySaveStationImporter::buildImportPlan(session.document(), layId, parsed, opts);
+        assert(plan.plannedSignalBoxCount == 0);
+        auto cmd = NimbySaveStationImporter::buildImportCommand(session.document(), layId, plan, opts);
+        assert(session.execute(std::move(cmd), false).success);
+        const auto& net = session.document().railwayNetwork;
+        assert(net.stations().size() == 3);
+        assert(net.sections().size() == 2);
+        assert(net.getSectionsBetween(idHonbetsu, idKomami).empty());
+        assert(net.getSectionsBetween(idShikabe, idKomami).size() == 1);
+        assert(net.getSectionsBetween(idShikabe, idHonbetsu).size() == 1);
+    }
+}
+
+void testNearbyIndependentStationNotAbsorbed() {
+    NimbySaveParseResult parsed;
+    parsed.saveRelease = "1.19.10";
+    // A(0)-B(1) 正线从 C(2) 旁 15m 经过（无道岔相连）；A 站旁 10m 另有真正的快车越行线，在 150m 处接入 A 咽喉道岔
+    parsed.stations = {
+        {"0x2000000010001", "甲/Alpha", "甲", "Alpha", false, 14500000.0, 3900000.0, 130.2557, 32.9999, 2, 1, 0},
+        {"0x2000000020001", "乙/Beta", "乙", "Beta", false, 14504000.0, 3900000.0, 130.2916, 32.9999, 2, 1, 0},
+        {"0x2000000030001", "丙站前/Indep", "丙站前", "Indep", false, 14502000.0, 3900018.0, 130.2737, 33.0001, 2, 1, 0},
+    };
+    auto addTrack = [&](uint64_t tid, double mx, double my, uint64_t cA, uint64_t cB,
+                        uint64_t sid = 0, uint64_t bp = 0, uint8_t bside = 0) {
+        NimbyRawTrackNode nd;
+        nd.trackId = tid;
+        nd.stateCode = 0;
+        nd.mercatorX = mx;
+        nd.mercatorY = my;
+        nd.lon = (mx / 6378137.0) * (180.0 / 3.14159265358979323846);
+        nd.lat = (2.0 * std::atan(std::exp(my / 6378137.0)) - 3.14159265358979323846 * 0.5) *
+                 (180.0 / 3.14159265358979323846);
+        nd.connA = cA;
+        nd.connB = cB;
+        nd.stationId = sid;
+        nd.branchParentId = bp;
+        nd.branchSide = bside;
+        ++parsed.builtTrackNodeCount;
+        parsed.trackNodes.push_back(std::move(nd));
+    };
+
+    // 甲-乙 正线（在 x=14502000 处从 丙站前 旁 18m 经过，仅沿 A-B 自身连通）
+    addTrack(0x10001ULL, 14500000.0, 3900000.0, 0, 0x10002ULL, 0x2000000010001ULL);
+    addTrack(0x10002ULL, 14500150.0, 3900000.0, 0x10001ULL, 0x10003ULL, 0);
+    addTrack(0x10003ULL, 14502000.0, 3900000.0, 0x10002ULL, 0x10004ULL, 0);
+    addTrack(0x10004ULL, 14504000.0, 3900000.0, 0x10003ULL, 0, 0x2000000020001ULL);
+    // 甲站旁 10m 的真正快车通过线：经 150m 处咽喉道岔与 0x10002 相连
+    addTrack(0x10101ULL, 14500000.0, 3900012.0, 0, 0x10102ULL, 0, 0, 0);
+    addTrack(0x10102ULL, 14500150.0, 3900006.0, 0x10101ULL, 0, 0, 0x10002ULL, 2);
+    // 丙站前 独立站台（完全不与甲-乙正线相连，且距离 0x10003 仅 ~15m）
+    addTrack(0x10201ULL, 14501950.0, 3900018.0, 0, 0x10202ULL, 0x2000000030001ULL);
+    addTrack(0x10202ULL, 14502050.0, 3900018.0, 0x10201ULL, 0, 0x2000000030001ULL);
+
+    ProjectSession session;
+    NimbyStationImportOptions opts;
+    opts.importTrackSections = true;
+    opts.autoCreateSignalBoxes = true;
+    const auto plan = NimbySaveStationImporter::buildImportPlan(
+        session.document(), session.activeLayoutId(), parsed, opts);
+
+    const StationID idC = NimbySaveStationImporter::makeStableStationId("0x2000000030001");
+    for (const auto& e : plan.plannedSections) {
+        assert(e.stationAId != idC && e.stationBId != idC);
+    }
+    assert(plan.plannedNewSectionPairCount == 1);
+}
+
+void testThreeWayAllConnectedWyeSignalBox() {
+    NimbySaveParseResult parsed;
+    parsed.saveRelease = "1.19.10";
+    // 三角线全通分叉（A-B-C 三臂，3 个道岔各自间通过 ~200m 多节点中间联络线两两全通）
+    parsed.stations = {
+        {"0x2000000010001", "北站/North", "北站", "North", false, 14500000.0, 3903000.0, 130.2557, 33.0225, 2, 1, 0},
+        {"0x2000000020001", "东站/East", "东站", "East", false, 14503000.0, 3899000.0, 130.2827, 32.9923, 2, 1, 0},
+        {"0x2000000030001", "西站/West", "西站", "West", false, 14497000.0, 3899000.0, 130.2288, 32.9923, 2, 1, 0},
+    };
+    auto addTrack = [&](uint64_t tid, double mx, double my, uint64_t cA, uint64_t cB,
+                        uint64_t sid = 0, uint64_t bp = 0, uint8_t bside = 0) {
+        NimbyRawTrackNode nd;
+        nd.trackId = tid;
+        nd.stateCode = 0;
+        nd.mercatorX = mx;
+        nd.mercatorY = my;
+        nd.lon = (mx / 6378137.0) * (180.0 / 3.14159265358979323846);
+        nd.lat = (2.0 * std::atan(std::exp(my / 6378137.0)) - 3.14159265358979323846 * 0.5) *
+                 (180.0 / 3.14159265358979323846);
+        nd.connA = cA;
+        nd.connB = cB;
+        nd.stationId = sid;
+        nd.branchParentId = bp;
+        nd.branchSide = bside;
+        ++parsed.builtTrackNodeCount;
+        parsed.trackNodes.push_back(std::move(nd));
+    };
+
+    // 北站 <-> 西站 主线：经过三角线上角道岔 J_N (0x10002) 与左下角道岔 J_W (0x10004)
+    addTrack(0x10001ULL, 14500000.0, 3903000.0, 0, 0x10002ULL, 0x2000000010001ULL);
+    addTrack(0x10002ULL, 14500000.0, 3901200.0, 0x10001ULL, 0x10003ULL, 0);  // J_N
+    addTrack(0x10003ULL, 14499940.0, 3901100.0, 0x10002ULL, 0x10004ULL, 0);  // 三角左边中间节点
+    addTrack(0x10004ULL, 14499880.0, 3901000.0, 0x10003ULL, 0x10005ULL, 0);  // J_W
+    addTrack(0x10005ULL, 14497000.0, 3899000.0, 0x10004ULL, 0, 0x2000000030001ULL);
+
+    // 东站支线 + 联络边：经过 J_E (0x20003)，同时连往 J_N (Port 1 从北站顺向岔出) 与 J_W
+    addTrack(0x20001ULL, 14500040.0, 3901140.0, 0x20002ULL, 0, 0, 0x10002ULL, 2);  // 从 J_N Port1 岔出（北站入P0出P1可达）
+    addTrack(0x20002ULL, 14500080.0, 3901070.0, 0x20001ULL, 0x20003ULL, 0);
+    addTrack(0x20003ULL, 14500120.0, 3901000.0, 0x20002ULL, 0x20004ULL, 0);        // J_E
+    addTrack(0x20004ULL, 14503000.0, 3899000.0, 0x20003ULL, 0, 0x2000000020001ULL);
+    // 三角底边：J_W Port0(西站入P1出P0可达) <-> 中间节点 <-> J_E Port0(东站入P1出P0可达)
+    addTrack(0x30001ULL, 14499940.0, 3901000.0, 0x30002ULL, 0, 0, 0x10004ULL, 1);
+    addTrack(0x30002ULL, 14500000.0, 3901000.0, 0x30001ULL, 0x30003ULL, 0);
+    addTrack(0x30003ULL, 14500060.0, 3901000.0, 0x30002ULL, 0, 0, 0x20003ULL, 1);
+
+    ProjectSession session;
+    NimbyStationImportOptions opts;
+    opts.importTrackSections = true;
+    opts.autoCreateSignalBoxes = true;
+    const auto plan = NimbySaveStationImporter::buildImportPlan(
+        session.document(), session.activeLayoutId(), parsed, opts);
+
+    assert(plan.plannedSignalBoxCount == 1);
+    assert(plan.plannedSignalBoxes.size() == 1);
+    assert(plan.plannedSignalBoxes[0].forbiddenLegPairs.empty());
+
+    auto cmd = NimbySaveStationImporter::buildImportCommand(
+        session.document(), session.activeLayoutId(), plan, opts);
+    assert(session.execute(std::move(cmd), false).success);
+    assert(session.document().railwayNetwork.sections().size() == 3);
+    assert(plan.plannedForbiddenTransitionPairCount == 0);
+}
+
+void testMultiSwitchSignalBoxNoTruncation() {
+    NimbySaveParseResult parsed;
+    parsed.saveRelease = "1.19.10";
+    // 四向含多级道岔与中间股道（仅 A<->B、A<->C、B<->D、D<->C 顺通；B<->C 与 A<->D 需尖轨逆向不可直通）
+    // A(北) <-> J1 --(中间股道)--> J2 <-> B(西南)；J1 分支 <-> C(东北)；J2 分支 <-> D(东南)
+    parsed.stations = {
+        {"0x2000000010001", "北站/A", "北站", "A", false, 14500000.0, 3903000.0, 130.2557, 33.0225, 2, 1, 0},
+        {"0x2000000020001", "西南/B", "西南", "B", false, 14499000.0, 3897000.0, 130.2467, 32.9773, 2, 1, 0},
+        {"0x2000000030001", "东北/C", "东北", "C", false, 14502500.0, 3899500.0, 130.2782, 32.9961, 2, 1, 0},
+        {"0x2000000040001", "东南/D", "东南", "D", false, 14502000.0, 3897000.0, 130.2737, 32.9773, 2, 1, 0},
+    };
+    auto addTrack = [&](uint64_t tid, double mx, double my, uint64_t cA, uint64_t cB,
+                        uint64_t sid = 0, uint64_t bp = 0, uint8_t bside = 0) {
+        NimbyRawTrackNode nd;
+        nd.trackId = tid;
+        nd.stateCode = 0;
+        nd.mercatorX = mx;
+        nd.mercatorY = my;
+        nd.lon = (mx / 6378137.0) * (180.0 / 3.14159265358979323846);
+        nd.lat = (2.0 * std::atan(std::exp(my / 6378137.0)) - 3.14159265358979323846 * 0.5) *
+                 (180.0 / 3.14159265358979323846);
+        nd.connA = cA;
+        nd.connB = cB;
+        nd.stationId = sid;
+        nd.branchParentId = bp;
+        nd.branchSide = bside;
+        ++parsed.builtTrackNodeCount;
+        parsed.trackNodes.push_back(std::move(nd));
+    };
+
+    // 主干：A -> J1 -> mid1 -> mid2 -> J2 -> B
+    addTrack(0x10001ULL, 14500000.0, 3903000.0, 0, 0x10002ULL, 0x2000000010001ULL);
+    addTrack(0x10002ULL, 14500000.0, 3900400.0, 0x10001ULL, 0x10003ULL, 0);        // J1: A=Port0, mid1=Port1
+    addTrack(0x10003ULL, 14500000.0, 3900300.0, 0x10002ULL, 0x10004ULL, 0);        // degree-2 mid1
+    addTrack(0x10004ULL, 14500000.0, 3900200.0, 0x10003ULL, 0x10005ULL, 0);        // degree-2 mid2
+    addTrack(0x10005ULL, 14500000.0, 3900100.0, 0x10004ULL, 0x10006ULL, 0);        // J2: mid2=Port0, B=Port1
+    addTrack(0x10006ULL, 14499000.0, 3897000.0, 0x10005ULL, 0, 0x2000000020001ULL);
+    // 支线1：从 J1 Port1 岔向 C（所以 A 入P0出P1 可达 A<->C；B/D 经 J1 Port1 入从 Port0 出仅去 A，不可折入 C）
+    addTrack(0x20001ULL, 14500200.0, 3900350.0, 0x20002ULL, 0, 0, 0x10002ULL, 2);
+    addTrack(0x20002ULL, 14502500.0, 3899500.0, 0x20001ULL, 0, 0x2000000030001ULL);
+    // 支线2：从 J2 Port0 岔向 D（所以 B 入P1出P0 可达 B<->D；A/C 经 J2 Port0 入从 Port1 出仅去 B，不可折入 D）
+    addTrack(0x30001ULL, 14500200.0, 3900050.0, 0x30002ULL, 0, 0, 0x10005ULL, 1);
+    addTrack(0x30002ULL, 14502000.0, 3897000.0, 0x30001ULL, 0, 0x2000000040001ULL);
+
+    ProjectSession session;
+    NimbyStationImportOptions opts;
+    opts.importTrackSections = true;
+    opts.autoCreateSignalBoxes = true;
+    const auto plan = NimbySaveStationImporter::buildImportPlan(
+        session.document(), session.activeLayoutId(), parsed, opts);
+
+    assert(plan.plannedSignalBoxCount == 1);
+    const auto& sb = plan.plannedSignalBoxes[0];
+    const StationID idA = NimbySaveStationImporter::makeStableStationId("0x2000000010001");
+    const StationID idB = NimbySaveStationImporter::makeStableStationId("0x2000000020001");
+    const StationID idC = NimbySaveStationImporter::makeStableStationId("0x2000000030001");
+    const StationID idD = NimbySaveStationImporter::makeStableStationId("0x2000000040001");
+    std::set<std::pair<StationID, StationID>> forb(
+        sb.forbiddenLegPairs.begin(), sb.forbiddenLegPairs.end());
+
+    // 允许：A<->B（跨 J1->mid1->mid2->J2 不截断！）, A<->C, B<->D
+    assert(forb.count({idA, idB}) == 0 && forb.count({idB, idA}) == 0);
+    assert(forb.count({idA, idC}) == 0 && forb.count({idC, idA}) == 0);
+    assert(forb.count({idB, idD}) == 0 && forb.count({idD, idB}) == 0);
+    // 禁止：A<->D, B<->C, C<->D
+    assert(forb.count({idA, idD}) == 1 && forb.count({idD, idA}) == 1);
+    assert(forb.count({idB, idC}) == 1 && forb.count({idC, idB}) == 1);
+    assert(forb.count({idC, idD}) == 1 && forb.count({idD, idC}) == 1);
+}
+
+void testLongExpressPassingTrackEdgeAbsorbed() {
+    NimbySaveParseResult parsed;
+    parsed.saveRelease = "1.19.10";
+    // 模拟高铁站（A-B-C，间距 4km）：B 站 250m 站台旁 6m 有两条长 500m 直线通过线（节点距站心 ±250m），两端在 ±600m 汇入正线
+    parsed.stations = {
+        {"0x2000000010001", "北站/North", "北站", "North", false, 14500000.0, 3904000.0, 130.2557, 33.0300, 4, 2, 1},
+        {"0x2000000020001", "中站/Mid", "中站", "Mid", false, 14500000.0, 3900000.0, 130.2557, 32.9999, 4, 2, 1},
+        {"0x2000000030001", "南站/South", "南站", "South", false, 14500000.0, 3896000.0, 130.2557, 32.9700, 4, 2, 1},
+    };
+    auto addTrack = [&](uint64_t tid, double mx, double my, uint64_t cA, uint64_t cB,
+                        uint64_t sid = 0, uint64_t bp = 0, uint8_t bside = 0) {
+        NimbyRawTrackNode nd;
+        nd.trackId = tid;
+        nd.stateCode = 0;
+        nd.mercatorX = mx;
+        nd.mercatorY = my;
+        nd.lon = (mx / 6378137.0) * (180.0 / 3.14159265358979323846);
+        nd.lat = (2.0 * std::atan(std::exp(my / 6378137.0)) - 3.14159265358979323846 * 0.5) *
+                 (180.0 / 3.14159265358979323846);
+        nd.connA = cA;
+        nd.connB = cB;
+        nd.stationId = sid;
+        nd.branchParentId = bp;
+        nd.branchSide = bside;
+        ++parsed.builtTrackNodeCount;
+        parsed.trackNodes.push_back(std::move(nd));
+    };
+
+    // 双线通过线主干（两股道分别位于 x = -6m 与 x = +6m，在 y = ±250m 无站台节点，仅长直线边经过 y ∈ [-125, +125] 的站台旁）
+    for (int lane = 0; lane < 2; ++lane) {
+        const uint64_t b = 0x100000ULL + static_cast<uint64_t>(lane) * 0x10000ULL;
+        const double xPass = (lane == 0) ? 14499994.0 : 14500006.0;
+        const double xPlat = (lane == 0) ? 14499986.0 : 14500014.0;
+        // 通过线 7 节点：A(4000) -> J_north(600) -> P_n(250) -> P_s(-250) -> J_south(-600) -> C(-4000)
+        addTrack(b + 1, xPass, 3904000.0, 0, b + 2, 0x2000000010001ULL);
+        addTrack(b + 2, xPass, 3900600.0, b + 1, b + 3, 0);        // 北咽喉道岔（距 B 600m >= 180m）
+        addTrack(b + 3, xPass, 3900250.0, b + 2, b + 4, 0);        // 250m 北端
+        addTrack(b + 4, xPass, 3899750.0, b + 3, b + 5, 0);        // 250m 南端（边长 500m 贴过 B 站台）
+        addTrack(b + 5, xPass, 3899400.0, b + 4, b + 6, 0);        // 南咽喉道岔（距 B 600m >= 180m）
+        addTrack(b + 6, xPass, 3896000.0, b + 5, 0, 0x2000000030001ULL);
+        // B 站台待避线：从北咽喉 Port1 引出，经 B 站台（+125 -> -125），汇入南咽喉 Port0
+        addTrack(b + 11, xPlat, 3900125.0, b + 12, 0, 0x2000000020001ULL, b + 2, 2);
+        addTrack(b + 12, xPlat, 3899875.0, b + 11, 0, 0x2000000020001ULL, b + 5, 1);
+    }
+
+    ProjectSession session;
+    NimbyStationImportOptions opts;
+    opts.importTrackSections = true;
+    opts.autoCreateSignalBoxes = true;
+    const auto plan = NimbySaveStationImporter::buildImportPlan(
+        session.document(), session.activeLayoutId(), parsed, opts);
+
+    assert(plan.plannedSignalBoxCount == 0);
+    assert(plan.plannedNewSectionPairCount == 2);
+    assert(plan.plannedDoubleTrackPairs == 2);
+    assert(plan.plannedSingleTrackPairs == 0);
+}
+
+void testStaggeredShinkansenFlyingJunctionMergesToDoubleTrack() {
+    NimbySaveParseResult parsed;
+    parsed.saveRelease = "1.19.10";
+    // 新干线大错距立体交差三岔（A, B, C 间距 ~10km）：上行在 x=0 分岔，下行无渡线且在 x=1600m 分岔
+    parsed.stations = {
+        {"0x2000000010001", "西站/West", "西站", "West", false, 14490000.0, 3900000.0, 130.1659, 32.9999, 4, 2, 1},
+        {"0x2000000020001", "东北/NE", "东北", "NE", false, 14510000.0, 3903000.0, 130.3455, 33.0225, 4, 2, 1},
+        {"0x2000000030001", "东南/SE", "东南", "SE", false, 14510000.0, 3896000.0, 130.3455, 32.9700, 4, 2, 1},
+    };
+    auto addTrack = [&](uint64_t tid, double mx, double my, uint64_t cA, uint64_t cB,
+                        uint64_t sid = 0, uint64_t bp = 0, uint8_t bside = 0) {
+        NimbyRawTrackNode nd;
+        nd.trackId = tid;
+        nd.stateCode = 0;
+        nd.mercatorX = mx;
+        nd.mercatorY = my;
+        nd.lon = (mx / 6378137.0) * (180.0 / 3.14159265358979323846);
+        nd.lat = (2.0 * std::atan(std::exp(my / 6378137.0)) - 3.14159265358979323846 * 0.5) *
+                 (180.0 / 3.14159265358979323846);
+        nd.connA = cA;
+        nd.connB = cB;
+        nd.stationId = sid;
+        nd.branchParentId = bp;
+        nd.branchSide = bside;
+        ++parsed.builtTrackNodeCount;
+        parsed.trackNodes.push_back(std::move(nd));
+    };
+
+    // 线 1（x=0 处分岔，面向西站顺向引出东南支线）
+    addTrack(0x10001ULL, 14490000.0, 3900005.0, 0, 0x10002ULL, 0x2000000010001ULL);
+    addTrack(0x10002ULL, 14500000.0, 3900005.0, 0x10001ULL, 0x10003ULL, 0);
+    addTrack(0x10003ULL, 14510000.0, 3903005.0, 0x10002ULL, 0, 0x2000000020001ULL);
+    addTrack(0x10011ULL, 14500500.0, 3899500.0, 0x10012ULL, 0, 0, 0x10002ULL, 2);
+    addTrack(0x10012ULL, 14510000.0, 3896005.0, 0x10011ULL, 0, 0x2000000030001ULL);
+
+    // 线 2（x=+1600m 处分岔，无跨线渡线）
+    addTrack(0x20001ULL, 14490000.0, 3899995.0, 0, 0x20002ULL, 0x2000000010001ULL);
+    addTrack(0x20002ULL, 14501600.0, 3899995.0, 0x20001ULL, 0x20003ULL, 0);
+    addTrack(0x20003ULL, 14510000.0, 3902995.0, 0x20002ULL, 0, 0x2000000020001ULL);
+    addTrack(0x20011ULL, 14502000.0, 3899500.0, 0x20012ULL, 0, 0, 0x20002ULL, 2);
+    addTrack(0x20012ULL, 14510000.0, 3895995.0, 0x20011ULL, 0, 0x2000000030001ULL);
+
+    ProjectSession session;
+    NimbyStationImportOptions opts;
+    opts.importTrackSections = true;
+    opts.autoCreateSignalBoxes = true;
+    const auto plan = NimbySaveStationImporter::buildImportPlan(
+        session.document(), session.activeLayoutId(), parsed, opts);
+
+    assert(plan.plannedSignalBoxCount == 1);
+    assert(plan.plannedSingleTrackPairs == 0);
+    assert(plan.plannedDoubleTrackPairs == 3);
+    assert(plan.plannedNewSectionEntityCount == 6);
+}
+
+void testSyntheticTimetableTurnbackSplitAndDispatchExpansion() {
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+
+    // 构建 3 站双线三角形闭环（A<->B<->C<->A）
+    {
+        auto m = std::make_unique<MacroCommand>("setup network");
+        const std::string ids[3] = {"nimby_2000000010001", "nimby_2000000020001",
+                                    "nimby_2000000030001"};
+        const std::string nms[3] = {"甲站", "乙站", "丙站"};
+        const Point2D pts[3] = {{0.0, 0.0}, {100.0, 0.0}, {50.0, 80.0}};
+        for (int i = 0; i < 3; ++i) {
+            Station st;
+            st.id = ids[i];
+            st.name = nms[i];
+            st.kind = StationKind::Station;
+            m->addCommand(std::make_unique<CreateStationCommand>(std::move(st), layId, pts[i]));
+        }
+        int seq = 1;
+        for (int i = 0; i < 3; ++i) {
+            const int j = (i + 1) % 3;
+            Section f;
+            f.id = "sec_" + std::to_string(seq++);
+            f.name = nms[i] + "-" + nms[j] + " fwd";
+            f.startStationId = ids[i];
+            f.endStationId = ids[j];
+            f.direction = SectionDirection::ForwardOnly;
+            f.sectionNetId = RailwayNetwork::kDefaultNetId;
+            m->addCommand(std::make_unique<CreateSectionCommand>(std::move(f), layId, -4.0));
+
+            Section b;
+            b.id = "sec_" + std::to_string(seq++);
+            b.name = nms[i] + "-" + nms[j] + " bwd";
+            b.startStationId = ids[i];
+            b.endStationId = ids[j];
+            b.direction = SectionDirection::BackwardOnly;
+            b.sectionNetId = RailwayNetwork::kDefaultNetId;
+            m->addCommand(std::make_unique<CreateSectionCommand>(std::move(b), layId, 4.0));
+        }
+        assert(session.execute(std::move(m), false).success);
+    }
+
+    NimbyRawTimetableBundle bundle;
+    bundle.scheduleColorHexById["0x6000000090001"] = "#F90000";
+
+    // 1. 往返折返线（不含“上行/下行”等字样：A->B->C->B->A，应纯按拓扑拆为 2 程）
+    bundle.lineTimetables.push_back(NimbyRawLineTimetable{
+        "0x6000000010001", "0x4000000010001", "快特往返线", "RT-01", "#E60033", 2400,
+        {
+            {"0x2000000010001", 0, 60},
+            {"0x2000000020001", 600, 660},
+            {"0x2000000030001", 1200, 1260},
+            {"0x2000000020001", 1800, 1860},
+            {"0x2000000010001", 2400, 2400},
+        },
+        {}});
+
+    // 2. 纯闭环环线（A->B->C->A，无原路折返，应保持 1 程闭环不拆）
+    bundle.lineTimetables.push_back(NimbyRawLineTimetable{
+        "0x6000000020001", "0x4000000020001", "山手环线样本", "LP-01", "", 1800,
+        {
+            {"0x2000000010001", 0, 60},
+            {"0x2000000020001", 600, 660},
+            {"0x2000000030001", 1200, 1260},
+            {"0x2000000010001", 1800, 1800},
+        },
+        {}});
+
+    // 3. 基地 1 站线（结构过滤：应自动忽略）
+    bundle.lineTimetables.push_back(NimbyRawLineTimetable{
+        "0x6000000030001", "0x4000000030001", "某基地", "DP-1", "#333333", 0,
+        {{"0x2000000010001", 0, 0}},
+        {}});
+
+    // 3b. 存档未模拟耗时（全 0）的三站线：可路由但默认不选中，仅手动勾选时导出空时刻骨架模板
+    bundle.lineTimetables.push_back(NimbyRawLineTimetable{
+        "0x6000000040001", "0x4000000040001", "全零未模拟线", "ZERO-01", "#666666", 0,
+        {
+            {"0x2000000010001", 0, 0},
+            {"0x2000000020001", 0, 0},
+            {"0x2000000030001", 0, 0},
+        },
+        {}});
+
+    // 4. 排班指令与配车（2 车组、固定间隔 900s + 周一 mask=0x01；环线周二 mask=0x02 验证按星期过滤）
+    NimbyRawOperatingGroup grpRt;
+    grpRt.scheduleId = "0x6000000090001";
+    grpRt.scheduleName = "排班A";
+    grpRt.groupName = "Schedule";
+    grpRt.entries = {
+        {"0x4000000010001", 21600, 0x01, 0, 2, false, 2, 1, 1, 1, {}},  // 周一 06:00, repeat=2
+    };
+    grpRt.distributions.resize(10);
+    grpRt.distributions[0] = NimbyRawOffsetDistribution{0, 900, 0, {}};
+    bundle.operatingGroups.push_back(grpRt);
+    bundle.assignments.push_back({"0x6000000090001", 2, {"0x4000000010001"}});
+
+    NimbyRawOperatingGroup grpLp;
+    grpLp.scheduleId = "0x60000000a0001";
+    grpLp.scheduleName = "排班B";
+    grpLp.groupName = "Default";
+    grpLp.entries = {
+        {"0x4000000020001", 25200, 0x02, 0, 1, false, 2, 1, 1, 1, {}},  // 仅周二 07:00
+    };
+    grpLp.distributions.resize(10);
+    bundle.operatingGroups.push_back(grpLp);
+    bundle.assignments.push_back({"0x60000000a0001", 1, {"0x4000000020001"}});
+
+    NimbyTimetableImportOptions opts;
+    opts.importTimetables = true;
+    opts.expandScheduledDispatches = true;
+    opts.splitRoundTripsAtTurnback = true;
+    opts.operatingDayBit = 0;  // 仅周一
+
+    const auto plan = NimbySaveTimetableImporter::buildTimetablePlan(
+        session.document(), session.document().railwayNetwork, bundle, opts);
+    assert(plan.items.size() == 3);  // 基地 1 站已被结构过滤；全 0 线保留为可手动勾选的骨架项
+    assert(plan.routableLineCount == 3);
+    assert(plan.selectedLineCount == 2);  // 全 0 线默认不选中
+    assert(!plan.items[2].hasSimulatedTimings);
+    assert(!plan.items[2].selectedForImport);
+    assert(plan.items[0].topologyKind == NimbyLineTopologyKind::RoundTripSplit);
+    assert(plan.items[0].legs.size() == 2);
+    assert(plan.items[0].legs[0].legStartOffsetFromLineSec == 0);
+    assert(plan.items[0].legs[1].legStartOffsetFromLineSec == 1200);
+    // 2 车 * repeat 2 => 06:00, 06:15, 06:40, 06:55（去程）；+1200s => 06:20, 06:35, 07:00, 07:15（回程）
+    assert(plan.items[0].legs[0].dispatchOffsetsSec.size() == 4);
+    assert(plan.items[0].legs[0].dispatchOffsetsSec[0] == 21600);
+    assert(plan.items[0].legs[0].dispatchOffsetsSec[1] == 22500);
+    assert(plan.items[0].legs[1].dispatchOffsetsSec.size() == 4);
+    assert(plan.items[0].legs[1].dispatchOffsetsSec[0] == 22800);
+    assert(plan.items[1].topologyKind == NimbyLineTopologyKind::Circular);
+    assert(plan.items[1].legs.size() == 1);
+    assert(plan.items[1].legs[0].dispatchOffsetsSec.empty());  // 环线仅在周二运行，周一不展开班次
+
+    const std::size_t initTypes = session.document().trainTypes.size();
+    auto cmd = std::make_unique<MacroCommand>("test timetable import");
+    int tTypes = 0, tTpls = 0, tRuns = 0;
+    NimbySaveTimetableImporter::appendImportCommands(
+        session.document(), plan, opts, *cmd, &tTypes, &tTpls, &tRuns);
+    assert(tTypes == 2);
+    assert(tTpls == 3);
+    assert(tRuns == 8);
+    assert(session.execute(std::move(cmd), false).success);
+    assert(session.document().railwayNetwork.lines().empty());  // 不创建逻辑线路
+    assert(session.document().trains.size() == 11);             // 3 模板（含无周一班次的 LP-01）+ 8 派生班次
+    int tplCount = 0;
+    int runCount = 0;
+    for (const auto& [_, tr] : session.document().trains) {
+        if (tr.isTemplateOnly) {
+            ++tplCount;
+        } else {
+            ++runCount;
+        }
+    }
+    assert(tplCount == 3);
+    assert(runCount == 8);
+    assert(!ProjectValidator::hasBlockingErrors(
+        ProjectValidator::validateAll(session.document(), false)));
+
+    assert(session.undo().success);
+    assert(session.document().trains.empty());
+    assert(session.document().trainTypes.size() == initTypes);
+
+    // 验证手动勾选全 0 线时仅导为空时刻骨架模板（首站 00:00，其余停站到发留空，且零阻塞校验错误）
+    std::unordered_map<std::string, bool> manualZeroSel{
+        {"0x6000000010001", false},
+        {"0x6000000020001", false},
+        {"0x6000000040001", true},
+    };
+    const auto planZero = NimbySaveTimetableImporter::buildTimetablePlan(
+        session.document(), session.document().railwayNetwork, bundle, opts, {}, manualZeroSel);
+    assert(planZero.selectedLineCount == 1);
+    assert(planZero.plannedTemplateTrainCount == 1);
+    assert(planZero.plannedDispatchedTrainCount == 0);
+    auto cmdZero = std::make_unique<MacroCommand>("test zero skeleton import");
+    NimbySaveTimetableImporter::appendImportCommands(session.document(), planZero, opts, *cmdZero);
+    assert(session.execute(std::move(cmdZero), false).success);
+    assert(session.document().trains.size() == 1);
+    const Train& zeroTrain = session.document().trains.begin()->second;
+    assert(zeroTrain.isTemplateOnly);
+    assert(zeroTrain.schedule.records.size() == 3);
+    assert(zeroTrain.schedule.records[0].departureTime.has_value());
+    assert(zeroTrain.schedule.records[0].departureTime->seconds == 0);
+    for (std::size_t ri = 1; ri < zeroTrain.schedule.records.size(); ++ri) {
+        assert(!zeroTrain.schedule.records[ri].arrivalTime.has_value());
+        assert(!zeroTrain.schedule.records[ri].departureTime.has_value());
+    }
+    assert(!ProjectValidator::hasBlockingErrors(
+        ProjectValidator::validateAll(session.document(), false)));
+    assert(session.undo().success);
+    assert(session.document().trains.empty());
 }
 
 }  // namespace
@@ -265,7 +1247,15 @@ void testRealNimbySaveFileIfPresent() {
 int main() {
     testNameAliasSplitting();
     testUniformScalingSpacingAndIncrementalImport();
+    testSyntheticPlanATrackGraphAndWaypoints();
+    testYJunctionSignalBoxAndInterlocking();
+    testNearbyIndependentStationNotAbsorbed();
+    testThreeWayAllConnectedWyeSignalBox();
+    testMultiSwitchSignalBoxNoTruncation();
+    testLongExpressPassingTrackEdgeAbsorbed();
+    testStaggeredShinkansenFlyingJunctionMergesToDoubleTrack();
+    testSyntheticTimetableTurnbackSplitAndDispatchExpansion();
     testRealNimbySaveFileIfPresent();
-    std::cout << "All NIMBY save station import tests passed!\n";
+    std::cout << "All NIMBY save station & section import tests passed!\n";
     return 0;
 }

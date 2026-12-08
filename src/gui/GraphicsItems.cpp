@@ -5,7 +5,9 @@
 #include <QBrush>
 #include <QFont>
 #include <QFontMetricsF>
+#include <QGraphicsSceneContextMenuEvent>
 #include <QGraphicsSceneMouseEvent>
+#include <QMenu>
 #include <QPainter>
 #include <QPainterPathStroker>
 #include <QPen>
@@ -723,7 +725,8 @@ void SectionGraphicsItem::syncFromModel(
     const RenderOptions& options,
     const QPointF& startPos,
     const QPointF& endPos,
-    const std::vector<core::Offset2D>* overrideControlPoints) {
+    const std::vector<core::Offset2D>* overrideControlPoints,
+    const std::vector<core::Point2D>* overrideWaypoints) {
     const core::Section* sec = doc.railwayNetwork.getSection(sectionId_);
     auto layIt = layout.sectionLayouts.find(sectionId_);
     if (!sec || layIt == layout.sectionLayouts.end()) {
@@ -797,36 +800,50 @@ void SectionGraphicsItem::syncFromModel(
     const QPointF p1 = endPos + offVec;
 
     const auto& cps = overrideControlPoints ? *overrideControlPoints : scl.controlPoints;
+    const auto& wps = overrideWaypoints ? *overrideWaypoints : scl.waypoints;
     adaptiveLod_ = options.adaptiveLod;
     lodConfig_ = options.lodConfig;
     lodConfig_.normalize();
     startPos_ = startPos;
     endPos_ = endPos;
     parallelOffset_ = scl.parallelOffset;
-    hasControlPoints_ = !cps.empty();
-
-    auto buildCurve = [&](const QPointF& a, const QPointF& b) {
-        QPainterPath out;
-        out.moveTo(a);
-        if (cps.empty()) {
-            out.lineTo(b);
-        } else if (cps.size() == 1) {
-            const QPointF mid((a.x() + b.x()) * 0.5, (a.y() + b.y()) * 0.5);
-            const QPointF ctrl(mid.x() + cps[0].x, mid.y() + cps[0].y);
-            out.quadTo(ctrl, b);
-        } else {
-            const QPointF c1(a.x() + cps[0].x, a.y() + cps[0].y);
-            const QPointF c2(b.x() + cps[1].x, b.y() + cps[1].y);
-            out.cubicTo(c1, c2, b);
-        }
-        return out;
-    };
+    hasWaypoints_ = !wps.empty();
+    hasControlPoints_ = !cps.empty() || hasWaypoints_;
 
     prepareGeometryChange();
-    path_ = buildCurve(p0, p1);
-    centerPath_ = buildCurve(startPos, endPos);
+    if (hasWaypoints_) {
+        std::vector<QPointF> centerPts;
+        centerPts.reserve(wps.size() + 2);
+        centerPts.push_back(startPos);
+        for (const auto& wp : wps) {
+            centerPts.emplace_back(wp.x, wp.y);
+        }
+        centerPts.push_back(endPos);
+        centerPath_ = buildSmoothPolylinePath(centerPts, 18.0);
+        path_ = buildSmoothPolylinePath(buildOffsetPolyline(centerPts, scl.parallelOffset), 18.0);
+    } else {
+        auto buildCurve = [&](const QPointF& a, const QPointF& b) {
+            QPainterPath out;
+            out.moveTo(a);
+            if (cps.empty()) {
+                out.lineTo(b);
+            } else if (cps.size() == 1) {
+                const QPointF mid((a.x() + b.x()) * 0.5, (a.y() + b.y()) * 0.5);
+                const QPointF ctrl(mid.x() + cps[0].x, mid.y() + cps[0].y);
+                out.quadTo(ctrl, b);
+            } else {
+                const QPointF c1(a.x() + cps[0].x, a.y() + cps[0].y);
+                const QPointF c2(b.x() + cps[1].x, b.y() + cps[1].y);
+                out.cubicTo(c1, c2, b);
+            }
+            return out;
+        };
+        path_ = buildCurve(p0, p1);
+        centerPath_ = buildCurve(startPos, endPos);
+    }
 
     arrows_.clear();
+    centerArrows_.clear();
     if (direction_ != core::SectionDirection::Bidirectional && path_.length() > 24.0) {
         std::vector<double> percents{0.5};
         if (path_.length() > 260.0) {
@@ -838,6 +855,11 @@ void SectionGraphicsItem::syncFromModel(
                                      ? baseAngle
                                      : (baseAngle + 180.0);
             arrows_.push_back(ArrowMarker{path_.pointAtPercent(t), angle});
+            const double cBase = -centerPath_.angleAtPercent(t);
+            const double cAngle = (direction_ == core::SectionDirection::ForwardOnly)
+                                      ? cBase
+                                      : (cBase + 180.0);
+            centerArrows_.push_back(ArrowMarker{centerPath_.pointAtPercent(t), cAngle});
         }
     }
 
@@ -940,9 +962,12 @@ void SectionGraphicsItem::paint(QPainter* painter,
             arrowEdge.setAlpha(80);
         }
 
+        const bool convergedCenter =
+            (activePath == &centerPath_ && midOffsetShift.isNull() && !centerArrows_.empty());
+        const auto& activeArrows = convergedCenter ? centerArrows_ : arrows_;
         const double arrowScale =
             useAdaptive ? std::clamp(drawW / std::max(1.0, baseW), 0.72, 1.05) / z : 1.0;
-        for (const auto& marker : arrows_) {
+        for (const auto& marker : activeArrows) {
             painter->save();
             const QPointF arrowPos =
                 midOffsetShift.isNull()
@@ -977,27 +1002,131 @@ void SectionGraphicsItem::hoverLeaveEvent(QGraphicsSceneHoverEvent* event) {
     }
 }
 
+std::vector<QPointF> buildOffsetPolyline(const std::vector<QPointF>& centerPts,
+                                         double parallelOffset) {
+    std::vector<QPointF> clean;
+    clean.reserve(centerPts.size());
+    for (const QPointF& pt : centerPts) {
+        if (clean.empty() ||
+            std::hypot(pt.x() - clean.back().x(), pt.y() - clean.back().y()) > 1e-4) {
+            clean.push_back(pt);
+        }
+    }
+    if (clean.size() < 2 || std::abs(parallelOffset) < 1e-6) {
+        return clean;
+    }
+
+    const std::size_t nSeg = clean.size() - 1;
+    std::vector<QPointF> segNormals(nSeg, QPointF(0.0, -1.0));
+    for (std::size_t i = 0; i < nSeg; ++i) {
+        segNormals[i] = unitNormal(clean[i], clean[i + 1]);
+    }
+
+    std::vector<QPointF> out;
+    out.reserve(clean.size());
+    out.push_back(clean.front() + segNormals.front() * parallelOffset);
+    for (std::size_t i = 1; i + 1 < clean.size(); ++i) {
+        const QPointF& nPrev = segNormals[i - 1];
+        const QPointF& nNext = segNormals[i];
+        const QPointF sum = nPrev + nNext;
+        const double sumLen = std::hypot(sum.x(), sum.y());
+        if (sumLen < 1e-4) {
+            out.push_back(clean[i] + nNext * parallelOffset);
+            continue;
+        }
+        const QPointF bisector(sum.x() / sumLen, sum.y() / sumLen);
+        const double proj = bisector.x() * nNext.x() + bisector.y() * nNext.y();
+        const double scale = parallelOffset / std::max(0.45, proj);
+        out.push_back(clean[i] + bisector * scale);
+    }
+    out.push_back(clean.back() + segNormals.back() * parallelOffset);
+    return out;
+}
+
+QPainterPath buildSmoothPolylinePath(const std::vector<QPointF>& pts, double cornerRadius) {
+    QPainterPath out;
+    if (pts.empty()) {
+        return out;
+    }
+    if (pts.size() == 1) {
+        out.moveTo(pts.front());
+        out.lineTo(pts.front());
+        return out;
+    }
+    out.moveTo(pts.front());
+    if (pts.size() == 2) {
+        out.lineTo(pts[1]);
+        return out;
+    }
+
+    const double radius = std::max(0.0, cornerRadius);
+    for (std::size_t i = 1; i + 1 < pts.size(); ++i) {
+        const QPointF& prev = pts[i - 1];
+        const QPointF& curr = pts[i];
+        const QPointF& next = pts[i + 1];
+        const QPointF vIn = curr - prev;
+        const QPointF vOut = next - curr;
+        const double lenIn = std::hypot(vIn.x(), vIn.y());
+        const double lenOut = std::hypot(vOut.x(), vOut.y());
+        const double d = std::min({radius, lenIn * 0.42, lenOut * 0.42});
+        if (d < 0.5 || lenIn < 1e-4 || lenOut < 1e-4) {
+            out.lineTo(curr);
+            continue;
+        }
+        const QPointF uIn(vIn.x() / lenIn, vIn.y() / lenIn);
+        const QPointF uOut(vOut.x() / lenOut, vOut.y() / lenOut);
+        const double cross = std::abs(uIn.x() * uOut.y() - uIn.y() * uOut.x());
+        if (cross < 1e-3) {
+            out.lineTo(curr);
+            continue;
+        }
+        const QPointF entry = curr - uIn * d;
+        const QPointF exit = curr + uOut * d;
+        out.lineTo(entry);
+        out.quadTo(curr, exit);
+    }
+    out.lineTo(pts.back());
+    return out;
+}
+
 // ============================================================================
 // ControlPointHandleItem
 // ============================================================================
 
 ControlPointHandleItem::ControlPointHandleItem(core::SectionID sectionId,
                                                std::size_t cpIndex,
-                                               NetworkScene* scene)
-    : QGraphicsEllipseItem(-5.5, -5.5, 11.0, 11.0),
+                                               NetworkScene* scene,
+                                               HandleKind kind)
+    : QGraphicsEllipseItem(kind == HandleKind::Waypoint ? -5.0 : -5.5,
+                           kind == HandleKind::Waypoint ? -5.0 : -5.5,
+                           kind == HandleKind::Waypoint ? 10.0 : 11.0,
+                           kind == HandleKind::Waypoint ? 10.0 : 11.0),
       sectionId_(std::move(sectionId)),
       cpIndex_(cpIndex),
-      scene_(scene) {
+      scene_(scene),
+      kind_(kind) {
     setFlag(ItemIsMovable, true);
     setFlag(ItemSendsGeometryChanges, true);
-    setPen(QPen(QColor("#2563EB"), 1.6));
-    setBrush(QBrush(QColor("#EFF6FF")));
-    setZValue(20.0);
+    if (kind_ == HandleKind::Waypoint) {
+        setPen(QPen(QColor("#0D9488"), 1.8));
+        setBrush(QBrush(QColor("#F0FDFA")));
+        setToolTip(QStringLiteral("路径点：拖动调整区间走势，右键可删除"));
+        setZValue(21.0);
+    } else {
+        setPen(QPen(QColor("#2563EB"), 1.6));
+        setBrush(QBrush(QColor("#EFF6FF")));
+        setToolTip(QStringLiteral("贝塞尔控制点：拖动调整弯曲度"));
+        setZValue(20.0);
+    }
 }
 
 QVariant ControlPointHandleItem::itemChange(GraphicsItemChange change, const QVariant& value) {
     if (change == ItemPositionHasChanged && !updatingFromModel_ && scene_) {
-        scene_->onControlPointPreviewMoved(sectionId_, cpIndex_, value.toPointF());
+        if (kind_ == HandleKind::Waypoint) {
+            scene_->onWaypointPreviewMoved(sectionId_, cpIndex_, value.toPointF());
+        } else {
+            scene_->onControlPointPreviewMoved(sectionId_, cpIndex_, value.toPointF());
+        }
     }
     return QGraphicsEllipseItem::itemChange(change, value);
 }
@@ -1010,8 +1139,26 @@ void ControlPointHandleItem::mousePressEvent(QGraphicsSceneMouseEvent* event) {
 void ControlPointHandleItem::mouseReleaseEvent(QGraphicsSceneMouseEvent* event) {
     QGraphicsEllipseItem::mouseReleaseEvent(event);
     if (!updatingFromModel_ && scene_ && pos() != dragStartPos_) {
-        scene_->commitControlPointMove(sectionId_, cpIndex_, pos());
+        if (kind_ == HandleKind::Waypoint) {
+            scene_->commitWaypointMove(sectionId_, cpIndex_, pos());
+        } else {
+            scene_->commitControlPointMove(sectionId_, cpIndex_, pos());
+        }
     }
+}
+
+void ControlPointHandleItem::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
+    if (kind_ != HandleKind::Waypoint || !scene_) {
+        QGraphicsEllipseItem::contextMenuEvent(event);
+        return;
+    }
+    QMenu menu;
+    menu.addAction(QStringLiteral("删除此路径点"),
+                   [this]() { scene_->removeSectionWaypoint(sectionId_, cpIndex_); });
+    menu.addAction(QStringLiteral("清空全部路径点"),
+                   [this]() { scene_->resetSectionCurve(sectionId_); });
+    menu.exec(event->screenPos());
+    event->accept();
 }
 
 // ============================================================================

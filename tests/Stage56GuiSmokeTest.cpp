@@ -6,13 +6,11 @@
 #include "gui/MainWindow.h"
 #include "gui/NimbyOcrClient.h"
 #include "gui/NimbyOcrDialog.h"
-#include "gui/Oud2ImportDialogs.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/SchedulingWorkbench.h"
 #include "logic/ConflictChecker.h"
 
 #include <QApplication>
-#include <QDir>
 #include <QSettings>
 #include <QTabWidget>
 #include <QTableWidget>
@@ -34,47 +32,7 @@ int main(int argc, char* argv[]) {
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
 
-    // 1. 集成测试：MainWindow -> .oud2 6A 路网拼接 + 6B 车次提取（含多 Dia 告警与同种别规则）
-    MainWindow win;
-    win.show();
-    QApplication::processEvents();
-
-    const QDir oudDir(QStringLiteral(RAILWEAVE_OUD2_SAMPLES_DIR));
-    assert(oudDir.exists());
-    QStringList oudFiles;
-    for (const QString& name : oudDir.entryList({QStringLiteral("*.oud2")}, QDir::Files, QDir::Name)) {
-        oudFiles << oudDir.filePath(name);
-    }
-    assert(oudFiles.size() == 4);
-
-    Oud2NetworkStitchDialog stitchDlg(win.bridge(), win.oud2SessionCache(), &win);
-    assert(stitchDlg.setOud2FilePaths(oudFiles));
-    assert(stitchDlg.previewStationCount() == 588);
-    assert(stitchDlg.acceptImport());
-    QApplication::processEvents();
-    assert(win.bridge()->document().railwayNetwork.stations().size() == 588);
-    assert(win.oud2SessionCache() != nullptr && win.oud2SessionCache()->hasMapping());
-
-    // 验证所有导入的 SectionNet 默认均为复线 (isDoubleLine == true)
-    for (const auto& [netId, net] : win.bridge()->document().railwayNetwork.sectionNets()) {
-        (void)netId;
-        assert(net.isDoubleLine);
-    }
-
-    Oud2TrainMergeWizard trainWiz(win.bridge(), win.oud2SessionCache(), &win);
-    assert(trainWiz.hasExtraDiaWarning());
-    assert(trainWiz.extractedFragmentCount() > 500);
-    assert(trainWiz.candidateLinkCount() > 0);
-    assert(trainWiz.acceptImport());
-    QApplication::processEvents();
-    const std::size_t importedTrainCount = win.bridge()->document().trains.size();
-    assert(importedTrainCount > 500);
-
-    // 一步 Undo 应完整回退 .oud2 导入的车次
-    assert(win.bridge()->undo().success);
-    assert(win.bridge()->document().trains.empty());
-
-    // 2. NIMBY OCR 客户端环境定位与滚动拼接导入闭环（使用纯文本注入不依赖 GPU/Python）
+    // 1. NIMBY OCR 客户端环境定位与滚动拼接导入闭环（使用纯文本注入不依赖 GPU/Python）
     assert(!NimbyOcrProcessClient::findOcrRoot().isEmpty());
 
     MainWindow assistWin;

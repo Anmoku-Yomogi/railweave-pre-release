@@ -6,14 +6,14 @@
 
 ## 一、总体分层架构
 
-系统采用严格的分层与关注点分离设计（见 [CMakeLists.txt](file:///d:/CODE/Project/RailWeave/CMakeLists.txt)），确保核心数据、业务逻辑、会话命令与 `.oud2` 导入栈均为零 Qt 依赖的纯 C++17 静态库，绘图布局不污染铁路拓扑，并通过 `Application Layer` 统一协调命令执行与数据变更通知：
+系统采用严格的分层与关注点分离设计（见 [CMakeLists.txt](file:///d:/CODE/Project/RailWeave/CMakeLists.txt)），确保核心数据、业务逻辑、会话命令与 NIMBY Rails 存档导入栈均为零 Qt 依赖的纯 C++17 静态库，绘图布局不污染铁路拓扑，并通过 `Application Layer` 统一协调命令执行与数据变更通知：
 
 ```text
 +-----------------------------------------------------------------------------+
 |                         GUI / Editor Layer (railweave_gui)                  |
 |  Qt6 Widgets · 双独立工作台 (MainWindow / NetworkScene / SchedulingWorkbench)|
 |  QtSessionBridge · DiagramCanvasWidget · GraphicsItems · RouteOverlay       |
-|  Oud2ImportDialogs · NimbyOcrDialog / NimbyOcrProcessClient                 |
+|  NimbySaveImportDialog · NimbyOcrDialog / NimbyOcrProcessClient             |
 +-----------------------------------------------------------------------------+
       |  触发 EditorCommand / MacroCommand               ^  std::cout / QProcess
       v                                                  |  JSON Lines (stdin/stdout)
@@ -29,9 +29,8 @@
       |         +-----------------------------------------+
       |         |      Import Layer (railweave_import)    |
       |         |  纯 C++17（零 Qt 依赖，链接 app）：      |
-      |         |  Oud2Parser · Oud2TopologyBuilder       |
-      |         |  MultiOud2Stitcher · Oud2TrainExtractor |
-      |         |  CrossFileTrainLinker                   |
+      |         |  NimbySaveStationImporter             |
+      |         |  NimbySaveTimetableImporter           |
       |         +-----------------------------------------+
       v                        |
 +-----------------------------------------------------------------------------+
@@ -278,7 +277,7 @@
   - `id` (`LayoutID`)、`name`（布局名称）
   - `layoutConfig`：画布默认范围（`minX/minY/maxX/maxY`）、`defaultZoom`、`showGrid`、`gridSize`、`snapToGrid`、`scrollX/scrollY`
   - `stationLayouts` (`unordered_map<StationID, StationLayout>`)：保存车站场景坐标 `pos (x, y)`、标签偏移 `labelOffset (dx, dy)`、显示状态 `visible`
-  - `sectionLayouts` (`unordered_map<SectionID, SectionLayout>`)：保存**相对于区间端点的局部偏移控制点** `controlPoints`（确保拖动车站时区间曲线自然跟随变形）、`parallelOffset`、`color` 与 `visible`
+  - `sectionLayouts` (`unordered_map<SectionID, SectionLayout>`)：保存**相对于区间端点的局部偏移控制点** `controlPoints`（0/1/2 点贝塞尔控制点，确保拖动车站时区间曲线自然跟随变形）、场景绝对坐标路径锚点 `waypoints`（有序折线锚点，非空时优先按平滑折线渲染，适用于任意线形绘制与 NIMBY 物理轨道线形还原）、`parallelOffset`、`color` 与 `visible`
   - `lineLayouts` (`unordered_map<LineID, LineLayout>`)：保存逻辑线路的显示颜色 `color`、线宽 `width`、显示开关 `visible` 与继承父线路标志色开关 `useParentColor`（设为 `true` 时保留自身 `color` 并通过 `ProjectDocument::getEffectiveLineColor` 沿 `parentLineId` 继承主线色，取消勾选即恢复先前颜色）
   - `newEntityPolicy` (`NewEntityPolicy`)：新实体加入策略枚举：`AutoAdd`（新创建的车站/区间自动加入此布局并分配默认位置）、`ManualAdd`（新实体默认不自动加入此布局）。默认策略仅主动维护当前活动布局及配置为 `AutoAdd` 的布局，其余局部视图不受影响。
 
@@ -288,9 +287,9 @@
   2. **View Coordinates（视图坐标）**：用户缩放、平移仅改变 `QGraphicsView`（`NetworkView`）的变换矩阵，绝不修改布局数据。
   3. **Local Coordinates（局部坐标）**：图元内部绘制使用局部坐标；区间控制点采用相对于起讫站点的局部偏移。
 - **实际图形图元映射（[GraphicsItems.h](file:///d:/CODE/Project/RailWeave/src/gui/GraphicsItems.h) 与 [RouteOverlay.h](file:///d:/CODE/Project/RailWeave/src/gui/RouteOverlay.h)）**：
-  - `NetworkScene`（继承 `QGraphicsScene`）中的核心交互图元包括：**`StationGraphicsItem`**（含子图元 **`StationLabelItem`**）、**`SectionGraphicsItem`**、**`ControlPointHandleItem`**（选中区间后显示的贝塞尔曲线控制点手柄），以及纯视觉路径叠加层 **`RouteOverlay`**（绘制列车运行路径、方向箭头与站序徽标，不修改模型）。
+  - `NetworkScene`（继承 `QGraphicsScene`）中的核心交互图元包括：**`StationGraphicsItem`**（含子图元 **`StationLabelItem`**）、**`SectionGraphicsItem`**、**`ControlPointHandleItem`**（选中区间后显示的贝塞尔曲线控制点手柄或路径点 `Waypoint` 手柄），以及纯视觉路径叠加层 **`RouteOverlay`**（绘制列车运行路径、方向箭头与站序徽标，不修改模型）。
   - 逻辑线路 `Line` **不存在单独的 `LineGraphicsItem` 图元**，而是通过视图参数 `RenderOptions`（`ColoringMode::ByLine` / `BySectionNet` / `Uniform` 及 `highlightedLineId`）动态为各物理区间 `SectionGraphicsItem` 着色与高亮。
-  - 拖动车站或控制点时，图元向 `NetworkScene` 转发回调并生成 `MoveStationCommand` / `ModifySectionLayoutCommand` 修改 `NetworkLayout`，再通过变更事件局部同步图元。
+  - 拖动车站、控制点或路径点时，图元向 `NetworkScene` 转发回调并生成 `MoveStationCommand` / `ModifySectionLayoutCommand`（平行复线编辑路径点时通过 `MacroCommand` 联动同步）修改 `NetworkLayout`，再通过变更事件局部同步图元。
 
 ### 3. `DiagramConfig`、运行图坐标方向与运行时派生状态
 严格区分 **`TrainRoute`（列车实际经过什么地方）** 与 **`DiagramRoute`（运行图以什么路径作为展示轴）**。
@@ -334,7 +333,7 @@ ProjectDocument (src/core/Data.h)
   - 运行图配置与车次/种别/号段：`CreateDiagramConfigCommand`、`ModifyDiagramConfigCommand`、`DeleteDiagramConfigCommand`、`CreateTrainTypeCommand`、`ModifyTrainTypeCommand`、`DeleteTrainTypeCommand`、`ResetDefaultTrainTypesCommand`、`CreateTrainCommand`、`ModifyTrainCommand`、`DeleteTrainCommand`、`SetTrainTemplateOptionsCommand`、`SetTrainRouteCommand`、`ClearTrainRouteCommand`、`CreateTrainNumberRangeCommand`、`ModifyTrainNumberRangeCommand`、`DeleteTrainNumberRangeCommand`
   - 时刻表与批量派生：`ModifyScheduleCommand`、`InitializeScheduleCommand`、`ShiftScheduleCommand`、`FillInterpolationCommand`、`buildBatchGenerateByTimeRangeCommand`、`buildBatchDuplicateTrainsCommand`、`buildReverseDuplicateTrainCommand`（其中修改基底列车时刻/停站时，上述时刻命令会按 `baseTimeOffsetSeconds` 自动级联同步所有 `syncWithBase == true` 的子车次，并在单步 `Undo` 中原子还原）
 - **命令合并（`mergeWith`）**：`ProjectSession::execute(cmd, allowMerge)` 在栈顶同 `commandId()` 命令兼容时调用 `EditorCommand::mergeWith()`（如 `MoveStationCommand`、`ModifySectionLayoutCommand`、`ModifyStationCommand`、`ModifySectionCommand`、`ModifyScheduleCommand` 等），将连续拖拽或属性微调合并为单步撤销。
-- **`MacroCommand`（复合命令）**：包含一组有序子命令，作为**单个原子操作**入栈。`execute()` 正序执行所有子命令并在任一步失败时自动回滚；`undo()` 逆序撤回。用于封装级联删除、拆站、批量移动、多车次生成、`.oud2` 导入及 OCR 导入。
+- **`MacroCommand`（复合命令）**：包含一组有序子命令，作为**单个原子操作**入栈。`execute()` 正序执行所有子命令并在任一步失败时自动回滚；`undo()` 逆序撤回。用于封装级联删除、拆站、批量移动、多车次生成、NIMBY 存档导入及 OCR 导入。
 - **`BatchUpdateGuard`（RAII 嵌套批量更新守卫）**：在作用域内通过 `beginBatchUpdate()` / `endBatchUpdate()` 暂存所有 `DataChangedEvent`，最外层守卫析构时去重合并为单次批量通知，避免多步命令引发视图反复重绘。
 
 ### 2. 数据变更通知机制（`DataChangedEvent`）与 `QtSessionBridge`
@@ -415,8 +414,8 @@ struct OperationResult {
 2. **Windows UTF-8 路径支持**：`ProjectParser` 与 `ProjectWriter` 统一使用 `std::filesystem::u8path`（`pathFromUtf8`）构造文件系统路径（`loadFromFile` 在打开失败时保留 `fs::path` 回退），原生兼容 Windows 中文及多语种目录与文件名。
 3. **原子保存与二进制流 `.bak` 覆盖写入**：`writeAtomicFile` 写入时先创建父目录并写 `<目标>.tmp` 临时文件且 `flush` 校验完整；若启用备份且目标文件已存在，通过二进制流覆盖工具 **`copyFileOverwrite`**（先移除旧 `.bak` 再以 `std::ios::binary | std::ios::trunc` 拷贝）生成 `<目标>.bak`，随后以 `fs::rename` 原子替换目标文件（跨文件系统或占用场景下移除旧目标后重试 `rename`）。
 4. **加载时平行区间重叠兼容修复**：`ProjectParser::parseFromString` 反序列化完成后自动调用 `rebalanceOverlappingParallelSectionsOnLoad`，对各 `NetworkLayout` 中可见平行区间的 `parallelOffset` 做重叠检测并自动均匀重排，防止历史工程打开后多线视觉重合。
-5. **`.oud2` 与 OCR 的单步 `MacroCommand` 事务导入**：
-   - `.oud2` 多文件导入（`MultiOud2Stitcher::buildImportNetworkCommand` 拼接路网拓扑、`CrossFileTrainLinker::buildImportTrainsCommand` 融合跨文件直通车次）与 NIMBY OCR 导入（`NimbyOcrReviewDialog::acceptImport`）均先在只读预览/校对阶段生成候选数据，经用户确认后再打包为单个 **`app::MacroCommand`** 一次性事务写入 `ProjectDocument`，严禁识别或解析过程中途篡改现有工程，并确保单步 `Undo/Redo` 完整回退。
+5. **NIMBY 存档与 OCR 的单步 `MacroCommand` 事务导入**：
+   - NIMBY Rails 存档全量导入（`NimbySaveStationImporter::buildImportCommand` 生成车站、信号场、默认复线区间/路径点与 `forbiddenTransitions` 进路约束，`NimbySaveTimetableImporter::appendImportCommands` 追加列车种别、模板车次与全天派生班次）与 NIMBY OCR 导入（`NimbyOcrReviewDialog::acceptImport`）均先在只读预览/校对阶段生成候选数据，经用户确认后再打包为单个 **`app::MacroCommand`** 一次性事务写入 `ProjectDocument`，严禁识别或解析过程中途篡改现有工程，并确保单步 `Undo/Redo` 完整回退。
 6. **自动恢复（Auto-Recovery）**：`QtSessionBridge` 启动 3 分钟周期定时器，在工程已绑定文件路径且 `isDirty()` 时调用 `ProjectWriter::saveRecoverySnapshot` 写出 `<项目名>.ndrecovery`（兼读旧版 `.rwrecovery`，底层同样走 `writeAtomicFile`）；正常退出或手动保存后由 `removeRecoverySnapshot` 清理；启动打开文件发现残留恢复文件时提示用户恢复或丢弃。
 7. **后续演进与分片预留**：
    - **`【Stage 7 演进规划】`**：Stage 7A 将在 `Station` JSON 中可选写出 `"kind"` 与 `"forbiddenTransitions"`，解析历史 `.rwproj`/`.ndproj` 缺省时自动回退 `StationKind::Station` 与空黑名单，保持 100% 向后兼容；Stage 7B 不涉及文件格式变更。

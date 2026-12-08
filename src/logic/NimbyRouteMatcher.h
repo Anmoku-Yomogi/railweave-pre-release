@@ -55,7 +55,7 @@ struct NimbyRouteMatchResult {
     bool hasWarnings() const;
 };
 
-/// 纯 C++17 NIMBY Rails 时刻表路网匹配与列车重建器（零 Qt 依赖，支持跨 .oud2 拼接路网）。
+/// 纯 C++17 NIMBY Rails 时刻表路网匹配与列车重建器（零 Qt 依赖，支持跨多路网拼接）。
 class NimbyRouteMatcher {
 public:
     static NimbyRouteMatchResult match(

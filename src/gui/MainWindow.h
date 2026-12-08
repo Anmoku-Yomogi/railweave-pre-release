@@ -35,7 +35,6 @@ class MinimapWidget;
 enum class EditorTool;
 class NetworkScene;
 class NetworkView;
-struct Oud2SessionCache;
 class QtSessionBridge;
 class SchedulingWorkbench;
 class TimetableEditorDialog;
@@ -89,7 +88,6 @@ public:
     QToolButton* capsuleMinimapButton() const { return btnCapsuleMinimap_; }
     MinimapWidget* minimap() const { return minimap_; }
     QWidget* extendLineBar() const { return extendLineBar_; }
-    Oud2SessionCache* oud2SessionCache() const { return oud2Cache_.get(); }
     QAction* importNimbyStationsAction() const { return actImportNimbyStations_; }
     QToolButton* panToolSlotButton() const { return btnSlotPan_; }
     QToolButton* selectToolSlotButton() const { return btnSlotSelect_; }
@@ -103,8 +101,6 @@ protected:
 private slots:
     void onNewProject();
     void onOpenProject();
-    void onImportOud2Network();
-    void onImportOud2Trains();
     void onImportNimbyStations();
     void onImportNimbyOcr();
     void onCalibrateRunTimes();
@@ -150,7 +146,6 @@ private:
     QWidget* networkWorkspace_ = nullptr;
     SchedulingWorkbench* schedulingWorkbench_ = nullptr;
     WorkspaceMode workspaceMode_ = WorkspaceMode::Network;
-    std::unique_ptr<Oud2SessionCache> oud2Cache_;
 
     QWidget* canvasContainer_ = nullptr;
     MinimapWidget* minimap_ = nullptr;

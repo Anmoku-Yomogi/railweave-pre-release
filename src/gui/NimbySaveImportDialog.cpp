@@ -2,8 +2,10 @@
 #include "gui/QtSessionBridge.h"
 
 #include <QAbstractItemView>
+#include <QApplication>
 #include <QCheckBox>
 #include <QColor>
+#include <QComboBox>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QDragEnterEvent>
@@ -15,12 +17,15 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QPixmap>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -31,6 +36,14 @@
 namespace railweave::gui {
 
 namespace {
+
+class ScopedWaitCursor {
+public:
+    ScopedWaitCursor() { QApplication::setOverrideCursor(Qt::WaitCursor); }
+    ~ScopedWaitCursor() { QApplication::restoreOverrideCursor(); }
+    ScopedWaitCursor(const ScopedWaitCursor&) = delete;
+    ScopedWaitCursor& operator=(const ScopedWaitCursor&) = delete;
+};
 
 bool isDepotLikeStationName(const QString& text) {
     static const QStringList kDepotKeywords = {
@@ -62,14 +75,16 @@ bool isDepotLikeStationName(const QString& text) {
 NimbySaveImportDialog::NimbySaveImportDialog(QtSessionBridge* bridge,
                                              int defaultStationLevel,
                                              const QPointF& fallbackCenter,
-                                             QWidget* parent)
+                                             QWidget* parent,
+                                             app::DoubleTrackHandedness defaultHandedness)
     : QDialog(parent),
       bridge_(bridge),
       defaultStationLevel_(defaultStationLevel),
-      fallbackCenter_(fallbackCenter) {
-    setWindowTitle(QStringLiteral("由 NIMBY Rails 导入车站"));
+      fallbackCenter_(fallbackCenter),
+      defaultHandedness_(defaultHandedness) {
+    setWindowTitle(QStringLiteral("导入NimbyRails存档"));
     setAcceptDrops(true);
-    resize(980, 680);
+    resize(1080, 740);
     buildUi();
 }
 
@@ -153,14 +168,23 @@ void NimbySaveImportDialog::buildUi() {
 
     // 2. 摘要横幅
     lblSummary_ = new QLabel(
-        QStringLiteral("可将 .nimbyrails5 存档直接拖入此窗口，或点击上方按钮选择。系统会自动检测既有路线图车站，仅导入增量新车站，并将 `XXX/XXX` 与 `XXX - XXX` 拆分为主站名与副站名。"),
+        QStringLiteral("可将 .nimbyrails5 存档直接拖入此窗口，或点击上方按钮选择。支持车站/轨道拓扑建线与信号场联锁，以及列车种别与时刻表全天班次展开。"),
         this);
     lblSummary_->setWordWrap(true);
     setDropHighlight(false);
     root->addWidget(lblSummary_);
 
-    // 3. 统一放大倍率、最小间距与规则参数卡片
-    auto* optsFrame = new QFrame(this);
+    // 3. 分页选项卡：Tab 1 车站与轨道拓扑 / Tab 2 列车种别与时刻表
+    tabs_ = new QTabWidget(this);
+    root->addWidget(tabs_, 1);
+
+    auto* tabNet = new QWidget(tabs_);
+    auto* netLayout = new QVBoxLayout(tabNet);
+    netLayout->setContentsMargins(8, 8, 8, 8);
+    netLayout->setSpacing(8);
+
+    // 3a. 统一放大倍率、最小间距与规则参数卡片
+    auto* optsFrame = new QFrame(tabNet);
     optsFrame->setStyleSheet(QStringLiteral(
         "QFrame { background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 6px; }"));
     auto* optsGrid = new QGridLayout(optsFrame);
@@ -213,6 +237,30 @@ void NimbySaveImportDialog::buildUi() {
     chkAutoInferLevel_->setToolTip(
         QStringLiteral("依据 NIMBY 车站站台节点数/2 计算股道数，并按 股道数 - 1 自动设置导入车站等级 (0–10)"));
 
+    chkImportTrackSections_ = new QCheckBox(
+        QStringLiteral("由物理轨道图自动生成站间区间（方案 A）"), optsFrame);
+    chkImportTrackSections_->setChecked(true);
+    chkImportTrackSections_->setToolTip(
+        QStringLiteral("解析全部轨道与道岔连接，按最近站归属划分识别单线/双线（多股道自动归并为标准复线）并增量补全区间"));
+
+    chkIncludePlannedTracks_ = new QCheckBox(
+        QStringLiteral("包含蓝图规划轨道"), optsFrame);
+    chkIncludePlannedTracks_->setChecked(false);
+    chkIncludePlannedTracks_->setToolTip(
+        QStringLiteral("勾选后将游戏内尚未施工的蓝图规划轨道（state=1）也纳入连线生成"));
+
+    chkImportTrackWaypoints_ = new QCheckBox(
+        QStringLiteral("保留轨道线形路径点（平滑折线）"), optsFrame);
+    chkImportTrackWaypoints_->setChecked(true);
+    chkImportTrackWaypoints_->setToolTip(
+        QStringLiteral("沿存档物理轨道中轴线自动抽稀生成 Section 路径点，以平滑折线还原真实线形走势"));
+
+    chkAutoCreateSignalBoxes_ = new QCheckBox(
+        QStringLiteral("自动识别野外分叉信号场并写入通行限制"), optsFrame);
+    chkAutoCreateSignalBoxes_->setChecked(true);
+    chkAutoCreateSignalBoxes_->setToolTip(
+        QStringLiteral("依双端口道岔朝向识别 3 站及以上的野外分叉口，创建独立信号场（单站命名）并自动填充非顺向禁止进路"));
+
     optsGrid->addWidget(new QLabel(QStringLiteral("整体放大倍率:"), optsFrame), 0, 0);
     optsGrid->addWidget(spnScaleMultiplier_, 0, 1);
     optsGrid->addWidget(new QLabel(QStringLiteral("基准相邻站距:"), optsFrame), 0, 2);
@@ -222,9 +270,13 @@ void NimbySaveImportDialog::buildUi() {
     optsGrid->addWidget(chkAutoSplitAlias_, 1, 0, 1, 2);
     optsGrid->addWidget(chkAutoAlignExisting_, 1, 2, 1, 2);
     optsGrid->addWidget(chkSkipUnnamed_, 1, 4, 1, 2);
-    optsGrid->addWidget(chkAutoInferLevel_, 2, 0, 1, 4);
+    optsGrid->addWidget(chkAutoInferLevel_, 2, 0, 1, 2);
+    optsGrid->addWidget(chkImportTrackSections_, 2, 2, 1, 2);
+    optsGrid->addWidget(chkIncludePlannedTracks_, 2, 4, 1, 1);
+    optsGrid->addWidget(chkImportTrackWaypoints_, 2, 5, 1, 1);
+    optsGrid->addWidget(chkAutoCreateSignalBoxes_, 3, 0, 1, 4);
     optsGrid->setColumnStretch(6, 1);
-    root->addWidget(optsFrame);
+    netLayout->addWidget(optsFrame);
 
     connect(spnScaleMultiplier_, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
             &NimbySaveImportDialog::onOptionsChanged);
@@ -240,22 +292,35 @@ void NimbySaveImportDialog::buildUi() {
             &NimbySaveImportDialog::onOptionsChanged);
     connect(chkAutoInferLevel_, &QCheckBox::toggled, this,
             &NimbySaveImportDialog::onOptionsChanged);
+    connect(chkImportTrackSections_, &QCheckBox::toggled, this,
+            [this](bool enabled) {
+                chkIncludePlannedTracks_->setEnabled(enabled);
+                chkImportTrackWaypoints_->setEnabled(enabled);
+                chkAutoCreateSignalBoxes_->setEnabled(enabled);
+                onTrackOptionsChanged();
+            });
+    connect(chkIncludePlannedTracks_, &QCheckBox::toggled, this,
+            &NimbySaveImportDialog::onTrackOptionsChanged);
+    connect(chkImportTrackWaypoints_, &QCheckBox::toggled, this,
+            &NimbySaveImportDialog::onTrackOptionsChanged);
+    connect(chkAutoCreateSignalBoxes_, &QCheckBox::toggled, this,
+            &NimbySaveImportDialog::onTrackOptionsChanged);
 
     // 4. 筛选与批量勾选栏
     auto* filterRow = new QHBoxLayout();
     filterRow->setSpacing(8);
-    editSearch_ = new QLineEdit(this);
+    editSearch_ = new QLineEdit(tabNet);
     editSearch_->setPlaceholderText(QStringLiteral("筛选主站名 / 副站名 / 原始站名 / NIMBY ID..."));
-    chkOnlyIncremental_ = new QCheckBox(QStringLiteral("仅显示增量新增"), this);
-    btnSelectVisible_ = new QPushButton(QStringLiteral("全选可见新增"), this);
-    btnUnselectVisible_ = new QPushButton(QStringLiteral("取消全选"), this);
-    btnUnselectDepots_ = new QPushButton(QStringLiteral("取消勾选基地/车库"), this);
+    chkOnlyIncremental_ = new QCheckBox(QStringLiteral("仅显示增量新增"), tabNet);
+    btnSelectVisible_ = new QPushButton(QStringLiteral("全选可见新增"), tabNet);
+    btnUnselectVisible_ = new QPushButton(QStringLiteral("取消全选"), tabNet);
+    btnUnselectDepots_ = new QPushButton(QStringLiteral("取消勾选基地/车库"), tabNet);
     filterRow->addWidget(editSearch_, 1);
     filterRow->addWidget(chkOnlyIncremental_);
     filterRow->addWidget(btnSelectVisible_);
     filterRow->addWidget(btnUnselectVisible_);
     filterRow->addWidget(btnUnselectDepots_);
-    root->addLayout(filterRow);
+    netLayout->addLayout(filterRow);
 
     connect(editSearch_, &QLineEdit::textChanged, this, &NimbySaveImportDialog::onFilterChanged);
     connect(chkOnlyIncremental_, &QCheckBox::toggled, this,
@@ -268,7 +333,7 @@ void NimbySaveImportDialog::buildUi() {
             &NimbySaveImportDialog::onUnselectDepots);
 
     // 5. 车站预览表
-    table_ = new QTableWidget(this);
+    table_ = new QTableWidget(tabNet);
     table_->setAcceptDrops(false);
     table_->setColumnCount(7);
     table_->setHorizontalHeaderLabels({
@@ -285,21 +350,168 @@ void NimbySaveImportDialog::buildUi() {
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->setAlternatingRowColors(true);
     auto* hdr = table_->horizontalHeader();
-    hdr->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    hdr->setSectionResizeMode(0, QHeaderView::Interactive);
+    hdr->setSectionResizeMode(1, QHeaderView::Interactive);
     hdr->setSectionResizeMode(2, QHeaderView::Interactive);
     hdr->setSectionResizeMode(3, QHeaderView::Interactive);
-    hdr->setSectionResizeMode(4, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(5, QHeaderView::ResizeToContents);
+    hdr->setSectionResizeMode(4, QHeaderView::Interactive);
+    hdr->setSectionResizeMode(5, QHeaderView::Interactive);
     hdr->setSectionResizeMode(6, QHeaderView::Stretch);
+    table_->setColumnWidth(0, 46);
+    table_->setColumnWidth(1, 128);
     table_->setColumnWidth(2, 165);
     table_->setColumnWidth(3, 165);
+    table_->setColumnWidth(4, 102);
+    table_->setColumnWidth(5, 136);
     connect(table_, &QTableWidget::itemChanged, this, &NimbySaveImportDialog::onTableItemChanged);
-    root->addWidget(table_, 1);
+    netLayout->addWidget(table_, 1);
+    tabs_->addTab(tabNet, QStringLiteral("车站与轨道拓扑"));
+
+    // --- 选项卡 2：列车种别与时刻表 ---
+    auto* tabTt = new QWidget(tabs_);
+    auto* ttLayout = new QVBoxLayout(tabTt);
+    ttLayout->setContentsMargins(8, 8, 8, 8);
+    ttLayout->setSpacing(8);
+
+    auto* ttOptsFrame = new QFrame(tabTt);
+    ttOptsFrame->setStyleSheet(QStringLiteral(
+        "QFrame { background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 6px; }"));
+    auto* ttOptsGrid = new QGridLayout(ttOptsFrame);
+    ttOptsGrid->setContentsMargins(10, 8, 10, 8);
+    ttOptsGrid->setHorizontalSpacing(14);
+    ttOptsGrid->setVerticalSpacing(6);
+
+    chkImportTimetables_ = new QCheckBox(
+        QStringLiteral("导入列车种别与时刻表"), ttOptsFrame);
+    chkImportTimetables_->setChecked(true);
+    chkImportTimetables_->setToolTip(
+        QStringLiteral("将 NIMBY 运行线映射为软件的“列车种别 + 列车运行模板/班次”，不自动创建逻辑线路"));
+
+    chkSplitRoundTrips_ = new QCheckBox(
+        QStringLiteral("按拓扑折返点自动拆分为单程"), ttOptsFrame);
+    chkSplitRoundTrips_->setChecked(true);
+    chkSplitRoundTrips_->setToolTip(
+        QStringLiteral("不依赖线名习惯，纯依据停站折返拓扑将往返线自动拆分为去程与回程列车；纯环线保持整圈"));
+
+    chkExpandDispatches_ = new QCheckBox(
+        QStringLiteral("按排班指令展开全天班次（基底模板 + 派生车次）"), ttOptsFrame);
+    chkExpandDispatches_->setChecked(true);
+
+    cmbOperatingDay_ = new QComboBox(ttOptsFrame);
+    cmbOperatingDay_->addItem(QStringLiteral("周一"), 0);
+    cmbOperatingDay_->addItem(QStringLiteral("周二"), 1);
+    cmbOperatingDay_->addItem(QStringLiteral("周三"), 2);
+    cmbOperatingDay_->addItem(QStringLiteral("周四"), 3);
+    cmbOperatingDay_->addItem(QStringLiteral("周五"), 4);
+    cmbOperatingDay_->addItem(QStringLiteral("周六"), 5);
+    cmbOperatingDay_->addItem(QStringLiteral("周日"), 6);
+    cmbOperatingDay_->addItem(QStringLiteral("全部运行日(去重)"), -1);
+
+    chkAllowDirFallback_ = new QCheckBox(
+        QStringLiteral("严格单向不可达时允许忽略方向回退"), ttOptsFrame);
+    chkAllowDirFallback_->setChecked(true);
+
+    ttOptsGrid->addWidget(chkImportTimetables_, 0, 0, 1, 2);
+    ttOptsGrid->addWidget(chkSplitRoundTrips_, 0, 2, 1, 2);
+    ttOptsGrid->addWidget(chkAllowDirFallback_, 0, 4, 1, 2);
+    ttOptsGrid->addWidget(chkExpandDispatches_, 1, 0, 1, 3);
+    ttOptsGrid->addWidget(new QLabel(QStringLiteral("展开星期规则:"), ttOptsFrame), 1, 3);
+    ttOptsGrid->addWidget(cmbOperatingDay_, 1, 4, 1, 1);
+    ttOptsGrid->setColumnStretch(5, 1);
+    ttLayout->addWidget(ttOptsFrame);
+
+    connect(chkImportTimetables_, &QCheckBox::toggled, this, [this](bool enabled) {
+        chkSplitRoundTrips_->setEnabled(enabled);
+        chkExpandDispatches_->setEnabled(enabled);
+        cmbOperatingDay_->setEnabled(enabled && chkExpandDispatches_->isChecked());
+        chkAllowDirFallback_->setEnabled(enabled);
+        if (enabled && hasLoadedSave_ && !hasEffectiveNetwork_) {
+            refreshEffectiveNetworkAndTimetables();
+        } else {
+            onTimetableOptionsChanged();
+        }
+    });
+    connect(chkSplitRoundTrips_, &QCheckBox::toggled, this,
+            &NimbySaveImportDialog::onTimetableOptionsChanged);
+    connect(chkExpandDispatches_, &QCheckBox::toggled, this, [this](bool enabled) {
+        cmbOperatingDay_->setEnabled(enabled && chkImportTimetables_->isChecked());
+        onTimetableOptionsChanged();
+    });
+    connect(cmbOperatingDay_, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            &NimbySaveImportDialog::onTimetableOptionsChanged);
+    connect(chkAllowDirFallback_, &QCheckBox::toggled, this,
+            &NimbySaveImportDialog::onTimetableOptionsChanged);
+
+    auto* ttFilterRow = new QHBoxLayout();
+    ttFilterRow->setSpacing(8);
+    editTtSearch_ = new QLineEdit(tabTt);
+    editTtSearch_->setPlaceholderText(QStringLiteral("筛选运行线名 / 简称代码 / 目标种别..."));
+    btnTtSelectAll_ = new QPushButton(QStringLiteral("全选可见可导入"), tabTt);
+    btnTtSelectAll_->setToolTip(
+        QStringLiteral("全选当前筛选下有模拟时刻的可导入运行线（自动跳过存档中耗时全为 0 的未运行线）"));
+    btnTtUnselectAll_ = new QPushButton(QStringLiteral("取消全选"), tabTt);
+    btnTtSelectScheduled_ = new QPushButton(QStringLiteral("仅选有排班"), tabTt);
+    btnTtBatchTrainType_ = new QPushButton(QStringLiteral("批量设置目标种别..."), tabTt);
+    ttFilterRow->addWidget(editTtSearch_, 1);
+    ttFilterRow->addWidget(btnTtSelectAll_);
+    ttFilterRow->addWidget(btnTtUnselectAll_);
+    ttFilterRow->addWidget(btnTtSelectScheduled_);
+    ttFilterRow->addWidget(btnTtBatchTrainType_);
+    ttLayout->addLayout(ttFilterRow);
+
+    connect(editTtSearch_, &QLineEdit::textChanged, this,
+            &NimbySaveImportDialog::onTimetableFilterChanged);
+    connect(btnTtSelectAll_, &QPushButton::clicked, this,
+            &NimbySaveImportDialog::onTtSelectAllVisible);
+    connect(btnTtUnselectAll_, &QPushButton::clicked, this,
+            &NimbySaveImportDialog::onTtUnselectAllVisible);
+    connect(btnTtSelectScheduled_, &QPushButton::clicked, this,
+            &NimbySaveImportDialog::onTtSelectScheduledOnly);
+    connect(btnTtBatchTrainType_, &QPushButton::clicked, this,
+            &NimbySaveImportDialog::onTtBatchSetTrainType);
+
+    ttTable_ = new QTableWidget(tabTt);
+    ttTable_->setAcceptDrops(false);
+    ttTable_->setColumnCount(8);
+    ttTable_->setHorizontalHeaderLabels({
+        QStringLiteral("导入"),
+        QStringLiteral("运行线名称"),
+        QStringLiteral("简称代码"),
+        QStringLiteral("目标列车种别 (可编辑)"),
+        QStringLiteral("拓扑形态"),
+        QStringLiteral("匹配停站"),
+        QStringLiteral("模板 / 班次"),
+        QStringLiteral("路网重映射状态"),
+    });
+    ttTable_->verticalHeader()->setVisible(false);
+    ttTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    ttTable_->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
+    ttTable_->setAlternatingRowColors(true);
+    auto* ttHdr = ttTable_->horizontalHeader();
+    ttHdr->setSectionResizeMode(0, QHeaderView::Interactive);
+    ttHdr->setSectionResizeMode(1, QHeaderView::Interactive);
+    ttHdr->setSectionResizeMode(2, QHeaderView::Interactive);
+    ttHdr->setSectionResizeMode(3, QHeaderView::Interactive);
+    ttHdr->setSectionResizeMode(4, QHeaderView::Interactive);
+    ttHdr->setSectionResizeMode(5, QHeaderView::Interactive);
+    ttHdr->setSectionResizeMode(6, QHeaderView::Interactive);
+    ttHdr->setSectionResizeMode(7, QHeaderView::Stretch);
+    ttTable_->setColumnWidth(0, 46);
+    ttTable_->setColumnWidth(1, 175);
+    ttTable_->setColumnWidth(2, 96);
+    ttTable_->setColumnWidth(3, 175);
+    ttTable_->setColumnWidth(4, 102);
+    ttTable_->setColumnWidth(5, 86);
+    ttTable_->setColumnWidth(6, 108);
+    connect(ttTable_, &QTableWidget::itemChanged, this,
+            &NimbySaveImportDialog::onTtTableItemChanged);
+    ttLayout->addWidget(ttTable_, 1);
+    tabs_->addTab(tabTt, QStringLiteral("列车种别与时刻表"));
 
     // 6. 底部按钮栏
     auto* footer = new QHBoxLayout();
     lblSelectionFooter_ = new QLabel(QStringLiteral("尚未加载存档"), this);
+    lblSelectionFooter_->setWordWrap(true);
     lblSelectionFooter_->setStyleSheet(QStringLiteral("color: #475569; font-weight: 600;"));
     auto* btnCancel = new QPushButton(QStringLiteral("取消"), this);
     btnImport_ = new QPushButton(QStringLiteral("确认导入车站"), this);
@@ -330,6 +542,7 @@ void NimbySaveImportDialog::onBrowseSaveClicked() {
 }
 
 bool NimbySaveImportDialog::loadSaveFile(const QString& filePath, QString* outError) {
+    ScopedWaitCursor waitCursor;
     auto res = import::NimbySaveStationImporter::parseSaveFile(
         QtSessionBridge::fromQString(filePath));
     if (!res.success) {
@@ -341,10 +554,47 @@ bool NimbySaveImportDialog::loadSaveFile(const QString& filePath, QString* outEr
 
     parseResult_ = std::move(res.value);
     hasLoadedSave_ = true;
+    hasEffectiveNetwork_ = false;
     manualCheckOverrides_.clear();
+    ttSelectionOverrides_.clear();
+    ttTrainTypeOverrides_.clear();
     editPath_->setText(filePath);
+    if (chkImportTimetables_) {
+        const QSignalBlocker blocker(chkImportTimetables_);
+        const bool hasTt = !parseResult_.timetables.lineTimetables.empty();
+        chkImportTimetables_->setChecked(hasTt);
+        chkSplitRoundTrips_->setEnabled(hasTt);
+        chkExpandDispatches_->setEnabled(hasTt);
+        cmbOperatingDay_->setEnabled(hasTt && chkExpandDispatches_->isChecked());
+        chkAllowDirFallback_->setEnabled(hasTt);
+    }
     rebuildPlan();
     return true;
+}
+
+void NimbySaveImportDialog::onTimetableOptionsChanged() {
+    if (!hasLoadedSave_) return;
+    if (!hasEffectiveNetwork_ && chkImportTimetables_ && chkImportTimetables_->isChecked()) {
+        refreshEffectiveNetworkAndTimetables();
+    } else {
+        rebuildTimetablesOnly();
+    }
+}
+
+void NimbySaveImportDialog::onTimetableFilterChanged() {
+    refreshTimetableTable();
+}
+
+import::NimbyTimetableImportOptions NimbySaveImportDialog::currentTimetableOptions() const {
+    import::NimbyTimetableImportOptions opts;
+    opts.importTimetables = chkImportTimetables_ && chkImportTimetables_->isChecked();
+    opts.splitRoundTripsAtTurnback = !chkSplitRoundTrips_ || chkSplitRoundTrips_->isChecked();
+    opts.expandScheduledDispatches = !chkExpandDispatches_ || chkExpandDispatches_->isChecked();
+    opts.operatingDayBit =
+        cmbOperatingDay_ ? cmbOperatingDay_->currentData().toInt() : 0;
+    opts.allowIgnoreDirectionFallback =
+        !chkAllowDirFallback_ || chkAllowDirFallback_->isChecked();
+    return opts;
 }
 
 void NimbySaveImportDialog::onOptionsChanged() {
@@ -352,13 +602,16 @@ void NimbySaveImportDialog::onOptionsChanged() {
     rebuildPlan();
 }
 
+void NimbySaveImportDialog::onTrackOptionsChanged() {
+    if (!hasLoadedSave_) return;
+    rebuildSectionsOnly();
+}
+
 void NimbySaveImportDialog::onFilterChanged() {
     refreshTable();
 }
 
-void NimbySaveImportDialog::rebuildPlan() {
-    if (!bridge_ || !hasLoadedSave_) return;
-
+import::NimbyStationImportOptions NimbySaveImportDialog::currentOptions() const {
     import::NimbyStationImportOptions opts;
     opts.autoSplitAlias = chkAutoSplitAlias_->isChecked();
     opts.skipUnnamedPlaceholders = chkSkipUnnamed_->isChecked();
@@ -369,7 +622,35 @@ void NimbySaveImportDialog::rebuildPlan() {
     opts.fallbackCenter = core::Point2D{fallbackCenter_.x(), fallbackCenter_.y()};
     opts.defaultStationLevel = defaultStationLevel_;
     opts.autoInferLevelFromPlatforms = !chkAutoInferLevel_ || chkAutoInferLevel_->isChecked();
+    opts.importTrackSections = !chkImportTrackSections_ || chkImportTrackSections_->isChecked();
+    opts.includePlannedTracks = chkIncludePlannedTracks_ && chkIncludePlannedTracks_->isChecked();
+    opts.importTrackWaypoints = !chkImportTrackWaypoints_ || chkImportTrackWaypoints_->isChecked();
+    opts.autoCreateSignalBoxes = !chkAutoCreateSignalBoxes_ || chkAutoCreateSignalBoxes_->isChecked();
+    opts.doubleTrackHandedness = defaultHandedness_;
+    return opts;
+}
 
+void NimbySaveImportDialog::rebuildSectionsOnly() {
+    if (!bridge_ || !hasLoadedSave_) return;
+    ScopedWaitCursor waitCursor;
+    import::NimbySaveStationImporter::rebuildPlannedSections(
+        bridge_->document(), bridge_->activeLayoutId(), parseResult_.trackNodes, currentOptions(),
+        plan_);
+    hasEffectiveNetwork_ = false;
+    if (chkImportTimetables_ && chkImportTimetables_->isChecked()) {
+        refreshEffectiveNetworkAndTimetables();
+    } else {
+        ttPlan_ = import::NimbyTimetableImportPlan{};
+        refreshTimetableTable();
+        updateSummaryLabels();
+    }
+}
+
+void NimbySaveImportDialog::rebuildPlan() {
+    if (!bridge_ || !hasLoadedSave_) return;
+    ScopedWaitCursor waitCursor;
+
+    const auto opts = currentOptions();
     plan_ = import::NimbySaveStationImporter::buildImportPlan(
         bridge_->document(), bridge_->activeLayoutId(), parseResult_.stations, opts);
 
@@ -388,8 +669,61 @@ void NimbySaveImportDialog::rebuildPlan() {
         }
     }
     plan_.selectedImportCount = selectedCnt;
+    import::NimbySaveStationImporter::rebuildPlannedSections(
+        bridge_->document(), bridge_->activeLayoutId(), parseResult_.trackNodes, opts, plan_);
 
     refreshTable();
+    hasEffectiveNetwork_ = false;
+    if (chkImportTimetables_ && chkImportTimetables_->isChecked()) {
+        refreshEffectiveNetworkAndTimetables();
+    } else {
+        ttPlan_ = import::NimbyTimetableImportPlan{};
+        refreshTimetableTable();
+        updateSummaryLabels();
+    }
+}
+
+void NimbySaveImportDialog::refreshEffectiveNetworkAndTimetables() {
+    if (!bridge_ || !hasLoadedSave_) return;
+    ScopedWaitCursor waitCursor;
+    effectiveNetwork_ = import::NimbySaveStationImporter::buildEffectiveNetworkPreview(
+        bridge_->document(), bridge_->activeLayoutId(), plan_, currentOptions());
+    hasEffectiveNetwork_ = true;
+    rebuildTimetablesOnly();
+}
+
+void NimbySaveImportDialog::rebuildTimetablesOnly() {
+    if (!bridge_ || !hasLoadedSave_) return;
+    const auto ttOpts = currentTimetableOptions();
+    if (!ttOpts.importTimetables || parseResult_.timetables.lineTimetables.empty()) {
+        ttPlan_ = import::NimbyTimetableImportPlan{};
+        refreshTimetableTable();
+        updateSummaryLabels();
+        return;
+    }
+    ScopedWaitCursor waitCursor;
+    if (!hasEffectiveNetwork_) {
+        effectiveNetwork_ = import::NimbySaveStationImporter::buildEffectiveNetworkPreview(
+            bridge_->document(), bridge_->activeLayoutId(), plan_, currentOptions());
+        hasEffectiveNetwork_ = true;
+    }
+
+    std::unordered_map<std::string, std::string> ttOvStd;
+    ttOvStd.reserve(static_cast<std::size_t>(ttTrainTypeOverrides_.size()));
+    for (auto it = ttTrainTypeOverrides_.cbegin(); it != ttTrainTypeOverrides_.cend(); ++it) {
+        ttOvStd.emplace(QtSessionBridge::fromQString(it.key()),
+                        QtSessionBridge::fromQString(it.value()));
+    }
+    std::unordered_map<std::string, bool> selOvStd;
+    selOvStd.reserve(static_cast<std::size_t>(ttSelectionOverrides_.size()));
+    for (auto it = ttSelectionOverrides_.cbegin(); it != ttSelectionOverrides_.cend(); ++it) {
+        selOvStd.emplace(QtSessionBridge::fromQString(it.key()), it.value());
+    }
+
+    ttPlan_ = import::NimbySaveTimetableImporter::buildTimetablePlan(
+        bridge_->document(), effectiveNetwork_, parseResult_.timetables, ttOpts, ttOvStd,
+        selOvStd);
+    refreshTimetableTable();
     updateSummaryLabels();
 }
 
@@ -505,7 +839,244 @@ void NimbySaveImportDialog::onTableItemChanged(QTableWidgetItem* item) {
         }
     }
     plan_.selectedImportCount = selectedCnt;
+    if (bridge_ && hasLoadedSave_) {
+        import::NimbySaveStationImporter::rebuildPlannedSections(
+            bridge_->document(), bridge_->activeLayoutId(), parseResult_.trackNodes,
+            currentOptions(), plan_);
+        hasEffectiveNetwork_ = false;
+        if (chkImportTimetables_ && chkImportTimetables_->isChecked()) {
+            refreshEffectiveNetworkAndTimetables();
+            return;
+        }
+    }
     updateSummaryLabels();
+}
+
+void NimbySaveImportDialog::refreshTimetableTable() {
+    if (!ttTable_) return;
+    const QString keyword = editTtSearch_ ? editTtSearch_->text().trimmed() : QString();
+
+    std::vector<std::size_t> visibleIndices;
+    visibleIndices.reserve(ttPlan_.items.size());
+    for (std::size_t i = 0; i < ttPlan_.items.size(); ++i) {
+        const auto& item = ttPlan_.items[i];
+        if (!keyword.isEmpty()) {
+            const QString nm = QtSessionBridge::toQString(item.name);
+            const QString cd = QtSessionBridge::toQString(item.code);
+            const QString ttNm = QtSessionBridge::toQString(item.targetTrainTypeName);
+            if (!nm.contains(keyword, Qt::CaseInsensitive) &&
+                !cd.contains(keyword, Qt::CaseInsensitive) &&
+                !ttNm.contains(keyword, Qt::CaseInsensitive)) {
+                continue;
+            }
+        }
+        visibleIndices.push_back(i);
+    }
+
+    const QSignalBlocker blocker(ttTable_);
+    ttTable_->setUpdatesEnabled(false);
+    ttTable_->setRowCount(static_cast<int>(visibleIndices.size()));
+
+    for (int row = 0; row < static_cast<int>(visibleIndices.size()); ++row) {
+        const std::size_t idx = visibleIndices[static_cast<std::size_t>(row)];
+        const auto& item = ttPlan_.items[idx];
+
+        auto* chkItem = new QTableWidgetItem();
+        chkItem->setData(Qt::UserRole, static_cast<qulonglong>(idx));
+        if (!item.routeValid) {
+            chkItem->setFlags(Qt::ItemIsSelectable);
+            chkItem->setCheckState(Qt::Unchecked);
+        } else {
+            chkItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+            chkItem->setCheckState(item.selectedForImport ? Qt::Checked : Qt::Unchecked);
+        }
+        ttTable_->setItem(row, 0, chkItem);
+
+        auto* nameItem = new QTableWidgetItem(QtSessionBridge::toQString(item.name));
+        nameItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+        ttTable_->setItem(row, 1, nameItem);
+
+        auto* codeItem = new QTableWidgetItem(QtSessionBridge::toQString(item.code));
+        codeItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+        ttTable_->setItem(row, 2, codeItem);
+
+        auto* typeItem =
+            new QTableWidgetItem(QtSessionBridge::toQString(item.targetTrainTypeName));
+        typeItem->setData(Qt::UserRole, static_cast<qulonglong>(idx));
+        typeItem->setFlags(item.routeValid
+                               ? (Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsEditable)
+                               : Qt::ItemIsSelectable);
+        if (!item.targetTrainTypeColor.empty()) {
+            QPixmap swatch(12, 12);
+            swatch.fill(QColor(QtSessionBridge::toQString(item.targetTrainTypeColor)));
+            typeItem->setIcon(QIcon(swatch));
+        }
+        ttTable_->setItem(row, 3, typeItem);
+
+        QString topoText;
+        switch (item.topologyKind) {
+            case import::NimbyLineTopologyKind::OneWay:
+                topoText = QStringLiteral("单程");
+                break;
+            case import::NimbyLineTopologyKind::RoundTripSplit:
+                topoText = QStringLiteral("折返拆为%1程").arg(item.legs.size());
+                break;
+            case import::NimbyLineTopologyKind::Circular:
+                topoText = QStringLiteral("闭环单程");
+                break;
+            case import::NimbyLineTopologyKind::Incomplete:
+                topoText = QStringLiteral("不可用");
+                break;
+        }
+        auto* topoItem = new QTableWidgetItem(topoText);
+        topoItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+        ttTable_->setItem(row, 4, topoItem);
+
+        auto* stopItem = new QTableWidgetItem(
+            QStringLiteral("%1 / %2 站").arg(item.matchedStopCount).arg(item.rawStopCount));
+        stopItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+        ttTable_->setItem(row, 5, stopItem);
+
+        std::size_t legDispatches = 0;
+        for (const auto& lg : item.legs) {
+            legDispatches += lg.dispatchOffsetsSec.size();
+        }
+        QString countText;
+        if (!item.routeValid) {
+            countText = QStringLiteral("-");
+        } else if (!item.hasSimulatedTimings) {
+            countText = QStringLiteral("%1 骨架模板").arg(item.legs.size());
+        } else {
+            countText = QStringLiteral("%1 模板 / %2 班次")
+                            .arg(item.legs.size())
+                            .arg(chkExpandDispatches_->isChecked() ? legDispatches : 0);
+        }
+        auto* countItem = new QTableWidgetItem(countText);
+        countItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+        ttTable_->setItem(row, 6, countItem);
+
+        auto* statusItem = new QTableWidgetItem(QtSessionBridge::toQString(item.statusText));
+        statusItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+        if (!item.routeValid) {
+            statusItem->setForeground(QColor("#DC2626"));
+        } else if (!item.hasSimulatedTimings) {
+            statusItem->setForeground(QColor("#D97706"));
+        } else {
+            statusItem->setForeground(QColor("#059669"));
+        }
+        ttTable_->setItem(row, 7, statusItem);
+    }
+
+    ttTable_->setUpdatesEnabled(true);
+}
+
+void NimbySaveImportDialog::onTtTableItemChanged(QTableWidgetItem* item) {
+    if (!item) return;
+    const std::size_t idx = static_cast<std::size_t>(item->data(Qt::UserRole).toULongLong());
+    if (idx >= ttPlan_.items.size()) return;
+    auto& planned = ttPlan_.items[idx];
+    const QString key = QtSessionBridge::toQString(planned.scheduleId);
+
+    if (item->column() == 0) {
+        if (!planned.routeValid) return;
+        const bool checked = (item->checkState() == Qt::Checked);
+        ttSelectionOverrides_.insert(key, checked);
+        rebuildTimetablesOnly();
+    } else if (item->column() == 3) {
+        const QString newTypeName = item->text().trimmed();
+        if (newTypeName.isEmpty()) {
+            ttTrainTypeOverrides_.remove(key);
+        } else {
+            ttTrainTypeOverrides_.insert(key, newTypeName);
+        }
+        rebuildTimetablesOnly();
+    }
+}
+
+void NimbySaveImportDialog::onTtSelectAllVisible() {
+    if (!ttTable_) return;
+    for (int row = 0; row < ttTable_->rowCount(); ++row) {
+        auto* chk = ttTable_->item(row, 0);
+        if (!chk) continue;
+        const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
+        if (idx >= ttPlan_.items.size() || !ttPlan_.items[idx].routeValid ||
+            !ttPlan_.items[idx].hasSimulatedTimings) {
+            continue;
+        }
+        ttSelectionOverrides_.insert(QtSessionBridge::toQString(ttPlan_.items[idx].scheduleId), true);
+    }
+    rebuildTimetablesOnly();
+}
+
+void NimbySaveImportDialog::onTtUnselectAllVisible() {
+    if (!ttTable_) return;
+    for (int row = 0; row < ttTable_->rowCount(); ++row) {
+        auto* chk = ttTable_->item(row, 0);
+        if (!chk) continue;
+        const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
+        if (idx >= ttPlan_.items.size() || !ttPlan_.items[idx].routeValid) continue;
+        ttSelectionOverrides_.insert(QtSessionBridge::toQString(ttPlan_.items[idx].scheduleId), false);
+    }
+    rebuildTimetablesOnly();
+}
+
+void NimbySaveImportDialog::onTtSelectScheduledOnly() {
+    for (const auto& item : ttPlan_.items) {
+        if (!item.routeValid) continue;
+        ttSelectionOverrides_.insert(QtSessionBridge::toQString(item.scheduleId),
+                                     item.hasScheduledDispatches);
+    }
+    rebuildTimetablesOnly();
+}
+
+void NimbySaveImportDialog::onTtBatchSetTrainType() {
+    if (!bridge_ || !ttTable_) return;
+    std::vector<std::size_t> targetIndices;
+    for (int row = 0; row < ttTable_->rowCount(); ++row) {
+        auto* chk = ttTable_->item(row, 0);
+        if (!chk) continue;
+        if (chk->checkState() == Qt::Checked || chk->isSelected()) {
+            const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
+            if (idx < ttPlan_.items.size() && ttPlan_.items[idx].routeValid) {
+                targetIndices.push_back(idx);
+            }
+        }
+    }
+    if (targetIndices.empty()) {
+        QMessageBox::information(this, QStringLiteral("批量设置目标种别"),
+                                 QStringLiteral("请先勾选或选中需要统一设置目标列车种别的运行线。"));
+        return;
+    }
+
+    QStringList choices;
+    for (const auto& [_, tt] : bridge_->document().trainTypes) {
+        if (!tt.name.empty()) {
+            choices << QtSessionBridge::toQString(tt.name);
+        }
+    }
+    choices.removeDuplicates();
+    choices.sort();
+    const QString firstCur =
+        QtSessionBridge::toQString(ttPlan_.items[targetIndices.front()].targetTrainTypeName);
+    if (!firstCur.isEmpty() && !choices.contains(firstCur)) {
+        choices.prepend(firstCur);
+    }
+
+    bool ok = false;
+    const QString chosen = QInputDialog::getItem(
+        this, QStringLiteral("批量设置目标种别"),
+        QStringLiteral("将已选 %1 条运行线统一归入列车种别（可直接输入新种别名称）：")
+            .arg(targetIndices.size()),
+        choices, 0, true, &ok);
+    if (!ok || chosen.trimmed().isEmpty()) {
+        return;
+    }
+    const QString trimmed = chosen.trimmed();
+    for (std::size_t idx : targetIndices) {
+        ttTrainTypeOverrides_.insert(QtSessionBridge::toQString(ttPlan_.items[idx].scheduleId),
+                                     trimmed);
+    }
+    rebuildTimetablesOnly();
 }
 
 void NimbySaveImportDialog::onSelectAllVisibleNew() {
@@ -559,48 +1130,122 @@ void NimbySaveImportDialog::updateSummaryLabels() {
 
     lblSummary_->setText(
         QStringLiteral(
-            "版本：%1（%2） · 解析共 %3 站 · 既有站跳过 %4 · 增量新增 %5 · %6 · 比例约 %7 px/km（已自动隔开 %8 处过近重叠）")
+            "版本：%1（%2） · 车站 %3（既有 %4 / 增量 %5） · 轨道 已建 %6 / 蓝图 %7 · 运行线 %8（可路由 %9 / 排班组 %10） · %11（比例约 %12 px/km）")
             .arg(relText,
                  parseResult_.verifiedRegistry ? QStringLiteral("注册表精确校验")
                                                : QStringLiteral("启发式兼容解析"))
             .arg(plan_.totalParsed)
             .arg(plan_.existingMatchedCount)
             .arg(plan_.incrementalNewCount)
+            .arg(parseResult_.builtTrackNodeCount)
+            .arg(parseResult_.plannedTrackNodeCount)
+            .arg(parseResult_.timetables.lineTimetables.size())
+            .arg(ttPlan_.routableLineCount)
+            .arg(parseResult_.timetables.operatingGroups.size())
             .arg(alignText)
-            .arg(pxPerKm, 0, 'f', 1)
-            .arg(plan_.separatedCollisionPairs));
+            .arg(pxPerKm, 0, 'f', 1));
 
     const QString levelSummary =
         (chkAutoInferLevel_ && chkAutoInferLevel_->isChecked())
-            ? QStringLiteral("按站台股道数-1自动推算等级，缺省默认 Lv.%1").arg(defaultStationLevel_)
-            : QStringLiteral("统一默认等级 Lv.%1").arg(defaultStationLevel_);
+            ? QStringLiteral("按股道-1自动定级(默认 Lv.%1)").arg(defaultStationLevel_)
+            : QStringLiteral("统一 Lv.%1").arg(defaultStationLevel_);
+    QString sectionSummary;
+    if (chkImportTrackSections_ && !chkImportTrackSections_->isChecked()) {
+        sectionSummary = QStringLiteral("不生成区间");
+    } else if (plan_.plannedNewSectionEntityCount > 0) {
+        QString sbText;
+        if (plan_.plannedSignalBoxCount > 0 || plan_.plannedForbiddenTransitionPairCount > 0) {
+            sbText = QStringLiteral(" · 信号场 %1（进路限制 %2 对）")
+                         .arg(plan_.plannedSignalBoxCount)
+                         .arg(plan_.plannedForbiddenTransitionPairCount);
+        }
+        sectionSummary = QStringLiteral("区间 %1 对/%2 条（单线 %3 / 双线 %4）%5")
+                             .arg(plan_.plannedNewSectionPairCount)
+                             .arg(plan_.plannedNewSectionEntityCount)
+                             .arg(plan_.plannedSingleTrackPairs)
+                             .arg(plan_.plannedDoubleTrackPairs)
+                             .arg(sbText);
+    } else {
+        sectionSummary = QStringLiteral("区间无新增(已跳过既有 %1 对)")
+                             .arg(plan_.skippedExistingSectionPairs);
+    }
+
+    QString ttSummary;
+    if (!chkImportTimetables_ || !chkImportTimetables_->isChecked()) {
+        ttSummary = QStringLiteral("时刻表未勾选");
+    } else if (ttPlan_.selectedLineCount > 0) {
+        ttSummary = QStringLiteral("运行线 %1 条 → 新建种别 %2 / 模板 %3 / 班次 %4")
+                        .arg(ttPlan_.selectedLineCount)
+                        .arg(ttPlan_.plannedNewTrainTypeCount)
+                        .arg(ttPlan_.plannedTemplateTrainCount)
+                        .arg(ttPlan_.plannedDispatchedTrainCount);
+    } else {
+        ttSummary = QStringLiteral("时刻表 0 条选中");
+    }
+
     lblSelectionFooter_->setText(
-        QStringLiteral("将导入 %1 座增量车站（%2，不含区间/线路/时刻表）")
+        QStringLiteral("将导入 %1 站（%2） · %3 · %4")
             .arg(plan_.selectedImportCount)
-            .arg(levelSummary));
-    btnImport_->setEnabled(plan_.selectedImportCount > 0);
+            .arg(levelSummary, sectionSummary, ttSummary));
+
+    const bool hasTtWork = chkImportTimetables_ && chkImportTimetables_->isChecked() &&
+                           ttPlan_.selectedLineCount > 0 && ttPlan_.plannedTemplateTrainCount > 0;
+    const bool hasWork = (plan_.selectedImportCount > 0) ||
+                         (plan_.plannedSignalBoxCount > 0) ||
+                         (plan_.plannedNewSectionEntityCount > 0) ||
+                         hasTtWork;
+    btnImport_->setText(QStringLiteral("确认导入 NimbyRails 存档"));
+    btnImport_->setEnabled(hasWork);
 }
 
 bool NimbySaveImportDialog::acceptImportNow() {
-    if (!bridge_ || !hasLoadedSave_ || plan_.selectedImportCount == 0) {
+    const auto opts = currentOptions();
+    const auto ttOpts = currentTimetableOptions();
+    const bool hasTtWork = ttOpts.importTimetables && ttPlan_.selectedLineCount > 0 &&
+                           ttPlan_.plannedTemplateTrainCount > 0;
+    if (!bridge_ || !hasLoadedSave_ ||
+        (plan_.selectedImportCount == 0 && plan_.plannedSignalBoxCount == 0 &&
+         plan_.plannedNewSectionEntityCount == 0 && !hasTtWork)) {
+        return false;
+    }
+    ScopedWaitCursor waitCursor;
+
+    auto cmd = import::NimbySaveStationImporter::buildImportCommand(
+        bridge_->document(), bridge_->activeLayoutId(), plan_, opts);
+    if (!cmd) {
+        cmd = std::make_unique<app::MacroCommand>("导入NimbyRails存档");
+    }
+
+    int createdTypes = 0;
+    int createdTemplates = 0;
+    int createdDispatched = 0;
+    if (hasTtWork) {
+        import::NimbySaveTimetableImporter::appendImportCommands(
+            bridge_->document(), ttPlan_, ttOpts, *cmd, &createdTypes, &createdTemplates,
+            &createdDispatched);
+    }
+    if (cmd->size() == 0) {
         return false;
     }
 
-    auto cmd = import::NimbySaveStationImporter::buildImportStationsCommand(
-        bridge_->document(), bridge_->activeLayoutId(), plan_, defaultStationLevel_);
-    const std::size_t count = cmd ? cmd->size() : 0;
-    if (count == 0) {
-        return false;
-    }
+    const std::size_t stCount = plan_.selectedImportCount;
+    const std::size_t sbCount = opts.importTrackSections ? plan_.plannedSignalBoxCount : 0;
+    const std::size_t secCount =
+        opts.importTrackSections ? plan_.plannedNewSectionEntityCount : 0;
 
     const auto res = bridge_->execute(std::move(cmd), false);
     if (!res.success) {
-        QMessageBox::warning(this, QStringLiteral("导入车站失败"),
+        QMessageBox::warning(this, QStringLiteral("导入NimbyRails存档失败"),
                              QtSessionBridge::toQString(res.errorMessage));
         return false;
     }
 
-    importedStationCount_ = static_cast<int>(count);
+    importedStationCount_ = static_cast<int>(stCount);
+    importedSignalBoxCount_ = static_cast<int>(sbCount);
+    importedSectionCount_ = static_cast<int>(secCount);
+    importedTrainTypeCount_ = createdTypes;
+    importedTemplateTrainCount_ = createdTemplates;
+    importedDispatchedTrainCount_ = createdDispatched;
     accept();
     return true;
 }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NetDia VERSION 0.3.0 LANGUAGES CXX)
+project(NetDia VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -79,21 +79,12 @@ add_library(railweave_app STATIC
 target_link_libraries(railweave_app PUBLIC railweave_core railweave_logic)
 railweave_apply_warnings(railweave_app)
 
-# 2b. Import 模块（纯 C++17：.oud2 解析/拼接导入，零 Qt 依赖）
+# 2b. Import 模块（纯 C++17：.nimbyrails5 存档路网与时刻表直读导入，零 Qt 依赖）
 add_library(railweave_import STATIC
-    src/import/CrossFileTrainLinker.cpp
-    src/import/CrossFileTrainLinker.h
-    src/import/MultiOud2Stitcher.cpp
-    src/import/MultiOud2Stitcher.h
     src/import/NimbySaveStationImporter.cpp
     src/import/NimbySaveStationImporter.h
-    src/import/Oud2Parser.cpp
-    src/import/Oud2Parser.h
-    src/import/Oud2TopologyBuilder.cpp
-    src/import/Oud2TopologyBuilder.h
-    src/import/Oud2TrainExtractor.cpp
-    src/import/Oud2TrainExtractor.h
-    src/import/Oud2Types.h
+    src/import/NimbySaveTimetableImporter.cpp
+    src/import/NimbySaveTimetableImporter.h
 )
 
 target_link_libraries(railweave_import PUBLIC railweave_app)
@@ -132,8 +123,6 @@ add_library(railweave_gui STATIC
     src/gui/NimbyOcrDialog.h
     src/gui/NimbySaveImportDialog.cpp
     src/gui/NimbySaveImportDialog.h
-    src/gui/Oud2ImportDialogs.cpp
-    src/gui/Oud2ImportDialogs.h
     src/gui/Panels.cpp
     src/gui/Panels.h
     src/gui/QtSessionBridge.cpp
@@ -237,19 +226,8 @@ target_link_libraries(stage6_assist_logic_tests PRIVATE railweave_logic)
 railweave_apply_warnings(stage6_assist_logic_tests)
 add_test(NAME Stage6AssistLogicTests COMMAND stage6_assist_logic_tests)
 
-add_executable(oud2_import_tests tests/Oud2ImportTests.cpp)
-target_link_libraries(oud2_import_tests PRIVATE railweave_import)
-target_compile_definitions(oud2_import_tests PRIVATE
-    RAILWEAVE_OUD2_SAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/samples/oudFile"
-)
-railweave_apply_warnings(oud2_import_tests)
-add_test(NAME Oud2ImportTests COMMAND oud2_import_tests)
-
 add_executable(stage56_gui_smoke_test tests/Stage56GuiSmokeTest.cpp)
 target_link_libraries(stage56_gui_smoke_test PRIVATE railweave_gui)
-target_compile_definitions(stage56_gui_smoke_test PRIVATE
-    RAILWEAVE_OUD2_SAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/samples/oudFile"
-)
 railweave_apply_warnings(stage56_gui_smoke_test)
 add_test(NAME Stage56GuiSmokeTest COMMAND stage56_gui_smoke_test)
 set_tests_properties(Stage56GuiSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

@@ -253,20 +253,31 @@ void MinimapWidget::rebuildCacheIfNeeded(const QSize& canvasSize) {
         const QPointF pA(itA->second.pos.x, itA->second.pos.y);
         const QPointF pB(itB->second.pos.x, itB->second.pos.y);
         QPainterPath path;
-        path.moveTo(toCanvas(pA.x(), pA.y()));
-        if (scl.controlPoints.empty()) {
-            path.lineTo(toCanvas(pB.x(), pB.y()));
-        } else if (scl.controlPoints.size() == 1) {
-            const QPointF mid((pA.x() + pB.x()) * 0.5, (pA.y() + pB.y()) * 0.5);
-            const QPointF ctrl = toCanvas(mid.x() + scl.controlPoints[0].x,
-                                          mid.y() + scl.controlPoints[0].y);
-            path.quadTo(ctrl, toCanvas(pB.x(), pB.y()));
+        if (!scl.waypoints.empty()) {
+            std::vector<QPointF> mappedPts;
+            mappedPts.reserve(scl.waypoints.size() + 2);
+            mappedPts.push_back(toCanvas(pA.x(), pA.y()));
+            for (const auto& wp : scl.waypoints) {
+                mappedPts.push_back(toCanvas(wp.x, wp.y));
+            }
+            mappedPts.push_back(toCanvas(pB.x(), pB.y()));
+            path = buildSmoothPolylinePath(mappedPts, 4.0);
         } else {
-            const QPointF c1 = toCanvas(pA.x() + scl.controlPoints[0].x,
-                                        pA.y() + scl.controlPoints[0].y);
-            const QPointF c2 = toCanvas(pB.x() + scl.controlPoints[1].x,
-                                        pB.y() + scl.controlPoints[1].y);
-            path.cubicTo(c1, c2, toCanvas(pB.x(), pB.y()));
+            path.moveTo(toCanvas(pA.x(), pA.y()));
+            if (scl.controlPoints.empty()) {
+                path.lineTo(toCanvas(pB.x(), pB.y()));
+            } else if (scl.controlPoints.size() == 1) {
+                const QPointF mid((pA.x() + pB.x()) * 0.5, (pA.y() + pB.y()) * 0.5);
+                const QPointF ctrl = toCanvas(mid.x() + scl.controlPoints[0].x,
+                                              mid.y() + scl.controlPoints[0].y);
+                path.quadTo(ctrl, toCanvas(pB.x(), pB.y()));
+            } else {
+                const QPointF c1 = toCanvas(pA.x() + scl.controlPoints[0].x,
+                                            pA.y() + scl.controlPoints[0].y);
+                const QPointF c2 = toCanvas(pB.x() + scl.controlPoints[1].x,
+                                            pB.y() + scl.controlPoints[1].y);
+                path.cubicTo(c1, c2, toCanvas(pB.x(), pB.y()));
+            }
         }
 
         p.setPen(QPen(lineCol, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));

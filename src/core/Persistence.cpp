@@ -589,6 +589,13 @@ JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
                 cps.push_back(pointToJson(cp));
             }
             sclo["controlPoints"] = JsonValue(std::move(cps));
+            if (!scl.waypoints.empty()) {
+                JsonArray wps;
+                for (const auto& wp : scl.waypoints) {
+                    wps.push_back(pointToJson(wp));
+                }
+                sclo["waypoints"] = JsonValue(std::move(wps));
+            }
             sclo["parallelOffset"] = JsonValue(scl.parallelOffset);
             sclo["color"] = JsonValue(scl.color);
             sclo["visible"] = JsonValue(scl.visible);
@@ -1054,6 +1061,11 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
                     if (const auto* cps = sclItem.find("controlPoints"); cps && cps->isArray()) {
                         for (const auto& cp : cps->asArray()) {
                             scl.controlPoints.push_back(jsonToPoint(&cp));
+                        }
+                    }
+                    if (const auto* wps = sclItem.find("waypoints"); wps && wps->isArray()) {
+                        for (const auto& wp : wps->asArray()) {
+                            scl.waypoints.push_back(jsonToPoint(&wp));
                         }
                     }
                     if (const auto* v = sclItem.find("parallelOffset"); v && v->isNumber()) {

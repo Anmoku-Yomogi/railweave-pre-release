@@ -35,6 +35,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSpinBox>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QToolButton>
 #include <QTreeWidget>
@@ -2022,7 +2023,7 @@ int main(int argc, char* argv[]) {
         QApplication::processEvents();
         assert(bu->document().railwayNetwork.getStation(branchedSbId)->isSignalBox());
 
-        // 18.12 由 NIMBY Rails 导入车站菜单入口、NetDia 标题、图标与预览弹窗初始化冒烟验证
+        // 18.12 导入NimbyRails存档菜单入口、NetDia 标题、图标与双分页预览弹窗冒烟验证
         assert(wUi.windowTitle().startsWith(QStringLiteral("NetDia - ")));
         assert(!IconFactory::makeAppIcon().isNull());
         assert(!wUi.windowIcon().isNull());
@@ -2088,11 +2089,14 @@ int main(int argc, char* argv[]) {
 
         assert(wUi.importNimbyStationsAction() != nullptr);
         assert(wUi.importNimbyStationsAction()->text() ==
-               QStringLiteral("由 NIMBY Rails 导入车站..."));
+               QStringLiteral("导入NimbyRails存档..."));
         {
             NimbySaveImportDialog nimbyDlg(bu, su->defaultNewStationLevel(), QPointF(0.0, 0.0),
                                            &wUi);
+            assert(nimbyDlg.windowTitle() == QStringLiteral("导入NimbyRails存档"));
             assert(nimbyDlg.acceptDrops());
+            assert(nimbyDlg.tabWidget() != nullptr);
+            assert(nimbyDlg.tabWidget()->count() == 2);
             assert(nimbyDlg.scaleMultiplierSpin() != nullptr);
             assert(nimbyDlg.minSpacingSpin() != nullptr);
             assert(nimbyDlg.autoInferLevelCheck() != nullptr);
@@ -2101,6 +2105,22 @@ int main(int argc, char* argv[]) {
             assert(nimbyDlg.previewTable()->columnCount() == 7);
             assert(nimbyDlg.previewTable()->horizontalHeaderItem(4)->text() ==
                    QStringLiteral("等级 (股道)"));
+
+            assert(nimbyDlg.importTrackSectionsCheck() != nullptr);
+            assert(nimbyDlg.includePlannedTracksCheck() != nullptr);
+            assert(nimbyDlg.importTrackWaypointsCheck() != nullptr);
+            assert(nimbyDlg.autoCreateSignalBoxesCheck() != nullptr);
+            assert(nimbyDlg.importTrackSectionsCheck()->isChecked());
+            assert(!nimbyDlg.includePlannedTracksCheck()->isChecked());
+            assert(nimbyDlg.importTrackWaypointsCheck()->isChecked());
+            assert(nimbyDlg.autoCreateSignalBoxesCheck()->isChecked());
+
+            assert(nimbyDlg.importTimetablesCheck() != nullptr);
+            assert(nimbyDlg.splitRoundTripsCheck() != nullptr);
+            assert(nimbyDlg.expandDispatchesCheck() != nullptr);
+            assert(nimbyDlg.operatingDayCombo() != nullptr);
+            assert(nimbyDlg.timetablePreviewTable() != nullptr);
+            assert(nimbyDlg.timetablePreviewTable()->columnCount() == 8);
 
             // 模拟有效 .nimbyrails5 存档拖放加载（非合法测试环境有文件则验证完整加载）
             const QString sampleNimby = QStringLiteral(
@@ -2117,7 +2137,78 @@ int main(int argc, char* argv[]) {
                                   Qt::NoModifier);
                 QApplication::sendEvent(&nimbyDlg, &dropEv);
                 assert(nimbyDlg.currentPlan().totalParsed == 1562);
+                const std::size_t builtPairs = nimbyDlg.currentPlan().plannedNewSectionPairCount;
+                const std::size_t sbCount = nimbyDlg.currentPlan().plannedSignalBoxCount;
+                assert(builtPairs > 1000);
+                assert(sbCount > 0);
+                assert(nimbyDlg.currentPlan().plannedForbiddenTransitionPairCount > 0);
+
+                // 模拟勾选与取消“自动识别野外分叉信号场并写入通行限制”
+                nimbyDlg.autoCreateSignalBoxesCheck()->setChecked(false);
+                QApplication::processEvents();
+                assert(nimbyDlg.currentPlan().plannedSignalBoxCount == 0);
+                nimbyDlg.autoCreateSignalBoxesCheck()->setChecked(true);
+                QApplication::processEvents();
+                assert(nimbyDlg.currentPlan().plannedSignalBoxCount == sbCount);
+                assert(nimbyDlg.currentTimetablePlan().routableLineCount >= 50);
+
+                // 模拟勾选与取消“包含蓝图规划轨道”，验证流畅刷新且不卡顿
+                nimbyDlg.includePlannedTracksCheck()->setChecked(true);
+                QApplication::processEvents();
+                assert(nimbyDlg.currentPlan().plannedNewSectionPairCount > builtPairs);
+                assert(nimbyDlg.currentPlan().plannedNewSectionPairCount > 1500);
+
+                nimbyDlg.includePlannedTracksCheck()->setChecked(false);
+                QApplication::processEvents();
+                assert(nimbyDlg.currentPlan().plannedNewSectionPairCount == builtPairs);
             }
+        }
+
+        // 18.14b 区间几何路径点（平滑折线）添加、平行复线联动拖动与删除/清空冒烟验证
+        {
+            const LayoutID lid = bu->activeLayoutId();
+            Station wpA{"WP_A", "折线甲", "", 3, ""};
+            Station wpB{"WP_B", "折线乙", "", 3, ""};
+            assert(bu->execute(std::make_unique<CreateStationCommand>(wpA, lid, Point2D{100.0, 400.0}),
+                               false)
+                       .success);
+            assert(bu->execute(std::make_unique<CreateStationCommand>(wpB, lid, Point2D{420.0, 400.0}),
+                               false)
+                       .success);
+            assert(bu->execute(buildCreateDoubleTrackCommand(bu->document(), "WP_A", "WP_B",
+                                                             RailwayNetwork::kDefaultNetId,
+                                                             "wp_fwd", "wp_bwd", "折线区间",
+                                                             Duration(180), lid),
+                               false)
+                       .success);
+            QApplication::processEvents();
+
+            su->insertSectionWaypoint("wp_fwd", QPointF(260.0, 480.0));
+            QApplication::processEvents();
+            const auto& layAfterIns = *bu->activeLayout();
+            assert(layAfterIns.sectionLayouts.at("wp_fwd").waypoints.size() == 1);
+            assert(layAfterIns.sectionLayouts.at("wp_bwd").waypoints.size() == 1);
+            assert(su->cpHandles().size() == 1);
+            assert(su->cpHandles().front()->kind() == ControlPointHandleItem::HandleKind::Waypoint);
+
+            su->commitWaypointMove("wp_fwd", 0, QPointF(260.0, 520.0));
+            QApplication::processEvents();
+            assert(std::abs(bu->activeLayout()->sectionLayouts.at("wp_bwd").waypoints[0].y - 520.0) < 1e-6);
+
+            auto* wpSecItem = su->findSectionItem("wp_fwd");
+            assert(wpSecItem != nullptr && !wpSecItem->boundingRect().isEmpty());
+
+            su->removeSectionWaypoint("wp_fwd", 0);
+            QApplication::processEvents();
+            assert(bu->activeLayout()->sectionLayouts.at("wp_fwd").waypoints.empty());
+            assert(bu->activeLayout()->sectionLayouts.at("wp_bwd").waypoints.empty());
+
+            // 撤销两次回到仅有双线直区间，验证原子还原
+            assert(bu->session().undo().success);  // undo remove
+            assert(bu->activeLayout()->sectionLayouts.at("wp_fwd").waypoints.size() == 1);
+            assert(bu->session().undo().success);  // undo move
+            assert(bu->session().undo().success);  // undo insert
+            assert(bu->activeLayout()->sectionLayouts.at("wp_fwd").waypoints.empty());
         }
 
         // 18.14 线路树拖动划归支线、父子继承配色复选框、防重复默认色与按线路标志牌

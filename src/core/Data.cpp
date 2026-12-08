@@ -243,14 +243,15 @@ OperationResult<void> RailwayNetwork::validateSectionPlacementInNet(
     const auto [canonA, canonB] = canonicalPair(candidate.startStationId, candidate.endStationId);
 
     std::vector<const Section*> existing;
-    for (const Section* sec : getSectionsInNet(candidate.sectionNetId)) {
+    for (const Section* sec :
+         getSectionsBetween(candidate.startStationId, candidate.endStationId)) {
+        if (!sec || sec->sectionNetId != candidate.sectionNetId) {
+            continue;
+        }
         if (excludeSectionId && sec->id == *excludeSectionId) {
             continue;
         }
-        const auto secPair = canonicalPair(sec->startStationId, sec->endStationId);
-        if (secPair.first == canonA && secPair.second == canonB) {
-            existing.push_back(sec);
-        }
+        existing.push_back(sec);
     }
 
     if (!net->isDoubleLine) {

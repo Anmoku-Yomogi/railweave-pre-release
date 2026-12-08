@@ -204,7 +204,8 @@ public:
     CreateSectionCommand(core::Section section,
                          core::LayoutID activeLayoutId,
                          double parallelOffset = 0.0,
-                         std::string color = "#E60033");
+                         std::string color = "#E60033",
+                         std::vector<core::Point2D> waypoints = {});
 
     std::string description() const override { return "创建区间"; }
     core::OperationResult<void> execute(core::ProjectDocument& doc) override;
@@ -215,6 +216,7 @@ private:
     core::LayoutID activeLayoutId_;
     double parallelOffset_ = 0.0;
     std::string color_;
+    std::vector<core::Point2D> waypoints_;
     std::vector<core::LayoutID> modifiedLayoutIds_;
     std::vector<std::tuple<core::LayoutID, core::SectionID, double>> previousPeerOffsets_;
 };

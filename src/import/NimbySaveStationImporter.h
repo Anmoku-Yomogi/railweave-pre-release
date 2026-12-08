@@ -2,6 +2,7 @@
 
 #include "app/Commands.h"
 #include "core/Data.h"
+#include "import/NimbySaveTimetableImporter.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -28,16 +29,36 @@ struct NimbyRawStation {
     int suggestedLevel = -1;         ///< 推算 NetDia 车站等级 = clamp(platformCount - 1, 0, 10)；-1 表示不可用
 };
 
-/// `.nimbyrails5` 存档读取摘要与车站集合。
+/// 直接从 NIMBY Rails 二进制存档中解析出的原始物理轨道节点（含主链邻接、所属站台与道岔挂接）。
+struct NimbyRawTrackNode {
+    uint64_t trackId = 0;
+    uint8_t stateCode = 0;  ///< 0=已建实体轨道，1=规划蓝图轨道
+    double mercatorX = 0.0;
+    double mercatorY = 0.0;
+    double lon = 0.0;
+    double lat = 0.0;
+    uint64_t connA = 0;
+    uint64_t connB = 0;
+    uint64_t stationId = 0;       ///< 非 0 表示该节点为对应车站站台轨道
+    uint64_t branchParentId = 0;  ///< 若为道岔分支起点，指向所汇入的主线 TrackID
+    uint8_t branchSide = 0;       ///< 1=接入父节点 Port 0 (connA 侧)，2=接入父节点 Port 1 (connB 侧)，0=未知/几何推导
+    std::vector<uint64_t> childBranchIds;
+};
+
+/// `.nimbyrails5` 存档读取摘要与车站/轨道集合。
 struct NimbySaveParseResult {
     std::string saveRelease;
     bool verifiedRegistry = false;
     std::size_t fileSizeBytes = 0;
     std::size_t decompressedSizeBytes = 0;
     std::vector<NimbyRawStation> stations;
+    std::vector<NimbyRawTrackNode> trackNodes;
+    std::size_t builtTrackNodeCount = 0;
+    std::size_t plannedTrackNodeCount = 0;
+    NimbyRawTimetableBundle timetables;
 };
 
-/// 导入规划参数（控制统一放大倍率、最小车站间距与增量对齐策略）。
+/// 导入规划参数（控制统一放大倍率、最小车站间距、增量对齐及轨道生成区间策略）。
 struct NimbyStationImportOptions {
     bool autoSplitAlias = true;
     bool skipUnnamedPlaceholders = true;
@@ -48,6 +69,13 @@ struct NimbyStationImportOptions {
     core::Point2D fallbackCenter{0.0, 0.0};
     int defaultStationLevel = 0;
     bool autoInferLevelFromPlatforms = true;  ///< 按 NIMBY 站台股道数 - 1 自动推算车站等级
+
+    bool importTrackSections = true;          ///< 按方案 A：依据 2-Port 轨道图 Voronoi 归约生成站间区间
+    bool includePlannedTracks = false;        ///< 是否将 stateCode==1 规划蓝图轨道纳入连线计算
+    bool importTrackWaypoints = true;         ///< 是否沿轨道中轴写入平滑折线路径点（SectionLayout::waypoints）
+    bool autoCreateSignalBoxes = true;        ///< 是否自动识别野外三岔/立交分叉点并创建独立信号场与通行限制
+    double waypointSimplifyTolerancePx = 3.5; ///< 路径点 Douglas-Peucker 抽稀容差（场景像素）
+    app::DoubleTrackHandedness doubleTrackHandedness = app::DoubleTrackHandedness::Left;
 };
 
 /// 单个待评估车站的增量匹配与坐标落点计划。
@@ -68,7 +96,28 @@ struct NimbyPlannedStation {
     bool selectedForImport = false;
 };
 
-/// 完整车站增量导入计划。
+/// 方案 A 轨道图 Voronoi 归约得到的站间区间建线计划。
+struct NimbyPlannedSectionEdge {
+    core::StationID stationAId;
+    core::StationID stationBId;
+    std::string stationAName;
+    std::string stationBName;
+    int physicalTrackCount = 0;      ///< Voronoi 边界跨越的物理平行股道数
+    double physicalLengthMeters = 0.0;
+    std::vector<core::Point2D> waypoints;  ///< 按 stationA -> stationB 排序的场景路径点
+    bool alreadyConnected = false;   ///< 既有 NetDia 路网中两站之间已存在区间（增量跳过）
+};
+
+/// 方案 A 自动识别生成的野外分叉独立信号场与进路禁止表规划。
+struct NimbyPlannedSignalBox {
+    core::StationID signalBoxId;
+    std::string name;
+    core::Point2D finalPos;
+    bool alreadyExists = false;
+    std::vector<std::pair<core::StationID, core::StationID>> forbiddenLegPairs;  ///< (入站/信号场, 禁行出站/信号场)
+};
+
+/// 完整车站与轨道区间增量导入计划。
 struct NimbyImportPlan {
     std::vector<NimbyPlannedStation> items;
     std::size_t totalParsed = 0;
@@ -79,9 +128,31 @@ struct NimbyImportPlan {
     int alignmentAnchorCount = 0;
     double effectivePixelsPerMeter = 0.0;
     int separatedCollisionPairs = 0;
+
+    // 投影参数快照（供任意轨道节点复用一致的场景坐标变换）
+    double projMeanMercX = 0.0;
+    double projMeanMercY = 0.0;
+    double projCosLat = 1.0;
+    double projOriginLocalX = 0.0;
+    double projOriginLocalY = 0.0;
+    double projOriginSceneX = 0.0;
+    double projOriginSceneY = 0.0;
+
+    // 方案 A 区间生成规划结果
+    std::vector<NimbyPlannedSectionEdge> plannedSections;
+    std::size_t plannedNewSectionPairCount = 0;
+    std::size_t plannedNewSectionEntityCount = 0;
+    std::size_t plannedSingleTrackPairs = 0;
+    std::size_t plannedDoubleTrackPairs = 0;
+    std::size_t skippedExistingSectionPairs = 0;
+
+    // 方案 A 野外分叉信号场与通行限制规划结果
+    std::vector<NimbyPlannedSignalBox> plannedSignalBoxes;
+    std::size_t plannedSignalBoxCount = 0;
+    std::size_t plannedForbiddenTransitionPairCount = 0;
 };
 
-/// 纯 C++17 NIMBY Rails 存档车站直读与增量导入器（零 Qt 依赖）。
+/// 纯 C++17 NIMBY Rails 存档车站与轨道直读及增量导入器（零 Qt 依赖）。
 class NimbySaveStationImporter {
 public:
     /// 自动识别并拆分 `主站名/副站名` 与 `主站名 - 副站名`。
@@ -100,36 +171,65 @@ public:
         std::size_t size,
         const std::string& extraLibHint = {});
 
-    /// 直接从已解压对象流解析全部车站坐标与名称。
+    /// 直接从已解压对象流解析全部车站坐标与轨道节点图。
     static core::OperationResult<NimbySaveParseResult> parseDecompressedPayload(
         const uint8_t* raw,
         std::size_t size,
         const std::string& saveRelease = {});
 
-    /// 从 `.nimbyrails5` 文件字节流解析全部车站。
+    /// 从 `.nimbyrails5` 文件字节流解析全部车站与轨道节点。
     static core::OperationResult<NimbySaveParseResult> parseSaveBytes(
         const uint8_t* data,
         std::size_t size,
         const std::string& extraLibHint = {});
 
-    /// 从本地 `.nimbyrails5` 文件路径读取并解析全部车站（UTF-8 路径原生兼容）。
+    /// 从本地 `.nimbyrails5` 文件路径读取并解析全部车站与轨道节点（UTF-8 路径原生兼容）。
     static core::OperationResult<NimbySaveParseResult> parseSaveFile(
         const std::string& filePath,
         const std::string& extraLibHint = {});
 
-    /// 基于当前工程路网构建增量去重、统一缩放对齐与防重叠间隔后的导入计划。
+    /// 基于当前工程路网构建仅车站部分的增量去重、统一缩放对齐与防重叠间隔导入计划。
     static NimbyImportPlan buildImportPlan(
         const core::ProjectDocument& doc,
         const core::LayoutID& activeLayoutId,
         const std::vector<NimbyRawStation>& rawStations,
         const NimbyStationImportOptions& options = {});
 
-    /// 为选中的增量车站构建单步可撤销 MacroCommand（仅创建车站，不导入任何区间/线路/列车）。
+    /// 基于完整解析结果（含轨道图）构建车站与方案 A 区间联合导入计划。
+    static NimbyImportPlan buildImportPlan(
+        const core::ProjectDocument& doc,
+        const core::LayoutID& activeLayoutId,
+        const NimbySaveParseResult& parseResult,
+        const NimbyStationImportOptions& options = {});
+
+    /// 仅重算方案 A 的轨道 Voronoi 区间规划（在车站勾选调整后快速更新区间预览）。
+    static void rebuildPlannedSections(
+        const core::ProjectDocument& doc,
+        const core::LayoutID& activeLayoutId,
+        const std::vector<NimbyRawTrackNode>& trackNodes,
+        const NimbyStationImportOptions& options,
+        NimbyImportPlan& plan);
+
+    /// 为选中的增量车站构建单步可撤销 MacroCommand（仅创建车站）。
     static std::unique_ptr<app::MacroCommand> buildImportStationsCommand(
         const core::ProjectDocument& doc,
         const core::LayoutID& activeLayoutId,
         const NimbyImportPlan& plan,
         int defaultStationLevel = 0);
+
+    /// 构建包含增量车站、信号场及方案 A 站间区间（含路径点）的单步可撤销 MacroCommand。
+    static std::unique_ptr<app::MacroCommand> buildImportCommand(
+        const core::ProjectDocument& doc,
+        const core::LayoutID& activeLayoutId,
+        const NimbyImportPlan& plan,
+        const NimbyStationImportOptions& options = {});
+
+    /// 预演执行车站/轨道导入命令后的有效路网副本（供时刻表路线重映射使用，零二次 Voronoi 开销）。
+    static core::RailwayNetwork buildEffectiveNetworkPreview(
+        const core::ProjectDocument& doc,
+        const core::LayoutID& activeLayoutId,
+        const NimbyImportPlan& plan,
+        const NimbyStationImportOptions& options = {});
 };
 
 }  // namespace railweave::import

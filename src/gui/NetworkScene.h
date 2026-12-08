@@ -141,6 +141,7 @@ public:
     StationGraphicsItem* findStationItem(const core::StationID& id) const;
     SectionGraphicsItem* findSectionItem(const core::SectionID& id) const;
     const QHash<QString, LineBadgeGraphicsItem*>& lineBadgeItems() const { return lineBadgeItems_; }
+    const std::vector<ControlPointHandleItem*>& cpHandles() const { return cpHandles_; }
 
     std::vector<core::StationID> selectedStationIds() const;
     std::vector<core::SectionID> selectedSectionIds() const;
@@ -163,6 +164,12 @@ public:
     void commitControlPointMove(const core::SectionID& sectionId,
                                 std::size_t cpIndex,
                                 const QPointF& scenePos);
+    void onWaypointPreviewMoved(const core::SectionID& sectionId,
+                                std::size_t wpIndex,
+                                const QPointF& scenePos);
+    void commitWaypointMove(const core::SectionID& sectionId,
+                            std::size_t wpIndex,
+                            const QPointF& scenePos);
 
     // --- 动态画布活动范围 ---
     void updateDynamicSceneRect();
@@ -183,6 +190,8 @@ public:
     void duplicatePasteFromClipboard();
     void copySelectedToClipboard();
     void addOrCycleControlPoints(const core::SectionID& sectionId);
+    void insertSectionWaypoint(const core::SectionID& sectionId, const QPointF& scenePos);
+    void removeSectionWaypoint(const core::SectionID& sectionId, std::size_t wpIndex);
     void resetSectionCurve(const core::SectionID& sectionId);
     void startAddSectionFrom(const core::StationID& stationId);
     void startQuickSectionFrom(const core::StationID& stationId);
