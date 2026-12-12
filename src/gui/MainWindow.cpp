@@ -10,7 +10,6 @@
 #include "gui/MinimapWidget.h"
 #include "gui/NetworkScene.h"
 #include "gui/NetworkView.h"
-#include "gui/NimbyOcrDialog.h"
 #include "gui/NimbySaveImportDialog.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/RoutePanel.h"
@@ -1371,8 +1370,6 @@ void MainWindow::setupActionsMenusAndBars() {
     actImportNimbyStations_ = fileMenu->addAction(
         QStringLiteral("导入NimbyRails存档..."), this,
         &MainWindow::onImportNimbyStations);
-    fileMenu->addAction(QStringLiteral("NIMBY Rails 截图 OCR 导入..."), this,
-                        &MainWindow::onImportNimbyOcr);
     fileMenu->addSeparator();
     QAction* actSave = fileMenu->addAction(
         IconFactory::make(IconId::FileSave), QStringLiteral("保存(&S)"), QKeySequence::Save,
@@ -2317,13 +2314,6 @@ void MainWindow::onImportNimbyStations() {
             statusBar()->showMessage(
                 QStringLiteral("已导入 NimbyRails 存档：") + parts.join(QStringLiteral("、")), 6000);
         }
-    }
-}
-
-void MainWindow::onImportNimbyOcr() {
-    NimbyOcrReviewDialog dlg(bridge_, this);
-    if (dlg.exec() == QDialog::Accepted) {
-        statusBar()->showMessage(QStringLiteral("已完成 NIMBY OCR 时刻表导入"), 4500);
     }
 }
 

@@ -102,7 +102,6 @@ private slots:
     void onNewProject();
     void onOpenProject();
     void onImportNimbyStations();
-    void onImportNimbyOcr();
     void onCalibrateRunTimes();
     void onShowGlobalConflicts();
     void onOpenMeetingAnalysis();

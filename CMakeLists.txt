@@ -33,7 +33,7 @@ target_include_directories(railweave_core PUBLIC
 )
 railweave_apply_warnings(railweave_core)
 
-# 1b. Logic Layer（纯 C++17：PathFinder 寻路、RouteService、时间解析、TimetableService、DiagramService、OCR匹配与高阶辅助排图，零 Qt 依赖）
+# 1b. Logic Layer（纯 C++17：PathFinder 寻路、RouteService、时间解析、TimetableService、DiagramService 与高阶辅助排图，零 Qt 依赖）
 add_library(railweave_logic STATIC
     src/logic/AssistScheduler.cpp
     src/logic/AssistScheduler.h
@@ -43,18 +43,12 @@ add_library(railweave_logic STATIC
     src/logic/DiagramService.h
     src/logic/MeetingAnalyzer.cpp
     src/logic/MeetingAnalyzer.h
-    src/logic/NimbyLineParser.cpp
-    src/logic/NimbyLineParser.h
-    src/logic/NimbyRouteMatcher.cpp
-    src/logic/NimbyRouteMatcher.h
     src/logic/PathFinder.cpp
     src/logic/PathFinder.h
     src/logic/RouteService.cpp
     src/logic/RouteService.h
     src/logic/RunTimeCalibrator.cpp
     src/logic/RunTimeCalibrator.h
-    src/logic/StationMatcher.cpp
-    src/logic/StationMatcher.h
     src/logic/TimeUtils.cpp
     src/logic/TimeUtils.h
     src/logic/TimetableService.cpp
@@ -117,10 +111,6 @@ add_library(railweave_gui STATIC
     src/gui/NetworkScene.h
     src/gui/NetworkView.cpp
     src/gui/NetworkView.h
-    src/gui/NimbyOcrClient.cpp
-    src/gui/NimbyOcrClient.h
-    src/gui/NimbyOcrDialog.cpp
-    src/gui/NimbyOcrDialog.h
     src/gui/NimbySaveImportDialog.cpp
     src/gui/NimbySaveImportDialog.h
     src/gui/Panels.cpp
@@ -215,11 +205,6 @@ target_link_libraries(phase5_workbench_smoke_test PRIVATE railweave_gui)
 railweave_apply_warnings(phase5_workbench_smoke_test)
 add_test(NAME Phase5WorkbenchSmokeTest COMMAND phase5_workbench_smoke_test)
 set_tests_properties(Phase5WorkbenchSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
-add_executable(nimby_ocr_logic_tests tests/NimbyOcrLogicTests.cpp)
-target_link_libraries(nimby_ocr_logic_tests PRIVATE railweave_logic)
-railweave_apply_warnings(nimby_ocr_logic_tests)
-add_test(NAME NimbyOcrLogicTests COMMAND nimby_ocr_logic_tests)
 
 add_executable(stage6_assist_logic_tests tests/Stage6AssistLogicTests.cpp)
 target_link_libraries(stage6_assist_logic_tests PRIVATE railweave_logic)

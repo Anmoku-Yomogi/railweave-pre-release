@@ -1,5 +1,0 @@
-# GPU environment only. Install into a separate venv, e.g. .venv-gpu.
-# The CPU environment uses requirements.txt and must not be mixed with this one.
---extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu129/
-paddlepaddle-gpu==3.3.1
-paddleocr==3.7.0

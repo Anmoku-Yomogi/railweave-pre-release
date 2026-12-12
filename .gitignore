@@ -1,7 +1,6 @@
 build/
-src/ocr/.venv/
-src/ocr/.venv-gpu/
-src/ocr/.cache-home/
+build-release/
+release/
 __pycache__/
 *.pyc
 .vscode/
@@ -11,10 +10,9 @@ __pycache__/
 design/*
 !design/ArchitectureDesign.md
 
-# Local scratch, backups, personal saves & oversized OCR weights
+# Local scratch, backups, personal saves
 Changes.txt
 *.bak
 *.rwrecovery
 samples/saves/
-src/ocr/models/**/*.pdiparams
 src/import/nimbySavesParser/test_output/
