@@ -1,9 +1,9 @@
-# NetDia (`preRelease-0.4.0`)
+# NetDia (`beta-1.1.0-pre1`)
 
 NetDia（原 RailWeave）是一款基于 **C++17 + Qt6 Widgets** 开发的桌面端铁路网络拓扑规划、列车时刻表编辑与列车运行图（排图）综合编辑器。
 
 > **架构设计文档**：详见 [design/ArchitectureDesign.md](design/ArchitectureDesign.md)  
-> **版本更新记录**：详见 [version/version.md](version/version.md)（当前版本：`preRelease-0.4.0`）
+> **版本更新记录**：详见 [version/version.md](version/version.md)（当前版本：`beta-1.1.0-pre1`）
 
 ---
 
@@ -34,7 +34,6 @@ NetDia（原 RailWeave）是一款基于 **C++17 + Qt6 Widgets** 开发的桌面
 
 ### 4. 导入与高阶辅助排图
 - **NIMBY Rails 存档一体化导入**：纯 C++17 直读 `.nimbyrails5`（菜单「导入NimbyRails存档...」，支持拖放文件加载），支持车站/副站名/等级与坐标导入、按物理连接自动提取默认复线区间与弯曲弧线路径点、识别野外分叉信号场并写入咽喉禁行进路联锁，以及将运行线映射为列车种别、按纯拓扑折返拆趟并按星期规则展开全天模板与派生班次（自动识别并跳过存档全零未模拟线）。
-- **NIMBY Rails 截图 OCR 导入**：集成 OCR 检测/识别客户端、时刻表解析与车站模糊匹配校对导入。
 - **排图分析工具**：区间基准运行时间统计校准、全网追踪/占有冲突检查、单线交会与待避分析。
 
 ---
@@ -44,12 +43,12 @@ NetDia（原 RailWeave）是一款基于 **C++17 + Qt6 Widgets** 开发的桌面
 项目遵循严格的分层隔离原则（核心与业务逻辑层零 Qt 依赖）：
 
 - `src/core/` (`railweave_core`)：核心数据模型、四级工程校验、纯 C++17 JSON 解析与原子持久化。
-- `src/logic/` (`railweave_logic`)：BFS/Yen 寻路、径路服务、时间工具、时刻表与运行图计算、冲突与交会分析、OCR 文本匹配。
+- `src/logic/` (`railweave_logic`)：BFS/Yen 寻路、径路服务、时间工具、时刻表与运行图计算、冲突与交会分析。
 - `src/app/` (`railweave_app`)：撤销/重做命令栈（`EditorCommand` / `MacroCommand`）、`ProjectSession` 会话管理与排版格式化。
 - `src/import/` (`railweave_import`)：`.nimbyrails5` 存档车站、轨道拓扑、信号场联锁与时刻表直读重映射导入（`NimbySaveStationImporter` / `NimbySaveTimetableImporter`）。
 - `src/gui/` (`railweave_gui` & `NetDia`)：Qt6 Widgets 图形视图、信号场联锁编辑器、纯彩色线缩略图、双悬浮抽屉/属性卡片、排图工作台与导入/分析对话框。
 - `version/`：版本发布与变更记录（[version/version.md](version/version.md)）。
-- `tests/`：覆盖全部 13 个 CTest 自动化测试套件。
+- `tests/`：覆盖全部 12 个 CTest 自动化测试套件。
 
 ---
 
@@ -72,6 +71,3 @@ cmake --build build -j 8
 # 运行全部自动化测试
 ctest --test-dir build --timeout 45 --output-on-failure
 ```
-
-### 可选：OCR 推理权重说明
-- 为控制仓库体积，`.gitignore` 已忽略大于 50MB 的 `*.pdiparams` OCR 模型权重文件。若需本地启用外部截图 OCR，请将 PaddleOCR 检测/识别模型权重（`det/inference.pdiparams` 与 `rec/inference.pdiparams`）放入 `src/ocr/models/` 对应目录并配置 Python OCR 环境，或在界面中直接导入/粘贴识别文本。

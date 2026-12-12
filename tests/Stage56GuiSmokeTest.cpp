@@ -4,8 +4,6 @@
 #include "gui/AppSettings.h"
 #include "gui/AssistDialogs.h"
 #include "gui/MainWindow.h"
-#include "gui/NimbyOcrClient.h"
-#include "gui/NimbyOcrDialog.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/SchedulingWorkbench.h"
 #include "logic/ConflictChecker.h"
@@ -32,9 +30,7 @@ int main(int argc, char* argv[]) {
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
 
-    // 1. NIMBY OCR 客户端环境定位与滚动拼接导入闭环（使用纯文本注入不依赖 GPU/Python）
-    assert(!NimbyOcrProcessClient::findOcrRoot().isEmpty());
-
+    // 1. 构建小型单线测试路网（A - B - C 单线双向）与区间基准时分标定验证
     MainWindow assistWin;
     assistWin.show();
     QApplication::processEvents();
@@ -97,24 +93,27 @@ int main(int argc, char* argv[]) {
     assert(assistWin.bridge()->document().trainTypes.count("tt_local") == 1);
     assert(assistWin.bridge()->document().trainTypes.count("tt_express") == 1);
 
-    // NIMBY OCR 异体字（諫早 -> 谏早 校验无误，这里反向测试 谏早 -> 諫早）与终到 ■ 剥离测试
-    NimbyOcrReviewDialog ocrDlg(assistWin.bridge(), &assistWin);
-    ocrDlg.setRawOcrPages({
-        QStringLiteral("K901 特急\n08:00:00 ▶ 08:00:00 [1] 小仓 1\n08:08:00 ▶ 08:10:00 [2] 谏早 2"),
-        QStringLiteral("08:08:00 ▶ 08:10:00 [2] 谏早 2\n08:22:00 ■ 08:40:00 [3] 长崎 1")
-    }, true);
-    assert(ocrDlg.matchedTrainCount() == 1);
-    assert(ocrDlg.issueErrorCount() == 0);
-    assert(ocrDlg.acceptImport());
+    // 直接构建特急列车 K901（小倉 08:00 -> 諫早 08:08/08:10 -> 長崎 08:22）用于标定与冲突消解冒烟验证
+    Train k901Train;
+    k901Train.id = "tr_k901";
+    k901Train.trainNumber = "K901";
+    k901Train.trainTypeId = "tt_express";
+    k901Train.route.occurrences = {{"ok1", "sA"}, {"ok2", "sB"}, {"ok3", "sC"}};
+    k901Train.route.sectionIds = {"secAB", "secBC"};
+    k901Train.route.directions = {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd};
+    k901Train.schedule.id = "sched_k901";
+    k901Train.schedule.records = {
+        {"ok1", "sA", std::nullopt, ServiceTime{8 * 3600}, StopType::Stop, "1"},
+        {"ok2", "sB", ServiceTime{8 * 3600 + 8 * 60}, ServiceTime{8 * 3600 + 10 * 60}, StopType::Stop, "2"},
+        {"ok3", "sC", ServiceTime{8 * 3600 + 22 * 60}, std::nullopt, StopType::Stop, "1"},
+    };
+    assert(assistWin.bridge()
+               ->execute(std::make_unique<CreateTrainCommand>(k901Train), false)
+               .success);
     QApplication::processEvents();
     assert(assistWin.bridge()->document().trains.size() == 1);
 
-    const Train& ocrTrain = assistWin.bridge()->document().trains.begin()->second;
-    assert(ocrTrain.schedule.records.size() == 3);
-    assert(ocrTrain.schedule.records[2].arrivalTime == ServiceTime{8 * 3600 + 22 * 60});
-    assert(!ocrTrain.schedule.records[2].departureTime.has_value());
-
-    // 3. 区间基准时分标定对话框：K901 实测 08:00->08:08 (480s) 与 08:10->08:22 (720s)
+    // 2. 区间基准时分标定对话框：K901 实测 08:00->08:08 (480s) 与 08:10->08:22 (720s)
     RunTimeCalibrationDialog calDlg(assistWin.bridge(), &assistWin);
     calDlg.setUseAllFormalTrains(true);
     calDlg.setAggregateMode(CalibrationAggregate::Median);
