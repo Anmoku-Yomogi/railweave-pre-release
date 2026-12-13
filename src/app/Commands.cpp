@@ -821,6 +821,48 @@ bool MoveStationLabelCommand::mergeWith(const EditorCommand* other) {
     return true;
 }
 
+BatchMoveStationLabelsCommand::BatchMoveStationLabelsCommand(
+    LayoutID layoutId,
+    std::vector<std::pair<StationID, Offset2D>> moves,
+    std::string customDesc)
+    : layoutId_(std::move(layoutId)),
+      moves_(std::move(moves)),
+      customDesc_(std::move(customDesc)) {}
+
+OperationResult<void> BatchMoveStationLabelsCommand::execute(ProjectDocument& doc) {
+    auto lit = doc.networkLayouts.find(layoutId_);
+    if (lit == doc.networkLayouts.end()) {
+        return OperationResult<void>::fail("LAYOUT_NOT_FOUND", "Layout not found: " + layoutId_);
+    }
+    oldOffsets_.clear();
+    oldOffsets_.reserve(moves_.size());
+    for (const auto& [sid, newOff] : moves_) {
+        auto sit = lit->second.stationLayouts.find(sid);
+        if (sit != lit->second.stationLayouts.end()) {
+            oldOffsets_.emplace_back(sid, sit->second.labelOffset);
+            sit->second.labelOffset = newOff;
+        }
+    }
+    events_ = {{DataChangedEvent::EntityType::Layout,
+                DataChangedEvent::ChangeType::Modified, layoutId_}};
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> BatchMoveStationLabelsCommand::undo(ProjectDocument& doc) {
+    auto lit = doc.networkLayouts.find(layoutId_);
+    if (lit == doc.networkLayouts.end()) {
+        return OperationResult<void>::fail("LAYOUT_NOT_FOUND", "Layout not found: " + layoutId_);
+    }
+    for (auto it = oldOffsets_.rbegin(); it != oldOffsets_.rend(); ++it) {
+        auto sit = lit->second.stationLayouts.find(it->first);
+        if (sit != lit->second.stationLayouts.end()) {
+            sit->second.labelOffset = it->second;
+        }
+    }
+    return OperationResult<void>::ok();
+}
+
 SetStationVisibleCommand::SetStationVisibleCommand(LayoutID layoutId,
                                                    StationID stationId,
                                                    bool visible)
@@ -933,6 +975,23 @@ OperationResult<void> ModifyProjectEditorDefaultsCommand::execute(ProjectDocumen
 OperationResult<void> ModifyProjectEditorDefaultsCommand::undo(ProjectDocument& doc) {
     doc.editorDefaults = oldDefaults_;
     doc.hasSavedEditorDefaults = oldHadSaved_;
+    return OperationResult<void>::ok();
+}
+
+ModifyNimbySyncBindingCommand::ModifyNimbySyncBindingCommand(NimbySyncBinding newBinding)
+    : newBinding_(std::move(newBinding)) {}
+
+OperationResult<void> ModifyNimbySyncBindingCommand::execute(ProjectDocument& doc) {
+    oldBinding_ = doc.nimbySyncBinding;
+    doc.nimbySyncBinding = newBinding_;
+    events_ = {{DataChangedEvent::EntityType::NimbySyncBinding,
+                DataChangedEvent::ChangeType::Modified, "nimbySyncBinding"}};
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> ModifyNimbySyncBindingCommand::undo(ProjectDocument& doc) {
+    doc.nimbySyncBinding = oldBinding_;
     return OperationResult<void>::ok();
 }
 

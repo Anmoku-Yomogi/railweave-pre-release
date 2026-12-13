@@ -32,6 +32,7 @@ public:
     void refresh();
     void focusOccurrence(const core::OccurrenceID& occId);
     QTableWidget* scheduleTable() const { return table_; }
+    QLabel* nimbyHintLabel() const { return nimbyHintLabel_; }
     const core::Schedule& draftSchedule() const { return draftSchedule_; }
     bool hasUnsavedChanges() const { return dirty_; }
     bool saveChanges();
@@ -85,6 +86,7 @@ private:
     QLabel* trainInfoLabel_ = nullptr;
     QLabel* summaryLabel_ = nullptr;
     QLabel* exceed24Badge_ = nullptr;
+    QLabel* nimbyHintLabel_ = nullptr;
     QComboBox* crossMidnightCombo_ = nullptr;
     QCheckBox* showSecondsCheck_ = nullptr;
     QToolButton* initSkeletonBtn_ = nullptr;

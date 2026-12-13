@@ -13,6 +13,7 @@
 #include <QSpinBox>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -121,6 +122,23 @@ StationPickerDialog::StationPickerDialog(const core::RailwayNetwork& net,
       includeSignalBoxes_(includeSignalBoxes) {
     setWindowTitle(title);
     resize(560, 440);
+    // 对话框生命周期内一次性预构建各站所属线路标签映射
+    std::unordered_map<core::StationID, QStringList> stationLines;
+    for (const auto& [lid, line] : net_.lines()) {
+        (void)lid;
+        const QString lineName = QtSessionBridge::toQString(line.name);
+        std::unordered_set<core::StationID> seen;
+        seen.reserve(line.stationIds.size());
+        for (const auto& sid : line.stationIds) {
+            if (seen.insert(sid).second) {
+                stationLines[sid].append(lineName);
+            }
+        }
+    }
+    cachedStationLineLabels_.reserve(stationLines.size());
+    for (const auto& [sid, names] : stationLines) {
+        cachedStationLineLabels_.emplace(sid, names.join(QStringLiteral(", ")));
+    }
     buildUi();
     repopulateTable();
 }
@@ -189,7 +207,12 @@ void StationPickerDialog::buildUi() {
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     root->addWidget(buttons);
 
-    connect(searchEdit_, &QLineEdit::textChanged, this, &StationPickerDialog::repopulateTable);
+    searchDebounceTimer_ = new QTimer(this);
+    searchDebounceTimer_->setSingleShot(true);
+    searchDebounceTimer_->setInterval(150);
+    connect(searchDebounceTimer_, &QTimer::timeout, this, &StationPickerDialog::repopulateTable);
+    connect(searchEdit_, &QLineEdit::textChanged, this,
+            [this](const QString&) { searchDebounceTimer_->start(); });
     connect(lineFilterCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
         if (!lineFilterCombo_->currentData().toString().isEmpty() && sortCombo_->currentIndex() == 0) {
             QSignalBlocker b(sortCombo_);
@@ -250,19 +273,6 @@ void StationPickerDialog::repopulateTable() {
     const int minLevel = minLevelSpin_->value();
     const int sortMode = sortCombo_->currentData().toInt();
 
-    // 预计算各站所属线路及线路顺序索引
-    std::unordered_map<core::StationID, QStringList> stationLines;
-    for (const auto& [lid, line] : net_.lines()) {
-        (void)lid;
-        const QString lineName = QtSessionBridge::toQString(line.name);
-        std::unordered_set<core::StationID> seen;
-        for (const auto& sid : line.stationIds) {
-            if (seen.insert(sid).second) {
-                stationLines[sid].append(lineName);
-            }
-        }
-    }
-
     std::unordered_map<core::StationID, std::size_t> lineOrderMap;
     if (!filterLineId.empty()) {
         if (const core::Line* line = net_.getLine(filterLineId)) {
@@ -321,6 +331,7 @@ void StationPickerDialog::repopulateTable() {
         return a.st->id < b.st->id;
     });
 
+    table_->setUpdatesEnabled(false);
     table_->setRowCount(static_cast<int>(rows.size()));
     int selectRow = rows.empty() ? -1 : 0;
     for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -341,9 +352,9 @@ void StationPickerDialog::repopulateTable() {
                                           .arg(QtSessionBridge::toQString(
                                               net_.stationLevelConfig().getName(st->level)));
         auto* lvlItem = new QTableWidgetItem(lvlText);
+        auto lblIt = cachedStationLineLabels_.find(st->id);
         auto* lineItem = new QTableWidgetItem(
-            stationLines.count(st->id) ? stationLines[st->id].join(QStringLiteral(", "))
-                                       : QStringLiteral("-"));
+            lblIt != cachedStationLineLabels_.end() ? lblIt->second : QStringLiteral("-"));
 
         table_->setItem(r, 0, nameItem);
         table_->setItem(r, 1, shortItem);
@@ -357,6 +368,7 @@ void StationPickerDialog::repopulateTable() {
     if (selectRow >= 0) {
         table_->selectRow(selectRow);
     }
+    table_->setUpdatesEnabled(true);
 }
 
 }  // namespace railweave::gui

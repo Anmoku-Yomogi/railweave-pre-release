@@ -32,12 +32,58 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <unordered_set>
 
 namespace railweave::gui {
 
 namespace {
+
+struct ScreenSpatialGrid {
+    double cellSize = 64.0;
+    std::unordered_map<std::int64_t, std::vector<std::size_t>> cells;
+
+    explicit ScreenSpatialGrid(double cell = 64.0) : cellSize(std::max(8.0, cell)) {}
+
+    static std::int64_t packKey(int cx, int cy) {
+        return (static_cast<std::int64_t>(cx) << 32) |
+               static_cast<std::uint64_t>(static_cast<std::uint32_t>(cy));
+    }
+
+    void insertRect(std::size_t idx, const QRectF& r) {
+        const int x0 = static_cast<int>(std::floor(r.left() / cellSize));
+        const int x1 = static_cast<int>(std::floor(r.right() / cellSize));
+        const int y0 = static_cast<int>(std::floor(r.top() / cellSize));
+        const int y1 = static_cast<int>(std::floor(r.bottom() / cellSize));
+        for (int cx = x0; cx <= x1; ++cx) {
+            for (int cy = y0; cy <= y1; ++cy) {
+                cells[packKey(cx, cy)].push_back(idx);
+            }
+        }
+    }
+
+    template <typename Fn>
+    void queryRect(const QRectF& r, std::vector<std::uint32_t>& stamps, std::uint32_t stamp,
+                   Fn&& fn) const {
+        if (cells.empty()) return;
+        const int x0 = static_cast<int>(std::floor(r.left() / cellSize));
+        const int x1 = static_cast<int>(std::floor(r.right() / cellSize));
+        const int y0 = static_cast<int>(std::floor(r.top() / cellSize));
+        const int y1 = static_cast<int>(std::floor(r.bottom() / cellSize));
+        for (int cx = x0; cx <= x1; ++cx) {
+            for (int cy = y0; cy <= y1; ++cy) {
+                auto it = cells.find(packKey(cx, cy));
+                if (it == cells.end()) continue;
+                for (std::size_t idx : it->second) {
+                    if (stamps[idx] == stamp) continue;
+                    stamps[idx] = stamp;
+                    if (!fn(idx)) return;
+                }
+            }
+        }
+    }
+};
 
 class StayOpenContextMenu final : public QMenu {
 public:
@@ -276,8 +322,52 @@ void NetworkScene::setToolMode(EditorTool tool) {
 }
 
 void NetworkScene::setRenderOptions(const RenderOptions& opts) {
+    if (opts == renderOptions_) {
+        return;
+    }
+    const RenderOptions oldOpts = renderOptions_;
     renderOptions_ = opts;
-    rebuildFromActiveLayout();
+
+    if (!bridge_) return;
+    const core::NetworkLayout* layout = bridge_->activeLayout();
+    if (!layout) return;
+
+    const auto& doc = bridge_->document();
+    const RenderFilterCache filterCache = buildRenderFilterCache(doc, renderOptions_);
+
+    for (auto it = stationItems_.begin(); it != stationItems_.end(); ++it) {
+        if (auto* item = it.value()) {
+            item->syncFromModel(doc, *layout, renderOptions_, &filterCache);
+        }
+    }
+
+    for (auto it = sectionItems_.begin(); it != sectionItems_.end(); ++it) {
+        if (auto* item = it.value()) {
+            const core::Section* sec = doc.railwayNetwork.getSection(item->sectionId());
+            if (!sec) {
+                item->setVisible(false);
+                continue;
+            }
+            const QPointF p0 = stationCurrentPos(sec->startStationId);
+            const QPointF p1 = stationCurrentPos(sec->endStationId);
+            item->syncFromModel(doc, *layout, renderOptions_, p0, p1, nullptr, nullptr, &filterCache);
+        }
+    }
+
+    const bool badgesNeedRebuild =
+        oldOpts.showLineNames != renderOptions_.showLineNames ||
+        oldOpts.coloringMode != renderOptions_.coloringMode ||
+        oldOpts.hiddenLines != renderOptions_.hiddenLines ||
+        oldOpts.hiddenNets != renderOptions_.hiddenNets ||
+        oldOpts.highlightedLineId != renderOptions_.highlightedLineId ||
+        oldOpts.highlightedNetId != renderOptions_.highlightedNetId ||
+        oldOpts.adaptiveLod != renderOptions_.adaptiveLod;
+    if (badgesNeedRebuild) {
+        rebuildLineBadges();
+    }
+
+    refreshAdaptiveLodNow();
+    update();
 }
 
 void NetworkScene::setBranchSectionType(QuickSectionType type) {
@@ -423,8 +513,10 @@ void NetworkScene::setSmartSnapDragEnabled(bool enabled) {
 
 void NetworkScene::setKeyStationId(const std::optional<core::StationID>& stationId) {
     if (keyStationId_ == stationId) return;
+    const auto prevKey = keyStationId_;
     keyStationId_ = stationId;
-    syncKeyStationVisuals();
+    if (prevKey) syncKeyStationVisualsFor(*prevKey);
+    if (keyStationId_) syncKeyStationVisualsFor(*keyStationId_);
     emit keyStationChanged();
 }
 
@@ -433,6 +525,12 @@ int NetworkScene::visibleSnapGuideCount() const {
     if (snapGuideLine1_ && snapGuideLine1_->isVisible()) ++count;
     if (snapGuideLine2_ && snapGuideLine2_->isVisible()) ++count;
     return count;
+}
+
+void NetworkScene::syncKeyStationVisualsFor(const core::StationID& sid) {
+    if (auto* item = findStationItem(sid)) {
+        item->setKeyObject(keyStationId_.has_value() && *keyStationId_ == sid);
+    }
 }
 
 void NetworkScene::syncKeyStationVisuals() {
@@ -503,12 +601,20 @@ void NetworkScene::selectEntities(const std::vector<core::StationID>& stationIds
             item->setSelected(true);
         }
     }
+    lastSelectedStationIds_.clear();
+    for (const auto& sid : stationIds) {
+        if (findStationItem(sid)) {
+            lastSelectedStationIds_.insert(sid);
+        }
+    }
     refreshControlPointHandles();
     blocker.unblock();
     emit entitySelectionChanged();
 }
 
 void NetworkScene::rebuildFromActiveLayout() {
+    ++fullRebuildCount_;
+    lastSelectedStationIds_.clear();
     clearTransientPreviews();
     if (routeOverlay_) {
         routeOverlay_->clear();
@@ -530,12 +636,13 @@ void NetworkScene::rebuildFromActiveLayout() {
     if (!layout) return;
 
     const auto& doc = bridge_->document();
+    const RenderFilterCache filterCache = buildRenderFilterCache(doc, renderOptions_);
 
     for (const auto& [sid, sl] : layout->stationLayouts) {
         if (!doc.railwayNetwork.getStation(sid)) continue;
         auto* item = new StationGraphicsItem(sid, this);
         addItem(item);
-        item->syncFromModel(doc, *layout, renderOptions_);
+        item->syncFromModel(doc, *layout, renderOptions_, &filterCache);
         stationItems_.insert(QtSessionBridge::toQString(sid), item);
     }
 
@@ -546,7 +653,7 @@ void NetworkScene::rebuildFromActiveLayout() {
         addItem(item);
         const QPointF p0 = stationCurrentPos(sec->startStationId);
         const QPointF p1 = stationCurrentPos(sec->endStationId);
-        item->syncFromModel(doc, *layout, renderOptions_, p0, p1);
+        item->syncFromModel(doc, *layout, renderOptions_, p0, p1, nullptr, nullptr, &filterCache);
         sectionItems_.insert(QtSessionBridge::toQString(secId), item);
     }
 
@@ -564,6 +671,7 @@ void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events
     const core::LayoutID activeId = bridge_->activeLayoutId();
 
     bool fullRebuild = false;
+    bool layoutModified = false;
     bool overlayDirty = false;
     std::unordered_set<core::StationID> dirtyStations;
     std::unordered_set<core::SectionID> dirtySections;
@@ -584,7 +692,7 @@ void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events
                 break;
             case core::DataChangedEvent::EntityType::Layout:
                 if (ev.entityId == activeId) {
-                    fullRebuild = true;
+                    layoutModified = true;
                 }
                 break;
             case core::DataChangedEvent::EntityType::Line:
@@ -598,9 +706,77 @@ void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events
                 setDefaultNewStationLevel(ed.defaultNewStationLevel);
                 break;
             }
+            case core::DataChangedEvent::EntityType::NimbySyncBinding:
+                break;
             default:
                 break;
         }
+    }
+
+    if (layoutModified && !fullRebuild) {
+        bool canSyncInPlace = false;
+        const core::NetworkLayout* layout = bridge_->activeLayout();
+        if (layout) {
+            const auto& doc = bridge_->document();
+            int validStations = 0;
+            bool stationsMatch = true;
+            for (const auto& [sid, sl] : layout->stationLayouts) {
+                (void)sl;
+                if (!doc.railwayNetwork.getStation(sid)) continue;
+                ++validStations;
+                if (!stationItems_.contains(QtSessionBridge::toQString(sid))) {
+                    stationsMatch = false;
+                    break;
+                }
+            }
+            if (stationsMatch && validStations == stationItems_.size()) {
+                int validSections = 0;
+                bool sectionsMatch = true;
+                for (const auto& [secId, scl] : layout->sectionLayouts) {
+                    (void)scl;
+                    if (!doc.railwayNetwork.getSection(secId)) continue;
+                    ++validSections;
+                    if (!sectionItems_.contains(QtSessionBridge::toQString(secId))) {
+                        sectionsMatch = false;
+                        break;
+                    }
+                }
+                if (sectionsMatch && validSections == sectionItems_.size()) {
+                    canSyncInPlace = true;
+                }
+            }
+        }
+
+        if (canSyncInPlace) {
+            const auto& doc = bridge_->document();
+            const RenderFilterCache filterCache = buildRenderFilterCache(doc, renderOptions_);
+            for (auto it = stationItems_.begin(); it != stationItems_.end(); ++it) {
+                if (auto* item = it.value()) {
+                    item->syncFromModel(doc, *layout, renderOptions_, &filterCache);
+                }
+            }
+            for (auto it = sectionItems_.begin(); it != sectionItems_.end(); ++it) {
+                if (auto* item = it.value()) {
+                    const core::Section* sec = doc.railwayNetwork.getSection(item->sectionId());
+                    if (!sec) {
+                        item->setVisible(false);
+                        continue;
+                    }
+                    const QPointF p0 = stationCurrentPos(sec->startStationId);
+                    const QPointF p1 = stationCurrentPos(sec->endStationId);
+                    item->syncFromModel(doc, *layout, renderOptions_, p0, p1, nullptr, nullptr,
+                                        &filterCache);
+                }
+            }
+            refreshControlPointHandles();
+            rebuildLineBadges();
+            syncRouteOverlay();
+            updateDynamicSceneRect();
+            refreshAdaptiveLodNow();
+            update();
+            return;
+        }
+        fullRebuild = true;
     }
 
     if (fullRebuild) {
@@ -1521,15 +1697,27 @@ void NetworkScene::refreshControlPointHandles() {
 
 void NetworkScene::onSceneSelectionChanged() {
     refreshControlPointHandles();
+    const auto selSt = selectedStationIds();
+    std::unordered_set<core::StationID> currentSelected(selSt.begin(), selSt.end());
+    const std::optional<core::StationID> prevKey = keyStationId_;
     if (keyStationId_) {
-        const auto selSt = selectedStationIds();
-        if (selSt.size() < 2 ||
-            std::find(selSt.begin(), selSt.end(), *keyStationId_) == selSt.end()) {
+        if (selSt.size() < 2 || currentSelected.count(*keyStationId_) == 0) {
             keyStationId_.reset();
             emit keyStationChanged();
         }
     }
-    syncKeyStationVisuals();
+    if (prevKey) {
+        syncKeyStationVisualsFor(*prevKey);
+    }
+    for (const auto& sid : lastSelectedStationIds_) {
+        syncKeyStationVisualsFor(sid);
+    }
+    for (const auto& sid : currentSelected) {
+        if (lastSelectedStationIds_.count(sid) == 0) {
+            syncKeyStationVisualsFor(sid);
+        }
+    }
+    lastSelectedStationIds_ = std::move(currentSelected);
     scheduleAdaptiveLodRefresh();
     emit entitySelectionChanged();
 }
@@ -1738,35 +1926,82 @@ void NetworkScene::refreshAdaptiveLodNow() {
                clip(-dy, a.y() - r.top()) && clip(dy, r.bottom() - a.y());
     };
 
-    auto positionLineBadges = [&](const std::vector<QRectF>& occupiedScreenRects) {
+    const QRectF paddedVp =
+        vpScene.isNull()
+            ? QRectF()
+            : vpScene.adjusted(-220.0 / zoom, -220.0 / zoom, 220.0 / zoom, 220.0 / zoom);
+
+    auto positionLineBadges = [&](const std::vector<QRectF>& occupiedScreenRects,
+                                  const QRectF& vpCullScene) {
         if (lineBadgeItems_.isEmpty()) return;
 
-        std::vector<QRectF> allObstacles = occupiedScreenRects;
-        allObstacles.reserve(allObstacles.size() + static_cast<std::size_t>(stationItems_.size()) * 2);
-        const bool gatherVisibleLabels = allObstacles.empty();
+        std::vector<LineBadgeGraphicsItem*> badges;
+        badges.reserve(static_cast<std::size_t>(lineBadgeItems_.size()));
+        for (auto it = lineBadgeItems_.begin(); it != lineBadgeItems_.end(); ++it) {
+            LineBadgeGraphicsItem* badge = it.value();
+            if (!badge) continue;
+            if (!vpCullScene.isNull() && !vpCullScene.contains(badge->anchorPos())) {
+                continue;
+            }
+            badges.push_back(badge);
+        }
+        if (badges.empty()) return;
+
+        std::sort(badges.begin(), badges.end(),
+                  [](const LineBadgeGraphicsItem* a, const LineBadgeGraphicsItem* b) {
+                      return a->lineId() < b->lineId();
+                  });
+
+        const QRectF vpCullScreen =
+            vpCullScene.isNull()
+                ? QRectF()
+                : QRectF(vpCullScene.left() * zoom - 160.0, vpCullScene.top() * zoom - 160.0,
+                         vpCullScene.width() * zoom + 320.0, vpCullScene.height() * zoom + 320.0);
+
+        ScreenSpatialGrid obstacleGrid(64.0);
+        std::vector<QRectF> allObstacles;
+        allObstacles.reserve(occupiedScreenRects.size() + 64);
+        for (const QRectF& occ : occupiedScreenRects) {
+            const std::size_t idx = allObstacles.size();
+            allObstacles.push_back(occ);
+            obstacleGrid.insertRect(idx, occ);
+        }
+
+        const bool gatherVisibleLabels = occupiedScreenRects.empty();
         for (auto it = stationItems_.cbegin(); it != stationItems_.cend(); ++it) {
             const StationGraphicsItem* stItem = it.value();
             if (!stItem || !stItem->isVisible()) continue;
+            if (!vpCullScene.isNull() && !vpCullScene.contains(stItem->pos())) continue;
             const QPointF stScreen = stItem->pos() * zoom;
             const qreal rDot =
                 (geomAdaptive ? stItem->dampedScreenRadius(zoom) : (8.0 * zoom)) + 7.0;
-            allObstacles.emplace_back(stScreen.x() - rDot, stScreen.y() - rDot,
-                                      rDot * 2.0, rDot * 2.0);
+            const QRectF dotRect(stScreen.x() - rDot, stScreen.y() - rDot,
+                                 rDot * 2.0, rDot * 2.0);
+            obstacleGrid.insertRect(allObstacles.size(), dotRect);
+            allObstacles.push_back(dotRect);
+
             if (gatherVisibleLabels && stItem->labelItem() && stItem->labelItem()->isVisible()) {
                 const StationLabelItem* lbl = stItem->labelItem();
                 const QRectF br = lbl->boundingRect();
                 const QPointF lblScreen = (stItem->pos() + lbl->pos()) * zoom;
-                allObstacles.emplace_back(lblScreen.x() + br.x() * zoom - 3.0,
-                                          lblScreen.y() + br.y() * zoom - 3.0,
-                                          br.width() * zoom + 6.0, br.height() * zoom + 6.0);
+                const QRectF lblRect =
+                    lbl->isEffectiveAdaptiveLod()
+                        ? QRectF(lblScreen.x() + br.x() - 3.0, lblScreen.y() + br.y() - 3.0,
+                                 br.width() + 6.0, br.height() + 6.0)
+                        : QRectF(lblScreen.x() + br.x() * zoom - 3.0,
+                                 lblScreen.y() + br.y() * zoom - 3.0,
+                                 br.width() * zoom + 6.0, br.height() * zoom + 6.0);
+                obstacleGrid.insertRect(allObstacles.size(), lblRect);
+                allObstacles.push_back(lblRect);
             }
         }
 
+        ScreenSpatialGrid segGrid(64.0);
         std::vector<std::pair<QPointF, QPointF>> screenTrackSegs;
         if (bridge_ && bridge_->activeLayout()) {
             const auto& net = bridge_->document().railwayNetwork;
             const auto& layout = *bridge_->activeLayout();
-            screenTrackSegs.reserve(static_cast<std::size_t>(sectionItems_.size()));
+            screenTrackSegs.reserve(128);
             for (auto it = sectionItems_.cbegin(); it != sectionItems_.cend(); ++it) {
                 const SectionGraphicsItem* secItem = it.value();
                 if (!secItem || !secItem->isVisible()) continue;
@@ -1774,6 +2009,13 @@ void NetworkScene::refreshAdaptiveLodNow() {
                 if (!sec) continue;
                 const QPointF a = stationCurrentPos(sec->startStationId);
                 const QPointF b = stationCurrentPos(sec->endStationId);
+                if (!vpCullScene.isNull()) {
+                    const QRectF segSceneBox(std::min(a.x(), b.x()), std::min(a.y(), b.y()),
+                                             std::abs(b.x() - a.x()), std::abs(b.y() - a.y()));
+                    if (!vpCullScene.intersects(segSceneBox.adjusted(-24.0, -24.0, 24.0, 24.0))) {
+                        continue;
+                    }
+                }
                 QPointF segA = a;
                 QPointF segB = b;
                 const double len = std::hypot(b.x() - a.x(), b.y() - a.y());
@@ -1786,21 +2028,32 @@ void NetworkScene::refreshAdaptiveLodNow() {
                         segB += nrm * off;
                     }
                 }
-                screenTrackSegs.emplace_back(segA * zoom, segB * zoom);
+                const QPointF sA = segA * zoom;
+                const QPointF sB = segB * zoom;
+                QRectF segBox(std::min(sA.x(), sB.x()), std::min(sA.y(), sB.y()),
+                              std::abs(sB.x() - sA.x()), std::abs(sB.y() - sA.y()));
+                if (!vpCullScreen.isNull()) {
+                    segBox = segBox.intersected(vpCullScreen);
+                    if (segBox.isEmpty() && !vpCullScreen.contains(sA) &&
+                        !vpCullScreen.contains(sB)) {
+                        continue;
+                    }
+                }
+                const std::size_t idx = screenTrackSegs.size();
+                screenTrackSegs.emplace_back(sA, sB);
+                segGrid.insertRect(idx, segBox);
             }
         }
 
-        std::vector<LineBadgeGraphicsItem*> badges;
-        badges.reserve(static_cast<std::size_t>(lineBadgeItems_.size()));
-        for (auto it = lineBadgeItems_.begin(); it != lineBadgeItems_.end(); ++it) {
-            if (it.value()) badges.push_back(it.value());
-        }
-        std::sort(badges.begin(), badges.end(),
-                  [](const LineBadgeGraphicsItem* a, const LineBadgeGraphicsItem* b) {
-                      return a->lineId() < b->lineId();
-                  });
-
+        ScreenSpatialGrid placedBadgeGrid(64.0);
         std::vector<QRectF> placedBadges;
+        placedBadges.reserve(badges.size());
+
+        std::vector<std::uint32_t> obsStamps(allObstacles.size(), 0);
+        std::vector<std::uint32_t> segStamps(screenTrackSegs.size(), 0);
+        std::vector<std::uint32_t> badgeStamps(badges.size(), 0);
+        std::uint32_t queryStamp = 0;
+
         for (LineBadgeGraphicsItem* badge : badges) {
             badge->setCurrentZoom(zoom);
             const QRectF br = badge->badgeRect();
@@ -1826,18 +2079,29 @@ void NetworkScene::refreshAdaptiveLodNow() {
                               br.width() * zoom + 6.0, br.height() * zoom + 6.0);
             };
             auto hitScore = [&](const QRectF& r) {
+                ++queryStamp;
+                if (queryStamp == 0) {
+                    std::fill(obsStamps.begin(), obsStamps.end(), 0);
+                    std::fill(segStamps.begin(), segStamps.end(), 0);
+                    std::fill(badgeStamps.begin(), badgeStamps.end(), 0);
+                    queryStamp = 1;
+                }
                 int score = 0;
-                for (const QRectF& occ : allObstacles) {
-                    if (occ.intersects(r)) score += 2;
-                }
-                for (const QRectF& pb : placedBadges) {
-                    if (pb.intersects(r)) score += 4;
-                }
-                for (const auto& seg : screenTrackSegs) {
+                obstacleGrid.queryRect(r, obsStamps, queryStamp, [&](std::size_t idx) {
+                    if (allObstacles[idx].intersects(r)) score += 2;
+                    return true;
+                });
+                placedBadgeGrid.queryRect(r, badgeStamps, queryStamp, [&](std::size_t idx) {
+                    if (placedBadges[idx].intersects(r)) score += 4;
+                    return true;
+                });
+                segGrid.queryRect(r, segStamps, queryStamp, [&](std::size_t idx) {
+                    const auto& seg = screenTrackSegs[idx];
                     if (segmentIntersectsRect(seg.first, seg.second, r)) {
                         score += 3;
                     }
-                }
+                    return true;
+                });
                 return score;
             };
 
@@ -1868,7 +2132,9 @@ void NetworkScene::refreshAdaptiveLodNow() {
                 if (foundClean) break;
             }
             badge->setPos(bestPos);
+            const std::size_t bIdx = placedBadges.size();
             placedBadges.push_back(bestRect);
+            placedBadgeGrid.insertRect(bIdx, bestRect);
         }
     };
 
@@ -1876,10 +2142,16 @@ void NetworkScene::refreshAdaptiveLodNow() {
         for (auto it = stationItems_.cbegin(); it != stationItems_.cend(); ++it) {
             StationGraphicsItem* stItem = it.value();
             if (!stItem || !stItem->labelItem()) continue;
-            stItem->labelItem()->setCurrentZoom(zoom);
-            stItem->labelItem()->setVisible(stItem->isVisible() && isLabelAllowed(stItem));
+            StationLabelItem* lbl = stItem->labelItem();
+            const bool wantVis = stItem->isVisible() && isLabelAllowed(stItem);
+            if (!wantVis) {
+                if (lbl->isVisible()) lbl->setVisible(false);
+                continue;
+            }
+            lbl->setCurrentZoom(zoom);
+            if (!lbl->isVisible()) lbl->setVisible(true);
         }
-        positionLineBadges({});
+        positionLineBadges({}, paddedVp);
         return;
     }
 
@@ -1901,22 +2173,22 @@ void NetworkScene::refreshAdaptiveLodNow() {
         core::StationID id;
     };
 
-    const QRectF paddedVp =
-        vpScene.isNull()
-            ? QRectF()
-            : vpScene.adjusted(-220.0 / zoom, -220.0 / zoom, 220.0 / zoom, 220.0 / zoom);
-
     std::vector<LabelCand> candidates;
-    candidates.reserve(static_cast<std::size_t>(stationItems_.size()));
+    candidates.reserve(256);
 
     for (auto it = stationItems_.cbegin(); it != stationItems_.cend(); ++it) {
         StationGraphicsItem* stItem = it.value();
         if (!stItem || !stItem->labelItem()) continue;
         StationLabelItem* lbl = stItem->labelItem();
-        lbl->setCurrentZoom(zoom);
 
         if (!stItem->isVisible() || !isLabelAllowed(stItem)) {
-            lbl->setVisible(false);
+            if (lbl->isVisible()) lbl->setVisible(false);
+            continue;
+        }
+
+        // 先做视口裁剪，视口外标签直接隐藏，避免无谓的 setCurrentZoom / 字体度量计算
+        if (geomAdaptive && !paddedVp.isNull() && !paddedVp.contains(stItem->pos())) {
+            if (lbl->isVisible()) lbl->setVisible(false);
             continue;
         }
 
@@ -1948,21 +2220,28 @@ void NetworkScene::refreshAdaptiveLodNow() {
 
         // zoom >= 1.0 时保持原生矢量比例，不做视口裁剪或碰撞隐藏，仅按用户配置的近景/信号场等级过滤站名
         if (!geomAdaptive) {
-            lbl->setVisible(lodEligible);
+            if (!lodEligible) {
+                if (lbl->isVisible()) lbl->setVisible(false);
+            } else {
+                lbl->setCurrentZoom(zoom);
+                if (!lbl->isVisible()) lbl->setVisible(true);
+            }
             continue;
         }
 
-        if (!lodEligible || (!paddedVp.isNull() && !paddedVp.contains(stItem->pos()))) {
-            lbl->setVisible(false);
+        if (!lodEligible) {
+            if (lbl->isVisible()) lbl->setVisible(false);
             continue;
         }
 
+        // 仅对真正进入视口且通过 LOD 等级筛选的候选站名更新缩放与几何缓存
+        lbl->setCurrentZoom(zoom);
         candidates.push_back(LabelCand{stItem, prioGroup, static_cast<int>(tier),
                                        stItem->stationLevel(), stItem->stationId()});
     }
 
     if (!geomAdaptive) {
-        positionLineBadges({});
+        positionLineBadges({}, paddedVp);
         return;
     }
 
@@ -1973,8 +2252,12 @@ void NetworkScene::refreshAdaptiveLodNow() {
         return a.id < b.id;
     });
 
+    ScreenSpatialGrid placedLabelGrid(48.0);
     std::vector<QRectF> placedScreenRects;
     placedScreenRects.reserve(candidates.size());
+    std::vector<std::uint32_t> labelStamps;
+    labelStamps.reserve(candidates.size());
+    std::uint32_t labelStamp = 0;
 
     for (const auto& c : candidates) {
         StationLabelItem* lbl = c.item->labelItem();
@@ -1989,22 +2272,31 @@ void NetworkScene::refreshAdaptiveLodNow() {
                               br.width() + 4.0, br.height() + 4.0);
 
         bool collides = false;
-        if (c.prioGroup < 3) {
-            for (const QRectF& placed : placedScreenRects) {
-                if (placed.intersects(testRect)) {
-                    collides = true;
-                    break;
-                }
+        if (c.prioGroup < 3 && !placedScreenRects.empty()) {
+            ++labelStamp;
+            if (labelStamp == 0) {
+                std::fill(labelStamps.begin(), labelStamps.end(), 0);
+                labelStamp = 1;
             }
+            placedLabelGrid.queryRect(testRect, labelStamps, labelStamp, [&](std::size_t idx) {
+                if (placedScreenRects[idx].intersects(testRect)) {
+                    collides = true;
+                    return false;
+                }
+                return true;
+            });
         }
         if (collides) {
-            lbl->setVisible(false);
+            if (lbl->isVisible()) lbl->setVisible(false);
         } else {
-            lbl->setVisible(true);
+            if (!lbl->isVisible()) lbl->setVisible(true);
+            const std::size_t idx = placedScreenRects.size();
             placedScreenRects.push_back(testRect);
+            labelStamps.push_back(0);
+            placedLabelGrid.insertRect(idx, testRect);
         }
     }
-    positionLineBadges(placedScreenRects);
+    positionLineBadges(placedScreenRects, paddedVp);
 }
 
 void NetworkScene::drawBackground(QPainter* painter, const QRectF& rect) {

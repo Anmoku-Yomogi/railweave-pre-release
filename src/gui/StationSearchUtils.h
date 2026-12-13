@@ -5,11 +5,13 @@
 #include <QDialog>
 #include <QString>
 #include <optional>
+#include <unordered_map>
 
 class QComboBox;
 class QLineEdit;
 class QSpinBox;
 class QTableWidget;
+class QTimer;
 
 namespace railweave::gui {
 
@@ -50,10 +52,12 @@ private:
     bool includeSignalBoxes_ = true;
 
     QLineEdit* searchEdit_ = nullptr;
+    QTimer* searchDebounceTimer_ = nullptr;
     QComboBox* lineFilterCombo_ = nullptr;
     QSpinBox* minLevelSpin_ = nullptr;
     QComboBox* sortCombo_ = nullptr;
     QTableWidget* table_ = nullptr;
+    std::unordered_map<core::StationID, QString> cachedStationLineLabels_;
 };
 
 }  // namespace railweave::gui

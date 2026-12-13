@@ -87,8 +87,10 @@ public:
     int proposalCount() const;
     bool applyProposalAt(int index);
     void setTrainLocked(const core::TrainID& trainId, bool locked);
+    void setNimbyWriteBackCompatible(bool enabled);
     void recomputeProposals();
     QTableWidget* proposalTable() const { return proposalTable_; }
+    QCheckBox* nimbyCompatCheckBox() const { return nimbyCompatCheck_; }
 
 private slots:
     void onLockChanged();
@@ -108,6 +110,7 @@ private:
     QLabel* bannerLabel_ = nullptr;
     QCheckBox* lockTrainACheck_ = nullptr;
     QCheckBox* lockTrainBCheck_ = nullptr;
+    QCheckBox* nimbyCompatCheck_ = nullptr;
     QTableWidget* proposalTable_ = nullptr;
     QTextEdit* detailPreview_ = nullptr;
     QLabel* statusLabel_ = nullptr;

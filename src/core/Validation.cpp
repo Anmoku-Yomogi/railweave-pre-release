@@ -167,6 +167,63 @@ std::vector<ValidationResult> ProjectValidator::validateBasic(const ProjectDocum
                                              {train.id, rec.occurrenceId}));
             }
         }
+        if (train.nimbySource.has_value()) {
+            const auto& ns = *train.nimbySource;
+            if (ns.scheduleId.empty()) {
+                results.push_back(makeResult(ValidationSeverity::Basic,
+                                             "EMPTY_NIMBY_SOURCE_SCHEDULE_ID",
+                                             "NIMBY source scheduleId cannot be empty.",
+                                             {train.id}));
+            }
+            if (ns.legIndex < 0) {
+                results.push_back(makeResult(ValidationSeverity::Basic,
+                                             "INVALID_NIMBY_LEG_INDEX",
+                                             "NIMBY source legIndex cannot be negative.",
+                                             {train.id}));
+            }
+            if (ns.operatingEntryIndex < -1 || ns.operatingStackedIndex < -1) {
+                results.push_back(makeResult(
+                    ValidationSeverity::Basic, "INVALID_NIMBY_ENTRY_INDEX",
+                    "NIMBY source operatingEntryIndex/operatingStackedIndex must be >= -1.",
+                    {train.id}));
+            }
+            if (ns.operatingOrderId < 0) {
+                results.push_back(makeResult(ValidationSeverity::Basic,
+                                             "NEGATIVE_NIMBY_ORDER_ID",
+                                             "NIMBY source operatingOrderId cannot be negative.",
+                                             {train.id}));
+            }
+            if (ns.dispatchIndex < -1) {
+                results.push_back(makeResult(ValidationSeverity::Basic,
+                                             "INVALID_NIMBY_DISPATCH_INDEX",
+                                             "NIMBY source dispatchIndex must be >= -1.",
+                                             {train.id}));
+            }
+            if (ns.importedTemplateCycleSec < 0) {
+                results.push_back(makeResult(
+                    ValidationSeverity::Basic, "NEGATIVE_NIMBY_DURATION",
+                    "NIMBY source importedTemplateCycleSec cannot be negative.", {train.id}));
+            }
+            if (ns.importedFirstDeparture && !ns.importedFirstDeparture->isValid()) {
+                results.push_back(makeResult(
+                    ValidationSeverity::Basic, "NEGATIVE_SERVICE_TIME",
+                    "NIMBY source importedFirstDeparture cannot be negative.", {train.id}));
+            }
+            for (const auto& b : ns.importedStopBaselines) {
+                if (b.rawStopIndex < -1) {
+                    results.push_back(makeResult(
+                        ValidationSeverity::Basic, "INVALID_NIMBY_STOP_INDEX",
+                        "NIMBY stop baseline rawStopIndex must be >= -1.",
+                        {train.id, b.occurrenceId}));
+                }
+                if (b.dwellSec < 0 || b.runFromPrevSec < 0) {
+                    results.push_back(makeResult(
+                        ValidationSeverity::Basic, "NEGATIVE_NIMBY_DURATION",
+                        "NIMBY stop baseline dwellSec/runFromPrevSec cannot be negative.",
+                        {train.id, b.occurrenceId}));
+                }
+            }
+        }
     }
 
     for (const auto& [mapKey, layout] : doc.networkLayouts) {

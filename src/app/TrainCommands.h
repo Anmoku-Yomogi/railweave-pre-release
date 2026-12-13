@@ -138,6 +138,20 @@ private:
     std::vector<std::pair<core::TrainID, bool>> detachedChildrenSync_;
 };
 
+/// 原子替换整趟列车实体（含路径、时刻表、模板派生字段与 NIMBY 溯源元数据）。
+class ReplaceTrainCommand : public EditorCommand {
+public:
+    explicit ReplaceTrainCommand(core::Train newTrain);
+
+    std::string description() const override { return "更新列车: " + newTrain_.trainNumber; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::Train newTrain_;
+    std::optional<core::Train> oldTrain_;
+};
+
 /// 设置列车的模板模式与基底继承关系（仅作模板、所属基底车次、是否随基底同步、基准时间偏移）。
 class SetTrainTemplateOptionsCommand : public EditorCommand {
 public:

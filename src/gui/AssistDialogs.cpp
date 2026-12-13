@@ -578,6 +578,24 @@ void AssistFixDialog::buildUi() {
     lockLayout->addStretch(1);
     root->addWidget(lockGroup);
 
+    nimbyCompatCheck_ = new QCheckBox(
+        QStringLiteral("NIMBY 写回兼容模式（按线路模板 / 排班指令联动）"), this);
+    bool hasNimbyTrain = false;
+    if (bridge_) {
+        const auto& trains = bridge_->document().trains;
+        if (auto itA = trains.find(conflict_.trainA);
+            itA != trains.end() && itA->second.nimbySource.has_value()) {
+            hasNimbyTrain = true;
+        }
+        if (auto itB = trains.find(conflict_.trainB);
+            itB != trains.end() && itB->second.nimbySource.has_value()) {
+            hasNimbyTrain = true;
+        }
+    }
+    nimbyCompatCheck_->setChecked(hasNimbyTrain);
+    nimbyCompatCheck_->setVisible(hasNimbyTrain);
+    root->addWidget(nimbyCompatCheck_);
+
     proposalTable_ = new QTableWidget(this);
     proposalTable_->setColumnCount(4);
     proposalTable_->setHorizontalHeaderLabels({
@@ -619,6 +637,7 @@ void AssistFixDialog::buildUi() {
 
     connect(lockTrainACheck_, &QCheckBox::toggled, this, &AssistFixDialog::onLockChanged);
     connect(lockTrainBCheck_, &QCheckBox::toggled, this, &AssistFixDialog::onLockChanged);
+    connect(nimbyCompatCheck_, &QCheckBox::toggled, this, &AssistFixDialog::onLockChanged);
     connect(proposalTable_, &QTableWidget::itemSelectionChanged,
             this, &AssistFixDialog::onProposalSelectionChanged);
     connect(applyBtn_, &QPushButton::clicked, this, &AssistFixDialog::onApplyClicked);
@@ -663,6 +682,12 @@ void AssistFixDialog::setTrainLocked(const core::TrainID& trainId, bool locked) 
     }
 }
 
+void AssistFixDialog::setNimbyWriteBackCompatible(bool enabled) {
+    if (nimbyCompatCheck_) {
+        nimbyCompatCheck_->setChecked(enabled);
+    }
+}
+
 void AssistFixDialog::recomputeProposals() {
     proposals_.clear();
     proposalTable_->setRowCount(0);
@@ -682,8 +707,9 @@ void AssistFixDialog::recomputeProposals() {
         lockedIds.insert(conflict_.trainB);
     }
 
+    const bool nimbyCompat = nimbyCompatCheck_ && nimbyCompatCheck_->isChecked();
     proposals_ = logic::AssistScheduler::generateConflictFixes(
-        bridge_->document(), conflict_, lockedIds, checkOpts_);
+        bridge_->document(), conflict_, lockedIds, checkOpts_, nimbyCompat);
 
     proposalTable_->setRowCount(static_cast<int>(proposals_.size()));
     for (int i = 0; i < static_cast<int>(proposals_.size()); ++i) {
@@ -717,7 +743,13 @@ void AssistFixDialog::recomputeProposals() {
     }
 
     if (proposals_.empty()) {
-        statusLabel_->setText(QStringLiteral("当前锁定条件下未找到可行消解方案（可尝试解除部分车次锁定）。"));
+        if (nimbyCompat) {
+            statusLabel_->setText(QStringLiteral(
+                "全线联动未找到可行消解方案；可取消勾选「NIMBY 写回兼容模式」改用单趟避让，并在导出时按副线路引导清单在游戏内自建副线路。"));
+        } else {
+            statusLabel_->setText(
+                QStringLiteral("当前锁定条件下未找到可行消解方案（可尝试解除部分车次锁定）。"));
+        }
         applyBtn_->setEnabled(false);
     } else {
         statusLabel_->setText(QStringLiteral("已生成 %1 个经全网冲突沙箱验证的候选方案。").arg(proposals_.size()));
@@ -737,7 +769,16 @@ bool AssistFixDialog::applyProposalAt(int index) {
     }
 
     auto macro = std::make_unique<app::MacroCommand>("智能冲突消解: " + prop.title);
+    const auto& docTrains = bridge_->document().trains;
     for (const auto& edit : prop.edits) {
+        if (edit.baseOffsetDeltaSeconds != 0) {
+            if (auto it = docTrains.find(edit.trainId); it != docTrains.end()) {
+                const auto& tr = it->second;
+                macro->addCommand(std::make_unique<app::SetTrainTemplateOptionsCommand>(
+                    edit.trainId, tr.isTemplateOnly, tr.baseTrainId, tr.syncWithBase,
+                    tr.baseTimeOffsetSeconds + edit.baseOffsetDeltaSeconds));
+            }
+        }
         macro->addCommand(std::make_unique<app::ModifyScheduleCommand>(
             edit.trainId, edit.updatedSchedule, edit.summary));
     }
@@ -1259,6 +1300,7 @@ void GlobalConflictPanel::onDataChanged(const std::vector<core::DataChangedEvent
             case core::DataChangedEvent::EntityType::DiagramConfig:
             case core::DataChangedEvent::EntityType::TrainNumberRange:
             case core::DataChangedEvent::EntityType::ProjectDefaults:
+            case core::DataChangedEvent::EntityType::NimbySyncBinding:
                 break;
         }
         if (needFullScan) {

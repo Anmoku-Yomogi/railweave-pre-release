@@ -50,6 +50,8 @@ struct NimbyRawOperatingEntry {
     int exitSelector = 1;
     int timingSelector = 1;
     std::vector<NimbyRawOperatingEntry> stackedEntries;
+    bool continueIntoNext = false;
+    int64_t orderId = 0;
 };
 
 /// 偏移分布组配置（mode: 0=fixed, 2=manual-duration, 4=line-duration）。
@@ -103,6 +105,16 @@ enum class NimbyLineTopologyKind {
     Incomplete       ///< 路网缺站、路径不通或不足两站
 };
 
+/// 单趟车次展开后的单次发车班次及其排班指令溯源信息。
+struct NimbyPlannedDispatch {
+    int64_t offsetSec = 0;
+    std::string operatingGroupId;
+    int operatingEntryIndex = -1;
+    int operatingStackedIndex = -1;
+    int64_t operatingOrderId = 0;
+    int dispatchIndex = -1;
+};
+
 /// 拆段并在有效路网上寻路重建后的单个可运行单程车次原型。
 struct NimbyPlannedRouteLeg {
     int legIndex = 0;
@@ -113,6 +125,10 @@ struct NimbyPlannedRouteLeg {
     core::TrainRoute route;
     core::Schedule baseSchedule;              ///< 首站出发时刻归零为 00:00:00 的相对基准时刻表
     std::vector<int64_t> dispatchOffsetsSec;  ///< 已排序去重的全天各班次发车秒数 [0, 172800)
+    std::vector<NimbyPlannedDispatch> plannedDispatches;  ///< 与 dispatchOffsetsSec 一一同步的排班溯源记录
+    std::vector<int> anchorRawStopIndices;    ///< 各锚点停站对应 rawLine.stops 原始下标（闭合合成末站为 -1）
+    std::vector<int64_t> anchorDwellsSec;     ///< 各锚点停站基线停站时长（秒）
+    std::vector<int64_t> anchorRunFromPrevSec;  ///< 各锚点自上一锚点出发至本站到达的基线行驶时长（秒）
     bool usedDirectionFallback = false;
 };
 

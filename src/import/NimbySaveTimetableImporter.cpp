@@ -344,7 +344,9 @@ bool parseOperatingEntryAt(const uint8_t* raw,
     if (params[0] != 0ULL) {
         outEntry.repeatCount = static_cast<int>(params[0] / 2ULL);
     }
-    outEntry.repeatIsMax = (params[1] != 0ULL);
+    outEntry.repeatIsMax = (params[0] == 0ULL);
+    outEntry.continueIntoNext = (params[1] != 0ULL);
+    outEntry.orderId = static_cast<int64_t>(seqRaw >> 1);
     outEntry.timingEvent = static_cast<int>(params[2]);
     outEntry.enterSelector = static_cast<int>(params[3]);
     outEntry.exitSelector = static_cast<int>(params[4]);
@@ -423,7 +425,7 @@ bool parseOperatingGroupAt(const uint8_t* raw,
             static_cast<int64_t>(manual2 / 2ULL),
             std::move(durLineId)});
     }
-    if (dists[0].durationLineId.empty() && dists[0].mode != 0) {
+    if (dists[0].durationLineId.empty() && dists[0].mode == 4) {
         return false;
     }
 
@@ -686,6 +688,7 @@ struct ResolvedInputStop {
     std::string stationName;
     int64_t arrivalSec = 0;
     int64_t departureSec = 0;
+    int rawStopIndex = -1;
 };
 
 bool buildLegRouteAndSchedule(const RailwayNetwork& net,
@@ -797,8 +800,15 @@ bool buildLegRouteAndSchedule(const RailwayNetwork& net,
 
     Schedule baseSched;
     baseSched.records.reserve(fullRoute.occurrences.size());
+    std::vector<int> anchorRawStopIndices;
+    std::vector<int64_t> anchorDwellsSec;
+    std::vector<int64_t> anchorRunFromPrevSec;
+    anchorRawStopIndices.reserve(legStops.size());
+    anchorDwellsSec.reserve(legStops.size());
+    anchorRunFromPrevSec.reserve(legStops.size());
     const int64_t originDepSec = legStops.front().departureSec;
     int64_t prevRecorded = 0;
+    int64_t prevAnchorDep = 0;
 
     for (std::size_t i = 0; i < fullRoute.occurrences.size(); ++i) {
         const bool isFirst = (i == 0);
@@ -811,25 +821,37 @@ bool buildLegRouteAndSchedule(const RailwayNetwork& net,
         if (occToStopIdx[i] >= 0) {
             rec.stopType = StopType::Stop;
             const auto& stInfo = legStops[static_cast<std::size_t>(occToStopIdx[i])];
+            anchorRawStopIndices.push_back(stInfo.rawStopIndex);
             if (isFirst) {
                 rec.arrivalTime = std::nullopt;
                 rec.departureTime = ServiceTime{0};
                 prevRecorded = 0;
+                prevAnchorDep = 0;
+                anchorRunFromPrevSec.push_back(0);
+                anchorDwellsSec.push_back(0);
             } else if (!hasSimulatedTimings) {
                 // 存档耗时全为 0 的未模拟线：仅保留路径骨架与首站发车锚点 00:00，其余到发留空避免满图 0 秒运行警告
                 rec.arrivalTime = std::nullopt;
                 rec.departureTime = std::nullopt;
+                anchorRunFromPrevSec.push_back(0);
+                anchorDwellsSec.push_back(0);
             } else {
                 int64_t arrRel = std::max<int64_t>(prevRecorded, stInfo.arrivalSec - originDepSec);
                 int64_t depRel = std::max<int64_t>(arrRel, stInfo.departureSec - originDepSec);
+                const int64_t runFromPrev = std::max<int64_t>(0, arrRel - prevAnchorDep);
+                anchorRunFromPrevSec.push_back(runFromPrev);
                 if (isLast) {
                     rec.arrivalTime = ServiceTime{arrRel};
                     rec.departureTime = std::nullopt;
                     prevRecorded = arrRel;
+                    prevAnchorDep = arrRel;
+                    anchorDwellsSec.push_back(0);
                 } else {
                     rec.arrivalTime = ServiceTime{arrRel};
                     rec.departureTime = ServiceTime{depRel};
                     prevRecorded = depRel;
+                    prevAnchorDep = depRel;
+                    anchorDwellsSec.push_back(std::max<int64_t>(0, depRel - arrRel));
                 }
             }
         } else {
@@ -849,6 +871,9 @@ bool buildLegRouteAndSchedule(const RailwayNetwork& net,
     outLeg.matchedStopCount = static_cast<int>(legStops.size());
     outLeg.route = std::move(fullRoute);
     outLeg.baseSchedule = std::move(baseSched);
+    outLeg.anchorRawStopIndices = std::move(anchorRawStopIndices);
+    outLeg.anchorDwellsSec = std::move(anchorDwellsSec);
+    outLeg.anchorRunFromPrevSec = std::move(anchorRunFromPrevSec);
     outLeg.usedDirectionFallback = usedFallback;
     return true;
 }
@@ -1259,7 +1284,8 @@ NimbyTimetableImportPlan NimbySaveTimetableImporter::buildTimetablePlan(
         resolvedStops.reserve(rawLine.stops.size());
         int missingStationCount = 0;
         std::string firstMissingId;
-        for (const auto& rs : rawLine.stops) {
+        for (std::size_t rawStopIdx = 0; rawStopIdx < rawLine.stops.size(); ++rawStopIdx) {
+            const auto& rs = rawLine.stops[rawStopIdx];
             const StationID sid = makeStableStationIdFromHex(rs.stationNimbyId);
             const Station* st = effectiveNetwork.getStation(sid);
             if (!st) {
@@ -1278,7 +1304,8 @@ NimbyTimetableImportPlan NimbySaveTimetableImporter::buildTimetablePlan(
                 continue;
             }
             resolvedStops.push_back(ResolvedInputStop{
-                sid, st->name.empty() ? sid : st->name, rs.arrivalSec, rs.departureSec});
+                sid, st->name.empty() ? sid : st->name, rs.arrivalSec, rs.departureSec,
+                static_cast<int>(rawStopIdx)});
         }
         item.matchedStopCount = static_cast<int>(resolvedStops.size());
 
@@ -1302,7 +1329,8 @@ NimbyTimetableImportPlan NimbySaveTimetableImporter::buildTimetablePlan(
                 resolvedStops.front().stationId,
                 resolvedStops.front().stationName,
                 rawLine.cycleSeconds,
-                rawLine.cycleSeconds});
+                rawLine.cycleSeconds,
+                -1});
         }
 
         std::vector<std::size_t> splitCutIndices{0};
@@ -1447,7 +1475,10 @@ NimbyTimetableImportPlan NimbySaveTimetableImporter::buildTimetablePlan(
             }
 
             for (std::size_t pi = 0; pi < grp.entries.size(); ++pi) {
-                auto processOneEntry = [&](const NimbyRawOperatingEntry& ent, int64_t windowEnd) {
+                auto processOneEntry = [&](const NimbyRawOperatingEntry& ent,
+                                           int entryIndex,
+                                           int stackedIndex,
+                                           int64_t windowEnd) {
                     if (!matchesDay(ent.daysMask)) return;
                     auto lineIt = lineIdxByLineId.find(ent.lineId);
                     if (lineIt == lineIdxByLineId.end()) return;
@@ -1503,15 +1534,19 @@ NimbyTimetableImportPlan NimbySaveTimetableImporter::buildTimetablePlan(
                                 const int64_t legSec = runSec + leg.legStartOffsetFromLineSec;
                                 if (legSec >= 0 && legSec < kMaxTimeSeconds) {
                                     leg.dispatchOffsetsSec.push_back(legSec);
+                                    leg.plannedDispatches.push_back(NimbyPlannedDispatch{
+                                        legSec, grp.scheduleId, entryIndex, stackedIndex,
+                                        ent.orderId, -1});
                                 }
                             }
                         }
                     }
                 };
 
-                processOneEntry(grp.entries[pi], parentNextTimes[pi]);
-                for (const auto& child : grp.entries[pi].stackedEntries) {
-                    processOneEntry(child, parentNextTimes[pi]);
+                processOneEntry(grp.entries[pi], static_cast<int>(pi), -1, parentNextTimes[pi]);
+                for (std::size_t si = 0; si < grp.entries[pi].stackedEntries.size(); ++si) {
+                    processOneEntry(grp.entries[pi].stackedEntries[si], static_cast<int>(pi),
+                                    static_cast<int>(si), parentNextTimes[pi]);
                 }
             }
         }
@@ -1525,19 +1560,30 @@ NimbyTimetableImportPlan NimbySaveTimetableImporter::buildTimetablePlan(
     std::unordered_set<std::string> neededNewTypeNames;
     for (auto& item : plan.items) {
         for (auto& leg : item.legs) {
-            auto& offs = leg.dispatchOffsetsSec;
-            std::sort(offs.begin(), offs.end());
+            auto& planned = leg.plannedDispatches;
+            std::sort(planned.begin(), planned.end(),
+                      [](const NimbyPlannedDispatch& a, const NimbyPlannedDispatch& b) {
+                          return std::tie(a.offsetSec, a.operatingGroupId, a.operatingEntryIndex,
+                                          a.operatingStackedIndex, a.operatingOrderId) <
+                                 std::tie(b.offsetSec, b.operatingGroupId, b.operatingEntryIndex,
+                                          b.operatingStackedIndex, b.operatingOrderId);
+                      });
+            std::vector<NimbyPlannedDispatch> dedupPlanned;
             std::vector<int64_t> deduped;
-            deduped.reserve(offs.size());
-            for (int64_t val : offs) {
-                if (deduped.empty() || val - deduped.back() >= 2) {
-                    deduped.push_back(val);
-                    if (static_cast<int>(deduped.size()) >= options.maxDispatchesPerLeg) {
+            dedupPlanned.reserve(planned.size());
+            deduped.reserve(planned.size());
+            for (auto& dp : planned) {
+                if (dedupPlanned.empty() || dp.offsetSec - dedupPlanned.back().offsetSec >= 2) {
+                    dp.dispatchIndex = static_cast<int>(dedupPlanned.size());
+                    deduped.push_back(dp.offsetSec);
+                    dedupPlanned.push_back(std::move(dp));
+                    if (static_cast<int>(dedupPlanned.size()) >= options.maxDispatchesPerLeg) {
                         break;
                     }
                 }
             }
-            offs = std::move(deduped);
+            planned = std::move(dedupPlanned);
+            leg.dispatchOffsetsSec = std::move(deduped);
         }
 
         if (item.selectedForImport && item.routeValid) {
@@ -1672,6 +1718,35 @@ void NimbySaveTimetableImporter::appendImportCommands(
             const bool hasDispatches = options.expandScheduledDispatches &&
                                        item.hasSimulatedTimings && !leg.dispatchOffsetsSec.empty();
 
+            auto buildStopBaselines = [&](const NimbyPlannedRouteLeg& srcLeg) {
+                std::unordered_map<OccurrenceID, StationID> occToStation;
+                occToStation.reserve(srcLeg.route.occurrences.size());
+                for (const auto& occ : srcLeg.route.occurrences) {
+                    occToStation.emplace(occ.occurrenceId, occ.stationId);
+                }
+                std::vector<NimbyStopBaseline> baselines;
+                baselines.reserve(srcLeg.route.anchorOccurrenceIds.size());
+                for (std::size_t ai = 0; ai < srcLeg.route.anchorOccurrenceIds.size(); ++ai) {
+                    const auto& occId = srcLeg.route.anchorOccurrenceIds[ai];
+                    NimbyStopBaseline b;
+                    b.occurrenceId = occId;
+                    if (auto stIt = occToStation.find(occId); stIt != occToStation.end()) {
+                        b.stationId = stIt->second;
+                    }
+                    b.rawStopIndex = (ai < srcLeg.anchorRawStopIndices.size())
+                                         ? srcLeg.anchorRawStopIndices[ai]
+                                         : -1;
+                    b.dwellSec =
+                        (ai < srcLeg.anchorDwellsSec.size()) ? srcLeg.anchorDwellsSec[ai] : 0;
+                    b.runFromPrevSec = (ai < srcLeg.anchorRunFromPrevSec.size())
+                                           ? srcLeg.anchorRunFromPrevSec[ai]
+                                           : 0;
+                    baselines.push_back(std::move(b));
+                }
+                return baselines;
+            };
+            const auto legBaselines = buildStopBaselines(leg);
+
             Train tpl;
             tpl.id = allocTrainId("nimby_tpl_");
             tpl.trainNumber = baseCode + legSuffix + "-TPL";
@@ -1683,6 +1758,25 @@ void NimbySaveTimetableImporter::appendImportCommands(
             tpl.schedule.id = "sched_" + tpl.id;
             // 无排班配车的运行线统一仅作为模板导入，不在 00:00 生成占用运行图的实线车次
             tpl.isTemplateOnly = true;
+            {
+                NimbyTrainSourceMeta meta;
+                meta.scheduleId = item.scheduleId;
+                meta.lineId = item.lineId;
+                meta.legIndex = leg.legIndex;
+                if (!leg.plannedDispatches.empty()) {
+                    meta.operatingGroupId = leg.plannedDispatches.front().operatingGroupId;
+                }
+                meta.operatingEntryIndex = -1;
+                meta.operatingStackedIndex = -1;
+                meta.operatingOrderId = 0;
+                meta.dispatchIndex = -1;
+                meta.importedTemplateCycleSec = std::max<int64_t>(0, item.cycleSeconds);
+                if (!tpl.schedule.records.empty()) {
+                    meta.importedFirstDeparture = tpl.schedule.records.front().departureTime;
+                }
+                meta.importedStopBaselines = legBaselines;
+                tpl.nimbySource = std::move(meta);
+            }
 
             const TrainID tplId = tpl.id;
             const Schedule tplBaseSched = tpl.schedule;
@@ -1728,6 +1822,26 @@ void NimbySaveTimetableImporter::appendImportCommands(
                     run.baseTrainId = tplId;
                     run.syncWithBase = true;
                     run.baseTimeOffsetSeconds = offsetSec;
+                    {
+                        NimbyTrainSourceMeta meta;
+                        meta.scheduleId = item.scheduleId;
+                        meta.lineId = item.lineId;
+                        meta.legIndex = leg.legIndex;
+                        if (di < leg.plannedDispatches.size()) {
+                            const auto& dp = leg.plannedDispatches[di];
+                            meta.operatingGroupId = dp.operatingGroupId;
+                            meta.operatingEntryIndex = dp.operatingEntryIndex;
+                            meta.operatingStackedIndex = dp.operatingStackedIndex;
+                            meta.operatingOrderId = dp.operatingOrderId;
+                            meta.dispatchIndex = dp.dispatchIndex;
+                        } else {
+                            meta.dispatchIndex = static_cast<int>(di);
+                        }
+                        meta.importedTemplateCycleSec = std::max<int64_t>(0, item.cycleSeconds);
+                        meta.importedFirstDeparture = ServiceTime{std::max<int64_t>(0, offsetSec)};
+                        meta.importedStopBaselines = legBaselines;
+                        run.nimbySource = std::move(meta);
+                    }
                     macro.addCommand(std::make_unique<CreateTrainCommand>(std::move(run)));
                     ++createdDispatched;
                 }

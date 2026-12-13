@@ -494,6 +494,180 @@ void testAssistSchedulerFixesAndSlots() {
     assert(eightOClockHasConflict);
 }
 
+void testNimbyWriteBackCompatibleFixes() {
+    std::cout << "[Test] AssistScheduler NIMBY write-back compatible mode...\n";
+    ProjectDocument doc = buildSingleTrackCorridorDoc();
+
+    const std::vector<StationID> fwdSt = {"st_A", "st_B", "st_C"};
+    const std::vector<SectionID> fwdSec = {"sec_AB", "sec_BC"};
+    const std::vector<TraversalDirection> fwdDir = {
+        TraversalDirection::StartToEnd, TraversalDirection::StartToEnd};
+
+    const std::vector<StationID> revSt = {"st_C", "st_B", "st_A"};
+    const std::vector<SectionID> revSec = {"sec_BC", "sec_AB"};
+    const std::vector<TraversalDirection> revDir = {
+        TraversalDirection::EndToStart, TraversalDirection::EndToStart};
+
+    // 1. NIMBY 模板 + 同排班组两趟派生班次（operatingEntryIndex = 1）
+    Train tpl = makeCustomTrain(
+        "tpl_loc", "TPL-L", "tt_local", revSt, revSec, revDir,
+        {stopRec(std::nullopt, 0),
+         stopRec(300, 360),
+         stopRec(660, std::nullopt)},
+        true);
+    {
+        NimbyTrainSourceMeta meta;
+        meta.scheduleId = "0x6000000000001";
+        meta.lineId = "0x4000000000001";
+        tpl.nimbySource = meta;
+    }
+
+    Train run1 = makeCustomTrain(
+        "tr_loc_1", "L101", "tt_local", revSt, revSec, revDir,
+        {stopRec(std::nullopt, 8 * 3600 + 420),
+         stopRec(8 * 3600 + 720, 8 * 3600 + 780),
+         stopRec(8 * 3600 + 1080, std::nullopt)},
+        false);
+    run1.baseTrainId = tpl.id;
+    run1.syncWithBase = true;
+    run1.baseTimeOffsetSeconds = 8 * 3600 + 420;
+    {
+        NimbyTrainSourceMeta meta;
+        meta.scheduleId = "0x6000000000001";
+        meta.lineId = "0x4000000000001";
+        meta.operatingGroupId = "0x6000000009999";
+        meta.operatingEntryIndex = 1;
+        meta.operatingStackedIndex = -1;
+        meta.dispatchIndex = 1;
+        meta.importedFirstDeparture = ServiceTime{8 * 3600 + 420};
+        run1.nimbySource = meta;
+    }
+
+    Train run2 = makeCustomTrain(
+        "tr_loc_2", "L103", "tt_local", revSt, revSec, revDir,
+        {stopRec(std::nullopt, 9 * 3600 + 420),
+         stopRec(9 * 3600 + 720, 9 * 3600 + 780),
+         stopRec(9 * 3600 + 1080, std::nullopt)},
+        false);
+    run2.baseTrainId = tpl.id;
+    run2.syncWithBase = true;
+    run2.baseTimeOffsetSeconds = 9 * 3600 + 420;
+    {
+        NimbyTrainSourceMeta meta;
+        meta.scheduleId = "0x6000000000001";
+        meta.lineId = "0x4000000000001";
+        meta.operatingGroupId = "0x6000000009999";
+        meta.operatingEntryIndex = 1;
+        meta.operatingStackedIndex = -1;
+        meta.dispatchIndex = 2;
+        meta.importedFirstDeparture = ServiceTime{9 * 3600 + 420};
+        run2.nimbySource = meta;
+    }
+
+    // 对向快车：与 tr_loc_1 在 sec_AB 相撞（tr_loc_1 08:13..08:18 进入 sec_AB，t_exp 08:10..08:15 在 sec_AB）
+    // 这样 tr_loc_1 在前置停靠站 st_B（holdIdx=1）可以延长停站待避！
+    Train expTrain = makeCustomTrain(
+        "t_exp", "Z1", "tt_express", fwdSt, fwdSec, fwdDir,
+        {stopRec(std::nullopt, 8 * 3600 + 600),
+         stopRec(8 * 3600 + 900, 8 * 3600 + 960),
+         stopRec(8 * 3600 + 1260, std::nullopt)},
+        false);
+
+    doc.trains[tpl.id] = tpl;
+    doc.trains[run1.id] = run1;
+    doc.trains[run2.id] = run2;
+    doc.trains[expTrain.id] = expTrain;
+
+    ConflictCheckOptions opts;
+    opts.defaultMinHeadwaySeconds = 180;
+    const auto conflicts = ConflictChecker::checkAll(doc, opts);
+    assert(conflicts.size() == 1);
+    assert(conflicts[0].type == GlobalConflictType::SingleTrackHeadOn);
+    assert(conflicts[0].sectionId == "sec_AB");
+
+    const auto compatFixes = AssistScheduler::generateConflictFixes(
+        doc, conflicts[0], {"t_exp"}, opts, true);
+    assert(!compatFixes.empty());
+
+    bool foundTemplateDwellFix = false;
+    bool foundOpGroupShiftFix = false;
+    for (const auto& f : compatFixes) {
+        if (f.edits.size() == 1 && f.edits[0].trainId == "tpl_loc") {
+            foundTemplateDwellFix = true;
+            assert(f.edits[0].baseOffsetDeltaSeconds == 0);
+            assert(f.conflictsAfter == 0);
+            assert(f.title.find("同步修改基底模板及全部 2 趟同线班次") != std::string::npos ||
+                   f.rationale.find("同步修改基底模板及全部 2 趟同线班次") != std::string::npos);
+            // 验证模板在 st_B 的停站时长确实延长了
+            const auto& recB = f.edits[0].updatedSchedule.records[1];
+            assert(recB.arrivalTime.has_value() && recB.departureTime.has_value());
+            assert(recB.departureTime->seconds - recB.arrivalTime->seconds > 60);
+        } else if (f.edits.size() == 2) {
+            foundOpGroupShiftFix = true;
+            assert(f.conflictsAfter == 0);
+            assert(f.edits[0].trainId == "tr_loc_1" && f.edits[1].trainId == "tr_loc_2");
+            assert(f.edits[0].baseOffsetDeltaSeconds != 0);
+            assert(f.edits[0].baseOffsetDeltaSeconds == f.edits[1].baseOffsetDeltaSeconds);
+            assert(f.title.find("同步平移排班指令 #1 下全部 2 趟班次") != std::string::npos ||
+                   f.rationale.find("同步平移排班指令 #1 下全部 2 趟班次") != std::string::npos);
+        } else {
+            // 兼容模式下不应出现针对单趟派生车次的独立编辑
+            assert(false);
+        }
+    }
+    assert(foundTemplateDwellFix);
+    assert(foundOpGroupShiftFix);
+
+    // 2. 验证兼容模式下屏蔽策略 4a（Pass -> Stop）
+    ProjectDocument passDoc = buildSingleTrackCorridorDoc();
+    Train passRun = makeCustomTrain(
+        "tr_pass", "L201", "tt_local", revSt, revSec, revDir,
+        {stopRec(std::nullopt, 8 * 3600 + 420),
+         passRec(8 * 3600 + 720),
+         stopRec(8 * 3600 + 1020, std::nullopt)},
+        false);
+    {
+        NimbyTrainSourceMeta meta;
+        meta.scheduleId = "0x6000000000002";
+        meta.lineId = "0x4000000000002";
+        passRun.nimbySource = meta;
+    }
+    Train passOpp = makeCustomTrain(
+        "t_exp_p", "Z2", "tt_express", fwdSt, fwdSec, fwdDir,
+        {stopRec(std::nullopt, 8 * 3600 + 600),
+         stopRec(8 * 3600 + 900, 8 * 3600 + 960),
+         stopRec(8 * 3600 + 1260, std::nullopt)},
+        false);
+    passDoc.trains[passRun.id] = passRun;
+    passDoc.trains[passOpp.id] = passOpp;
+
+    const auto passConflicts = ConflictChecker::checkAll(passDoc, opts);
+    assert(passConflicts.size() == 1);
+
+    const auto nonCompatFixes = AssistScheduler::generateConflictFixes(
+        passDoc, passConflicts[0], {"t_exp_p"}, opts, false);
+    bool nonCompatHasPassToStop = false;
+    for (const auto& f : nonCompatFixes) {
+        for (const auto& ed : f.edits) {
+            if (ed.trainId == "tr_pass" &&
+                ed.updatedSchedule.records[1].stopType == StopType::Stop) {
+                nonCompatHasPassToStop = true;
+            }
+        }
+    }
+    assert(nonCompatHasPassToStop);
+
+    const auto compatPassFixes = AssistScheduler::generateConflictFixes(
+        passDoc, passConflicts[0], {"t_exp_p"}, opts, true);
+    for (const auto& f : compatPassFixes) {
+        for (const auto& ed : f.edits) {
+            if (ed.trainId == "tr_pass") {
+                assert(ed.updatedSchedule.records[1].stopType == StopType::Pass);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -501,6 +675,7 @@ int main() {
     testConflictCheckerAllFourAndIncremental();
     testMeetingAnalyzer();
     testAssistSchedulerFixesAndSlots();
+    testNimbyWriteBackCompatibleFixes();
     std::cout << "All Stage6AssistLogicTests passed!\n";
     return 0;
 }

@@ -199,6 +199,11 @@ void TimetableEditorDialog::buildUi() {
     headerRow->addWidget(initSkeletonBtn_);
     root->addLayout(headerRow);
 
+    nimbyHintLabel_ = new QLabel(this);
+    nimbyHintLabel_->setWordWrap(true);
+    nimbyHintLabel_->hide();
+    root->addWidget(nimbyHintLabel_);
+
     // --- 2. 批处理操作栏 ---
     auto* batchRow = new QHBoxLayout();
     batchRow->setSpacing(6);
@@ -469,6 +474,34 @@ void TimetableEditorDialog::updateHeaderAndSummary(const core::ProjectDocument& 
             .arg(summary.passCount)
             .arg(completenessText(summary.completeness)));
     exceed24Badge_->setVisible(summary.exceeds24Hours);
+
+    if (nimbyHintLabel_) {
+        if (train.nimbySource.has_value() && train.isTemplateOnly) {
+            int syncedChildrenCount = 0;
+            for (const auto& [cid, other] : doc.trains) {
+                if (cid != train.id && other.baseTrainId && *other.baseTrainId == train.id &&
+                    other.syncWithBase) {
+                    ++syncedChildrenCount;
+                }
+            }
+            nimbyHintLabel_->setText(
+                QStringLiteral("NIMBY 线路模板：修改停站时长将同步影响该线路下全部 %1 趟派生班次，并支持直接写回游戏存档。")
+                    .arg(syncedChildrenCount));
+            nimbyHintLabel_->setStyleSheet(QStringLiteral(
+                "background: #ECFEFF; color: #0F766E; border: 1px solid #99F6E4; "
+                "border-radius: 4px; padding: 6px 8px; font-size: 12px;"));
+            nimbyHintLabel_->show();
+        } else if (train.nimbySource.has_value() && !train.isTemplateOnly) {
+            nimbyHintLabel_->setText(QStringLiteral(
+                "NIMBY 派生班次：若仅修改本趟停站时长，写回存档时将被拦截并生成副线路引导清单；如需全线调整请编辑对应基底模板。"));
+            nimbyHintLabel_->setStyleSheet(QStringLiteral(
+                "background: #FFFBEB; color: #B45309; border: 1px solid #FDE68A; "
+                "border-radius: 4px; padding: 6px 8px; font-size: 12px;"));
+            nimbyHintLabel_->show();
+        } else {
+            nimbyHintLabel_->hide();
+        }
+    }
 }
 
 void TimetableEditorDialog::refresh() {

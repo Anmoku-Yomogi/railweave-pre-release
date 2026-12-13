@@ -15,6 +15,7 @@ struct ScheduleEditDelta {
     core::TrainID trainId;
     core::Schedule updatedSchedule;
     std::string summary;
+    int64_t baseOffsetDeltaSeconds = 0;
 };
 
 /// 冲突消解候选方案。
@@ -42,7 +43,8 @@ public:
         const core::ProjectDocument& doc,
         const GlobalConflict& targetConflict,
         const std::unordered_set<core::TrainID>& lockedTrainIds,
-        const ConflictCheckOptions& opts = {});
+        const ConflictCheckOptions& opts = {},
+        bool nimbyWriteBackCompatible = false);
 
     /// 在指定发车时间窗内按步长搜索低冲突或零冲突的开行时刻候选。
     static std::vector<TimeWindowCandidate> findConflictFreeSlots(

@@ -128,28 +128,69 @@ bool trainMatchesNumberRange(const std::string& trainNumber, const core::TrainNu
     return true;
 }
 
-bool trainMatchesCriteria(const core::ProjectDocument& doc,
-                          const core::Train& tr,
-                          const TrainFilterCriteria& criteria) {
+TrainFilterPrecomputed buildTrainFilterPrecomputed(const core::ProjectDocument& doc,
+                                                   const TrainFilterCriteria& criteria) {
+    TrainFilterPrecomputed out;
     if (criteria.lineId.has_value()) {
-        const core::Line* line = doc.railwayNetwork.getLine(*criteria.lineId);
-        if (!line) return false;
-        bool onLine = false;
-        for (const auto& secId : tr.route.sectionIds) {
-            if (line->containsSection(secId)) {
-                onLine = true;
-                break;
+        out.hasLine = true;
+        if (const core::Line* line = doc.railwayNetwork.getLine(*criteria.lineId)) {
+            out.lineValid = true;
+            out.lineSectionIds.reserve(line->sectionIds.size());
+            for (const auto& sid : line->sectionIds) {
+                out.lineSectionIds.insert(sid);
+            }
+            out.lineStationIds.reserve(line->stationIds.size());
+            for (const auto& stId : line->stationIds) {
+                out.lineStationIds.insert(stId);
             }
         }
-        if (!onLine && tr.route.sectionIds.empty() && tr.route.occurrences.size() >= 2) {
-            int stHits = 0;
-            for (const auto& occ : tr.route.occurrences) {
-                if (std::find(line->stationIds.begin(), line->stationIds.end(), occ.stationId) !=
-                    line->stationIds.end()) {
-                    ++stHits;
+    }
+    return out;
+}
+
+bool trainMatchesCriteria(const core::ProjectDocument& doc,
+                          const core::Train& tr,
+                          const TrainFilterCriteria& criteria,
+                          const TrainFilterPrecomputed* precomputed) {
+    if (criteria.lineId.has_value()) {
+        bool onLine = false;
+        if (precomputed && precomputed->hasLine) {
+            if (!precomputed->lineValid) return false;
+            for (const auto& secId : tr.route.sectionIds) {
+                if (precomputed->lineSectionIds.count(secId) > 0) {
+                    onLine = true;
+                    break;
                 }
             }
-            onLine = (stHits >= 2);
+            if (!onLine && tr.route.sectionIds.empty() && tr.route.occurrences.size() >= 2) {
+                int stHits = 0;
+                for (const auto& occ : tr.route.occurrences) {
+                    if (precomputed->lineStationIds.count(occ.stationId) > 0) {
+                        ++stHits;
+                        if (stHits >= 2) break;
+                    }
+                }
+                onLine = (stHits >= 2);
+            }
+        } else {
+            const core::Line* line = doc.railwayNetwork.getLine(*criteria.lineId);
+            if (!line) return false;
+            for (const auto& secId : tr.route.sectionIds) {
+                if (line->containsSection(secId)) {
+                    onLine = true;
+                    break;
+                }
+            }
+            if (!onLine && tr.route.sectionIds.empty() && tr.route.occurrences.size() >= 2) {
+                int stHits = 0;
+                for (const auto& occ : tr.route.occurrences) {
+                    if (std::find(line->stationIds.begin(), line->stationIds.end(), occ.stationId) !=
+                        line->stationIds.end()) {
+                        ++stHits;
+                    }
+                }
+                onLine = (stHits >= 2);
+            }
         }
         if (!onLine) return false;
     }
@@ -627,17 +668,19 @@ void TrainPickerWidget::refresh() {
 void TrainPickerWidget::repopulateTree() {
     if (!bridge_ || !tree_) return;
     ScopedBoolGuard guard(populating_);
+    tree_->setUpdatesEnabled(false);
     tree_->clear();
 
     const auto& doc = bridge_->document();
     const QString keyword = searchEdit_ ? searchEdit_->text().trimmed() : QString();
     const bool foldDerived = foldDerivedTrains();
+    const TrainFilterPrecomputed precomputedFilter = buildTrainFilterPrecomputed(doc, criteria_);
 
     auto trainEligible = [&](const core::Train& tr) -> bool {
         if (requireValidRoute_ && tr.route.occurrences.size() < 2) {
             return false;
         }
-        return trainMatchesCriteria(doc, tr, criteria_);
+        return trainMatchesCriteria(doc, tr, criteria_, &precomputedFilter);
     };
 
     auto trainMatchesKeyword = [&](const core::Train& tr) -> bool {
@@ -891,6 +934,7 @@ void TrainPickerWidget::repopulateTree() {
         collapseAllGroups();
         focusCurrentInTree();
     }
+    tree_->setUpdatesEnabled(true);
 }
 
 void TrainPickerWidget::expandAllGroups() {

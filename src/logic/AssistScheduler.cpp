@@ -163,13 +163,43 @@ struct RankedProposal {
     int priorityRank = 0;
 };
 
+void buildDerivedScheduleFromBase(const Schedule& baseSched,
+                                  const TrainRoute& childRoute,
+                                  int64_t offsetSeconds,
+                                  Schedule& childSchedOut) {
+    const std::size_t n = std::min(baseSched.records.size(), childRoute.occurrences.size());
+    if (childSchedOut.id.empty()) {
+        childSchedOut.id = "sched_derived";
+    }
+    childSchedOut.records.resize(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& bRec = baseSched.records[i];
+        auto& cRec = childSchedOut.records[i];
+        cRec.occurrenceId = childRoute.occurrences[i].occurrenceId;
+        cRec.stationId = childRoute.occurrences[i].stationId;
+        cRec.stopType = bRec.stopType;
+        cRec.platform = bRec.platform;
+        cRec.arrivalTime = bRec.arrivalTime
+                               ? std::optional<ServiceTime>(ServiceTime{
+                                     std::max<int64_t>(0, bRec.arrivalTime->seconds + offsetSeconds)})
+                               : std::nullopt;
+        cRec.departureTime =
+            bRec.departureTime
+                ? std::optional<ServiceTime>(ServiceTime{
+                      std::max<int64_t>(0, bRec.departureTime->seconds + offsetSeconds)})
+                : std::nullopt;
+        TimetableService::normalizeRecord(cRec, i == 0, i + 1 == n);
+    }
+}
+
 }  // namespace
 
 std::vector<FixProposal> AssistScheduler::generateConflictFixes(
     const ProjectDocument& doc,
     const GlobalConflict& targetConflict,
     const std::unordered_set<TrainID>& lockedTrainIds,
-    const ConflictCheckOptions& opts) {
+    const ConflictCheckOptions& opts,
+    bool nimbyWriteBackCompatible) {
     const auto baselineConflicts = ConflictChecker::checkAll(doc, opts);
     const int conflictsBefore = static_cast<int>(baselineConflicts.size());
 
@@ -226,19 +256,16 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
     std::vector<RankedProposal> ranked;
     std::unordered_set<std::string> seenFingerprints;
 
-    auto evaluateCandidate = [&](const MoveTarget& tgt,
-                                 const Train& yieldTrain,
-                                 const Schedule& candidateSched,
-                                 const std::string& title,
-                                 const std::string& rationale,
-                                 const std::string& deltaSummary) {
-        const std::string fp = tgt.yieldId + "|" + scheduleFingerprint(candidateSched);
+    auto evaluateSandboxCandidate = [&](const MoveTarget& tgt,
+                                        ProjectDocument sandbox,
+                                        std::vector<ScheduleEditDelta> edits,
+                                        int64_t cost,
+                                        const std::string& fp,
+                                        const std::string& title,
+                                        const std::string& rationale) {
         if (!seenFingerprints.insert(fp).second) {
             return;
         }
-
-        ProjectDocument sandbox = doc;
-        sandbox.trains[tgt.yieldId].schedule = candidateSched;
 
         const auto afterConflicts = ConflictChecker::checkAll(sandbox, opts);
         if (containsConflictKey(afterConflicts, targetConflict.conflictKey)) {
@@ -254,10 +281,26 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
         prop.conflictsBefore = conflictsBefore;
         prop.conflictsAfter = conflictsAfter;
         prop.netReduction = netReduction;
-        prop.edits.push_back(ScheduleEditDelta{tgt.yieldId, candidateSched, deltaSummary});
+        prop.edits = std::move(edits);
+
+        ranked.push_back(RankedProposal{std::move(prop), cost, tgt.priorityRank});
+    };
+
+    auto evaluateCandidate = [&](const MoveTarget& tgt,
+                                 const Train& yieldTrain,
+                                 const Schedule& candidateSched,
+                                 const std::string& title,
+                                 const std::string& rationale,
+                                 const std::string& deltaSummary) {
+        const std::string fp = tgt.yieldId + "|" + scheduleFingerprint(candidateSched);
+        ProjectDocument sandbox = doc;
+        sandbox.trains[tgt.yieldId].schedule = candidateSched;
 
         const int64_t cost = computeScheduleDisruption(yieldTrain.schedule, candidateSched);
-        ranked.push_back(RankedProposal{std::move(prop), cost, tgt.priorityRank});
+        std::vector<ScheduleEditDelta> edits;
+        edits.push_back(ScheduleEditDelta{tgt.yieldId, candidateSched, deltaSummary});
+        evaluateSandboxCandidate(tgt, std::move(sandbox), std::move(edits), cost, fp,
+                                 title, rationale);
     };
 
     for (const auto& tgt : targets) {
@@ -267,6 +310,8 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
         if (nRecs == 0) {
             continue;
         }
+
+        const bool useNimbyCompat = nimbyWriteBackCompatible && yieldTrain.nimbySource.has_value();
 
         const ConflictWindow win = extractConflictWindow(
             doc, yieldTrain, tgt.yieldOcc, otherTrain, tgt.otherOcc, targetConflict);
@@ -303,8 +348,170 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
         const std::string yLabel = trainLabel(doc, tgt.yieldId);
         const std::string oLabel = trainLabel(doc, tgt.otherId);
 
+        auto tryNimbyGroupShift = [&](int64_t delta, bool isForward) {
+            const auto& meta = *yieldTrain.nimbySource;
+            std::vector<TrainID> groupIds;
+            for (const auto& [tid, tr] : doc.trains) {
+                if (tr.nimbySource && !tr.isTemplateOnly &&
+                    tr.nimbySource->operatingGroupId == meta.operatingGroupId &&
+                    tr.nimbySource->operatingEntryIndex == meta.operatingEntryIndex &&
+                    tr.nimbySource->operatingStackedIndex == meta.operatingStackedIndex) {
+                    groupIds.push_back(tid);
+                }
+            }
+            std::sort(groupIds.begin(), groupIds.end());
+            if (groupIds.empty()) {
+                return;
+            }
+            for (const auto& tid : groupIds) {
+                if (lockedTrainIds.count(tid) > 0) {
+                    return;
+                }
+            }
+
+            ProjectDocument sandbox = doc;
+            std::vector<ScheduleEditDelta> edits;
+            edits.reserve(groupIds.size());
+            int64_t totalCost = 0;
+            std::ostringstream fpOss;
+            fpOss << "nimby_op_shift|";
+
+            for (const auto& tid : groupIds) {
+                const Train& tr = doc.trains.at(tid);
+                if (tr.schedule.records.empty()) {
+                    return;
+                }
+                auto res = TimetableService::shiftSchedule(
+                    tr.schedule, delta, 0, tr.schedule.records.size() - 1);
+                if (!res.success) {
+                    return;
+                }
+                sandbox.trains[tid].schedule = res.value;
+                totalCost += computeScheduleDisruption(tr.schedule, res.value);
+                fpOss << tid << "|" << scheduleFingerprint(res.value) << "#";
+
+                const std::string tLbl = trainLabel(doc, tid);
+                const std::string edSummary =
+                    tLbl + " 全程时刻 " + (delta >= 0 ? "+" : "") + std::to_string(delta) + "s";
+                edits.push_back(ScheduleEditDelta{
+                    tid, std::move(res.value), edSummary, tr.syncWithBase ? delta : 0});
+            }
+
+            const std::string groupNote =
+                "同步平移排班指令 #" + std::to_string(meta.operatingEntryIndex) +
+                " 下全部 " + std::to_string(groupIds.size()) + " 趟班次";
+            const std::string durStr =
+                TimeFormatter::formatDuration(Duration{isForward ? delta : -delta});
+            const std::string title =
+                (isForward ? ("顺延 " + yLabel + " 全程 +" + durStr)
+                           : ("提前 " + yLabel + " 全程 -" + durStr)) +
+                "（" + groupNote + "）";
+            const std::string rationale =
+                isForward
+                    ? ("NIMBY 写回兼容模式：" + groupNote + "，整体后移 +" + durStr +
+                       " 以错开与 " + oLabel + " 的冲突时段。")
+                    : ("NIMBY 写回兼容模式：" + groupNote + "，整体前移 -" + durStr +
+                       " 抢先通过冲突区间/站台。");
+
+            evaluateSandboxCandidate(tgt, std::move(sandbox), std::move(edits), totalCost,
+                                     fpOss.str(), title, rationale);
+        };
+
+        auto tryNimbyTemplateDwellHold = [&](std::size_t holdIdx,
+                                             int64_t addDwellSec,
+                                             bool isBacktrack) {
+            if (!yieldTrain.baseTrainId.has_value()) {
+                return;
+            }
+            auto tplIt = doc.trains.find(*yieldTrain.baseTrainId);
+            if (tplIt == doc.trains.end() || !tplIt->second.isTemplateOnly) {
+                return;
+            }
+            const Train& tplTrain = tplIt->second;
+            if (holdIdx >= tplTrain.schedule.records.size() ||
+                holdIdx >= yieldTrain.schedule.records.size()) {
+                return;
+            }
+            const auto& tplRec = tplTrain.schedule.records[holdIdx];
+            const auto& yRec = yieldTrain.schedule.records[holdIdx];
+            if (tplRec.stationId != yRec.stationId ||
+                tplRec.stopType != StopType::Stop ||
+                !tplRec.arrivalTime.has_value()) {
+                return;
+            }
+            if (lockedTrainIds.count(tplTrain.id) > 0) {
+                return;
+            }
+
+            std::vector<TrainID> siblingIds;
+            for (const auto& [sid, sib] : doc.trains) {
+                if (sid != tplTrain.id && sib.baseTrainId && *sib.baseTrainId == tplTrain.id &&
+                    sib.syncWithBase) {
+                    if (lockedTrainIds.count(sid) > 0) {
+                        return;
+                    }
+                    siblingIds.push_back(sid);
+                }
+            }
+            std::sort(siblingIds.begin(), siblingIds.end());
+
+            const int64_t tplCurDwell =
+                TimetableService::computeDwellTime(tplRec).value_or(Duration{0}).seconds;
+            const Duration nextDwell{tplCurDwell + addDwellSec};
+            auto res = TimetableService::editDwellTime(
+                tplTrain.schedule, holdIdx, nextDwell, true);
+            if (!res.success) {
+                return;
+            }
+            const Schedule& newTplSched = res.value;
+
+            ProjectDocument sandbox = doc;
+            sandbox.trains[tplTrain.id].schedule = newTplSched;
+            int64_t totalCost = computeScheduleDisruption(tplTrain.schedule, newTplSched);
+            for (const auto& sid : siblingIds) {
+                Train& sib = sandbox.trains.at(sid);
+                if (sib.route.occurrences.size() == newTplSched.records.size()) {
+                    buildDerivedScheduleFromBase(newTplSched, sib.route,
+                                                 sib.baseTimeOffsetSeconds, sib.schedule);
+                    totalCost += computeScheduleDisruption(doc.trains.at(sid).schedule, sib.schedule);
+                }
+            }
+
+            const std::string stName = stationLabel(doc, tplRec.stationId);
+            const std::string tplLabel = trainLabel(doc, tplTrain.id);
+            const std::string syncNote =
+                "同步修改基底模板及全部 " + std::to_string(siblingIds.size()) + " 趟同线班次";
+            const std::string durStr = TimeFormatter::formatDuration(Duration{addDwellSec});
+            const std::string title =
+                (isBacktrack
+                     ? (yLabel + " 提前在 " + stName + " 会车待避")
+                     : (yLabel + " 在 " + stName + " 增停避让 " + durStr)) +
+                "（" + syncNote + "）";
+            const std::string rationale =
+                isBacktrack
+                    ? ("NIMBY 写回兼容模式：" + syncNote + "，在前一既有停站 " + stName +
+                       " 多停 " + durStr + " 等候 " + oLabel + " 交会通过。")
+                    : ("NIMBY 写回兼容模式：" + syncNote + "，在 " + stName +
+                       " 站延长停站至 " + TimeFormatter::formatDuration(nextDwell) +
+                       " 待 " + oLabel + " 出清后发车。");
+            const std::string edSummary =
+                tplLabel + " 于 " + stName + " 增停 +" + std::to_string(addDwellSec) +
+                "s（" + syncNote + "）";
+
+            std::vector<ScheduleEditDelta> edits;
+            edits.push_back(ScheduleEditDelta{tplTrain.id, newTplSched, edSummary, 0});
+            const std::string fp = "nimby_tpl_dwell|" + tplTrain.id + "|" +
+                                   scheduleFingerprint(newTplSched);
+
+            evaluateSandboxCandidate(tgt, std::move(sandbox), std::move(edits), totalCost,
+                                     fp, title, rationale);
+        };
+
         // 策略 1: 整列顺延 (+deltaFwd)
-        {
+        if (useNimbyCompat && !yieldTrain.nimbySource->operatingGroupId.empty() &&
+            yieldTrain.nimbySource->operatingEntryIndex >= 0) {
+            tryNimbyGroupShift(deltaFwd, true);
+        } else {
             auto res = TimetableService::shiftSchedule(yieldTrain.schedule, deltaFwd, 0, nRecs - 1);
             if (res.success) {
                 evaluateCandidate(
@@ -316,7 +523,10 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
         }
 
         // 策略 2: 整列提前 (-deltaBwd)
-        {
+        if (useNimbyCompat && !yieldTrain.nimbySource->operatingGroupId.empty() &&
+            yieldTrain.nimbySource->operatingEntryIndex >= 0) {
+            tryNimbyGroupShift(deltaBwd, false);
+        } else {
             auto res = TimetableService::shiftSchedule(yieldTrain.schedule, deltaBwd, 0, nRecs - 1);
             if (res.success) {
                 evaluateCandidate(
@@ -336,22 +546,27 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
             if (holdIdx > 0 && holdIdx + 1 < nRecs) {
                 const auto& rec = yieldTrain.schedule.records[holdIdx];
                 if (rec.stopType == StopType::Stop && rec.arrivalTime.has_value()) {
-                    const int64_t curDwell =
-                        TimetableService::computeDwellTime(rec).value_or(Duration{0}).seconds;
-                    const Duration nextDwell{curDwell + deltaFwd};
-                    auto res = TimetableService::editDwellTime(
-                        yieldTrain.schedule, holdIdx, nextDwell, true);
-                    if (res.success) {
-                        const std::string stName = stationLabel(doc, rec.stationId);
-                        evaluateCandidate(
-                            tgt, yieldTrain, res.value,
-                            yLabel + " 在 " + stName + " 增停避让 " +
-                                TimeFormatter::formatDuration(Duration{deltaFwd}),
-                            "保持 " + yLabel + " 前段不变，在 " + stName + " 站延长停站至 " +
-                                TimeFormatter::formatDuration(nextDwell) + " 待 " + oLabel + " 出清后发车。",
-                            yLabel + " 于 " + stName + " 增停 +" + std::to_string(deltaFwd) + "s 并顺延后续");
+                    if (useNimbyCompat) {
+                        tryNimbyTemplateDwellHold(holdIdx, deltaFwd, false);
+                    } else {
+                        const int64_t curDwell =
+                            TimetableService::computeDwellTime(rec).value_or(Duration{0}).seconds;
+                        const Duration nextDwell{curDwell + deltaFwd};
+                        auto res = TimetableService::editDwellTime(
+                            yieldTrain.schedule, holdIdx, nextDwell, true);
+                        if (res.success) {
+                            const std::string stName = stationLabel(doc, rec.stationId);
+                            evaluateCandidate(
+                                tgt, yieldTrain, res.value,
+                                yLabel + " 在 " + stName + " 增停避让 " +
+                                    TimeFormatter::formatDuration(Duration{deltaFwd}),
+                                "保持 " + yLabel + " 前段不变，在 " + stName + " 站延长停站至 " +
+                                    TimeFormatter::formatDuration(nextDwell) + " 待 " + oLabel + " 出清后发车。",
+                                yLabel + " 于 " + stName + " 增停 +" + std::to_string(deltaFwd) + "s 并顺延后续");
+                        }
                     }
-                } else if (targetConflict.type == GlobalConflictType::SingleTrackHeadOn &&
+                } else if (!useNimbyCompat &&
+                           targetConflict.type == GlobalConflictType::SingleTrackHeadOn &&
                            rec.stopType == StopType::Pass && rec.departureTime.has_value()) {
                     const Station* holdSt = doc.railwayNetwork.getStation(rec.stationId);
                     if (!holdSt || !holdSt->isSignalBox()) {
@@ -402,20 +617,24 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
                     if (holdSec <= 0) {
                         continue;
                     }
-                    const int64_t curDwell =
-                        TimetableService::computeDwellTime(backRec).value_or(Duration{0}).seconds;
-                    const Duration nextDwell{curDwell + holdSec};
-                    auto res = TimetableService::editDwellTime(
-                        yieldTrain.schedule, backIdx, nextDwell, true);
-                    if (res.success) {
-                        const std::string stName = stationLabel(doc, backRec.stationId);
-                        evaluateCandidate(
-                            tgt, yieldTrain, res.value,
-                            yLabel + " 提前在 " + stName + " 会车待避",
-                            "让 " + yLabel + " 在前一既有停站 " + stName + " 多停 " +
-                                TimeFormatter::formatDuration(Duration{holdSec}) +
-                                " 等候 " + oLabel + " 交会通过。",
-                            yLabel + " 于 " + stName + " 待避 +" + std::to_string(holdSec) + "s");
+                    if (useNimbyCompat) {
+                        tryNimbyTemplateDwellHold(backIdx, holdSec, true);
+                    } else {
+                        const int64_t curDwell =
+                            TimetableService::computeDwellTime(backRec).value_or(Duration{0}).seconds;
+                        const Duration nextDwell{curDwell + holdSec};
+                        auto res = TimetableService::editDwellTime(
+                            yieldTrain.schedule, backIdx, nextDwell, true);
+                        if (res.success) {
+                            const std::string stName = stationLabel(doc, backRec.stationId);
+                            evaluateCandidate(
+                                tgt, yieldTrain, res.value,
+                                yLabel + " 提前在 " + stName + " 会车待避",
+                                "让 " + yLabel + " 在前一既有停站 " + stName + " 多停 " +
+                                    TimeFormatter::formatDuration(Duration{holdSec}) +
+                                    " 等候 " + oLabel + " 交会通过。",
+                                yLabel + " 于 " + stName + " 待避 +" + std::to_string(holdSec) + "s");
+                        }
                     }
                     break;
                 }

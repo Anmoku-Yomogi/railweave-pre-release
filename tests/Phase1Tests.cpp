@@ -616,6 +616,164 @@ void testEditorDefaultsPersistenceAndValidation() {
     assert(hasInvalidDefLvl);
 }
 
+void testNimbyMetadataPersistenceAndValidation() {
+    auto hasCode = [](const std::vector<ValidationResult>& res, const std::string& code) {
+        for (const auto& r : res) {
+            if (r.errorCode == code) return true;
+        }
+        return false;
+    };
+
+    // 1. 默认空工程序列化 JSON 不包含 "nimbySyncBinding" 与 "nimbySource" 键
+    {
+        ProjectDocument emptyDoc;
+        Train plainTrain;
+        plainTrain.id = "T_PLAIN";
+        plainTrain.trainNumber = "G1";
+        emptyDoc.trains[plainTrain.id] = plainTrain;
+
+        auto emptyJsonRes = ProjectWriter::serializeToString(emptyDoc, 2);
+        assert(emptyJsonRes.success);
+        assert(emptyJsonRes.value.find("\"nimbySyncBinding\"") == std::string::npos);
+        assert(emptyJsonRes.value.find("\"nimbySource\"") == std::string::npos);
+    }
+
+    // 2. 完整填充 NimbySyncBinding 与两趟车（模板车次 + 派生车次）往返完全相等且 validateBasic 零错误
+    ProjectDocument doc;
+    doc.nimbySyncBinding.boundSavePath = u8"D:/存档目录/京沪线测试.nimbyrails5";
+    doc.nimbySyncBinding.autoWatchSave = true;
+    doc.nimbySyncBinding.lastSaveRelease = "1.19.10";
+    doc.nimbySyncBinding.lastSyncFingerprint = "sz=1048576;mt=1735689600;hdr=nimby5";
+    doc.nimbySyncBinding.ignoredNimbyScheduleIds = {"0x6000000490099", "0x6000000490100"};
+    assert(doc.nimbySyncBinding.isBound());
+    assert(!doc.nimbySyncBinding.isEmpty());
+
+    Train tplTrain;
+    tplTrain.id = "T_NIMBY_TPL";
+    tplTrain.trainNumber = "TPL-1";
+    tplTrain.isTemplateOnly = true;
+    NimbyTrainSourceMeta tplMeta;
+    tplMeta.scheduleId = "0x6000000490001";
+    tplMeta.lineId = "0x4000000310001";
+    tplMeta.legIndex = 0;
+    tplMeta.operatingGroupId = "0x6000000490001";
+    tplMeta.operatingEntryIndex = -1;
+    tplMeta.operatingStackedIndex = -1;
+    tplMeta.operatingOrderId = 0;
+    tplMeta.dispatchIndex = -1;
+    tplMeta.importedTemplateCycleSec = 3600;
+    tplMeta.importedFirstDeparture = std::nullopt;
+    tplMeta.importedStopBaselines = {
+        {"occ_1", "ST_A", 0, 60, 0},
+        {"occ_2", "ST_B", 1, 90, 420},
+    };
+    tplTrain.nimbySource = tplMeta;
+    doc.trains[tplTrain.id] = tplTrain;
+
+    Train dispTrain;
+    dispTrain.id = "T_NIMBY_DISP_0";
+    dispTrain.trainNumber = "C101";
+    dispTrain.baseTrainId = tplTrain.id;
+    dispTrain.syncWithBase = true;
+    dispTrain.baseTimeOffsetSeconds = 1800;
+    NimbyTrainSourceMeta dispMeta;
+    dispMeta.scheduleId = "0x6000000490001";
+    dispMeta.lineId = "0x4000000310001";
+    dispMeta.legIndex = 1;
+    dispMeta.operatingGroupId = "0x6000000490002";
+    dispMeta.operatingEntryIndex = 2;
+    dispMeta.operatingStackedIndex = 1;
+    dispMeta.operatingOrderId = 42;
+    dispMeta.dispatchIndex = 0;
+    dispMeta.importedTemplateCycleSec = 3600;
+    dispMeta.importedFirstDeparture = ServiceTime{21600};
+    dispMeta.importedStopBaselines = {
+        {"occ_d1", "ST_A", 0, 60, 0},
+        {"occ_d2", "ST_B", 1, 120, 480},
+        {"occ_d3", "ST_A", -1, 0, 510},  // 合成闭合末站 rawStopIndex = -1
+    };
+    dispTrain.nimbySource = dispMeta;
+    doc.trains[dispTrain.id] = dispTrain;
+
+    auto basicOk = ProjectValidator::validateBasic(doc);
+    assert(basicOk.empty());
+
+    auto jsonRes = ProjectWriter::serializeToString(doc, 2);
+    assert(jsonRes.success);
+    assert(jsonRes.value.find("\"nimbySyncBinding\"") != std::string::npos);
+    assert(jsonRes.value.find("\"nimbySource\"") != std::string::npos);
+
+    auto rtRes = ProjectParser::parseFromString(jsonRes.value);
+    assert(rtRes.success);
+    const auto& rtDoc = rtRes.value.document;
+    assert(rtDoc.nimbySyncBinding == doc.nimbySyncBinding);
+    assert(rtDoc.trains.at("T_NIMBY_TPL").nimbySource.has_value());
+    assert(*rtDoc.trains.at("T_NIMBY_TPL").nimbySource == *doc.trains.at("T_NIMBY_TPL").nimbySource);
+    assert(rtDoc.trains.at("T_NIMBY_DISP_0").nimbySource.has_value());
+    assert(*rtDoc.trains.at("T_NIMBY_DISP_0").nimbySource ==
+           *doc.trains.at("T_NIMBY_DISP_0").nimbySource);
+    assert(ProjectValidator::validateBasic(rtDoc).empty());
+
+    // 3. 手动删除 JSON 中的 nimbySyncBinding 与 nimbySource 后反序列化，验证向后兼容
+    {
+        JsonValue parsedVal;
+        std::string parseErr;
+        assert(JsonValue::parse(jsonRes.value, parsedVal, parseErr) && parsedVal.isObject());
+        JsonObject rootObj = parsedVal.asObject();
+        rootObj.erase("nimbySyncBinding");
+        if (auto it = rootObj.find("trains"); it != rootObj.end() && it->second.isArray()) {
+            JsonArray trainsArr = it->second.asArray();
+            for (auto& tVal : trainsArr) {
+                if (tVal.isObject()) {
+                    JsonObject tObj = tVal.asObject();
+                    tObj.erase("nimbySource");
+                    tVal = JsonValue(std::move(tObj));
+                }
+            }
+            it->second = JsonValue(std::move(trainsArr));
+        }
+        auto legacyRes = ProjectParser::parseFromString(JsonValue(std::move(rootObj)).dump(2));
+        assert(legacyRes.success);
+        assert(legacyRes.value.document.nimbySyncBinding.isEmpty());
+        assert(!legacyRes.value.document.nimbySyncBinding.isBound());
+        assert(!legacyRes.value.document.trains.at("T_NIMBY_TPL").nimbySource.has_value());
+        assert(!legacyRes.value.document.trains.at("T_NIMBY_DISP_0").nimbySource.has_value());
+    }
+
+    // 4. 构造非法元数据，断言 ProjectValidator::validateBasic 精确报出对应错误码
+    {
+        ProjectDocument badDoc;
+        Train badTrain;
+        badTrain.id = "T_BAD_NIMBY";
+        badTrain.trainNumber = "G999";
+        NimbyTrainSourceMeta badMeta;
+        badMeta.scheduleId = "";                         // EMPTY_NIMBY_SOURCE_SCHEDULE_ID
+        badMeta.legIndex = -1;                           // INVALID_NIMBY_LEG_INDEX
+        badMeta.operatingEntryIndex = -2;                // INVALID_NIMBY_ENTRY_INDEX
+        badMeta.operatingStackedIndex = -3;              // INVALID_NIMBY_ENTRY_INDEX
+        badMeta.operatingOrderId = -5;                   // NEGATIVE_NIMBY_ORDER_ID
+        badMeta.dispatchIndex = -2;                      // INVALID_NIMBY_DISPATCH_INDEX
+        badMeta.importedTemplateCycleSec = -10;          // NEGATIVE_NIMBY_DURATION
+        badMeta.importedFirstDeparture = ServiceTime{-1}; // NEGATIVE_SERVICE_TIME
+        badMeta.importedStopBaselines = {
+            {"occ_b1", "ST_A", -2, -5, 10},   // INVALID_NIMBY_STOP_INDEX + NEGATIVE_NIMBY_DURATION
+            {"occ_b2", "ST_B", 0, 10, -20},   // NEGATIVE_NIMBY_DURATION
+        };
+        badTrain.nimbySource = badMeta;
+        badDoc.trains[badTrain.id] = badTrain;
+
+        auto badRes = ProjectValidator::validateBasic(badDoc);
+        assert(hasCode(badRes, "EMPTY_NIMBY_SOURCE_SCHEDULE_ID"));
+        assert(hasCode(badRes, "INVALID_NIMBY_LEG_INDEX"));
+        assert(hasCode(badRes, "INVALID_NIMBY_ENTRY_INDEX"));
+        assert(hasCode(badRes, "NEGATIVE_NIMBY_ORDER_ID"));
+        assert(hasCode(badRes, "INVALID_NIMBY_DISPATCH_INDEX"));
+        assert(hasCode(badRes, "NEGATIVE_NIMBY_DURATION"));
+        assert(hasCode(badRes, "NEGATIVE_SERVICE_TIME"));
+        assert(hasCode(badRes, "INVALID_NIMBY_STOP_INDEX"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -626,6 +784,7 @@ int main() {
     testSignalBoxAndInterlocking();
     testLineReverseSectionsAndStationLockPersistence();
     testEditorDefaultsPersistenceAndValidation();
+    testNimbyMetadataPersistenceAndValidation();
     std::cout << "All Phase 1 tests passed!\n";
     return 0;
 }

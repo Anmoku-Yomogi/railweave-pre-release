@@ -507,6 +507,53 @@ JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
         if (tr.baseTimeOffsetSeconds != 0) {
             o["baseTimeOffsetSeconds"] = JsonValue(tr.baseTimeOffsetSeconds);
         }
+        if (tr.nimbySource.has_value()) {
+            const auto& ns = *tr.nimbySource;
+            JsonObject nsObj;
+            nsObj["scheduleId"] = JsonValue(ns.scheduleId);
+            if (!ns.lineId.empty()) nsObj["lineId"] = JsonValue(ns.lineId);
+            if (ns.legIndex != 0) {
+                nsObj["legIndex"] = JsonValue(static_cast<int64_t>(ns.legIndex));
+            }
+            if (!ns.operatingGroupId.empty()) {
+                nsObj["operatingGroupId"] = JsonValue(ns.operatingGroupId);
+            }
+            if (ns.operatingEntryIndex != -1) {
+                nsObj["operatingEntryIndex"] =
+                    JsonValue(static_cast<int64_t>(ns.operatingEntryIndex));
+            }
+            if (ns.operatingStackedIndex != -1) {
+                nsObj["operatingStackedIndex"] =
+                    JsonValue(static_cast<int64_t>(ns.operatingStackedIndex));
+            }
+            if (ns.operatingOrderId != 0) {
+                nsObj["operatingOrderId"] = JsonValue(ns.operatingOrderId);
+            }
+            if (ns.dispatchIndex != -1) {
+                nsObj["dispatchIndex"] = JsonValue(static_cast<int64_t>(ns.dispatchIndex));
+            }
+            if (ns.importedTemplateCycleSec != 0) {
+                nsObj["importedTemplateCycleSec"] = JsonValue(ns.importedTemplateCycleSec);
+            }
+            if (ns.importedFirstDeparture) {
+                nsObj["importedFirstDeparture"] = JsonValue(ns.importedFirstDeparture->seconds);
+            }
+            if (!ns.importedStopBaselines.empty()) {
+                JsonArray blArr;
+                blArr.reserve(ns.importedStopBaselines.size());
+                for (const auto& b : ns.importedStopBaselines) {
+                    JsonObject bo;
+                    bo["occurrenceId"] = JsonValue(b.occurrenceId);
+                    bo["stationId"] = JsonValue(b.stationId);
+                    bo["rawStopIndex"] = JsonValue(static_cast<int64_t>(b.rawStopIndex));
+                    bo["dwellSec"] = JsonValue(b.dwellSec);
+                    bo["runFromPrevSec"] = JsonValue(b.runFromPrevSec);
+                    blArr.push_back(JsonValue(std::move(bo)));
+                }
+                nsObj["importedStopBaselines"] = JsonValue(std::move(blArr));
+            }
+            o["nimbySource"] = JsonValue(std::move(nsObj));
+        }
 
         JsonObject routeObj;
         routeObj["occurrences"] = occurrencesToJson(tr.route.occurrences);
@@ -675,6 +722,22 @@ JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
         std::clamp(doc.editorDefaults.defaultNewStationLevel, StationLevelConfig::kMinLevel,
                    StationLevelConfig::kMaxLevel)));
     root["editorDefaults"] = JsonValue(std::move(edObj));
+
+    // 8. NimbySyncBinding
+    if (!doc.nimbySyncBinding.isEmpty()) {
+        const auto& nb = doc.nimbySyncBinding;
+        JsonObject nbObj;
+        if (!nb.boundSavePath.empty()) nbObj["boundSavePath"] = JsonValue(nb.boundSavePath);
+        if (nb.autoWatchSave) nbObj["autoWatchSave"] = JsonValue(true);
+        if (!nb.lastSaveRelease.empty()) nbObj["lastSaveRelease"] = JsonValue(nb.lastSaveRelease);
+        if (!nb.lastSyncFingerprint.empty()) {
+            nbObj["lastSyncFingerprint"] = JsonValue(nb.lastSyncFingerprint);
+        }
+        if (!nb.ignoredNimbyScheduleIds.empty()) {
+            nbObj["ignoredNimbyScheduleIds"] = stringVecToJson(nb.ignoredNimbyScheduleIds);
+        }
+        root["nimbySyncBinding"] = JsonValue(std::move(nbObj));
+    }
 
     return JsonValue(std::move(root));
 }
@@ -955,6 +1018,52 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
             if (const auto* v = item.find("baseTimeOffsetSeconds"); v && v->isInt()) {
                 tr.baseTimeOffsetSeconds = v->asInt();
             }
+            if (const auto* nsVal = item.find("nimbySource"); nsVal && nsVal->isObject()) {
+                NimbyTrainSourceMeta ns;
+                ns.scheduleId = getString(*nsVal, "scheduleId");
+                ns.lineId = getString(*nsVal, "lineId");
+                if (const auto* v = nsVal->find("legIndex"); v && v->isInt()) {
+                    ns.legIndex = static_cast<int>(v->asInt());
+                }
+                ns.operatingGroupId = getString(*nsVal, "operatingGroupId");
+                if (const auto* v = nsVal->find("operatingEntryIndex"); v && v->isInt()) {
+                    ns.operatingEntryIndex = static_cast<int>(v->asInt());
+                }
+                if (const auto* v = nsVal->find("operatingStackedIndex"); v && v->isInt()) {
+                    ns.operatingStackedIndex = static_cast<int>(v->asInt());
+                }
+                if (const auto* v = nsVal->find("operatingOrderId"); v && v->isInt()) {
+                    ns.operatingOrderId = v->asInt();
+                }
+                if (const auto* v = nsVal->find("dispatchIndex"); v && v->isInt()) {
+                    ns.dispatchIndex = static_cast<int>(v->asInt());
+                }
+                if (const auto* v = nsVal->find("importedTemplateCycleSec"); v && v->isInt()) {
+                    ns.importedTemplateCycleSec = v->asInt();
+                }
+                ns.importedFirstDeparture =
+                    getOptionalServiceTime(*nsVal, "importedFirstDeparture");
+                if (const auto* blArr = nsVal->find("importedStopBaselines");
+                    blArr && blArr->isArray()) {
+                    for (const auto& bItem : blArr->asArray()) {
+                        if (!bItem.isObject()) continue;
+                        NimbyStopBaseline b;
+                        b.occurrenceId = getString(bItem, "occurrenceId");
+                        b.stationId = getString(bItem, "stationId");
+                        if (const auto* v = bItem.find("rawStopIndex"); v && v->isInt()) {
+                            b.rawStopIndex = static_cast<int>(v->asInt());
+                        }
+                        if (const auto* v = bItem.find("dwellSec"); v && v->isInt()) {
+                            b.dwellSec = v->asInt();
+                        }
+                        if (const auto* v = bItem.find("runFromPrevSec"); v && v->isInt()) {
+                            b.runFromPrevSec = v->asInt();
+                        }
+                        ns.importedStopBaselines.push_back(std::move(b));
+                    }
+                }
+                tr.nimbySource = std::move(ns);
+            }
 
             if (const auto* rVal = item.find("route"); rVal && rVal->isObject()) {
                 tr.route.occurrences = jsonToOccurrences(rVal->find("occurrences"));
@@ -1171,6 +1280,19 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
                            StationLevelConfig::kMaxLevel);
         }
         result.document.hasSavedEditorDefaults = true;
+    }
+
+    // 8. 解析 NimbySyncBinding（向后兼容旧版无此字段的存档）
+    if (const auto* nbObj = root.find("nimbySyncBinding"); nbObj && nbObj->isObject()) {
+        result.document.nimbySyncBinding.boundSavePath = getString(*nbObj, "boundSavePath");
+        if (const auto* v = nbObj->find("autoWatchSave"); v && v->isBool()) {
+            result.document.nimbySyncBinding.autoWatchSave = v->asBool();
+        }
+        result.document.nimbySyncBinding.lastSaveRelease = getString(*nbObj, "lastSaveRelease");
+        result.document.nimbySyncBinding.lastSyncFingerprint =
+            getString(*nbObj, "lastSyncFingerprint");
+        result.document.nimbySyncBinding.ignoredNimbyScheduleIds =
+            jsonToStringVec(nbObj->find("ignoredNimbyScheduleIds"));
     }
 
     rebalanceOverlappingParallelSectionsOnLoad(result.document, 8.0, 2.0);

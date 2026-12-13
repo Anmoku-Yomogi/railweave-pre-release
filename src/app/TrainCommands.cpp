@@ -612,6 +612,46 @@ OperationResult<void> DeleteTrainCommand::undo(ProjectDocument& doc) {
     return OperationResult<void>::ok();
 }
 
+ReplaceTrainCommand::ReplaceTrainCommand(Train newTrain) : newTrain_(std::move(newTrain)) {}
+
+OperationResult<void> ReplaceTrainCommand::execute(ProjectDocument& doc) {
+    if (newTrain_.id.empty()) {
+        return OperationResult<void>::fail("INVALID_TRAIN_ID", "Train ID cannot be empty.");
+    }
+    auto it = doc.trains.find(newTrain_.id);
+    if (it == doc.trains.end()) {
+        return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + newTrain_.id);
+    }
+    if (newTrain_.trainNumber.empty()) {
+        return OperationResult<void>::fail("EMPTY_TRAIN_NUMBER", "Train number cannot be empty.");
+    }
+    if (!newTrain_.trainTypeId.empty() && doc.trainTypes.count(newTrain_.trainTypeId) == 0) {
+        return OperationResult<void>::fail("TRAIN_MISSING_TYPE",
+                                           "TrainType does not exist: " + newTrain_.trainTypeId);
+    }
+    if (newTrain_.schedule.id.empty()) {
+        newTrain_.schedule.id = "sched_" + newTrain_.id;
+    }
+
+    oldTrain_ = it->second;
+    it->second = newTrain_;
+    events_ = {
+        {DataChangedEvent::EntityType::Train, DataChangedEvent::ChangeType::Modified, newTrain_.id},
+        {DataChangedEvent::EntityType::Schedule, DataChangedEvent::ChangeType::Modified,
+         newTrain_.id},
+    };
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> ReplaceTrainCommand::undo(ProjectDocument& doc) {
+    if (!oldTrain_) {
+        return OperationResult<void>::fail("CANNOT_UNDO", "Missing previous Train snapshot.");
+    }
+    doc.trains[oldTrain_->id] = *oldTrain_;
+    return OperationResult<void>::ok();
+}
+
 SetTrainTemplateOptionsCommand::SetTrainTemplateOptionsCommand(TrainID trainId,
                                                                bool isTemplateOnly,
                                                                std::optional<TrainID> baseTrainId,

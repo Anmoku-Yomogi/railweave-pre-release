@@ -67,6 +67,7 @@ public:
 
     const RenderOptions& renderOptions() const { return renderOptions_; }
     void setRenderOptions(const RenderOptions& opts);
+    int fullRebuildCount() const { return fullRebuildCount_; }
 
     const core::SectionNetID& activeSectionNetId() const { return activeNetId_; }
     void setActiveSectionNetId(const core::SectionNetID& netId) { activeNetId_ = netId; }
@@ -137,6 +138,7 @@ public:
 
     void refreshAdaptiveLodNow();
     void scheduleAdaptiveLodRefresh();
+    double activeViewZoom() const;
 
     StationGraphicsItem* findStationItem(const core::StationID& id) const;
     SectionGraphicsItem* findSectionItem(const core::SectionID& id) const;
@@ -241,6 +243,7 @@ public:
 public slots:
     void rebuildFromActiveLayout();
     void applyEvents(const std::vector<railweave::core::DataChangedEvent>& events);
+    void onSceneSelectionChanged();
 
 signals:
     void toolModeChanged(EditorTool tool);
@@ -268,9 +271,6 @@ protected:
     void keyPressEvent(QKeyEvent* event) override;
     void contextMenuEvent(QGraphicsSceneContextMenuEvent* event) override;
 
-private slots:
-    void onSceneSelectionChanged();
-
 private:
     void syncSingleStation(const core::StationID& id);
     void syncSingleSection(const core::SectionID& id);
@@ -287,9 +287,9 @@ private:
                                     const QPointF& b0,
                                     const QPointF& b1,
                                     const QPointF& hit) const;
-    double activeViewZoom() const;
     QRectF activeViewportSceneRect() const;
     void syncKeyStationVisuals();
+    void syncKeyStationVisualsFor(const core::StationID& sid);
     void updateBuildLineHoverPreview(const core::StationID* hoverTargetId);
     void updateExtendLineHoverPreview(const core::StationID* hoverTargetId);
     void finishBuildLine(const std::optional<QString>& overrideName = std::nullopt);
@@ -400,6 +400,8 @@ private:
     std::vector<core::StationID> clipboardStationIds_;
 
     QTimer* lodRefreshTimer_ = nullptr;
+    int fullRebuildCount_ = 0;
+    std::unordered_set<core::StationID> lastSelectedStationIds_;
 };
 
 }  // namespace railweave::gui

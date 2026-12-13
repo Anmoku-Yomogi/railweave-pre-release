@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <unordered_map>
@@ -715,6 +716,120 @@ Point2D unitNormal2D(const Point2D& a, const Point2D& b) {
     return {-dy / len, dx / len};
 }
 
+/// 纯 C++ 2D 均匀空间网格索引，支持 AABB 投格与递增 stamp 去重查询。
+class UniformGrid {
+public:
+    explicit UniformGrid(double cellSize = 80.0)
+        : cellSize_(cellSize), invCellSize_(1.0 / cellSize) {}
+
+    void reserveBuckets(std::size_t count) {
+        cells_.reserve(count);
+    }
+
+    void insertAabb(int itemIndex, double minX, double minY, double maxX, double maxY) {
+        const int cMinX = cellCoord(minX);
+        const int cMaxX = cellCoord(maxX);
+        const int cMinY = cellCoord(minY);
+        const int cMaxY = cellCoord(maxY);
+        for (int cy = cMinY; cy <= cMaxY; ++cy) {
+            for (int cx = cMinX; cx <= cMaxX; ++cx) {
+                cells_[packKey(cx, cy)].push_back(itemIndex);
+            }
+        }
+    }
+
+    void insertSegment(int itemIndex, const Point2D& a, const Point2D& b) {
+        const double minX = std::min(a.x, b.x);
+        const double maxX = std::max(a.x, b.x);
+        const double minY = std::min(a.y, b.y);
+        const double maxY = std::max(a.y, b.y);
+        const int cMinX = cellCoord(minX);
+        const int cMaxX = cellCoord(maxX);
+        const int cMinY = cellCoord(minY);
+        const int cMaxY = cellCoord(maxY);
+        const std::int64_t spanX = static_cast<std::int64_t>(cMaxX - cMinX + 1);
+        const std::int64_t spanY = static_cast<std::int64_t>(cMaxY - cMinY + 1);
+        if (spanX * spanY <= 32) {
+            insertAabb(itemIndex, minX, minY, maxX, maxY);
+            return;
+        }
+        // 长斜线段使用网格 DDA 步进，仅投入线段实际经过的单元，避免大斜线 AABB 膨胀
+        int cx = cellCoord(a.x);
+        int cy = cellCoord(a.y);
+        const int endCx = cellCoord(b.x);
+        const int endCy = cellCoord(b.y);
+        cells_[packKey(cx, cy)].push_back(itemIndex);
+
+        const double dx = b.x - a.x;
+        const double dy = b.y - a.y;
+        const int stepX = (dx > 0.0) ? 1 : ((dx < 0.0) ? -1 : 0);
+        const int stepY = (dy > 0.0) ? 1 : ((dy < 0.0) ? -1 : 0);
+        const double tDeltaX =
+            (stepX != 0) ? (cellSize_ / std::abs(dx)) : std::numeric_limits<double>::infinity();
+        const double tDeltaY =
+            (stepY != 0) ? (cellSize_ / std::abs(dy)) : std::numeric_limits<double>::infinity();
+        double tMaxX = std::numeric_limits<double>::infinity();
+        if (stepX > 0) {
+            tMaxX = (static_cast<double>(cx + 1) * cellSize_ - a.x) / dx;
+        } else if (stepX < 0) {
+            tMaxX = (static_cast<double>(cx) * cellSize_ - a.x) / dx;
+        }
+        double tMaxY = std::numeric_limits<double>::infinity();
+        if (stepY > 0) {
+            tMaxY = (static_cast<double>(cy + 1) * cellSize_ - a.y) / dy;
+        } else if (stepY < 0) {
+            tMaxY = (static_cast<double>(cy) * cellSize_ - a.y) / dy;
+        }
+
+        const int maxSteps = static_cast<int>(spanX + spanY + 4);
+        for (int s = 0; s < maxSteps && (cx != endCx || cy != endCy); ++s) {
+            if (tMaxX < tMaxY) {
+                tMaxX += tDeltaX;
+                cx += stepX;
+            } else {
+                tMaxY += tDeltaY;
+                cy += stepY;
+            }
+            cells_[packKey(cx, cy)].push_back(itemIndex);
+        }
+    }
+
+    template <typename Fn>
+    void query(double minX, double minY, double maxX, double maxY,
+               std::vector<int>& stamps, int& curStamp, Fn&& fn) const {
+        ++curStamp;
+        const int cMinX = cellCoord(minX);
+        const int cMaxX = cellCoord(maxX);
+        const int cMinY = cellCoord(minY);
+        const int cMaxY = cellCoord(maxY);
+        for (int cy = cMinY; cy <= cMaxY; ++cy) {
+            for (int cx = cMinX; cx <= cMaxX; ++cx) {
+                auto it = cells_.find(packKey(cx, cy));
+                if (it == cells_.end()) continue;
+                for (int idx : it->second) {
+                    if (stamps[static_cast<std::size_t>(idx)] == curStamp) continue;
+                    stamps[static_cast<std::size_t>(idx)] = curStamp;
+                    fn(idx);
+                }
+            }
+        }
+    }
+
+private:
+    static std::int64_t packKey(int cx, int cy) {
+        return (static_cast<std::int64_t>(cx) << 32) ^
+               static_cast<std::int64_t>(static_cast<std::uint32_t>(cy));
+    }
+
+    int cellCoord(double v) const {
+        return static_cast<int>(std::floor(v * invCellSize_));
+    }
+
+    double cellSize_ = 80.0;
+    double invCellSize_ = 1.0 / 80.0;
+    std::unordered_map<std::int64_t, std::vector<int>> cells_;
+};
+
 }  // namespace
 
 std::unique_ptr<EditorCommand> LayoutFormatter::buildAutoLayoutLabelsCommand(
@@ -745,7 +860,8 @@ std::unique_ptr<EditorCommand> LayoutFormatter::buildAutoLayoutLabelsCommand(
 
     std::vector<LabelNodeInfo> allNodes;
     allNodes.reserve(nl->stationLayouts.size());
-    std::unordered_map<StationID, Rect2D> dotRects;
+    std::vector<std::pair<StationID, Rect2D>> dotEntries;
+    dotEntries.reserve(nl->stationLayouts.size());
     std::vector<Rect2D> fixedLabelRects;
 
     for (const auto& [sid, sl] : nl->stationLayouts) {
@@ -775,8 +891,8 @@ std::unique_ptr<EditorCommand> LayoutFormatter::buildAutoLayoutLabelsCommand(
         info.degree = doc.railwayNetwork.getConnectedSections(sid).size();
         info.isTarget = isTarget;
 
-        dotRects[sid] = Rect2D{sl.pos.x - r - 4.0, sl.pos.y - r - 4.0,
-                               sl.pos.x + r + 4.0, sl.pos.y + r + 4.0};
+        dotEntries.emplace_back(sid, Rect2D{sl.pos.x - r - 4.0, sl.pos.y - r - 4.0,
+                                            sl.pos.x + r + 4.0, sl.pos.y + r + 4.0});
         if (!isTarget) {
             fixedLabelRects.push_back(Rect2D{
                 sl.pos.x + sl.labelOffset.x - 2.0,
@@ -792,6 +908,7 @@ std::unique_ptr<EditorCommand> LayoutFormatter::buildAutoLayoutLabelsCommand(
 
     // 收集可见区间几何折线供避让打分
     std::vector<Segment2D> segments;
+    segments.reserve(nl->sectionLayouts.size());
     for (const auto& [secId, scl] : nl->sectionLayouts) {
         if (!scl.visible) continue;
         const Section* sec = doc.railwayNetwork.getSection(secId);
@@ -843,6 +960,7 @@ std::unique_ptr<EditorCommand> LayoutFormatter::buildAutoLayoutLabelsCommand(
     }
 
     std::vector<LabelNodeInfo*> targets;
+    targets.reserve(allNodes.size());
     for (auto& n : allNodes) {
         if (n.isTarget) targets.push_back(&n);
     }
@@ -864,11 +982,49 @@ std::unique_ptr<EditorCommand> LayoutFormatter::buildAutoLayoutLabelsCommand(
         return a->id < b->id;
     });
 
-    std::vector<Rect2D> placedLabels = fixedLabelRects;
-    placedLabels.reserve(fixedLabelRects.size() + targets.size());
-    std::unordered_map<StationID, Offset2D> nextOffsets;
+    // 构建三类 2D 均匀空间网格（cellSize = 80.0）
+    constexpr double kCellSize = 80.0;
+    UniformGrid labelGrid(kCellSize);
+    UniformGrid dotGrid(kCellSize);
+    UniformGrid segGrid(kCellSize);
+    labelGrid.reserveBuckets(fixedLabelRects.size() + targets.size());
+    dotGrid.reserveBuckets(dotEntries.size());
+    segGrid.reserveBuckets(segments.size());
 
-    const std::array<double, 7> kGaps = {8.0, 20.0, 34.0, 52.0, 74.0, 98.0, 126.0};
+    std::vector<Rect2D> placedLabels;
+    placedLabels.reserve(fixedLabelRects.size() + targets.size());
+    for (const auto& r : fixedLabelRects) {
+        const int idx = static_cast<int>(placedLabels.size());
+        placedLabels.push_back(r);
+        labelGrid.insertAabb(idx, r.left, r.top, r.right, r.bottom);
+    }
+    for (std::size_t i = 0; i < dotEntries.size(); ++i) {
+        const Rect2D& dr = dotEntries[i].second;
+        dotGrid.insertAabb(static_cast<int>(i), dr.left, dr.top, dr.right, dr.bottom);
+    }
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        segGrid.insertSegment(static_cast<int>(i), segments[i].a, segments[i].b);
+    }
+
+    std::vector<int> labelStamps(fixedLabelRects.size() + targets.size(), 0);
+    std::vector<int> dotStamps(dotEntries.size(), 0);
+    std::vector<int> segStamps(segments.size(), 0);
+    int labelCurStamp = 0;
+    int dotCurStamp = 0;
+    int segCurStamp = 0;
+
+    std::vector<std::pair<StationID, Offset2D>> moves;
+    moves.reserve(targets.size());
+
+    constexpr std::array<double, 4> kGaps = {8.0, 18.0, 30.0, 44.0};
+    constexpr double kMaxOffsetDist = 84.5;
+
+    struct CandOffset {
+        double dx = 0.0;
+        double dy = 0.0;
+        double dirBias = 0.0;
+    };
+
     for (const LabelNodeInfo* node : targets) {
         const double r = node->dotRadius;
         const double w = node->labelW;
@@ -881,12 +1037,7 @@ std::unique_ptr<EditorCommand> LayoutFormatter::buildAutoLayoutLabelsCommand(
         for (std::size_t gi = 0; gi < kGaps.size(); ++gi) {
             const double gap = kGaps[gi];
             const double d = r + gap;
-            struct CandOffset {
-                double dx = 0.0;
-                double dy = 0.0;
-                double dirBias = 0.0;
-            };
-            std::vector<CandOffset> cands = {
+            std::array<CandOffset, 12> cands{{
                 {r + gap * 0.7, -h - gap * 0.45, 0.0},          // NE (默认右上)
                 {r + gap * 0.7, gap * 0.45, 0.4},               // SE
                 {-w * 0.5, -d - h, 0.6},                        // N
@@ -895,79 +1046,105 @@ std::unique_ptr<EditorCommand> LayoutFormatter::buildAutoLayoutLabelsCommand(
                 {-d - w, -h * 0.5, 1.2},                        // W
                 {-w - r - gap * 0.6, -h - gap * 0.45, 1.4},     // NW
                 {-w - r - gap * 0.6, gap * 0.45, 1.6},          // SW
-            };
-            if (gi >= 1) {
-                // 外圈补充水平与垂直错位微调，便于三叉/密集站链向空白象限避让
-                cands.push_back({-w * 0.5 - 28.0, -d - h, 2.0});
-                cands.push_back({-w * 0.5 + 28.0, -d - h, 2.0});
-                cands.push_back({-w * 0.5 - 28.0, d, 2.2});
-                cands.push_back({-w * 0.5 + 28.0, d, 2.2});
-                cands.push_back({-d - w, -h - 14.0, 2.4});
-                cands.push_back({-d - w, 14.0, 2.4});
-            }
+                {-w * 0.2, -d - h, 1.8},                        // NNE 温和微偏
+                {-w * 0.8, -d - h, 1.9},                        // NNW 温和微偏
+                {-w * 0.2, d, 2.0},                             // SSE 温和微偏
+                {-w * 0.8, d, 2.1},                             // SSW 温和微偏
+            }};
+            const std::size_t candCount = (gi == 0) ? 8 : 12;
+            const double ringPenalty = static_cast<double>(gi * gi) * 120.0;
+            bool foundPerfectInRing = false;
 
-            for (const auto& c : cands) {
-                const Rect2D rect{node->pos.x + c.dx - 2.0, node->pos.y + c.dy - 2.0,
-                                  node->pos.x + c.dx + w, node->pos.y + c.dy + h};
-                double score = static_cast<double>(gi) * 42.0 + c.dirBias * 6.0;
-
-                // 1. 与已放置标签重叠（高权重罚分，含 6px 安全间距）
-                for (const auto& otherRect : placedLabels) {
-                    if (rect.intersects(otherRect, 6.0)) {
-                        const double area = rect.intersectionArea(otherRect, 6.0);
-                        score += 18000.0 + area * 80.0;
-                    }
-                }
-
-                // 2. 与站点圆点/菱形重叠
-                for (const auto& [stId, dotRect] : dotRects) {
-                    const double extraPad = (stId == node->id) ? 2.0 : 5.0;
-                    if (rect.intersects(dotRect, extraPad)) {
-                        score += 4000.0 + rect.intersectionArea(dotRect, extraPad) * 35.0;
-                    }
-                }
-
-                // 3. 与物理区间线段穿插
-                for (const auto& seg : segments) {
-                    if (segmentIntersectsRect(seg.a, seg.b, rect)) {
-                        const bool incident = (seg.stA == node->id || seg.stB == node->id);
-                        score += incident ? 280.0 : 180.0;
+            for (std::size_t ci = 0; ci < candCount; ++ci) {
+                double dx = cands[ci].dx;
+                double dy = cands[ci].dy;
+                const double offDist = std::hypot(dx, dy);
+                if (offDist > kMaxOffsetDist) {
+                    if (gi == 0) {
+                        const double scale = kMaxOffsetDist / offDist;
+                        dx *= scale;
+                        dy *= scale;
                     } else {
-                        const Point2D center{(rect.left + rect.right) * 0.5,
-                                             (rect.top + rect.bottom) * 0.5};
-                        if (pointSegmentDistanceSq(center, seg.a, seg.b) < 144.0) {
-                            score += 18.0;
-                        }
+                        continue;
                     }
                 }
+
+                const Rect2D rect{node->pos.x + dx - 2.0, node->pos.y + dy - 2.0,
+                                  node->pos.x + dx + w, node->pos.y + dy + h};
+                double score = ringPenalty + cands[ci].dirBias * 6.0;
+                int labelOverlap = 0;
+                int dotOverlap = 0;
+                int segHits = 0;
+
+                // 1. 与已放置标签重叠（空间网格局部查询，含 6px 安全间距）
+                labelGrid.query(
+                    rect.left - 6.0, rect.top - 6.0, rect.right + 6.0, rect.bottom + 6.0,
+                    labelStamps, labelCurStamp, [&](int idx) {
+                        const Rect2D& otherRect = placedLabels[static_cast<std::size_t>(idx)];
+                        if (rect.intersects(otherRect, 6.0)) {
+                            ++labelOverlap;
+                            score += 18000.0 + rect.intersectionArea(otherRect, 6.0) * 80.0;
+                        }
+                    });
+
+                // 2. 与站点圆点/菱形重叠（空间网格局部查询）
+                dotGrid.query(
+                    rect.left - 5.0, rect.top - 5.0, rect.right + 5.0, rect.bottom + 5.0,
+                    dotStamps, dotCurStamp, [&](int idx) {
+                        const auto& entry = dotEntries[static_cast<std::size_t>(idx)];
+                        const double extraPad = (entry.first == node->id) ? 2.0 : 5.0;
+                        if (rect.intersects(entry.second, extraPad)) {
+                            ++dotOverlap;
+                            score += 4000.0 + rect.intersectionArea(entry.second, extraPad) * 35.0;
+                        }
+                    });
+
+                // 3. 与物理区间线段穿插（空间网格局部查询，适度降低非相连轨道线罚分防甩飞）
+                const Point2D center{(rect.left + rect.right) * 0.5,
+                                     (rect.top + rect.bottom) * 0.5};
+                segGrid.query(
+                    rect.left - 12.0, rect.top - 12.0, rect.right + 12.0, rect.bottom + 12.0,
+                    segStamps, segCurStamp, [&](int idx) {
+                        const Segment2D& seg = segments[static_cast<std::size_t>(idx)];
+                        if (segmentIntersectsRect(seg.a, seg.b, rect)) {
+                            ++segHits;
+                            const bool incident = (seg.stA == node->id || seg.stB == node->id);
+                            score += incident ? 160.0 : 90.0;
+                        } else if (pointSegmentDistanceSq(center, seg.a, seg.b) < 144.0) {
+                            score += 12.0;
+                        }
+                    });
 
                 // 4. 接近现有标签位置作为微弱平局打破项
-                const double distOld =
-                    std::hypot(c.dx - node->curOffset.x, c.dy - node->curOffset.y);
-                score += distOld * 0.05;
+                score += std::hypot(dx - node->curOffset.x, dy - node->curOffset.y) * 0.05;
 
                 if (score < bestScore) {
                     bestScore = score;
-                    bestOffset = Offset2D{c.dx, c.dy};
+                    bestOffset = Offset2D{dx, dy};
                     bestRect = rect;
                 }
+                if (labelOverlap == 0 && dotOverlap == 0 && segHits == 0) {
+                    foundPerfectInRing = true;
+                }
+            }
+
+            if (foundPerfectInRing) {
+                break;
             }
         }
 
+        const int newIdx = static_cast<int>(placedLabels.size());
         placedLabels.push_back(bestRect);
-        nextOffsets[node->id] = bestOffset;
-    }
+        labelGrid.insertAabb(newIdx, bestRect.left, bestRect.top, bestRect.right, bestRect.bottom);
 
-    auto macro = std::make_unique<MacroCommand>("自动排版站名标签");
-    for (const LabelNodeInfo* node : targets) {
-        const Offset2D& chosen = nextOffsets.at(node->id);
-        if (std::hypot(chosen.x - node->curOffset.x, chosen.y - node->curOffset.y) > 0.5) {
-            macro->addCommand(std::make_unique<MoveStationLabelCommand>(layoutId, node->id, chosen));
+        if (std::hypot(bestOffset.x - node->curOffset.x, bestOffset.y - node->curOffset.y) > 0.5) {
+            moves.emplace_back(node->id, bestOffset);
         }
     }
 
-    if (macro->isEmpty()) return nullptr;
-    return macro;
+    if (moves.empty()) return nullptr;
+    return std::make_unique<BatchMoveStationLabelsCommand>(
+        layoutId, std::move(moves), "自动排版站名标签");
 }
 
 }  // namespace railweave::app
