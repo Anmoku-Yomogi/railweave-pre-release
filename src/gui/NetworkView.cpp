@@ -14,6 +14,7 @@
 #include <QPlainTextEdit>
 #include <QResizeEvent>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QTextEdit>
 #include <QTimer>
 #include <QWheelEvent>
@@ -49,7 +50,7 @@ NetworkView::NetworkView(NetworkScene* scene, QtSessionBridge* bridge, QWidget* 
     : QGraphicsView(scene, parent), networkScene_(scene), bridge_(bridge) {
     setRenderHint(QPainter::Antialiasing, true);
     setRenderHint(QPainter::TextAntialiasing, true);
-    setViewportUpdateMode(FullViewportUpdate);
+    setViewportUpdateMode(SmartViewportUpdate);
     setTransformationAnchor(AnchorUnderMouse);
     setResizeAnchor(AnchorViewCenter);
     setDragMode(RubberBandDrag);
@@ -114,7 +115,7 @@ void NetworkView::zoomBy(double factor) {
     const double applied = next / cur;
     scale(applied, applied);
     syncDragModeForState();
-    if (networkScene_) networkScene_->refreshAdaptiveLodNow();
+    if (networkScene_) networkScene_->scheduleAdaptiveLodRefresh();
     emit zoomChanged(currentZoom());
     emit viewportChanged();
 }
@@ -181,16 +182,32 @@ void NetworkView::centerOnEntity(const core::StationID& stationId) {
     if (!networkScene_) return;
     if (auto* stItem = networkScene_->findStationItem(stationId)) {
         centerOn(stItem);
-        scene()->clearSelection();
-        stItem->setSelected(true);
+        const auto prevSel = scene()->selectedItems();
+        const bool alreadyOnlySelected = (prevSel.size() == 1 && prevSel.front() == stItem);
+        if (!alreadyOnlySelected) {
+            {
+                QSignalBlocker blocker(scene());
+                scene()->clearSelection();
+                stItem->setSelected(true);
+            }
+            networkScene_->onSceneSelectionChanged();
+        }
         networkScene_->refreshAdaptiveLodNow();
         emit viewportChanged();
         return;
     }
     if (auto* secItem = networkScene_->findSectionItem(stationId)) {
         centerOn(secItem);
-        scene()->clearSelection();
-        secItem->setSelected(true);
+        const auto prevSel = scene()->selectedItems();
+        const bool alreadyOnlySelected = (prevSel.size() == 1 && prevSel.front() == secItem);
+        if (!alreadyOnlySelected) {
+            {
+                QSignalBlocker blocker(scene());
+                scene()->clearSelection();
+                secItem->setSelected(true);
+            }
+            networkScene_->onSceneSelectionChanged();
+        }
         networkScene_->refreshAdaptiveLodNow();
         emit viewportChanged();
     }

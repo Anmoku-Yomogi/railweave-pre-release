@@ -7,6 +7,7 @@
 #include "core/Validation.h"
 
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -1085,6 +1086,117 @@ void testDistinctLineColorsParentInheritanceAndPersistence() {
            "#123456");
 }
 
+void testAutoLayoutLabelsLargeNetworkBenchmarkAndBounds() {
+    ProjectDocument doc;
+    NetworkLayout lay;
+    lay.id = "lay_bench";
+    lay.name = "千站压测布局";
+
+    // 1. 构造 1,600 站：其中前 200 站为 20x10 极端密集都市集群（间距仅 18~22 场景单位），
+    //    其余 1,400 站为 40x35 城际路网（间距 140 场景单位）。
+    std::unordered_map<StationID, Offset2D> initialOffsets;
+    initialOffsets.reserve(1600);
+
+    for (int i = 0; i < 200; ++i) {
+        const int gx = i % 20;
+        const int gy = i / 20;
+        const StationID sid = "dense_" + std::to_string(i);
+        Station st;
+        st.id = sid;
+        st.name = "都心" + std::to_string(i) + "站";
+        st.level = (i % 7 == 0) ? 8 : (i % 5);
+        st.kind = (i % 19 == 0) ? StationKind::SignalBox : StationKind::Station;
+        assert(doc.railwayNetwork.addStation(std::move(st)).success);
+
+        const Point2D pos{gx * 20.0 + ((gy % 2) * 3.0), gy * 18.0};
+        const Offset2D origOff{10.0, -28.0};
+        lay.stationLayouts.emplace(sid, StationLayout{sid, pos, origOff, true, false});
+        initialOffsets.emplace(sid, origOff);
+    }
+
+    for (int i = 0; i < 1400; ++i) {
+        const int gx = i % 40;
+        const int gy = i / 40;
+        const StationID sid = "reg_" + std::to_string(i);
+        Station st;
+        st.id = sid;
+        st.name = "城际" + std::to_string(i) + "站";
+        st.level = (i % 11 == 0) ? 7 : (i % 6);
+        st.kind = (i % 23 == 0) ? StationKind::SignalBox : StationKind::Station;
+        assert(doc.railwayNetwork.addStation(std::move(st)).success);
+
+        const Point2D pos{600.0 + gx * 140.0, gy * 140.0};
+        const Offset2D origOff{10.0, -28.0};
+        lay.stationLayouts.emplace(sid, StationLayout{sid, pos, origOff, true, false});
+        initialOffsets.emplace(sid, origOff);
+    }
+
+    // 2. 构造 2,600 条物理区间（密集区网格 + 城际网格）
+    int secCounter = 0;
+    auto addSec = [&](const StationID& a, const StationID& b) {
+        if (secCounter >= 2600) return;
+        const SectionID secId = "bsec_" + std::to_string(secCounter++);
+        Section sec;
+        sec.id = secId;
+        sec.name = secId;
+        sec.startStationId = a;
+        sec.endStationId = b;
+        sec.direction = SectionDirection::Bidirectional;
+        sec.sectionNetId = RailwayNetwork::kDefaultNetId;
+        assert(doc.railwayNetwork.addSection(std::move(sec)).success);
+        lay.sectionLayouts.emplace(secId, SectionLayout{secId, {}, 0.0, "#E60033", true});
+    };
+
+    for (int i = 0; i < 200; ++i) {
+        const int gx = i % 20;
+        const int gy = i / 20;
+        const StationID cur = "dense_" + std::to_string(i);
+        if (gx + 1 < 20) addSec(cur, "dense_" + std::to_string(i + 1));
+        if (gy + 1 < 10) addSec(cur, "dense_" + std::to_string(i + 20));
+    }
+    for (int i = 0; i < 1400 && secCounter < 2600; ++i) {
+        const int gx = i % 40;
+        const int gy = i / 40;
+        const StationID cur = "reg_" + std::to_string(i);
+        if (gx + 1 < 40) addSec(cur, "reg_" + std::to_string(i + 1));
+        if (gy + 1 < 35) addSec(cur, "reg_" + std::to_string(i + 40));
+    }
+    assert(doc.railwayNetwork.stations().size() == 1600);
+    assert(doc.railwayNetwork.sections().size() == 2600);
+
+    doc.networkLayouts.emplace(lay.id, std::move(lay));
+    ProjectSession session;
+    session.loadDocument(std::move(doc), false);
+    const LayoutID layId = session.activeLayoutId();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto cmd = LayoutFormatter::buildAutoLayoutLabelsCommand(session.document(), layId);
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+    std::cout << "[Perf] 1600-station auto label layout completed in " << elapsedMs << " ms\n";
+    assert(cmd != nullptr);
+    assert(elapsedMs < 300);
+
+    assert(session.execute(std::move(cmd), false).success);
+    const NetworkLayout* afterLay = session.activeLayout();
+    assert(afterLay != nullptr && afterLay->stationLayouts.size() == 1600);
+    for (const auto& [sid, sl] : afterLay->stationLayouts) {
+        const double dist = std::hypot(sl.labelOffset.x, sl.labelOffset.y);
+        assert(dist <= 85.0);
+    }
+
+    // 单步撤销必须 100% 精准还原全部 1,600 站原偏移
+    assert(session.undo().success);
+    const NetworkLayout* undoLay = session.activeLayout();
+    assert(undoLay != nullptr && undoLay->stationLayouts.size() == 1600);
+    for (const auto& [sid, origOff] : initialOffsets) {
+        const auto& restored = undoLay->stationLayouts.at(sid).labelOffset;
+        assert(std::abs(restored.x - origOff.x) < 1e-6);
+        assert(std::abs(restored.y - origOff.y) < 1e-6);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1101,6 +1213,7 @@ int main() {
     testLineReverseMaintenanceAndZeroDriftFormatting();
     testQuadTrackDeletionRecenterAndStationKindConvert();
     testDistinctLineColorsParentInheritanceAndPersistence();
+    testAutoLayoutLabelsLargeNetworkBenchmarkAndBounds();
     std::cout << "All Phase 2 App tests passed!\n";
     return 0;
 }

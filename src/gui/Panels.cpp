@@ -29,6 +29,7 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QShowEvent>
 #include <QStackedWidget>
 #include <QTableWidget>
 #include <QTextEdit>
@@ -264,8 +265,13 @@ void SecondaryManagerDrawer::openPage(DrawerPage page) {
     currentPage_ = page;
     titleLabel_->setText(drawerTitleFor(page));
     stack_->setCurrentIndex(static_cast<int>(page));
-    refreshAll();
     show();
+    refreshCurrentPageIfDirty();
+}
+
+void SecondaryManagerDrawer::showEvent(QShowEvent* event) {
+    QFrame::showEvent(event);
+    refreshCurrentPageIfDirty();
 }
 
 void SecondaryManagerDrawer::buildStationsPage() {
@@ -290,15 +296,27 @@ void SecondaryManagerDrawer::buildStationsPage() {
     cfgBtn->setToolTip(QStringLiteral("配置车站规模等级名称 (0–10)"));
     layout->addWidget(cfgBtn);
 
-    connect(stSearchEdit_, &QLineEdit::textChanged, this, &SecondaryManagerDrawer::refreshStations);
+    stSearchDebounceTimer_ = new QTimer(this);
+    stSearchDebounceTimer_->setSingleShot(true);
+    stSearchDebounceTimer_->setInterval(150);
+    connect(stSearchDebounceTimer_, &QTimer::timeout, this,
+            &SecondaryManagerDrawer::refreshStations);
+
+    connect(stSearchEdit_, &QLineEdit::textChanged, this,
+            [this](const QString&) { stSearchDebounceTimer_->start(); });
     connect(stSortCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
             &SecondaryManagerDrawer::refreshStations);
     connect(stList_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
         if (!item) return;
         const QString id = item->data(Qt::UserRole).toString();
+        const bool hasHighlight =
+            activeHighlightLineId_.has_value() || activeHighlightNetId_.has_value() ||
+            (scene_ && (scene_->renderOptions().highlightedLineId.has_value() ||
+                        scene_->renderOptions().highlightedNetId.has_value()));
+        if (hasHighlight) {
+            clearHighlightSelection();
+        }
         if (scene_) scene_->selectEntities({QtSessionBridge::fromQString(id)}, {});
-        emit highlightLineChanged(std::nullopt);
-        emit highlightNetChanged(std::nullopt);
         emit entitySelected(TreeEntityKind::Station, id);
     });
     connect(stList_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
@@ -328,13 +346,25 @@ void SecondaryManagerDrawer::buildSectionsPage() {
     secList_ = new QListWidget(page);
     layout->addWidget(secList_, 1);
 
-    connect(secSearchEdit_, &QLineEdit::textChanged, this, &SecondaryManagerDrawer::refreshSections);
+    secSearchDebounceTimer_ = new QTimer(this);
+    secSearchDebounceTimer_->setSingleShot(true);
+    secSearchDebounceTimer_->setInterval(150);
+    connect(secSearchDebounceTimer_, &QTimer::timeout, this,
+            &SecondaryManagerDrawer::refreshSections);
+
+    connect(secSearchEdit_, &QLineEdit::textChanged, this,
+            [this](const QString&) { secSearchDebounceTimer_->start(); });
     connect(secList_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
         if (!item) return;
         const QString id = item->data(Qt::UserRole).toString();
+        const bool hasHighlight =
+            activeHighlightLineId_.has_value() || activeHighlightNetId_.has_value() ||
+            (scene_ && (scene_->renderOptions().highlightedLineId.has_value() ||
+                        scene_->renderOptions().highlightedNetId.has_value()));
+        if (hasHighlight) {
+            clearHighlightSelection();
+        }
         if (scene_) scene_->selectEntities({}, {QtSessionBridge::fromQString(id)});
-        emit highlightLineChanged(std::nullopt);
-        emit highlightNetChanged(std::nullopt);
         emit entitySelected(TreeEntityKind::Section, id);
     });
     connect(secList_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
@@ -764,26 +794,53 @@ void SecondaryManagerDrawer::buildHistoryPage() {
 }
 
 void SecondaryManagerDrawer::refreshAll() {
-    refreshStations();
-    refreshSections();
-    refreshLines();
-    refreshSectionNets();
-    refreshLayouts();
-    refreshHistory();
-    if (routePanel_) routePanel_->refresh();
-    if (trainTypesPage_) trainTypesPage_->refresh();
-    if (trainsPage_) trainsPage_->refresh();
-    if (stationTimetablePage_) stationTimetablePage_->refresh();
+    stationsDirty_ = true;
+    sectionsDirty_ = true;
+    linesDirty_ = true;
+    sectionNetsDirty_ = true;
+    layoutsDirty_ = true;
+    historyDirty_ = true;
+    if (isVisible()) {
+        refreshCurrentPageIfDirty();
+    }
+}
+
+void SecondaryManagerDrawer::refreshCurrentPageIfDirty() {
+    switch (currentPage_) {
+        case DrawerPage::Stations:
+            if (stationsDirty_) refreshStations();
+            break;
+        case DrawerPage::Sections:
+            if (sectionsDirty_) refreshSections();
+            break;
+        case DrawerPage::Lines:
+            if (linesDirty_) refreshLines();
+            break;
+        case DrawerPage::SectionNets:
+            if (sectionNetsDirty_) refreshSectionNets();
+            break;
+        case DrawerPage::Layouts:
+            if (layoutsDirty_) refreshLayouts();
+            break;
+        case DrawerPage::History:
+            if (historyDirty_) refreshHistory();
+            break;
+        default:
+            break;
+    }
 }
 
 void SecondaryManagerDrawer::refreshStations() {
     if (!bridge_) return;
+    stationsDirty_ = false;
+    stList_->setUpdatesEnabled(false);
     stList_->clear();
     const auto& net = bridge_->document().railwayNetwork;
     const QString filter = stSearchEdit_->text().trimmed().toLower();
     const bool sortByLevel = (stSortCombo_->currentData().toInt() == 1);
 
     std::vector<const core::Station*> stations;
+    stations.reserve(net.stations().size());
     for (const auto& [_, st] : net.stations()) stations.push_back(&st);
     std::sort(stations.begin(), stations.end(),
               [sortByLevel](const core::Station* a, const core::Station* b) {
@@ -814,15 +871,19 @@ void SecondaryManagerDrawer::refreshStations() {
         auto* item = new QListWidgetItem(text, stList_);
         item->setData(Qt::UserRole, QtSessionBridge::toQString(st->id));
     }
+    stList_->setUpdatesEnabled(true);
 }
 
 void SecondaryManagerDrawer::refreshSections() {
     if (!bridge_) return;
+    sectionsDirty_ = false;
+    secList_->setUpdatesEnabled(false);
     secList_->clear();
     const auto& net = bridge_->document().railwayNetwork;
     const QString filter = secSearchEdit_->text().trimmed().toLower();
 
     std::vector<const core::Section*> sections;
+    sections.reserve(net.sections().size());
     for (const auto& [_, sec] : net.sections()) sections.push_back(&sec);
     std::sort(sections.begin(), sections.end(), [](const core::Section* a, const core::Section* b) {
         return a->id < b->id;
@@ -848,6 +909,7 @@ void SecondaryManagerDrawer::refreshSections() {
         auto* item = new QListWidgetItem(title, secList_);
         item->setData(Qt::UserRole, QtSessionBridge::toQString(sec->id));
     }
+    secList_->setUpdatesEnabled(true);
 }
 
 bool SecondaryManagerDrawer::reparentLine(const core::LineID& childId,
@@ -900,6 +962,8 @@ bool SecondaryManagerDrawer::reparentLine(const core::LineID& childId,
 
 void SecondaryManagerDrawer::refreshLines() {
     if (!bridge_) return;
+    linesDirty_ = false;
+    lineTree_->setUpdatesEnabled(false);
     lineTree_->clear();
     const auto& doc = bridge_->document();
     const auto& net = doc.railwayNetwork;
@@ -957,10 +1021,13 @@ void SecondaryManagerDrawer::refreshLines() {
         }
     }
     lineTree_->expandAll();
+    lineTree_->setUpdatesEnabled(true);
 }
 
 void SecondaryManagerDrawer::refreshSectionNets() {
     if (!bridge_) return;
+    sectionNetsDirty_ = false;
+    netList_->setUpdatesEnabled(false);
     netList_->clear();
     const auto& net = bridge_->document().railwayNetwork;
 
@@ -979,10 +1046,12 @@ void SecondaryManagerDrawer::refreshSectionNets() {
         auto* item = new QListWidgetItem(text, netList_);
         item->setData(Qt::UserRole, QtSessionBridge::toQString(sn->id));
     }
+    netList_->setUpdatesEnabled(true);
 }
 
 void SecondaryManagerDrawer::refreshLayouts() {
     if (!bridge_) return;
+    layoutsDirty_ = false;
     populating_ = true;
     const auto& doc = bridge_->document();
 
@@ -1005,6 +1074,7 @@ void SecondaryManagerDrawer::refreshLayouts() {
         snapGridCheck_->setChecked(nl->layoutConfig.snapToGrid);
         gridSizeSpin_->setValue(nl->layoutConfig.gridSize);
 
+        missingEntitiesList_->setUpdatesEnabled(false);
         missingEntitiesList_->clear();
         for (const auto& [sid, st] : doc.railwayNetwork.stations()) {
             auto it = nl->stationLayouts.find(sid);
@@ -1028,10 +1098,12 @@ void SecondaryManagerDrawer::refreshLayouts() {
                 item->setData(Qt::UserRole + 1, QtSessionBridge::toQString(secId));
             }
         }
+        missingEntitiesList_->setUpdatesEnabled(true);
     }
 
     const auto hidden = scene_ ? scene_->renderOptions().hiddenNets
                                : std::unordered_set<core::SectionNetID>{};
+    netFilterList_->setUpdatesEnabled(false);
     netFilterList_->clear();
     for (const auto& [nid, sn] : doc.railwayNetwork.sectionNets()) {
         auto* item = new QListWidgetItem(QtSessionBridge::toQString(sn.name), netFilterList_);
@@ -1039,6 +1111,7 @@ void SecondaryManagerDrawer::refreshLayouts() {
         item->setCheckState(hidden.count(nid) > 0 ? Qt::Unchecked : Qt::Checked);
         item->setData(Qt::UserRole, QtSessionBridge::toQString(nid));
     }
+    netFilterList_->setUpdatesEnabled(true);
 
     populating_ = false;
 }
@@ -1129,6 +1202,12 @@ void SecondaryManagerDrawer::setValidationResults(
 
 void SecondaryManagerDrawer::refreshHistory() {
     if (!bridge_) return;
+    if (!isVisible() || currentPage_ != DrawerPage::History) {
+        historyDirty_ = true;
+        return;
+    }
+    historyDirty_ = false;
+    historyList_->setUpdatesEnabled(false);
     historyList_->clear();
     const auto descs = bridge_->session().historyDescriptions();
     const std::size_t cur = bridge_->session().currentHistoryIndex();
@@ -1148,6 +1227,7 @@ void SecondaryManagerDrawer::refreshHistory() {
         addRow(QStringLiteral("%1. %2").arg(i + 1).arg(QtSessionBridge::toQString(descs[i])),
                cur == (i + 1), (i + 1) > cur);
     }
+    historyList_->setUpdatesEnabled(true);
 }
 
 // ============================================================================

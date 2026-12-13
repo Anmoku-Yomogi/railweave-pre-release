@@ -3,6 +3,7 @@
 #include "core/Data.h"
 
 #include <QColor>
+#include <QFont>
 #include <QGraphicsEllipseItem>
 #include <QGraphicsItem>
 #include <QPainterPath>
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -108,6 +110,7 @@ struct RenderOptions {
     ColoringMode coloringMode = ColoringMode::ByLine;
     bool scaleStationByLevel = true;
     bool showStationNames = true;
+    bool showLabelLeaderLines = true;
     bool showLineNames = true;
     bool showSignalBoxes = true;
     bool showSignalBoxNames = true;
@@ -118,7 +121,38 @@ struct RenderOptions {
     std::unordered_set<core::LineID> hiddenLines;
     std::optional<core::LineID> highlightedLineId;
     std::optional<core::SectionNetID> highlightedNetId;
+
+    bool operator==(const RenderOptions& o) const {
+        return coloringMode == o.coloringMode &&
+               scaleStationByLevel == o.scaleStationByLevel &&
+               showStationNames == o.showStationNames &&
+               showLabelLeaderLines == o.showLabelLeaderLines &&
+               showLineNames == o.showLineNames &&
+               showSignalBoxes == o.showSignalBoxes &&
+               showSignalBoxNames == o.showSignalBoxNames &&
+               abbreviateSignalBoxNames == o.abbreviateSignalBoxNames &&
+               adaptiveLod == o.adaptiveLod &&
+               lodConfig == o.lodConfig &&
+               hiddenNets == o.hiddenNets &&
+               hiddenLines == o.hiddenLines &&
+               highlightedLineId == o.highlightedLineId &&
+               highlightedNetId == o.highlightedNetId;
+    }
+
+    bool operator!=(const RenderOptions& o) const { return !(*this == o); }
 };
+
+/// 预建渲染筛选与线路归属索引缓存（单次 O(L × |line|) 构建，供批量 syncFromModel 达到 O(1) 查找）。
+struct RenderFilterCache {
+    std::unordered_map<core::StationID, std::vector<core::LineID>> stationLines;
+    std::unordered_map<core::SectionID, std::vector<core::LineID>> sectionLines;
+    std::unordered_set<core::StationID> hiddenStations;
+    std::unordered_set<core::SectionID> hiddenSections;
+    std::unordered_map<core::SectionID, core::LineID> primaryLineBySection;
+};
+
+RenderFilterCache buildRenderFilterCache(const core::ProjectDocument& doc,
+                                         const RenderOptions& opts);
 
 /// 判断指定物理区间/节点是否在当前线路多选显示筛选下被隐藏。
 bool isSectionHiddenByLineFilter(const core::RailwayNetwork& net,
@@ -139,30 +173,59 @@ public:
     void setVisualTier(StationVisualTier tier);
     void setMidMaxZoom(double midMaxZoom);
     void setCurrentZoom(double zoom);
+    void setLeaderLineEnabled(bool enabled);
     bool isSignalBoxStyle() const { return isSignalBox_; }
     bool isAdaptiveLod() const { return adaptiveLod_; }
     bool isEffectiveAdaptiveLod() const;
+    bool leaderLineEnabled() const { return leaderLineEnabled_; }
     const QString& titleText() const { return title_; }
     const QString& subtitleText() const { return subtitle_; }
+    QRectF textRect() const { return textBounds_; }
 
     QRectF boundingRect() const override { return bounds_; }
     void paint(QPainter* painter,
                const QStyleOptionGraphicsItem* option,
                QWidget* widget) override;
 
+protected:
+    QVariant itemChange(GraphicsItemChange change, const QVariant& value) override;
+
 private:
+    struct LeaderLineGeom {
+        bool active = false;
+        QPointF start;
+        QPointF end;
+    };
+
+    void ensureMetricsCache() const;
     void recomputeBounds();
     void syncEffectiveAdaptiveState();
+    LeaderLineGeom computeLeaderLine(const QPointF& push) const;
 
     StationGraphicsItem* parentStation_ = nullptr;
     QString title_;
     QString subtitle_;
     bool isSignalBox_ = false;
     bool adaptiveLod_ = true;
+    bool leaderLineEnabled_ = true;
     StationVisualTier visualTier_ = StationVisualTier::T3_Regular;
     double midMaxZoom_ = LodThresholds::kMidMaxZoom;
     double currentZoom_ = 1.0;
+    QRectF textBounds_;
     QRectF bounds_;
+
+    mutable QFont cachedMainFont_;
+    mutable QFont cachedSubFont_;
+    mutable QRectF cachedMainTextRect_;
+    mutable QRectF cachedSubTextRect_;
+    mutable double cachedMainAscent_ = 0.0;
+    mutable double cachedMainHeight_ = 0.0;
+    mutable double cachedSubAscent_ = 0.0;
+    mutable double cachedSubHeight_ = 0.0;
+    mutable double cachedMainFontPt_ = -1.0;
+    mutable bool cachedMainBold_ = false;
+    mutable bool cachedSignalBoxStyle_ = false;
+    mutable bool cachedMetricsValid_ = false;
 };
 
 /// 车站图元：仅持有 StationID，采用地铁/轨道交通示意图风格（白底深边圆点）。
@@ -190,7 +253,8 @@ public:
 
     void syncFromModel(const core::ProjectDocument& doc,
                        const core::NetworkLayout& layout,
-                       const RenderOptions& options);
+                       const RenderOptions& options,
+                       const RenderFilterCache* filterCache = nullptr);
 
     void setHoverHighlight(bool hover);
     void setKeyObject(bool key);
@@ -211,11 +275,14 @@ protected:
     void hoverLeaveEvent(QGraphicsSceneHoverEvent* event) override;
 
 private:
+    void ensureAdaptiveBoundsForViewZoom();
+
     core::StationID stationId_;
     NetworkScene* scene_ = nullptr;
     StationLabelItem* labelItem_ = nullptr;
 
     double radius_ = 6.5;
+    double adaptiveBoundPad_ = 0.0;
     int level_ = 0;
     StationVisualTier visualTier_ = StationVisualTier::T3_Regular;
     bool adaptiveLod_ = true;
@@ -248,7 +315,8 @@ public:
                        const QPointF& startPos,
                        const QPointF& endPos,
                        const std::vector<core::Offset2D>* overrideControlPoints = nullptr,
-                       const std::vector<core::Point2D>* overrideWaypoints = nullptr);
+                       const std::vector<core::Point2D>* overrideWaypoints = nullptr,
+                       const RenderFilterCache* filterCache = nullptr);
 
     QRectF boundingRect() const override;
     QPainterPath shape() const override;
@@ -257,6 +325,7 @@ public:
                QWidget* widget) override;
 
 protected:
+    QVariant itemChange(GraphicsItemChange change, const QVariant& value) override;
     void hoverEnterEvent(QGraphicsSceneHoverEvent* event) override;
     void hoverLeaveEvent(QGraphicsSceneHoverEvent* event) override;
 
@@ -266,12 +335,16 @@ private:
         double angleDeg = 0.0;
     };
 
+    void ensureAdaptiveBoundsForViewZoom();
+
     core::SectionID sectionId_;
     NetworkScene* scene_ = nullptr;
 
     QPainterPath path_;
     QPainterPath centerPath_;
     QPainterPath hitShape_;
+    QRectF baseBounds_;
+    double adaptiveExtraPad_ = 0.0;
     QPointF startPos_;
     QPointF endPos_;
     double parallelOffset_ = 0.0;

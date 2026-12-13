@@ -10,8 +10,11 @@
 #include "gui/MinimapWidget.h"
 #include "gui/NetworkScene.h"
 #include "gui/NetworkView.h"
+#include "gui/NimbySaveExportDialog.h"
 #include "gui/NimbySaveImportDialog.h"
+#include "gui/NimbySaveWatcher.h"
 #include "gui/QtSessionBridge.h"
+#include "import/NimbySaveSyncDiff.h"
 #include "gui/RoutePanel.h"
 #include "gui/SchedulingWorkbench.h"
 #include "gui/SignalBoxEditorDialog.h"
@@ -257,10 +260,14 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     bridge_ = new QtSessionBridge(this);
     scene_ = new NetworkScene(bridge_, this);
     view_ = new NetworkView(scene_, bridge_, this);
+    nimbySaveWatcher_ = new NimbySaveWatcher(this);
 
     setupCentralWorkspace();
     setupActionsMenusAndBars();
     setupStatusBar();
+
+    connect(nimbySaveWatcher_, &NimbySaveWatcher::saveChangedOnDisk, this,
+            &MainWindow::onNimbySaveChangedOnDisk);
 
     connect(bridge_, &QtSessionBridge::sessionStateChanged, this,
             &MainWindow::updateWindowTitleAndActions);
@@ -274,6 +281,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         }
         syncViewMenuFromRenderOptions();
         if (minimap_) minimap_->invalidateCache();
+        pendingParsedSave_.reset();
+        pendingNimbySavePath_.clear();
+        pendingNimbyFingerprint_.clear();
+        dismissedNimbyFingerprint_.clear();
+        if (nimbySyncBanner_) nimbySyncBanner_->hide();
+        syncNimbySaveWatcherFromDocument();
     });
     connect(bridge_, &QtSessionBridge::activeLayoutChanged, this, [this]() {
         updateWindowTitleAndActions();
@@ -282,9 +295,16 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             minimap_->updateViewportRect();
         }
     });
-    connect(bridge_, &QtSessionBridge::dataChanged, this, [this]() {
-        if (minimap_) minimap_->invalidateCache();
-    });
+    connect(bridge_, &QtSessionBridge::dataChanged, this,
+            [this](const std::vector<core::DataChangedEvent>& events) {
+                if (minimap_) minimap_->invalidateCache();
+                for (const auto& ev : events) {
+                    if (ev.entity == core::DataChangedEvent::EntityType::NimbySyncBinding) {
+                        syncNimbySaveWatcherFromDocument();
+                        break;
+                    }
+                }
+            });
     connect(bridge_, &QtSessionBridge::statusMessage, this,
             [this](const QString& msg, bool isError) {
                 lblMessage_->setText(msg);
@@ -361,9 +381,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
     updateWindowTitleAndActions();
     updateRecentFilesMenu();
+    syncNimbySaveWatcherFromDocument();
 }
 
 MainWindow::~MainWindow() {
+    if (nimbySaveWatcher_) {
+        nimbySaveWatcher_->stopWatching();
+    }
     for (auto it = openTimetableDialogs_.begin(); it != openTimetableDialogs_.end(); ++it) {
         if (it.value()) {
             disconnect(it.value(), nullptr, this, nullptr);
@@ -373,7 +397,40 @@ MainWindow::~MainWindow() {
 }
 
 void MainWindow::setupCentralWorkspace() {
-    workspaceStack_ = new QStackedWidget(this);
+    auto* centralContainer = new QWidget(this);
+    auto* centralLayout = new QVBoxLayout(centralContainer);
+    centralLayout->setContentsMargins(0, 0, 0, 0);
+    centralLayout->setSpacing(0);
+
+    // 双工作台共用顶部非侵入式 NIMBY 存档变更横幅（默认隐藏）
+    nimbySyncBanner_ = new QFrame(centralContainer);
+    nimbySyncBanner_->setObjectName(QStringLiteral("NimbySyncBanner"));
+    nimbySyncBanner_->setStyleSheet(QStringLiteral(
+        "QFrame#NimbySyncBanner { background: #EFF6FF; border-bottom: 1px solid #BFDBFE; }"
+        "QLabel { color: #1E3A8A; font-weight: 600; font-size: 12px; }"
+        "QPushButton#BtnNimbySyncReview { background: #2563EB; color: #FFFFFF; border: none; border-radius: 5px; padding: 4px 12px; font-weight: 600; font-size: 12px; }"
+        "QPushButton#BtnNimbySyncReview:hover { background: #1D4ED8; }"
+        "QPushButton#BtnNimbySyncDismiss { background: #FFFFFF; color: #475569; border: 1px solid #CBD5E1; border-radius: 5px; padding: 4px 10px; font-size: 12px; }"
+        "QPushButton#BtnNimbySyncDismiss:hover { background: #F1F5F9; }"));
+    auto* bannerLayout = new QHBoxLayout(nimbySyncBanner_);
+    bannerLayout->setContentsMargins(12, 6, 12, 6);
+    bannerLayout->setSpacing(10);
+    nimbySyncBannerLabel_ = new QLabel(nimbySyncBanner_);
+    nimbySyncBannerLabel_->setWordWrap(false);
+    btnNimbySyncReview_ = new QPushButton(QStringLiteral("查看差异并同步"), nimbySyncBanner_);
+    btnNimbySyncReview_->setObjectName(QStringLiteral("BtnNimbySyncReview"));
+    btnNimbySyncDismiss_ = new QPushButton(QStringLiteral("暂不处理"), nimbySyncBanner_);
+    btnNimbySyncDismiss_->setObjectName(QStringLiteral("BtnNimbySyncDismiss"));
+    connect(btnNimbySyncReview_, &QPushButton::clicked, this, &MainWindow::onReviewNimbySyncDiff);
+    connect(btnNimbySyncDismiss_, &QPushButton::clicked, this,
+            &MainWindow::onDismissNimbySyncBanner);
+    bannerLayout->addWidget(nimbySyncBannerLabel_, 1);
+    bannerLayout->addWidget(btnNimbySyncReview_);
+    bannerLayout->addWidget(btnNimbySyncDismiss_);
+    nimbySyncBanner_->hide();
+    centralLayout->addWidget(nimbySyncBanner_);
+
+    workspaceStack_ = new QStackedWidget(centralContainer);
 
     // 工作台 0: 线路图编辑器（左：顶底分区竖向工具栏 | 中：画布 + 左侧悬浮总览抽屉 + 右侧属性编辑卡片 + 右下视图胶囊）
     networkWorkspace_ = new QWidget(workspaceStack_);
@@ -496,7 +553,8 @@ void MainWindow::setupCentralWorkspace() {
     schedulingWorkbench_ = new SchedulingWorkbench(bridge_, workspaceStack_);
     workspaceStack_->addWidget(schedulingWorkbench_);
 
-    setCentralWidget(workspaceStack_);
+    centralLayout->addWidget(workspaceStack_, 1);
+    setCentralWidget(centralContainer);
 
     connect(secondaryDrawer_, &SecondaryManagerDrawer::closeRequested, this,
             &MainWindow::closeSecondaryDrawer);
@@ -521,12 +579,14 @@ void MainWindow::setupCentralWorkspace() {
     connect(secondaryDrawer_, &SecondaryManagerDrawer::highlightLineChanged, this,
             [this](const std::optional<core::LineID>& lid) {
                 RenderOptions opts = scene_->renderOptions();
+                if (opts.highlightedLineId == lid) return;
                 opts.highlightedLineId = lid;
                 scene_->setRenderOptions(opts);
             });
     connect(secondaryDrawer_, &SecondaryManagerDrawer::highlightNetChanged, this,
             [this](const std::optional<core::SectionNetID>& nid) {
                 RenderOptions opts = scene_->renderOptions();
+                if (opts.highlightedNetId == nid) return;
                 opts.highlightedNetId = nid;
                 scene_->setRenderOptions(opts);
             });
@@ -1370,6 +1430,15 @@ void MainWindow::setupActionsMenusAndBars() {
     actImportNimbyStations_ = fileMenu->addAction(
         QStringLiteral("导入NimbyRails存档..."), this,
         &MainWindow::onImportNimbyStations);
+    actBindNimbySave_ = fileMenu->addAction(
+        QStringLiteral("绑定并监听 NIMBY 存档..."), this,
+        &MainWindow::onBindNimbySave);
+    actCheckNimbySync_ = fileMenu->addAction(
+        QStringLiteral("检查 NIMBY 存档差异并同步..."), this,
+        &MainWindow::onCheckNimbySyncDiff);
+    actExportNimbySave_ = fileMenu->addAction(
+        QStringLiteral("导出时刻表至 NIMBY 存档副本..."), this,
+        &MainWindow::onExportNimbySave);
     fileMenu->addSeparator();
     QAction* actSave = fileMenu->addAction(
         IconFactory::make(IconId::FileSave), QStringLiteral("保存(&S)"), QKeySequence::Save,
@@ -1600,7 +1669,7 @@ void MainWindow::setupActionsMenusAndBars() {
                 for (const auto& [sid, _] : bridge_->document().railwayNetwork.stations()) {
                     if (auto* stItem = scene_->findStationItem(sid);
                         stItem && stItem->labelItem()) {
-                        const QRectF br = stItem->labelItem()->boundingRect();
+                        const QRectF br = stItem->labelItem()->textRect();
                         exactSizes[sid] = {br.width(), br.height()};
                     }
                 }
@@ -1649,6 +1718,14 @@ void MainWindow::setupActionsMenusAndBars() {
     actShowStationNames_->setProperty("stayOpen", true);
     connect(actShowStationNames_, &QAction::toggled, this, [updateRenderOpts](bool on) {
         updateRenderOpts([on](RenderOptions& opts) { opts.showStationNames = on; });
+    });
+
+    actShowLabelLeaderLines_ = viewMenu_->addAction(QStringLiteral("显示偏移站名引导线"));
+    actShowLabelLeaderLines_->setCheckable(true);
+    actShowLabelLeaderLines_->setChecked(true);
+    actShowLabelLeaderLines_->setProperty("stayOpen", true);
+    connect(actShowLabelLeaderLines_, &QAction::toggled, this, [updateRenderOpts](bool on) {
+        updateRenderOpts([on](RenderOptions& opts) { opts.showLabelLeaderLines = on; });
     });
 
     actShowLineNames_ = viewMenu_->addAction(QStringLiteral("显示线路名称"));
@@ -2317,6 +2394,177 @@ void MainWindow::onImportNimbyStations() {
     }
 }
 
+void MainWindow::syncNimbySaveWatcherFromDocument() {
+    if (!bridge_ || !nimbySaveWatcher_) return;
+    const auto& binding = bridge_->document().nimbySyncBinding;
+    const QString boundPath = QtSessionBridge::toQString(binding.boundSavePath);
+    const QString knownFp = QtSessionBridge::toQString(binding.lastSyncFingerprint);
+    nimbySaveWatcher_->setTarget(boundPath, knownFp, binding.autoWatchSave);
+
+    if (!binding.autoWatchSave || boundPath.isEmpty() ||
+        (!knownFp.isEmpty() && knownFp == pendingNimbyFingerprint_)) {
+        if (nimbySyncBanner_) nimbySyncBanner_->hide();
+        pendingParsedSave_.reset();
+        pendingNimbySavePath_.clear();
+        pendingNimbyFingerprint_.clear();
+    }
+}
+
+void MainWindow::onNimbySaveChangedOnDisk(
+    const QString& savePath,
+    const QString& fingerprint,
+    std::shared_ptr<railweave::import::NimbySaveParseResult> parsed) {
+    if (!bridge_ || !scene_ || !parsed) return;
+    if (!dismissedNimbyFingerprint_.isEmpty() && fingerprint == dismissedNimbyFingerprint_) {
+        return;
+    }
+
+    import::NimbyStationImportOptions stOpts;
+    stOpts.defaultStationLevel = scene_->defaultNewStationLevel();
+    stOpts.doubleTrackHandedness = AppSettings::instance().defaultDoubleTrackHandedness();
+    import::NimbyTimetableImportOptions ttOpts;
+
+    const auto plan = import::NimbySaveSyncDiff::buildSyncDiffPlan(
+        bridge_->document(), bridge_->activeLayoutId(), *parsed, stOpts, ttOpts,
+        QtSessionBridge::fromQString(savePath));
+    if (plan.totalChangesCount() == 0) {
+        if (nimbySyncBanner_) nimbySyncBanner_->hide();
+        pendingParsedSave_.reset();
+        pendingNimbySavePath_.clear();
+        pendingNimbyFingerprint_.clear();
+        return;
+    }
+
+    pendingParsedSave_ = std::move(parsed);
+    pendingNimbySavePath_ = savePath;
+    pendingNimbyFingerprint_ = fingerprint;
+
+    const std::size_t addedSt = plan.addedStationCount;
+    const std::size_t addedSec = plan.addedSectionPairCount + plan.splitProposalCount;
+    const std::size_t addedLines = plan.addedLineCount;
+    const std::size_t changedCnt = plan.modifiedStationCount + plan.modifiedLineCount +
+                                   plan.removedStationCount + plan.removedLineCount;
+
+    if (nimbySyncBannerLabel_) {
+        nimbySyncBannerLabel_->setText(
+            QStringLiteral("检测到 NIMBY 存档已更新（+%1 站 / +%2 区间 / +%3 新运行线 / %4 条变更）")
+                .arg(addedSt)
+                .arg(addedSec)
+                .arg(addedLines)
+                .arg(changedCnt));
+    }
+    if (nimbySyncBanner_) {
+        nimbySyncBanner_->show();
+    }
+}
+
+void MainWindow::openNimbySyncDiffDialog(
+    const QString& savePath,
+    std::shared_ptr<import::NimbySaveParseResult> preParsed) {
+    if (!bridge_ || !scene_ || !view_ || savePath.isEmpty()) return;
+    const bool wasEmpty = bridge_->document().railwayNetwork.stations().empty();
+    const QPointF center = view_->viewport()
+                               ? view_->mapToScene(view_->viewport()->rect().center())
+                               : QPointF(0.0, 0.0);
+    NimbySaveImportDialog dlg(bridge_, scene_->defaultNewStationLevel(), center, this,
+                              AppSettings::instance().defaultDoubleTrackHandedness());
+    QString err;
+    if (!dlg.openInSyncDiffMode(savePath, std::move(preParsed), &err)) {
+        QMessageBox::warning(
+            this, QStringLiteral("检查 NIMBY 存档差异失败"),
+            err.isEmpty() ? QStringLiteral("无法读取指定的 .nimbyrails5 存档文件。") : err);
+        return;
+    }
+    if (dlg.exec() == QDialog::Accepted) {
+        if (wasEmpty) {
+            view_->fitToContent();
+        }
+        if (nimbySyncBanner_) nimbySyncBanner_->hide();
+        pendingParsedSave_.reset();
+        pendingNimbySavePath_.clear();
+        pendingNimbyFingerprint_.clear();
+        dismissedNimbyFingerprint_.clear();
+        if (nimbySaveWatcher_) {
+            nimbySaveWatcher_->updateKnownFingerprint(
+                QtSessionBridge::toQString(bridge_->document().nimbySyncBinding.lastSyncFingerprint));
+        }
+        statusBar()->showMessage(QStringLiteral("已完成 NIMBY 存档增量差异同步"), 5000);
+    }
+}
+
+void MainWindow::onBindNimbySave() {
+    if (!bridge_) return;
+    const QString currentPath =
+        QtSessionBridge::toQString(bridge_->document().nimbySyncBinding.boundSavePath);
+    const QString path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("选择要绑定并监听的 NIMBY Rails 存档"), currentPath,
+        QStringLiteral("NIMBY Rails 存档 (*.nimbyrails5);;所有文件 (*.*)"));
+    if (path.isEmpty()) return;
+
+    core::NimbySyncBinding binding = bridge_->document().nimbySyncBinding;
+    binding.boundSavePath = QtSessionBridge::fromQString(path);
+    binding.autoWatchSave = true;
+    const auto res = bridge_->execute(
+        std::make_unique<app::ModifyNimbySyncBindingCommand>(std::move(binding)), false);
+    if (!res.success) {
+        QMessageBox::warning(this, QStringLiteral("绑定 NIMBY 存档失败"),
+                             QtSessionBridge::toQString(res.errorMessage));
+        return;
+    }
+    dismissedNimbyFingerprint_.clear();
+    statusBar()->showMessage(
+        QStringLiteral("已绑定并开启后台监听：%1").arg(QFileInfo(path).fileName()), 5000);
+    if (nimbySaveWatcher_) {
+        nimbySaveWatcher_->triggerCheckNow();
+    }
+}
+
+void MainWindow::onCheckNimbySyncDiff() {
+    if (!bridge_) return;
+    QString boundPath =
+        QtSessionBridge::toQString(bridge_->document().nimbySyncBinding.boundSavePath);
+    if (boundPath.isEmpty()) {
+        const auto reply = QMessageBox::question(
+            this, QStringLiteral("尚未绑定 NIMBY 存档"),
+            QStringLiteral("当前工程尚未绑定 .nimbyrails5 存档，是否立即选择存档以检查差异并同步？"));
+        if (reply != QMessageBox::Yes) return;
+        boundPath = QFileDialog::getOpenFileName(
+            this, QStringLiteral("选择 NIMBY Rails 存档"), QString(),
+            QStringLiteral("NIMBY Rails 存档 (*.nimbyrails5);;所有文件 (*.*)"));
+        if (boundPath.isEmpty()) return;
+    }
+    std::shared_ptr<import::NimbySaveParseResult> cached;
+    if (pendingParsedSave_ &&
+        QFileInfo(pendingNimbySavePath_).absoluteFilePath() ==
+            QFileInfo(boundPath).absoluteFilePath()) {
+        cached = pendingParsedSave_;
+    }
+    openNimbySyncDiffDialog(boundPath, std::move(cached));
+}
+
+void MainWindow::onExportNimbySave() {
+    if (!bridge_) return;
+    NimbySaveExportDialog dlg(bridge_, this);
+    dlg.exec();
+}
+
+void MainWindow::onReviewNimbySyncDiff() {
+    const QString targetPath =
+        !pendingNimbySavePath_.isEmpty()
+            ? pendingNimbySavePath_
+            : QtSessionBridge::toQString(bridge_->document().nimbySyncBinding.boundSavePath);
+    if (targetPath.isEmpty()) return;
+    openNimbySyncDiffDialog(targetPath, pendingParsedSave_);
+}
+
+void MainWindow::onDismissNimbySyncBanner() {
+    dismissedNimbyFingerprint_ = pendingNimbyFingerprint_;
+    pendingParsedSave_.reset();
+    if (nimbySyncBanner_) {
+        nimbySyncBanner_->hide();
+    }
+}
+
 void MainWindow::onCalibrateRunTimes() {
     RunTimeCalibrationDialog dlg(bridge_, this);
     if (dlg.exec() == QDialog::Accepted) {
@@ -2388,6 +2636,7 @@ void MainWindow::syncViewMenuFromRenderOptions() {
         act->setChecked(val);
     };
     syncAct(actShowStationNames_, opts.showStationNames);
+    syncAct(actShowLabelLeaderLines_, opts.showLabelLeaderLines);
     syncAct(actShowLineNames_, opts.showLineNames);
     syncAct(actShowSignalBoxes_, opts.showSignalBoxes);
     syncAct(actShowSignalBoxNames_, opts.showSignalBoxNames);

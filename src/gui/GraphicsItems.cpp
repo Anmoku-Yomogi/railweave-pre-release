@@ -46,20 +46,6 @@ QPointF unitNormal(const QPointF& a, const QPointF& b) {
     return QPointF(-dy / len, dx / len);
 }
 
-QFont titleFont(bool effectiveAdaptive,
-                StationVisualTier tier,
-                double zoom,
-                double midMaxZoom) {
-    QFont f;
-    if (effectiveAdaptive && tier == StationVisualTier::T1_Hub && zoom < midMaxZoom) {
-        f.setPointSizeF(10.5);
-    } else {
-        f.setPointSizeF(10.0);
-    }
-    f.setBold(true);
-    return f;
-}
-
 QFont subtitleFont() {
     QFont f;
     f.setPointSizeF(7.5);
@@ -150,6 +136,76 @@ bool isStationHiddenByLineFilter(const core::RailwayNetwork& net,
     return true;
 }
 
+RenderFilterCache buildRenderFilterCache(const core::ProjectDocument& doc,
+                                         const RenderOptions& opts) {
+    RenderFilterCache cache;
+    const auto& net = doc.railwayNetwork;
+
+    for (const auto& [lineId, line] : net.lines()) {
+        const bool lineVisible = (opts.hiddenLines.count(lineId) == 0);
+
+        std::unordered_set<core::StationID> seenStations;
+        seenStations.reserve(line.stationIds.size());
+        for (const auto& sid : line.stationIds) {
+            if (seenStations.insert(sid).second) {
+                cache.stationLines[sid].push_back(lineId);
+            }
+        }
+
+        std::unordered_set<core::SectionID> seenSections;
+        seenSections.reserve(line.sectionIds.size());
+        for (const auto& secId : line.sectionIds) {
+            if (seenSections.insert(secId).second) {
+                cache.sectionLines[secId].push_back(lineId);
+                if (lineVisible) {
+                    cache.primaryLineBySection.try_emplace(secId, lineId);
+                }
+            }
+        }
+    }
+
+    if (!opts.hiddenLines.empty()) {
+        for (const auto& [secId, lineIds] : cache.sectionLines) {
+            if (lineIds.empty()) continue;
+            bool anyVisible = false;
+            for (const auto& lid : lineIds) {
+                if (opts.hiddenLines.count(lid) == 0) {
+                    anyVisible = true;
+                    break;
+                }
+            }
+            if (!anyVisible) {
+                cache.hiddenSections.insert(secId);
+            }
+        }
+
+        for (const auto& [sid, lineIds] : cache.stationLines) {
+            if (lineIds.empty()) continue;
+            bool anyVisible = false;
+            for (const auto& lid : lineIds) {
+                if (opts.hiddenLines.count(lid) == 0) {
+                    anyVisible = true;
+                    break;
+                }
+            }
+            if (anyVisible) continue;
+
+            bool hasVisibleConnectedSection = false;
+            for (const auto* sec : net.getConnectedSections(sid)) {
+                if (sec && cache.hiddenSections.count(sec->id) == 0) {
+                    hasVisibleConnectedSection = true;
+                    break;
+                }
+            }
+            if (!hasVisibleConnectedSection) {
+                cache.hiddenStations.insert(sid);
+            }
+        }
+    }
+
+    return cache;
+}
+
 // ============================================================================
 // StationLabelItem
 // ============================================================================
@@ -159,6 +215,7 @@ StationLabelItem::StationLabelItem(StationGraphicsItem* parentStation)
     setAcceptedMouseButtons(Qt::NoButton);
     setAcceptHoverEvents(false);
     setFlag(ItemIgnoresTransformations, false);
+    setFlag(ItemSendsGeometryChanges, true);
     setZValue(12.0);
     recomputeBounds();
 }
@@ -168,6 +225,7 @@ void StationLabelItem::setLabels(const QString& title, const QString& subtitle) 
     prepareGeometryChange();
     title_ = title;
     subtitle_ = subtitle;
+    cachedMetricsValid_ = false;
     recomputeBounds();
     update();
 }
@@ -176,6 +234,7 @@ void StationLabelItem::setSignalBoxStyle(bool isSignalBox) {
     if (isSignalBox_ == isSignalBox) return;
     prepareGeometryChange();
     isSignalBox_ = isSignalBox;
+    cachedMetricsValid_ = false;
     recomputeBounds();
     update();
 }
@@ -195,6 +254,7 @@ void StationLabelItem::syncEffectiveAdaptiveState() {
 
 void StationLabelItem::setAdaptiveLod(bool enabled) {
     if (adaptiveLod_ == enabled) return;
+    prepareGeometryChange();
     adaptiveLod_ = enabled;
     syncEffectiveAdaptiveState();
     recomputeBounds();
@@ -226,32 +286,130 @@ void StationLabelItem::setMidMaxZoom(double midMaxZoom) {
 void StationLabelItem::setCurrentZoom(double zoom) {
     const double z = std::max(0.005, zoom);
     if (std::abs(currentZoom_ - z) > 1e-4) {
-        const bool oldHubBoost = isEffectiveAdaptiveLod() && currentZoom_ < midMaxZoom_;
+        const bool oldAdaptive = isEffectiveAdaptiveLod();
+        const bool oldHubBoost = oldAdaptive && currentZoom_ < midMaxZoom_;
         currentZoom_ = z;
         syncEffectiveAdaptiveState();
-        const bool newHubBoost = isEffectiveAdaptiveLod() && currentZoom_ < midMaxZoom_;
-        if (oldHubBoost != newHubBoost && visualTier_ == StationVisualTier::T1_Hub) {
+        const bool newAdaptive = isEffectiveAdaptiveLod();
+        const bool newHubBoost = newAdaptive && currentZoom_ < midMaxZoom_;
+        if (oldAdaptive || newAdaptive ||
+            (oldHubBoost != newHubBoost && visualTier_ == StationVisualTier::T1_Hub)) {
             prepareGeometryChange();
             recomputeBounds();
+            update();
         }
-        update();
     }
 }
 
-void StationLabelItem::recomputeBounds() {
-    const QFontMetricsF fmTitle(
-        isSignalBox_ ? signalBoxTitleFont()
-                     : titleFont(isEffectiveAdaptiveLod(), visualTier_, currentZoom_, midMaxZoom_));
-    const QRectF rTitle = fmTitle.boundingRect(title_.isEmpty() ? QStringLiteral(" ") : title_);
-    double w = rTitle.width() + 8.0;
-    double h = fmTitle.height() + 4.0;
-    if (!subtitle_.isEmpty()) {
-        const QFontMetricsF fmSub(isSignalBox_ ? signalBoxSubtitleFont() : subtitleFont());
-        const QRectF rSub = fmSub.boundingRect(subtitle_);
-        w = std::max(w, rSub.width() + 8.0);
-        h += fmSub.height() + 1.0;
+void StationLabelItem::setLeaderLineEnabled(bool enabled) {
+    if (leaderLineEnabled_ == enabled) return;
+    prepareGeometryChange();
+    leaderLineEnabled_ = enabled;
+    recomputeBounds();
+    update();
+}
+
+QVariant StationLabelItem::itemChange(GraphicsItemChange change, const QVariant& value) {
+    if (change == ItemPositionHasChanged) {
+        prepareGeometryChange();
+        recomputeBounds();
     }
-    bounds_ = QRectF(-2.0, -2.0, w, h);
+    return QGraphicsItem::itemChange(change, value);
+}
+
+StationLabelItem::LeaderLineGeom StationLabelItem::computeLeaderLine(const QPointF& push) const {
+    LeaderLineGeom geom;
+    if (!leaderLineEnabled_ || !parentStation_) {
+        return geom;
+    }
+    const bool effAdaptive = isEffectiveAdaptiveLod();
+    const QPointF anchorLocal =
+        effAdaptive ? QPointF(-pos().x() * currentZoom_, -pos().y() * currentZoom_) : -pos();
+    const QRectF box = effAdaptive ? textBounds_.translated(push) : textBounds_;
+    const QPointF nearest(std::clamp(anchorLocal.x(), box.left(), box.right()),
+                          std::clamp(anchorLocal.y(), box.top(), box.bottom()));
+    const QPointF vec = nearest - anchorLocal;
+    const double dist = std::hypot(vec.x(), vec.y());
+    const double threshold = effAdaptive ? 22.0 : 26.0;
+    const double dotRadius =
+        effAdaptive ? parentStation_->dampedScreenRadius(currentZoom_) : parentStation_->radius();
+    if (dist <= threshold || dist <= dotRadius + 2.5) {
+        return geom;
+    }
+    const QPointF dir = vec / dist;
+    geom.active = true;
+    geom.start = anchorLocal + dir * (dotRadius + 1.5);
+    geom.end = nearest;
+    return geom;
+}
+
+void StationLabelItem::ensureMetricsCache() const {
+    const bool effAdaptive = isEffectiveAdaptiveLod();
+    const bool targetBold = !isSignalBox_;
+    const double targetMainPt =
+        isSignalBox_
+            ? 7.5
+            : ((effAdaptive && visualTier_ == StationVisualTier::T1_Hub &&
+                currentZoom_ < midMaxZoom_)
+                   ? 10.5
+                   : 10.0);
+
+    if (cachedMetricsValid_ && cachedSignalBoxStyle_ == isSignalBox_ &&
+        cachedMainBold_ == targetBold && std::abs(targetMainPt - cachedMainFontPt_) <= 0.05) {
+        return;
+    }
+
+    cachedMainFont_ = QFont();
+    cachedMainFont_.setPointSizeF(targetMainPt);
+    cachedMainFont_.setBold(targetBold);
+    const QFontMetricsF fmTitle(cachedMainFont_);
+    cachedMainTextRect_ = fmTitle.boundingRect(title_.isEmpty() ? QStringLiteral(" ") : title_);
+    cachedMainAscent_ = fmTitle.ascent();
+    cachedMainHeight_ = fmTitle.height();
+
+    if (!subtitle_.isEmpty()) {
+        cachedSubFont_ = isSignalBox_ ? signalBoxSubtitleFont() : subtitleFont();
+        const QFontMetricsF fmSub(cachedSubFont_);
+        cachedSubTextRect_ = fmSub.boundingRect(subtitle_);
+        cachedSubAscent_ = fmSub.ascent();
+        cachedSubHeight_ = fmSub.height();
+    } else {
+        cachedSubTextRect_ = QRectF();
+        cachedSubAscent_ = 0.0;
+        cachedSubHeight_ = 0.0;
+    }
+
+    cachedMainFontPt_ = targetMainPt;
+    cachedMainBold_ = targetBold;
+    cachedSignalBoxStyle_ = isSignalBox_;
+    cachedMetricsValid_ = true;
+}
+
+void StationLabelItem::recomputeBounds() {
+    ensureMetricsCache();
+    const bool effAdaptive = isEffectiveAdaptiveLod();
+    double w = cachedMainTextRect_.width() + 8.0;
+    double h = cachedMainHeight_ + 4.0;
+    if (!subtitle_.isEmpty()) {
+        w = std::max(w, cachedSubTextRect_.width() + 8.0);
+        h += cachedSubHeight_ + 1.0;
+    }
+    textBounds_ = QRectF(-3.0, -3.0, w + 2.0, h + 2.0);
+
+    QPointF push(0.0, 0.0);
+    if (effAdaptive && parentStation_) {
+        push = computeAdaptiveLabelScreenPush(
+            pos(), currentZoom_, parentStation_->dampedScreenRadius(currentZoom_));
+    }
+    QRectF total = effAdaptive ? textBounds_.translated(push) : textBounds_;
+
+    const LeaderLineGeom leader = computeLeaderLine(push);
+    if (leader.active) {
+        const QRectF leaderRect =
+            QRectF(leader.start, leader.end).normalized().adjusted(-2.0, -2.0, 2.0, 2.0);
+        total = total.united(leaderRect);
+    }
+    bounds_ = total;
 }
 
 void StationLabelItem::paint(QPainter* painter,
@@ -260,6 +418,7 @@ void StationLabelItem::paint(QPainter* painter,
     (void)option;
     (void)widget;
     painter->setRenderHint(QPainter::TextAntialiasing, true);
+    ensureMetricsCache();
 
     const bool effAdaptive = isEffectiveAdaptiveLod();
     QPointF push(0.0, 0.0);
@@ -268,20 +427,24 @@ void StationLabelItem::paint(QPainter* painter,
             pos(), currentZoom_, parentStation_->dampedScreenRadius(currentZoom_));
     }
 
+    const LeaderLineGeom leader = computeLeaderLine(push);
+    if (leader.active) {
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+        QPen leaderPen(QColor(100, 116, 139, 150), 1.0, Qt::DashLine);
+        leaderPen.setCapStyle(Qt::RoundCap);
+        painter->setPen(leaderPen);
+        painter->drawLine(leader.start, leader.end);
+        painter->restore();
+    }
+
     const bool parentSelected = parentStation_ && parentStation_->isSelected();
     const bool parentHovered = parentStation_ && parentStation_->isHoverHighlighted();
-    const QFont tf = isSignalBox_
-                         ? signalBoxTitleFont()
-                         : titleFont(effAdaptive, visualTier_, currentZoom_, midMaxZoom_);
-    const QFontMetricsF fmTitle(tf);
-    double contentW = fmTitle.boundingRect(title_.isEmpty() ? QStringLiteral(" ") : title_).width();
-    double contentH = fmTitle.height();
-    QFont sf;
+    double contentW = cachedMainTextRect_.width();
+    double contentH = cachedMainHeight_;
     if (!subtitle_.isEmpty()) {
-        sf = isSignalBox_ ? signalBoxSubtitleFont() : subtitleFont();
-        const QFontMetricsF fmSub(sf);
-        contentW = std::max(contentW, fmSub.boundingRect(subtitle_).width());
-        contentH += fmSub.height() + 1.0;
+        contentW = std::max(contentW, cachedSubTextRect_.width());
+        contentH += cachedSubHeight_ + 1.0;
     }
 
     // 单击确认选中站名：浅蓝圆角高亮底纹 + 深蓝文字，清晰区分悬停预选（天蓝文字无底框）
@@ -294,7 +457,7 @@ void StationLabelItem::paint(QPainter* painter,
         painter->restore();
     }
 
-    painter->setFont(tf);
+    painter->setFont(cachedMainFont_);
     QColor titleColor;
     if (parentSelected) {
         titleColor = isSignalBox_ ? QColor("#334155") : QColor("#1D4ED8");
@@ -303,13 +466,12 @@ void StationLabelItem::paint(QPainter* painter,
     } else {
         titleColor = isSignalBox_ ? QColor("#94A3B8") : QColor("#111827");
     }
-    const double yTitle = fmTitle.ascent();
+    const double yTitle = cachedMainAscent_;
     drawTextWithHalo(painter, QPointF(push.x(), push.y() + yTitle), title_, titleColor,
                      effAdaptive);
 
     if (!subtitle_.isEmpty()) {
-        const QFontMetricsF fmSub(sf);
-        painter->setFont(sf);
+        painter->setFont(cachedSubFont_);
         QColor subColor;
         if (parentSelected) {
             subColor = isSignalBox_ ? QColor("#475569") : QColor("#2563EB");
@@ -318,7 +480,7 @@ void StationLabelItem::paint(QPainter* painter,
         } else {
             subColor = isSignalBox_ ? QColor("#CBD5E1") : QColor("#6B7280");
         }
-        const double ySub = fmTitle.height() + fmSub.ascent() - 1.0;
+        const double ySub = cachedMainHeight_ + cachedSubAscent_ - 1.0;
         drawTextWithHalo(painter, QPointF(push.x(), push.y() + ySub), subtitle_, subColor,
                          effAdaptive);
     }
@@ -340,7 +502,8 @@ StationGraphicsItem::StationGraphicsItem(core::StationID stationId, NetworkScene
 
 void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
                                         const core::NetworkLayout& layout,
-                                        const RenderOptions& options) {
+                                        const RenderOptions& options,
+                                        const RenderFilterCache* filterCache) {
     const core::Station* st = doc.railwayNetwork.getStation(stationId_);
     auto layIt = layout.stationLayouts.find(stationId_);
     if (!st || layIt == layout.stationLayouts.end()) {
@@ -365,11 +528,18 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
         visualTier_ = StationVisualTier::T4_SignalBox;
     } else {
         int lineRefs = 0;
-        for (const auto& [_, ln] : doc.railwayNetwork.lines()) {
-            if (std::find(ln.stationIds.begin(), ln.stationIds.end(), stationId_) !=
-                ln.stationIds.end()) {
-                ++lineRefs;
-                if (lineRefs >= 2) break;
+        if (filterCache) {
+            auto it = filterCache->stationLines.find(stationId_);
+            if (it != filterCache->stationLines.end()) {
+                lineRefs = static_cast<int>(it->second.size());
+            }
+        } else {
+            for (const auto& [_, ln] : doc.railwayNetwork.lines()) {
+                if (std::find(ln.stationIds.begin(), ln.stationIds.end(), stationId_) !=
+                    ln.stationIds.end()) {
+                    ++lineRefs;
+                    if (lineRefs >= 2) break;
+                }
             }
         }
         std::vector<core::StationID> uniqueNbs;
@@ -394,7 +564,14 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
 
     highlighted_ = false;
     if (options.highlightedLineId) {
-        if (const core::Line* line = doc.railwayNetwork.getLine(*options.highlightedLineId)) {
+        if (filterCache) {
+            auto it = filterCache->stationLines.find(stationId_);
+            if (it != filterCache->stationLines.end()) {
+                highlighted_ =
+                    std::find(it->second.begin(), it->second.end(), *options.highlightedLineId) !=
+                    it->second.end();
+            }
+        } else if (const core::Line* line = doc.railwayNetwork.getLine(*options.highlightedLineId)) {
             highlighted_ =
                 std::find(line->stationIds.begin(), line->stationIds.end(), stationId_) !=
                 line->stationIds.end();
@@ -404,7 +581,9 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
     updatingFromModel_ = true;
     prepareGeometryChange();
     const bool lineFilteredOut =
-        isStationHiddenByLineFilter(doc.railwayNetwork, stationId_, options.hiddenLines);
+        filterCache
+            ? (filterCache->hiddenStations.count(stationId_) > 0)
+            : isStationHiddenByLineFilter(doc.railwayNetwork, stationId_, options.hiddenLines);
     const bool hiddenBySignalBoxToggle = isSignalBox_ && !options.showSignalBoxes;
     const bool itemVisible = sl.visible && !lineFilteredOut && !hiddenBySignalBoxToggle;
     const bool labelAllowed = isSignalBox_ ? options.showSignalBoxNames : options.showStationNames;
@@ -427,6 +606,7 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
     labelItem_->setVisualTier(visualTier_);
     labelItem_->setMidMaxZoom(lodConfig_.midMaxZoom);
     labelItem_->setAdaptiveLod(adaptiveLod_);
+    labelItem_->setLeaderLineEnabled(options.showLabelLeaderLines);
     labelItem_->setLabels(displayTitle, displaySub);
 
     QPointF labelPos(sl.labelOffset.x, sl.labelOffset.y);
@@ -455,6 +635,7 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
         labelItem_->setVisible(false);
     }
     updatingFromModel_ = false;
+    ensureAdaptiveBoundsForViewZoom();
     update();
 }
 
@@ -475,16 +656,36 @@ double StationGraphicsItem::dampedScreenRadius(double zoom) const {
     return radius_;
 }
 
+void StationGraphicsItem::ensureAdaptiveBoundsForViewZoom() {
+    double needed = 0.0;
+    if (adaptiveLod_ && scene_) {
+        const double z = std::max(0.015, scene_->activeViewZoom());
+        if (isAdaptiveZoomActive(adaptiveLod_, z)) {
+            const double screenPad =
+                dampedScreenRadius(z) +
+                ((isSignalBox_ || hasInterlockingRules_ || locked_ || keyObject_) ? 13.0 : 8.5);
+            needed = screenPad / z;
+        }
+    }
+    if (needed > adaptiveBoundPad_ * 1.02 || (needed < adaptiveBoundPad_ * 0.6 && adaptiveBoundPad_ > 0.0)) {
+        prepareGeometryChange();
+        adaptiveBoundPad_ = needed;
+    }
+}
+
 void StationGraphicsItem::setHoverHighlight(bool hover) {
     if (hoverHighlight_ != hover) {
         hoverHighlight_ = hover;
+        ensureAdaptiveBoundsForViewZoom();
         update();
     }
 }
 
 void StationGraphicsItem::setKeyObject(bool key) {
     if (keyObject_ != key) {
+        prepareGeometryChange();
         keyObject_ = key;
+        ensureAdaptiveBoundsForViewZoom();
         update();
     }
 }
@@ -496,9 +697,10 @@ void StationGraphicsItem::setPreviewPosDirect(const QPointF& p) {
 }
 
 QRectF StationGraphicsItem::boundingRect() const {
-    const double pad = (isSignalBox_ || hasInterlockingRules_ || locked_ || keyObject_)
-                           ? (radius_ + 12.5)
-                           : (radius_ + 7.5);
+    const double basePad = (isSignalBox_ || hasInterlockingRules_ || locked_ || keyObject_)
+                               ? (radius_ + 13.0)
+                               : (radius_ + 8.5);
+    const double pad = std::max(basePad, adaptiveBoundPad_);
     return QRectF(-pad, -pad, pad * 2.0, pad * 2.0);
 }
 
@@ -653,8 +855,11 @@ QVariant StationGraphicsItem::itemChange(GraphicsItemChange change, const QVaria
     if (change == ItemPositionHasChanged && !updatingFromModel_ && scene_) {
         scene_->onStationPreviewMoved(stationId_);
     }
-    if (change == ItemSelectedHasChanged && labelItem_) {
-        labelItem_->update();
+    if (change == ItemSelectedHasChanged) {
+        ensureAdaptiveBoundsForViewZoom();
+        if (labelItem_) {
+            labelItem_->update();
+        }
     }
     return QGraphicsItem::itemChange(change, value);
 }
@@ -663,6 +868,7 @@ void StationGraphicsItem::hoverEnterEvent(QGraphicsSceneHoverEvent* event) {
     QGraphicsItem::hoverEnterEvent(event);
     if (!mouseHovered_) {
         mouseHovered_ = true;
+        ensureAdaptiveBoundsForViewZoom();
         update();
         if (labelItem_) labelItem_->update();
         if (scene_) scene_->scheduleAdaptiveLodRefresh();
@@ -673,6 +879,7 @@ void StationGraphicsItem::hoverLeaveEvent(QGraphicsSceneHoverEvent* event) {
     QGraphicsItem::hoverLeaveEvent(event);
     if (mouseHovered_) {
         mouseHovered_ = false;
+        ensureAdaptiveBoundsForViewZoom();
         update();
         if (labelItem_) labelItem_->update();
         if (scene_) scene_->scheduleAdaptiveLodRefresh();
@@ -726,7 +933,8 @@ void SectionGraphicsItem::syncFromModel(
     const QPointF& startPos,
     const QPointF& endPos,
     const std::vector<core::Offset2D>* overrideControlPoints,
-    const std::vector<core::Point2D>* overrideWaypoints) {
+    const std::vector<core::Point2D>* overrideWaypoints,
+    const RenderFilterCache* filterCache) {
     const core::Section* sec = doc.railwayNetwork.getSection(sectionId_);
     auto layIt = layout.sectionLayouts.find(sectionId_);
     if (!sec || layIt == layout.sectionLayouts.end()) {
@@ -737,7 +945,9 @@ void SectionGraphicsItem::syncFromModel(
     const core::SectionLayout& scl = layIt->second;
     const bool netHidden = options.hiddenNets.count(sec->sectionNetId) > 0;
     const bool lineHidden =
-        isSectionHiddenByLineFilter(doc.railwayNetwork, sectionId_, options.hiddenLines);
+        filterCache
+            ? (filterCache->hiddenSections.count(sectionId_) > 0)
+            : isSectionHiddenByLineFilter(doc.railwayNetwork, sectionId_, options.hiddenLines);
     const auto stAIt = layout.stationLayouts.find(sec->startStationId);
     const auto stBIt = layout.stationLayouts.find(sec->endStationId);
     const bool endpointsVisible = (stAIt == layout.stationLayouts.end() || stAIt->second.visible) &&
@@ -760,16 +970,42 @@ void SectionGraphicsItem::syncFromModel(
     if (options.coloringMode == RenderOptions::ColoringMode::BySectionNet) {
         color_ = deterministicNetColor(sec->sectionNetId);
     } else if (options.coloringMode == RenderOptions::ColoringMode::ByLine) {
-        for (const auto& [lineId, line] : doc.railwayNetwork.lines()) {
-            if (options.hiddenLines.count(lineId) > 0) continue;
-            if (line.containsSection(sectionId_)) {
-                auto llIt = layout.lineLayouts.find(lineId);
-                if (llIt != layout.lineLayouts.end() && llIt->second.visible) {
-                    const QColor c(QtSessionBridge::toQString(
-                        doc.getEffectiveLineColor(layout, lineId)));
-                    if (c.isValid()) {
-                        color_ = c;
-                        lineWidth_ = std::max(4.4, llIt->second.width * 1.5);
+        auto tryApplyLineStyle = [&](const core::LineID& lineId) -> bool {
+            auto llIt = layout.lineLayouts.find(lineId);
+            if (llIt != layout.lineLayouts.end() && llIt->second.visible) {
+                const QColor c(QtSessionBridge::toQString(
+                    doc.getEffectiveLineColor(layout, lineId)));
+                if (c.isValid()) {
+                    color_ = c;
+                    lineWidth_ = std::max(4.4, llIt->second.width * 1.5);
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if (filterCache) {
+            bool applied = false;
+            auto primIt = filterCache->primaryLineBySection.find(sectionId_);
+            if (primIt != filterCache->primaryLineBySection.end()) {
+                applied = tryApplyLineStyle(primIt->second);
+            }
+            if (!applied) {
+                auto slIt = filterCache->sectionLines.find(sectionId_);
+                if (slIt != filterCache->sectionLines.end()) {
+                    for (const auto& lineId : slIt->second) {
+                        if (options.hiddenLines.count(lineId) > 0) continue;
+                        if (tryApplyLineStyle(lineId)) {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (const auto& [lineId, line] : doc.railwayNetwork.lines()) {
+                if (options.hiddenLines.count(lineId) > 0) continue;
+                if (line.containsSection(sectionId_)) {
+                    if (tryApplyLineStyle(lineId)) {
                         break;
                     }
                 }
@@ -778,7 +1014,20 @@ void SectionGraphicsItem::syncFromModel(
     }
 
     if (options.highlightedLineId) {
-        if (const core::Line* hlLine = doc.railwayNetwork.getLine(*options.highlightedLineId)) {
+        if (filterCache) {
+            if (doc.railwayNetwork.getLine(*options.highlightedLineId) != nullptr) {
+                auto slIt = filterCache->sectionLines.find(sectionId_);
+                const bool inLine =
+                    slIt != filterCache->sectionLines.end() &&
+                    std::find(slIt->second.begin(), slIt->second.end(),
+                              *options.highlightedLineId) != slIt->second.end();
+                if (inLine) {
+                    highlighted_ = true;
+                } else {
+                    dimmed_ = true;
+                }
+            }
+        } else if (const core::Line* hlLine = doc.railwayNetwork.getLine(*options.highlightedLineId)) {
             if (hlLine->containsSection(sectionId_)) {
                 highlighted_ = true;
             } else {
@@ -866,11 +1115,30 @@ void SectionGraphicsItem::syncFromModel(
     QPainterPathStroker stroker;
     stroker.setWidth(10.0);
     hitShape_ = stroker.createStroke(path_);
+    baseBounds_ = hitShape_.boundingRect().united(centerPath_.boundingRect());
+    ensureAdaptiveBoundsForViewZoom();
     update();
 }
 
+void SectionGraphicsItem::ensureAdaptiveBoundsForViewZoom() {
+    double needed = 0.0;
+    if (adaptiveLod_ && scene_) {
+        const double z = std::max(0.015, scene_->activeViewZoom());
+        if (isAdaptiveZoomActive(adaptiveLod_, z)) {
+            const double screenPad =
+                14.0 + (std::abs(parallelOffset_) > 0.1 ? (std::abs(parallelOffset_) + 8.0) : 0.0);
+            needed = screenPad / z;
+        }
+    }
+    if (needed > adaptiveExtraPad_ * 1.02 || (needed < adaptiveExtraPad_ * 0.6 && adaptiveExtraPad_ > 0.0)) {
+        prepareGeometryChange();
+        adaptiveExtraPad_ = needed;
+    }
+}
+
 QRectF SectionGraphicsItem::boundingRect() const {
-    return hitShape_.boundingRect().adjusted(-14.0, -14.0, 14.0, 14.0);
+    const double pad = std::max(14.0, lineWidth_ + 9.0) + adaptiveExtraPad_;
+    return baseBounds_.adjusted(-pad, -pad, pad, pad);
 }
 
 QPainterPath SectionGraphicsItem::shape() const {
@@ -986,10 +1254,18 @@ void SectionGraphicsItem::paint(QPainter* painter,
     }
 }
 
+QVariant SectionGraphicsItem::itemChange(GraphicsItemChange change, const QVariant& value) {
+    if (change == ItemSelectedHasChanged) {
+        ensureAdaptiveBoundsForViewZoom();
+    }
+    return QGraphicsItem::itemChange(change, value);
+}
+
 void SectionGraphicsItem::hoverEnterEvent(QGraphicsSceneHoverEvent* event) {
     QGraphicsItem::hoverEnterEvent(event);
     if (!mouseHovered_) {
         mouseHovered_ = true;
+        ensureAdaptiveBoundsForViewZoom();
         update();
     }
 }
@@ -998,6 +1274,7 @@ void SectionGraphicsItem::hoverLeaveEvent(QGraphicsSceneHoverEvent* event) {
     QGraphicsItem::hoverLeaveEvent(event);
     if (mouseHovered_) {
         mouseHovered_ = false;
+        ensureAdaptiveBoundsForViewZoom();
         update();
     }
 }

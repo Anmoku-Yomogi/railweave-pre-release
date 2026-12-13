@@ -15,9 +15,11 @@ class QLineEdit;
 class QListWidget;
 class QListWidgetItem;
 class QPushButton;
+class QShowEvent;
 class QStackedWidget;
 class QTableWidget;
 class QTextEdit;
+class QTimer;
 class QTreeWidget;
 class QTreeWidgetItem;
 
@@ -77,6 +79,7 @@ public:
 
     QPushButton* clearLineHighlightButton() const { return clearLineHighlightBtn_; }
     QPushButton* clearNetHighlightButton() const { return clearNetHighlightBtn_; }
+    QListWidget* stationList() const { return stList_; }
     QTreeWidget* lineTree() const { return lineTree_; }
     bool reparentLine(const core::LineID& childId, const std::optional<core::LineID>& newParentId);
 
@@ -93,6 +96,9 @@ signals:
     void highlightLineChanged(const std::optional<core::LineID>& lineId);
     void highlightNetChanged(const std::optional<core::SectionNetID>& netId);
 
+protected:
+    void showEvent(QShowEvent* event) override;
+
 private:
     void buildStationsPage();
     void buildSectionsPage();
@@ -108,12 +114,19 @@ private:
     void refreshSectionNets();
     void refreshLayouts();
     void refreshHistory();
+    void refreshCurrentPageIfDirty();
     void applyRenderOptions();
 
     QtSessionBridge* bridge_ = nullptr;
     NetworkScene* scene_ = nullptr;
     NetworkView* view_ = nullptr;
     bool populating_ = false;
+    bool stationsDirty_ = true;
+    bool sectionsDirty_ = true;
+    bool linesDirty_ = true;
+    bool sectionNetsDirty_ = true;
+    bool layoutsDirty_ = true;
+    bool historyDirty_ = true;
     DrawerPage currentPage_ = DrawerPage::Stations;
 
     QLabel* titleLabel_ = nullptr;
@@ -121,11 +134,13 @@ private:
 
     // 1. 车站页
     QLineEdit* stSearchEdit_ = nullptr;
+    QTimer* stSearchDebounceTimer_ = nullptr;
     QComboBox* stSortCombo_ = nullptr;
     QListWidget* stList_ = nullptr;
 
     // 2. 区间页
     QLineEdit* secSearchEdit_ = nullptr;
+    QTimer* secSearchDebounceTimer_ = nullptr;
     QListWidget* secList_ = nullptr;
 
     // 3. 线路页

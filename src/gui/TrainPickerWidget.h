@@ -6,6 +6,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_set>
 
 class QCheckBox;
 class QFrame;
@@ -43,12 +44,24 @@ struct TrainFilterCriteria {
     bool operator!=(const TrainFilterCriteria& o) const { return !(*this == o); }
 };
 
+/// 预建线路区间/车站集合缓存，避免批量筛选列车时重复线性遍历 Line::sectionIds / Line::stationIds。
+struct TrainFilterPrecomputed {
+    bool hasLine = false;
+    bool lineValid = false;
+    std::unordered_set<core::SectionID> lineSectionIds;
+    std::unordered_set<core::StationID> lineStationIds;
+};
+
+TrainFilterPrecomputed buildTrainFilterPrecomputed(const core::ProjectDocument& doc,
+                                                   const TrainFilterCriteria& criteria);
+
 /// 工具函数：获取种别实际生效等级、号段匹配与综合筛选判定。
 int effectiveTrainTypeLevel(const core::ProjectDocument& doc, const core::TrainTypeID& typeId);
 bool trainMatchesNumberRange(const std::string& trainNumber, const core::TrainNumberRange& range);
 bool trainMatchesCriteria(const core::ProjectDocument& doc,
                           const core::Train& tr,
-                          const TrainFilterCriteria& criteria);
+                          const TrainFilterCriteria& criteria,
+                          const TrainFilterPrecomputed* precomputed = nullptr);
 QString formatTrainFilterSummary(const core::ProjectDocument& doc,
                                  const TrainFilterCriteria& criteria);
 

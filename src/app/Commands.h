@@ -130,6 +130,26 @@ private:
     core::Offset2D oldOffset_;
 };
 
+class BatchMoveStationLabelsCommand : public EditorCommand {
+public:
+    BatchMoveStationLabelsCommand(
+        core::LayoutID layoutId,
+        std::vector<std::pair<core::StationID, core::Offset2D>> moves,
+        std::string customDesc = {});
+
+    std::string description() const override {
+        return customDesc_.empty() ? "批量调整车站标签位置" : customDesc_;
+    }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::LayoutID layoutId_;
+    std::vector<std::pair<core::StationID, core::Offset2D>> moves_;
+    std::vector<std::pair<core::StationID, core::Offset2D>> oldOffsets_;
+    std::string customDesc_;
+};
+
 class SetStationVisibleCommand : public EditorCommand {
 public:
     SetStationVisibleCommand(core::LayoutID layoutId,
@@ -193,6 +213,19 @@ private:
     core::ProjectEditorDefaults newDefaults_;
     core::ProjectEditorDefaults oldDefaults_;
     bool oldHadSaved_ = false;
+};
+
+class ModifyNimbySyncBindingCommand : public EditorCommand {
+public:
+    explicit ModifyNimbySyncBindingCommand(core::NimbySyncBinding newBinding);
+
+    std::string description() const override { return "更新 NIMBY 存档同步绑定"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::NimbySyncBinding newBinding_;
+    core::NimbySyncBinding oldBinding_;
 };
 
 // ============================================================================

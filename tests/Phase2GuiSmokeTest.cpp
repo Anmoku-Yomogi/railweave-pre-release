@@ -9,7 +9,10 @@
 #include "gui/MinimapWidget.h"
 #include "gui/NetworkScene.h"
 #include "gui/NetworkView.h"
+#include "gui/NimbySaveExportDialog.h"
 #include "gui/NimbySaveImportDialog.h"
+#include "gui/NimbySaveWatcher.h"
+#include "import/NimbyZstdCodec.h"
 #include "gui/Panels.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/SignalBoxEditorDialog.h"
@@ -21,27 +24,36 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QDropEvent>
+#include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QGraphicsSceneHoverEvent>
 #include <QGraphicsSceneMouseEvent>
+#include <QImage>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QMenuBar>
 #include <QMimeData>
 #include <QMouseEvent>
+#include <QPainter>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTableWidget>
+#include <QTextEdit>
+#include <QThread>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QUrl>
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -2312,6 +2324,678 @@ int main(int argc, char* argv[]) {
             QApplication::processEvents();
             assert(su->lineBadgeItems().isEmpty());
         }
+    }
+
+    // 19. Stage 8 M3: 后台目录监听、顶部非侵入横幅与增量差异同步 UI 完整闭环
+    {
+        MainWindow wSync;
+        wSync.resize(1360, 860);
+        wSync.show();
+        QApplication::processEvents();
+
+        assert(wSync.nimbySyncBanner() != nullptr);
+        assert(!wSync.nimbySyncBanner()->isVisible());
+        assert(wSync.nimbySyncBannerLabel() != nullptr);
+        assert(wSync.nimbySaveWatcher() != nullptr);
+        assert(!wSync.nimbySaveWatcher()->isWatching());
+        assert(wSync.bindNimbySaveAction() != nullptr);
+        assert(wSync.checkNimbySyncAction() != nullptr);
+        assert(wSync.importNimbyStationsAction() != nullptr);
+        assert(wSync.importNimbyStationsAction()->text() ==
+               QStringLiteral("导入NimbyRails存档..."));
+
+        const QString sampleNimby = QStringLiteral(
+            "src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5");
+        if (QFileInfo::exists(sampleNimby)) {
+            const fs::path watchDir = tempDir / "nimby_watch_m3";
+            fs::create_directories(watchDir);
+            const QString watchDirQ = QString::fromStdString(watchDir.string());
+            const QString targetSaveQ = QDir(watchDirQ).filePath(QStringLiteral("live_save.nimbyrails5"));
+            const QString tmpSaveQ = QDir(watchDirQ).filePath(QStringLiteral("live_save.nimbyrails5.tmp"));
+
+            NimbySyncBinding initBinding;
+            initBinding.boundSavePath = QtSessionBridge::fromQString(targetSaveQ);
+            initBinding.autoWatchSave = true;
+            initBinding.lastSyncFingerprint = "old_fp_placeholder";
+            assert(wSync.bridge()
+                       ->execute(std::make_unique<ModifyNimbySyncBindingCommand>(initBinding), false)
+                       .success);
+            QApplication::processEvents();
+
+            assert(wSync.nimbySaveWatcher()->isWatching());
+            wSync.nimbySaveWatcher()->setDebounceMs(100);
+
+            // 模拟游戏写盘：先写 .tmp 再 rename 替换为目标 .nimbyrails5
+            QFile::remove(tmpSaveQ);
+            QFile::remove(targetSaveQ);
+            assert(QFile::copy(QFileInfo(sampleNimby).absoluteFilePath(), tmpSaveQ));
+            assert(QFile::rename(tmpSaveQ, targetSaveQ));
+
+            QElapsedTimer timer;
+            timer.start();
+            while (timer.elapsed() < 5000 && !wSync.nimbySyncBanner()->isVisible()) {
+                QApplication::processEvents(QEventLoop::AllEvents, 50);
+                QThread::msleep(20);
+            }
+
+            assert(wSync.nimbySyncBanner()->isVisible());
+            const QString bannerText = wSync.nimbySyncBannerLabel()->text();
+            assert(bannerText.contains(QStringLiteral("检测到 NIMBY 存档已更新")));
+            assert(bannerText.contains(QStringLiteral("站")));
+            assert(bannerText.contains(QStringLiteral("区间")));
+            assert(wSync.pendingNimbyParsedSave() != nullptr);
+
+            // 双工作台共用顶部横幅：切到运行图工作台与切回线路图工作台均保持可见
+            wSync.setWorkspaceMode(WorkspaceMode::Scheduling);
+            QApplication::processEvents();
+            assert(wSync.nimbySyncBanner()->isVisible());
+            wSync.setWorkspaceMode(WorkspaceMode::Network);
+            QApplication::processEvents();
+            assert(wSync.nimbySyncBanner()->isVisible());
+
+            // 以差异同步模式打开对话框（复用后台预解析结果）
+            NimbySaveImportDialog diffDlg(wSync.bridge(), wSync.scene()->defaultNewStationLevel(),
+                                          QPointF(0.0, 0.0), &wSync);
+            QString diffErr;
+            assert(diffDlg.openInSyncDiffMode(targetSaveQ, wSync.pendingNimbyParsedSave(), &diffErr));
+            assert(diffDlg.isSyncDiffMode());
+            assert(diffDlg.onlyDiffCheckBox() != nullptr);
+            assert(diffDlg.onlyDiffCheckBox()->isChecked());
+            assert(diffDlg.bindAndWatchCheckBox() != nullptr);
+            assert(diffDlg.bindAndWatchCheckBox()->isChecked());
+            assert(diffDlg.previewTable()->columnCount() == 7);
+            assert(diffDlg.timetablePreviewTable()->columnCount() == 8);
+            assert(diffDlg.previewTable()->rowCount() > 0);
+            for (int r = 0; r < diffDlg.previewTable()->rowCount(); ++r) {
+                assert(diffDlg.previewTable()->item(r, 1)->text() != QStringLiteral("未变化"));
+            }
+
+            // 执行单步增量同步提交并验证站点、车次与绑定状态更新
+            assert(diffDlg.acceptImportNow());
+            QApplication::processEvents();
+            assert(!wSync.bridge()->document().railwayNetwork.stations().empty());
+            assert(!wSync.bridge()->document().trains.empty());
+            assert(wSync.bridge()->document().nimbySyncBinding.autoWatchSave);
+            assert(!wSync.bridge()->document().nimbySyncBinding.lastSyncFingerprint.empty());
+            assert(wSync.bridge()->document().nimbySyncBinding.lastSyncFingerprint !=
+                   "old_fp_placeholder");
+
+            // 单步 undo() 完整还原
+            assert(wSync.bridge()->undo().success);
+            QApplication::processEvents();
+            assert(wSync.bridge()->document().railwayNetwork.stations().empty());
+            assert(wSync.bridge()->document().trains.empty());
+            assert(wSync.bridge()->document().nimbySyncBinding.lastSyncFingerprint ==
+                   "old_fp_placeholder");
+
+            wSync.nimbySaveWatcher()->stopWatching();
+            fs::remove_all(watchDir);
+        }
+    }
+
+    // 20. Stage 8 M5: NimbySaveExportDialog 导出向导、副线路引导、同名拦截与原子副本写出
+    {
+        MainWindow wExp;
+        wExp.resize(1360, 860);
+        wExp.show();
+        QApplication::processEvents();
+
+        assert(wExp.exportNimbySaveAction() != nullptr);
+        assert(wExp.exportNimbySaveAction()->text() ==
+               QStringLiteral("导出时刻表至 NIMBY 存档副本..."));
+
+        const QString sampleNimby = QStringLiteral(
+            "src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5");
+        if (QFileInfo::exists(sampleNimby)) {
+            railweave::import::setNimbyZstdSearchHint(
+                "src/import/nimbySavesParser/src/libzstd.dll");
+
+            ProjectDocument doc;
+            const std::vector<std::pair<std::string, std::string>> stations = {
+                {"st_0", "博多"},
+                {"st_1", "二日市"},
+                {"st_2", "鳥栖"},
+                {"st_3", "久留米"}
+            };
+            for (const auto& [sid, sname] : stations) {
+                Station st;
+                st.id = sid;
+                st.name = sname;
+                st.level = 5;
+                assert(doc.railwayNetwork.addStation(std::move(st)).success);
+            }
+            for (std::size_t i = 0; i + 1 < stations.size(); ++i) {
+                Section sec;
+                sec.id = "sec_" + std::to_string(i);
+                sec.name = stations[i].second + "-" + stations[i + 1].second;
+                sec.startStationId = stations[i].first;
+                sec.endStationId = stations[i + 1].first;
+                sec.direction = SectionDirection::Bidirectional;
+                sec.sectionNetId = RailwayNetwork::kDefaultNetId;
+                assert(doc.railwayNetwork.addSection(std::move(sec)).success);
+            }
+
+            TrainType tt;
+            tt.id = "tt_exp";
+            tt.name = "特急";
+            tt.diaName = "特急";
+            tt.color = "#D9381E";
+            doc.trainTypes.emplace(tt.id, tt);
+
+            TrainRoute route;
+            for (std::size_t i = 0; i < stations.size(); ++i) {
+                const std::string occId = "occ_" + std::to_string(i + 1);
+                route.occurrences.push_back(RouteOccurrence{occId, stations[i].first});
+                route.anchorOccurrenceIds.push_back(occId);
+            }
+            for (std::size_t i = 0; i + 1 < stations.size(); ++i) {
+                route.sectionIds.push_back("sec_" + std::to_string(i));
+                route.directions.push_back(TraversalDirection::StartToEnd);
+            }
+
+            const std::vector<NimbyStopBaseline> baselines = {
+                {"occ_1", "st_0", 0, 0, 0},
+                {"occ_2", "st_1", 1, 60, 600},
+                {"occ_3", "st_2", 2, 60, 600},
+                {"occ_4", "st_3", 3, 0, 600}
+            };
+
+            // 线路 A (0x6000000120001): 模板停站变更 60s -> 90s，派生车次同步，生成可写回停站补丁
+            {
+                Train tpl;
+                tpl.id = "tpl_yaba";
+                tpl.trainNumber = "YABA-TPL";
+                tpl.trainName = "特急やば上り";
+                tpl.trainTypeId = tt.id;
+                tpl.route = route;
+                tpl.isTemplateOnly = true;
+                tpl.schedule.id = "sched_tpl_yaba";
+                tpl.schedule.records = {
+                    ScheduleRecord{"occ_1", "st_0", std::nullopt, ServiceTime{0}, StopType::Stop, ""},
+                    ScheduleRecord{"occ_2", "st_1", ServiceTime{600}, ServiceTime{690}, StopType::Stop, ""},
+                    ScheduleRecord{"occ_3", "st_2", ServiceTime{1290}, ServiceTime{1350}, StopType::Stop, ""},
+                    ScheduleRecord{"occ_4", "st_3", ServiceTime{1950}, std::nullopt, StopType::Stop, ""}
+                };
+                NimbyTrainSourceMeta meta;
+                meta.scheduleId = "0x6000000120001";
+                meta.lineId = "0x4000000120001";
+                meta.legIndex = 0;
+                meta.importedTemplateCycleSec = 1920;
+                meta.importedFirstDeparture = ServiceTime{0};
+                meta.importedStopBaselines = baselines;
+                tpl.nimbySource = meta;
+
+                Train run;
+                run.id = "tr_yaba_1";
+                run.trainNumber = "YABA-1";
+                run.trainName = "特急やば上り";
+                run.trainTypeId = tt.id;
+                run.route = route;
+                run.isTemplateOnly = false;
+                run.baseTrainId = tpl.id;
+                run.syncWithBase = true;
+                run.baseTimeOffsetSeconds = 21600;
+                run.schedule.id = "sched_tr_yaba_1";
+                run.schedule.records = {
+                    ScheduleRecord{"occ_1", "st_0", std::nullopt, ServiceTime{21600}, StopType::Stop, ""},
+                    ScheduleRecord{"occ_2", "st_1", ServiceTime{22200}, ServiceTime{22290}, StopType::Stop, ""},
+                    ScheduleRecord{"occ_3", "st_2", ServiceTime{22890}, ServiceTime{22950}, StopType::Stop, ""},
+                    ScheduleRecord{"occ_4", "st_3", ServiceTime{23550}, std::nullopt, StopType::Stop, ""}
+                };
+                NimbyTrainSourceMeta runMeta = meta;
+                runMeta.dispatchIndex = 0;
+                runMeta.importedFirstDeparture = ServiceTime{21600};
+                run.nimbySource = runMeta;
+
+                doc.trains.emplace(tpl.id, std::move(tpl));
+                doc.trains.emplace(run.id, std::move(run));
+            }
+
+            // 线路 B (0x6000000020001): 派生车次独立修改中间停站 60s -> 180s，触发 SINGLE_RUN_DWELL_DIVERGENCE
+            {
+                Train tpl;
+                tpl.id = "tpl_genkai";
+                tpl.trainNumber = "GENKAI-TPL";
+                tpl.trainName = "特急玄海上り";
+                tpl.trainTypeId = tt.id;
+                tpl.route = route;
+                tpl.isTemplateOnly = true;
+                tpl.schedule.id = "sched_tpl_genkai";
+                tpl.schedule.records = {
+                    ScheduleRecord{"occ_1", "st_0", std::nullopt, ServiceTime{0}, StopType::Stop, ""},
+                    ScheduleRecord{"occ_2", "st_1", ServiceTime{600}, ServiceTime{660}, StopType::Stop, ""},
+                    ScheduleRecord{"occ_3", "st_2", ServiceTime{1260}, ServiceTime{1320}, StopType::Stop, ""},
+                    ScheduleRecord{"occ_4", "st_3", ServiceTime{1920}, std::nullopt, StopType::Stop, ""}
+                };
+                NimbyTrainSourceMeta meta;
+                meta.scheduleId = "0x6000000020001";
+                meta.lineId = "0x4000000020001";
+                meta.legIndex = 0;
+                meta.importedTemplateCycleSec = 1920;
+                meta.importedFirstDeparture = ServiceTime{0};
+                meta.importedStopBaselines = baselines;
+                tpl.nimbySource = meta;
+
+                Train run;
+                run.id = "tr_genkai_1";
+                run.trainNumber = "GENKAI-1";
+                run.trainName = "特急玄海上り";
+                run.trainTypeId = tt.id;
+                run.route = route;
+                run.isTemplateOnly = false;
+                run.baseTrainId = tpl.id;
+                run.syncWithBase = false;
+                run.baseTimeOffsetSeconds = 25200;
+                run.schedule.id = "sched_tr_genkai_1";
+                run.schedule.records = {
+                    ScheduleRecord{"occ_1", "st_0", std::nullopt, ServiceTime{25200}, StopType::Stop, ""},
+                    ScheduleRecord{"occ_2", "st_1", ServiceTime{25800}, ServiceTime{25980}, StopType::Stop, ""},
+                    ScheduleRecord{"occ_3", "st_2", ServiceTime{26580}, ServiceTime{26640}, StopType::Stop, ""},
+                    ScheduleRecord{"occ_4", "st_3", ServiceTime{27240}, std::nullopt, StopType::Stop, ""}
+                };
+                NimbyTrainSourceMeta runMeta = meta;
+                runMeta.dispatchIndex = 0;
+                runMeta.importedFirstDeparture = ServiceTime{25200};
+                run.nimbySource = runMeta;
+
+                doc.trains.emplace(tpl.id, std::move(tpl));
+                doc.trains.emplace(run.id, std::move(run));
+            }
+
+            wExp.bridge()->session().loadDocument(std::move(doc), false);
+
+            NimbySaveExportDialog expDlg(wExp.bridge(), &wExp);
+            expDlg.show();
+            QApplication::processEvents();
+
+            const QString srcAbsPath = QFileInfo(sampleNimby).absoluteFilePath();
+            assert(expDlg.loadSourceSave(srcAbsPath));
+            QApplication::processEvents();
+
+            // 1. 可写回变更预览表非空
+            assert(expDlg.changesTable()->rowCount() >= 1);
+
+            // 2. 副线路引导清单非空且包含偏离停站信息
+            const QString guidanceText = expDlg.subLineGuidanceEdit()->toPlainText();
+            assert(!guidanceText.isEmpty());
+            assert(guidanceText.contains(QStringLiteral("二日市")));
+            assert(expDlg.copyGuidanceButton()->isEnabled());
+
+            // 3. 目标路径与源存档同名时，显示红字警告并禁用导出按钮
+            expDlg.targetPathEdit()->setText(expDlg.sourcePathEdit()->text());
+            QApplication::processEvents();
+            assert(expDlg.targetWarningLabel()->isVisible());
+            assert(!expDlg.exportButton()->isEnabled());
+
+            // 4. 目标路径设为临时目录新路径并执行导出，验证成功、零漂移与副本/清单文件生成
+            const fs::path exportDir = tempDir / "nimby_export_m5";
+            fs::create_directories(exportDir);
+            const QString exportSaveQ = QDir(QString::fromStdString(exportDir.string()))
+                                            .filePath(QStringLiteral("kyushu_m5_copy.nimbyrails5"));
+            expDlg.targetPathEdit()->setText(exportSaveQ);
+            QApplication::processEvents();
+            assert(!expDlg.targetWarningLabel()->isVisible());
+            assert(expDlg.exportButton()->isEnabled());
+
+            assert(expDlg.executeExportNow());
+            assert(expDlg.lastResult().success);
+            assert(expDlg.lastResult().collateralDriftCount == 0);
+            assert(QFileInfo::exists(exportSaveQ));
+            const QString summaryFileQ =
+                QtSessionBridge::toQString(expDlg.lastResult().summaryFilePath);
+            assert(!summaryFileQ.isEmpty() && QFileInfo::exists(summaryFileQ));
+            assert(!expDlg.verificationReportEdit()->toPlainText().isEmpty());
+
+            fs::remove_all(exportDir);
+        }
+    }
+
+    // L1 性能优化 波次 1 回归与零整图重建验证：线路隐藏/恢复、高亮切换、清空高亮、列表点击选站均不触发 rebuildFromActiveLayout()
+    {
+        MainWindow wPerf;
+        wPerf.show();
+        QApplication::processEvents();
+
+        ProjectDocument doc;
+        auto& net = doc.railwayNetwork;
+        NetworkLayout lay;
+        lay.id = "lay_perf_wave1";
+        lay.name = "PerfWave1";
+
+        auto addSt = [&](const std::string& id, const std::string& name, double x, double y, int lv) {
+            Station s;
+            s.id = id;
+            s.name = name;
+            s.level = lv;
+            assert(net.addStation(s).success);
+            StationLayout sl;
+            sl.stationId = id;
+            sl.pos = Point2D{x, y};
+            sl.visible = true;
+            lay.stationLayouts[id] = sl;
+        };
+        addSt("P_S1", "北站", 0.0, 0.0, 5);
+        addSt("P_S2", "枢纽站", 200.0, 0.0, 8);
+        addSt("P_S3", "东站", 400.0, 0.0, 5);
+        addSt("P_S4", "南站", 200.0, 200.0, 4);
+
+        auto addSec = [&](const std::string& id, const std::string& a, const std::string& b) {
+            Section sec;
+            sec.id = id;
+            sec.startStationId = a;
+            sec.endStationId = b;
+            sec.direction = SectionDirection::Bidirectional;
+            sec.sectionNetId = RailwayNetwork::kDefaultNetId;
+            assert(net.addSection(sec).success);
+            SectionLayout scl;
+            scl.sectionId = id;
+            scl.visible = true;
+            lay.sectionLayouts[id] = scl;
+        };
+        addSec("P_E12", "P_S1", "P_S2");
+        addSec("P_E23", "P_S2", "P_S3");
+        addSec("P_E24", "P_S2", "P_S4");
+
+        Line l1;
+        l1.id = "P_L1";
+        l1.name = "主干线";
+        l1.stationIds = {"P_S1", "P_S2", "P_S3"};
+        l1.sectionIds = {"P_E12", "P_E23"};
+        assert(net.addLine(l1).success);
+        LineLayout ll1;
+        ll1.lineId = "P_L1";
+        ll1.color = "#E60033";
+        ll1.visible = true;
+        lay.lineLayouts["P_L1"] = ll1;
+
+        Line l2;
+        l2.id = "P_L2";
+        l2.name = "南支线";
+        l2.stationIds = {"P_S2", "P_S4"};
+        l2.sectionIds = {"P_E24"};
+        assert(net.addLine(l2).success);
+        LineLayout ll2;
+        ll2.lineId = "P_L2";
+        ll2.color = "#0072CE";
+        ll2.visible = true;
+        lay.lineLayouts["P_L2"] = ll2;
+
+        doc.networkLayouts.emplace(lay.id, std::move(lay));
+        wPerf.bridge()->session().loadDocument(std::move(doc), false);
+        QApplication::processEvents();
+
+        NetworkScene* pScene = wPerf.scene();
+        assert(pScene != nullptr);
+        assert(pScene->findStationItem("P_S1") && pScene->findStationItem("P_S4"));
+        assert(pScene->findSectionItem("P_E12") && pScene->findSectionItem("P_E24"));
+
+        const int beforeRebuilds = pScene->fullRebuildCount();
+        assert(beforeRebuilds >= 1);
+
+        // 1. 隐藏 P_L2
+        RenderOptions opts = pScene->renderOptions();
+        opts.hiddenLines.insert("P_L2");
+        pScene->setRenderOptions(opts);
+        assert(pScene->fullRebuildCount() == beforeRebuilds);
+        assert(!pScene->findStationItem("P_S4")->isVisible());
+        assert(!pScene->findSectionItem("P_E24")->isVisible());
+        assert(pScene->findStationItem("P_S2")->isVisible());
+        assert(pScene->findSectionItem("P_E12")->isVisible());
+
+        // 2. 恢复 P_L2
+        opts.hiddenLines.clear();
+        pScene->setRenderOptions(opts);
+        assert(pScene->fullRebuildCount() == beforeRebuilds);
+        assert(pScene->findStationItem("P_S4")->isVisible());
+        assert(pScene->findSectionItem("P_E24")->isVisible());
+
+        // 3. 高亮 P_L1
+        opts.highlightedLineId = "P_L1";
+        pScene->setRenderOptions(opts);
+        assert(pScene->fullRebuildCount() == beforeRebuilds);
+        assert(pScene->findStationItem("P_S1")->isHighlighted());
+        assert(pScene->findStationItem("P_S2")->isHighlighted());
+        assert(!pScene->findStationItem("P_S4")->isHighlighted());
+
+        // 4. 清空高亮
+        opts.highlightedLineId.reset();
+        pScene->setRenderOptions(opts);
+        assert(pScene->fullRebuildCount() == beforeRebuilds);
+        assert(!pScene->findStationItem("P_S1")->isHighlighted());
+
+        // 5. 列表点击选站（先再高亮一次以验证点击站列表能清高亮并正确选站且 0 次整图重建）
+        opts.highlightedLineId = "P_L2";
+        pScene->setRenderOptions(opts);
+        assert(pScene->fullRebuildCount() == beforeRebuilds);
+
+        wPerf.openSecondaryDrawer(DrawerPage::Stations);
+        QApplication::processEvents();
+        QListWidget* stList = wPerf.secondaryDrawer()->stationList();
+        assert(stList != nullptr && stList->count() == 4);
+        QListWidgetItem* targetStItem = nullptr;
+        for (int i = 0; i < stList->count(); ++i) {
+            if (stList->item(i)->data(Qt::UserRole).toString() == QStringLiteral("P_S3")) {
+                targetStItem = stList->item(i);
+                break;
+            }
+        }
+        assert(targetStItem != nullptr);
+        emit stList->itemClicked(targetStItem);
+        QApplication::processEvents();
+
+        assert(pScene->fullRebuildCount() == beforeRebuilds);
+        assert(!pScene->renderOptions().highlightedLineId.has_value());
+        const auto selSts = pScene->selectedStationIds();
+        assert(selSts.size() == 1 && selSts[0] == "P_S3");
+        assert(pScene->findStationItem("P_S3")->isSelected());
+
+        // 波次 2 冒烟：站名偏移辅助引导线开关、边界覆盖与绘制无崩溃
+        QAction* actLeader = wPerf.showLabelLeaderLinesAction();
+        assert(actLeader != nullptr && actLeader->isChecked());
+        assert(pScene->renderOptions().showLabelLeaderLines);
+
+        // 将 P_S1 站名移至远偏移 Offset2D{48.0, -32.0}，验证 boundingRect 覆盖引导线范围
+        assert(wPerf.bridge()
+                   ->execute(std::make_unique<BatchMoveStationLabelsCommand>(
+                                 wPerf.bridge()->activeLayoutId(),
+                                 std::vector<std::pair<StationID, Offset2D>>{
+                                     {"P_S1", Offset2D{48.0, -32.0}}}),
+                             false)
+                   .success);
+        QApplication::processEvents();
+        StationGraphicsItem* st1 = pScene->findStationItem("P_S1");
+        assert(st1 != nullptr && st1->labelItem() != nullptr);
+        StationLabelItem* lbl1 = st1->labelItem();
+        assert(lbl1->leaderLineEnabled());
+        lbl1->setCurrentZoom(1.0);
+        const QRectF textBr = lbl1->textRect();
+        const QRectF leaderBr = lbl1->boundingRect();
+        assert(leaderBr.contains(textBr));
+        // 远偏移在非自适应模式下父站心位于 (-48, 32)，引导线起点接近站心，应显著向左下方扩展 boundingRect
+        assert(leaderBr.left() < textBr.left() - 20.0);
+        assert(leaderBr.bottom() > textBr.bottom() + 4.0);
+
+        // 触发真实绘制（非自适应 + 自适应模式）验证无崩溃
+        {
+            QImage img(256, 256, QImage::Format_ARGB32_Premultiplied);
+            img.fill(Qt::white);
+            QPainter painter(&img);
+            painter.translate(128.0, 128.0);
+            lbl1->paint(&painter, nullptr, nullptr);
+            lbl1->setCurrentZoom(0.6);
+            lbl1->paint(&painter, nullptr, nullptr);
+            lbl1->setCurrentZoom(1.0);
+        }
+
+        // 关闭引导线开关：菜单动作 -> RenderOptions -> boundingRect 收缩回文本盒
+        actLeader->setChecked(false);
+        QApplication::processEvents();
+        assert(!pScene->renderOptions().showLabelLeaderLines);
+        assert(!lbl1->leaderLineEnabled());
+        const QRectF noLeaderBr = lbl1->boundingRect();
+        assert(std::abs(noLeaderBr.left() - textBr.left()) < 1e-4);
+        assert(std::abs(noLeaderBr.bottom() - textBr.bottom()) < 1e-4);
+
+        // 恢复默认勾选
+        actLeader->setChecked(true);
+        QApplication::processEvents();
+        assert(pScene->renderOptions().showLabelLeaderLines);
+        assert(lbl1->leaderLineEnabled());
+    }
+
+    // 32. L1 性能优化 波次 3 冒烟与性能验证：SmartViewportUpdate + 1200 站 / 2000 区间 / 30 线大路网缩放与 LOD 刷新
+    {
+        MainWindow wWave3;
+        wWave3.resize(1280, 800);
+        wWave3.show();
+        QApplication::processEvents();
+
+        NetworkView* w3View = wWave3.view();
+        NetworkScene* w3Scene = wWave3.scene();
+        assert(w3View != nullptr && w3Scene != nullptr);
+        assert(w3View->viewportUpdateMode() == QGraphicsView::SmartViewportUpdate);
+
+        ProjectDocument doc;
+        auto& net = doc.railwayNetwork;
+
+        NetworkLayout lay;
+        lay.id = "lay_w3";
+        lay.name = "默认布局";
+
+        constexpr int kRows = 30;
+        constexpr int kCols = 40;  // 30 * 40 = 1200 stations
+        auto stIdOf = [](int r, int c) {
+            return std::string("W3_S_") + std::to_string(r) + "_" + std::to_string(c);
+        };
+
+        for (int r = 0; r < kRows; ++r) {
+            for (int c = 0; c < kCols; ++c) {
+                const StationID sid = stIdOf(r, c);
+                const int lvl = (c % 10 == 0 && r % 5 == 0) ? 8 : ((c % 4 == 0) ? 5 : 2);
+                assert(net.addStation(Station{sid, "站" + std::to_string(r * kCols + c), "", lvl, ""})
+                           .success);
+                StationLayout sl;
+                sl.stationId = sid;
+                sl.pos = Point2D{static_cast<double>(c) * 140.0, static_cast<double>(r) * 140.0};
+                sl.visible = true;
+                lay.stationLayouts[sid] = sl;
+            }
+        }
+
+        int sectionCount = 0;
+        static const char* kLineColors[] = {
+            "#E60033", "#0072CE", "#009A44", "#F59E0B", "#7C3AED", "#0891B2"
+        };
+
+        // 30 条水平线路 × 39 区间 = 1170 条水平区间
+        for (int r = 0; r < kRows; ++r) {
+            Line ln;
+            ln.id = "W3_L_" + std::to_string(r);
+            ln.name = "干线" + std::to_string(r + 1);
+            ln.stationIds.reserve(kCols);
+            ln.sectionIds.reserve(kCols - 1);
+            for (int c = 0; c < kCols; ++c) {
+                ln.stationIds.push_back(stIdOf(r, c));
+            }
+            for (int c = 0; c + 1 < kCols; ++c) {
+                const SectionID secId = "W3_EH_" + std::to_string(r) + "_" + std::to_string(c);
+                assert(net.addSection(Section{secId, "", stIdOf(r, c), stIdOf(r, c + 1),
+                                              std::nullopt, SectionDirection::Bidirectional,
+                                              RailwayNetwork::kDefaultNetId, std::nullopt})
+                           .success);
+                SectionLayout scl;
+                scl.sectionId = secId;
+                scl.visible = true;
+                lay.sectionLayouts[secId] = scl;
+                ln.sectionIds.push_back(secId);
+                ++sectionCount;
+            }
+            assert(net.addLine(ln).success);
+            LineLayout ll;
+            ll.lineId = ln.id;
+            ll.color = kLineColors[r % 6];
+            ll.visible = true;
+            lay.lineLayouts[ln.id] = ll;
+        }
+
+        // 补足 830 条纵向联络区间，总计 2000 区间
+        for (int r = 0; r + 1 < kRows && sectionCount < 2000; ++r) {
+            for (int c = 0; c < kCols && sectionCount < 2000; ++c) {
+                const SectionID secId = "W3_EV_" + std::to_string(r) + "_" + std::to_string(c);
+                assert(net.addSection(Section{secId, "", stIdOf(r, c), stIdOf(r + 1, c),
+                                              std::nullopt, SectionDirection::Bidirectional,
+                                              RailwayNetwork::kDefaultNetId, std::nullopt})
+                           .success);
+                SectionLayout scl;
+                scl.sectionId = secId;
+                scl.visible = true;
+                lay.sectionLayouts[secId] = scl;
+                ++sectionCount;
+            }
+        }
+        assert(net.stations().size() == 1200);
+        assert(net.sections().size() == 2000);
+        assert(net.lines().size() == 30);
+
+        doc.networkLayouts.emplace(lay.id, std::move(lay));
+        wWave3.bridge()->session().loadDocument(std::move(doc), false);
+        QApplication::processEvents();
+
+        assert(w3Scene->lineBadgeItems().size() == 30);
+
+        // 连续执行 20 次缩放 + LOD 刷新 + 选站操作并统计平均耗时
+        w3View->centerOn(2800.0, 2100.0);
+        w3View->setZoomFactor(0.45);
+        QApplication::processEvents();
+
+        constexpr int kIterations = 20;
+        double totalRefreshMs = 0.0;
+        for (int i = 0; i < kIterations; ++i) {
+            if (i % 3 == 0) {
+                w3View->zoomBy(1.12);
+            } else if (i % 3 == 1) {
+                w3View->zoomBy(1.0 / 1.12);
+            } else {
+                const double targetZ = 0.25 + 0.08 * static_cast<double>(i % 8);
+                w3View->setZoomFactor(targetZ);
+            }
+            const StationID pickId = stIdOf(10 + (i % 10), 15 + (i % 10));
+            w3Scene->selectEntities({pickId}, {});
+
+            const auto t0 = std::chrono::steady_clock::now();
+            w3Scene->refreshAdaptiveLodNow();
+            const auto t1 = std::chrono::steady_clock::now();
+            totalRefreshMs +=
+                std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+        QApplication::processEvents();
+
+        const double avgRefreshMs = totalRefreshMs / static_cast<double>(kIterations);
+        std::cout << "[Perf] 1200-station refreshAdaptiveLodNow avg=" << avgRefreshMs << " ms\n";
+
+        // 校验刷新后无崩溃、站名与标牌可见性正常，且单次刷新耗时 < 100ms
+        w3View->setZoomFactor(0.55);
+        w3View->centerOn(2800.0, 2100.0);
+        w3Scene->refreshAdaptiveLodNow();
+        int visibleLabelCount = 0;
+        for (int r = 0; r < kRows; ++r) {
+            for (int c = 0; c < kCols; ++c) {
+                StationGraphicsItem* stItem = w3Scene->findStationItem(stIdOf(r, c));
+                if (stItem && stItem->labelItem() && stItem->labelItem()->isVisible()) {
+                    ++visibleLabelCount;
+                }
+            }
+        }
+        int visibleBadgeCount = 0;
+        for (auto it = w3Scene->lineBadgeItems().cbegin(); it != w3Scene->lineBadgeItems().cend();
+             ++it) {
+            if (it.value() && it.value()->isVisible()) {
+                ++visibleBadgeCount;
+            }
+        }
+        assert(visibleLabelCount > 0);
+        assert(visibleBadgeCount > 0);
+        assert(avgRefreshMs < 100.0);
     }
 
     fs::remove_all(tempDir);

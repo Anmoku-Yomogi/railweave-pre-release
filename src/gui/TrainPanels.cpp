@@ -46,6 +46,7 @@
 #include <QStyledItemDelegate>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QTimer>
 #include <QToolButton>
 #include <QToolTip>
 #include <QTreeWidget>
@@ -2043,7 +2044,12 @@ void TrainsPage::buildUi() {
     foldDerivedCheck_->setChecked(true);
     foldDerivedCheck_->setToolTip(QStringLiteral("勾选后将同基底派生子车次折叠到基底列车下"));
 
-    connect(searchEdit_, &QLineEdit::textChanged, this, &TrainsPage::refresh);
+    searchDebounceTimer_ = new QTimer(this);
+    searchDebounceTimer_->setSingleShot(true);
+    searchDebounceTimer_->setInterval(150);
+    connect(searchDebounceTimer_, &QTimer::timeout, this, &TrainsPage::refresh);
+    connect(searchEdit_, &QLineEdit::textChanged, this,
+            [this](const QString&) { searchDebounceTimer_->start(); });
     connect(typeFilterCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
             this, [this](int) {
                 if (!populating_) {
@@ -2145,14 +2151,21 @@ void TrainsPage::buildUi() {
     tree_->setSortingEnabled(false);
 
     auto* hdr = tree_->header();
-    hdr->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+    hdr->setSectionResizeMode(0, QHeaderView::Interactive);
+    hdr->setSectionResizeMode(1, QHeaderView::Interactive);
+    hdr->setSectionResizeMode(2, QHeaderView::Interactive);
+    hdr->setSectionResizeMode(3, QHeaderView::Interactive);
+    hdr->setSectionResizeMode(4, QHeaderView::Interactive);
     hdr->setSectionResizeMode(5, QHeaderView::Stretch);
-    hdr->setSectionResizeMode(6, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(7, QHeaderView::ResizeToContents);
+    hdr->setSectionResizeMode(6, QHeaderView::Interactive);
+    hdr->setSectionResizeMode(7, QHeaderView::Interactive);
+    tree_->setColumnWidth(0, 46);
+    tree_->setColumnWidth(1, 110);
+    tree_->setColumnWidth(2, 96);
+    tree_->setColumnWidth(3, 72);
+    tree_->setColumnWidth(4, 56);
+    tree_->setColumnWidth(6, 108);
+    tree_->setColumnWidth(7, 84);
 
     connect(tree_, &QTreeWidget::itemSelectionChanged,
             this, &TrainsPage::onSelectionChanged);
@@ -2259,6 +2272,16 @@ void TrainsPage::setFilterCriteria(const TrainFilterCriteria& criteria) {
 }
 
 void TrainsPage::populateTree(const core::ProjectDocument& doc) {
+    struct ScopedUpdatesBlocker {
+        QWidget* w;
+        explicit ScopedUpdatesBlocker(QWidget* widget) : w(widget) {
+            if (w) w->setUpdatesEnabled(false);
+        }
+        ~ScopedUpdatesBlocker() {
+            if (w) w->setUpdatesEnabled(true);
+        }
+    } updatesGuard(tree_);
+
     const QString query = searchEdit_->text().trimmed();
     const QString filterTypeId = typeFilterCombo_->currentData().toString();
     const QString filterDir = dirFilterCombo_->currentData().toString();
@@ -2268,6 +2291,8 @@ void TrainsPage::populateTree(const core::ProjectDocument& doc) {
                                  filterCriteria_.isActive();
     const bool groupByType = !groupByTypeCheck_ || groupByTypeCheck_->isChecked();
     const bool foldDerived = !foldDerivedCheck_ || foldDerivedCheck_->isChecked();
+    const TrainFilterPrecomputed precomputedFilter =
+        buildTrainFilterPrecomputed(doc, filterCriteria_);
 
     auto matchesFilter = [&](const core::Train& tr) -> bool {
         const QString numQ = QtSessionBridge::toQString(tr.trainNumber);
@@ -2283,7 +2308,7 @@ void TrainsPage::populateTree(const core::ProjectDocument& doc) {
         if (!filterDir.isEmpty() && QtSessionBridge::toQString(tr.directionLabel) != filterDir) {
             return false;
         }
-        if (!trainMatchesCriteria(doc, tr, filterCriteria_)) {
+        if (!trainMatchesCriteria(doc, tr, filterCriteria_, &precomputedFilter)) {
             return false;
         }
         if (statusFilter == 1 && tr.route.occurrences.size() >= 2) {

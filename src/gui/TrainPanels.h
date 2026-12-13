@@ -25,6 +25,7 @@ class QResizeEvent;
 class QScrollArea;
 class QSpinBox;
 class QTableWidget;
+class QTimer;
 class QToolButton;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -212,6 +213,7 @@ private:
     TrainFilterCriteria filterCriteria_;
 
     QLineEdit* searchEdit_ = nullptr;
+    QTimer* searchDebounceTimer_ = nullptr;
     QToolButton* filterMenuBtn_ = nullptr;
     QComboBox* typeFilterCombo_ = nullptr;
     QComboBox* dirFilterCombo_ = nullptr;

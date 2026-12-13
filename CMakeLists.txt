@@ -79,6 +79,12 @@ add_library(railweave_import STATIC
     src/import/NimbySaveStationImporter.h
     src/import/NimbySaveTimetableImporter.cpp
     src/import/NimbySaveTimetableImporter.h
+    src/import/NimbyZstdCodec.cpp
+    src/import/NimbyZstdCodec.h
+    src/import/NimbySaveSyncDiff.cpp
+    src/import/NimbySaveSyncDiff.h
+    src/import/NimbySaveTimetableWriter.cpp
+    src/import/NimbySaveTimetableWriter.h
 )
 
 target_link_libraries(railweave_import PUBLIC railweave_app)
@@ -111,8 +117,12 @@ add_library(railweave_gui STATIC
     src/gui/NetworkScene.h
     src/gui/NetworkView.cpp
     src/gui/NetworkView.h
+    src/gui/NimbySaveExportDialog.cpp
+    src/gui/NimbySaveExportDialog.h
     src/gui/NimbySaveImportDialog.cpp
     src/gui/NimbySaveImportDialog.h
+    src/gui/NimbySaveWatcher.cpp
+    src/gui/NimbySaveWatcher.h
     src/gui/Panels.cpp
     src/gui/Panels.h
     src/gui/QtSessionBridge.cpp
@@ -225,3 +235,12 @@ target_compile_definitions(nimby_save_import_tests PRIVATE
 )
 railweave_apply_warnings(nimby_save_import_tests)
 add_test(NAME NimbySaveImportTests COMMAND nimby_save_import_tests)
+
+add_executable(nimby_save_writeback_tests tests/NimbySaveWriteBackTests.cpp)
+target_link_libraries(nimby_save_writeback_tests PRIVATE railweave_import)
+target_compile_definitions(nimby_save_writeback_tests PRIVATE
+    RAILWEAVE_NIMBY_TEST_SAVE="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5"
+    RAILWEAVE_NIMBY_ZSTD_HINT="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/src/libzstd.dll"
+)
+railweave_apply_warnings(nimby_save_writeback_tests)
+add_test(NAME NimbySaveWriteBackTests COMMAND nimby_save_writeback_tests)

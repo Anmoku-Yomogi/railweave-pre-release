@@ -380,6 +380,54 @@ struct TrainNumberRange {
     std::optional<NumberRangeID> parentRangeId;     // 可选父号段 ID（支持任意深度嵌套）
 };
 
+/// NIMBY Rails 单个锚点停站的导入基线快照（用于 Stage 8 差异比对与受限安全写回）。
+struct NimbyStopBaseline {
+    OccurrenceID occurrenceId;     // 绑定 TrainRoute 中对应的锚点过站记录
+    StationID stationId;           // 锚点车站 ID（用于拓扑偏离检测）
+    int rawStopIndex = -1;         // 对应 NIMBY 0x6 原始停站下标（合成闭合末站为 -1）
+    int64_t dwellSec = 0;          // 导入基线停站时长（秒，非负）
+    int64_t runFromPrevSec = 0;    // 自上一锚点出发至本站到达的基线纯行驶时长（秒，首站为 0）
+
+    bool operator==(const NimbyStopBaseline& other) const {
+        return occurrenceId == other.occurrenceId &&
+               stationId == other.stationId &&
+               rawStopIndex == other.rawStopIndex &&
+               dwellSec == other.dwellSec &&
+               runFromPrevSec == other.runFromPrevSec;
+    }
+    bool operator!=(const NimbyStopBaseline& other) const { return !(*this == other); }
+};
+
+/// 列车源自 NIMBY Rails 存档的溯源与写回基线元数据。
+struct NimbyTrainSourceMeta {
+    std::string scheduleId;                               // NIMBY 路线模板 0x6 ID（如 "0x6000000490001"）
+    std::string lineId;                                   // NIMBY 逻辑线路 0x4 ID（如 "0x4000000310001"）
+    int legIndex = 0;                                     // 拓扑拆趟后的程序号（0 起）
+    std::string operatingGroupId;                         // 排班组宿主 0x6 scheduleId（可能异于路线模板 scheduleId）
+    int operatingEntryIndex = -1;                         // 排班组顶层 OperatingEntry 序号（模板为 -1）
+    int operatingStackedIndex = -1;                       // 堆叠子指令序号（顶层或模板为 -1）
+    int64_t operatingOrderId = 0;                         // OperatingEntry 原始顺序号 sequence/order_id（非负）
+    int dispatchIndex = -1;                               // 同组展开班次序号（模板为 -1，派生车次自 0 起）
+    int64_t importedTemplateCycleSec = 0;                 // 导入基线模板周期/总时长（秒，非负）
+    std::optional<ServiceTime> importedFirstDeparture;    // 导入基线首站发车时刻（用于检测整体平移）
+    std::vector<NimbyStopBaseline> importedStopBaselines; // 按锚点停站顺序记录的基线快照
+
+    bool operator==(const NimbyTrainSourceMeta& other) const {
+        return scheduleId == other.scheduleId &&
+               lineId == other.lineId &&
+               legIndex == other.legIndex &&
+               operatingGroupId == other.operatingGroupId &&
+               operatingEntryIndex == other.operatingEntryIndex &&
+               operatingStackedIndex == other.operatingStackedIndex &&
+               operatingOrderId == other.operatingOrderId &&
+               dispatchIndex == other.dispatchIndex &&
+               importedTemplateCycleSec == other.importedTemplateCycleSec &&
+               importedFirstDeparture == other.importedFirstDeparture &&
+               importedStopBaselines == other.importedStopBaselines;
+    }
+    bool operator!=(const NimbyTrainSourceMeta& other) const { return !(*this == other); }
+};
+
 /// 独立列车实体（已移除 Vehicle 实体，编组信息退化为纯文本备注）。
 struct Train {
     TrainID id;
@@ -395,6 +443,7 @@ struct Train {
     std::optional<TrainID> baseTrainId;      // 可选父/基底列车 ID
     bool syncWithBase = false;               // true 时随基底列车同步更新停站与偏移时刻
     int64_t baseTimeOffsetSeconds = 0;       // 相对基底列车首站发车时刻的时间偏移（秒）
+    std::optional<NimbyTrainSourceMeta> nimbySource; // 可选 NIMBY Rails 存档溯源元数据
 };
 
 // ============================================================================
@@ -512,6 +561,30 @@ struct ProjectEditorDefaults {
     bool operator!=(const ProjectEditorDefaults& other) const { return !(*this == other); }
 };
 
+/// 工程级 NIMBY Rails 存档绑定与增量同步状态。
+struct NimbySyncBinding {
+    std::string boundSavePath;                        // 绑定的 .nimbyrails5 UTF-8 路径（空表示未绑定）
+    bool autoWatchSave = false;                       // 是否开启后台目录监听
+    std::string lastSaveRelease;                      // 最近同步的存档版本（如 "1.19.10"）
+    std::string lastSyncFingerprint;                  // 最近同步存档指纹（大小/时间戳/帧头摘要）
+    std::vector<std::string> ignoredNimbyScheduleIds; // 差异同步中显式忽略的 0x6 scheduleId 列表
+
+    bool isBound() const { return !boundSavePath.empty(); }
+    bool isEmpty() const {
+        return boundSavePath.empty() && !autoWatchSave &&
+               lastSaveRelease.empty() && lastSyncFingerprint.empty() &&
+               ignoredNimbyScheduleIds.empty();
+    }
+    bool operator==(const NimbySyncBinding& other) const {
+        return boundSavePath == other.boundSavePath &&
+               autoWatchSave == other.autoWatchSave &&
+               lastSaveRelease == other.lastSaveRelease &&
+               lastSyncFingerprint == other.lastSyncFingerprint &&
+               ignoredNimbyScheduleIds == other.ignoredNimbyScheduleIds;
+    }
+    bool operator!=(const NimbySyncBinding& other) const { return !(*this == other); }
+};
+
 /// 工程文件顶层聚合对象。
 struct ProjectDocument {
     int schemaVersion = 1;
@@ -523,6 +596,7 @@ struct ProjectDocument {
     std::unordered_map<NumberRangeID, TrainNumberRange> trainNumberRanges;
     ProjectEditorDefaults editorDefaults;
     bool hasSavedEditorDefaults = false;
+    NimbySyncBinding nimbySyncBinding;
 
     /// 获取列车种别实际生效等级（若存在父种别则返回父种别等级）。
     std::optional<int> getEffectiveTrainTypeLevel(const TrainTypeID& typeId) const;
@@ -560,7 +634,8 @@ struct DataChangedEvent {
         Layout,
         DiagramConfig,
         TrainNumberRange,
-        ProjectDefaults
+        ProjectDefaults,
+        NimbySyncBinding
     };
 
     enum class ChangeType {

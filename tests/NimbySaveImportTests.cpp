@@ -1,12 +1,16 @@
 #include "app/Commands.h"
 #include "app/ProjectSession.h"
+#include "app/TrainCommands.h"
 #include "core/Persistence.h"
 #include "core/Validation.h"
 #include "import/NimbySaveStationImporter.h"
+#include "import/NimbySaveSyncDiff.h"
+#include "import/NimbyZstdCodec.h"
 
 #include <cassert>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <set>
 #include <string>
@@ -1242,6 +1246,732 @@ void testSyntheticTimetableTurnbackSplitAndDispatchExpansion() {
     assert(session.document().trains.empty());
 }
 
+// ============================================================================
+// Stage 8 M2 增量同步与 Zstd 编解码单元测试
+// ============================================================================
+
+NimbySaveParseResult makeSyntheticM2Save(bool includeStationC,
+                                         bool modifyStationB,
+                                         bool removeStationD,
+                                         bool modifyLine1,
+                                         bool removeLine2) {
+    NimbySaveParseResult parsed;
+    parsed.saveRelease = "1.19.10";
+
+    auto addStation = [&](const std::string& id, const std::string& rawName,
+                          const std::string& mainName, const std::string& shortName,
+                          double mx, double my, int platformTracks, int suggestedLevel) {
+        NimbyRawStation st;
+        st.nimbyId = id;
+        st.rawName = rawName;
+        st.mainName = mainName;
+        st.shortName = shortName;
+        st.mercatorX = mx;
+        st.mercatorY = my;
+        st.lon = (mx / 6378137.0) * (180.0 / 3.14159265358979323846);
+        st.lat = (2.0 * std::atan(std::exp(my / 6378137.0)) - 3.14159265358979323846 * 0.5) *
+                 (180.0 / 3.14159265358979323846);
+        st.platformTrackNodeCount = platformTracks;
+        st.suggestedLevel = suggestedLevel;
+        parsed.stations.push_back(std::move(st));
+    };
+
+    addStation("0x2000000010001", "甲站/Alpha", "甲站", "Alpha", 14500000.0, 3900000.0, 4, 2);
+    if (includeStationC) {
+        addStation("0x2000000030001", "中新站/MidNew", "中新站", "MidNew", 14505000.0, 3900000.0, 2, 1);
+    }
+    if (modifyStationB) {
+        addStation("0x2000000020001", "新乙站/NewBeta", "新乙站", "NewBeta", 14510000.0, 3900000.0, 8, 4);
+    } else {
+        addStation("0x2000000020001", "乙站/Beta", "乙站", "Beta", 14510000.0, 3900000.0, 4, 2);
+    }
+    if (!removeStationD) {
+        addStation("0x2000000040001", "丁站/Delta", "丁站", "Delta", 14520000.0, 3900000.0, 2, 1);
+    }
+
+    auto addTrack = [&](uint64_t tid, double mx, double my, uint64_t cA, uint64_t cB,
+                        uint64_t sid = 0) {
+        NimbyRawTrackNode nd;
+        nd.trackId = tid;
+        nd.stateCode = 0;
+        nd.mercatorX = mx;
+        nd.mercatorY = my;
+        nd.lon = (mx / 6378137.0) * (180.0 / 3.14159265358979323846);
+        nd.lat = (2.0 * std::atan(std::exp(my / 6378137.0)) - 3.14159265358979323846 * 0.5) *
+                 (180.0 / 3.14159265358979323846);
+        nd.connA = cA;
+        nd.connB = cB;
+        nd.stationId = sid;
+        ++parsed.builtTrackNodeCount;
+        parsed.trackNodes.push_back(std::move(nd));
+    };
+
+    // 双线轨道：A — (C) — B — (D)
+    for (int lane = 0; lane < 2; ++lane) {
+        const uint64_t base = 0x100000ULL + static_cast<uint64_t>(lane) * 0x10000ULL;
+        const double y = 3900000.0 + (lane == 0 ? 5.0 : -5.0);
+        if (includeStationC) {
+            addTrack(base + 1, 14500000.0, y, 0, base + 2, 0x2000000010001ULL);
+            addTrack(base + 2, 14505000.0, y, base + 1, base + 3, 0x2000000030001ULL);
+            addTrack(base + 3, 14510000.0, y, base + 2, removeStationD ? 0 : (base + 4),
+                     0x2000000020001ULL);
+            if (!removeStationD) {
+                addTrack(base + 4, 14520000.0, y, base + 3, 0, 0x2000000040001ULL);
+            }
+        } else {
+            addTrack(base + 1, 14500000.0, y, 0, base + 3, 0x2000000010001ULL);
+            addTrack(base + 3, 14510000.0, y, base + 1, removeStationD ? 0 : (base + 4),
+                     0x2000000020001ULL);
+            if (!removeStationD) {
+                addTrack(base + 4, 14520000.0, y, base + 3, 0, 0x2000000040001ULL);
+            }
+        }
+    }
+
+    // 运行线 1：A -> (C) -> B
+    NimbyRawLineTimetable line1;
+    line1.scheduleId = "0x6000000010001";
+    line1.lineId = "0x4000000010001";
+    line1.name = "干线快车";
+    line1.code = "EX1";
+    line1.colorHex = "#E60033";
+    if (includeStationC) {
+        line1.stops = {
+            {"0x2000000010001", 0, 60},
+            {"0x2000000030001", 360, 420},
+            {"0x2000000020001", 720, 720},
+        };
+        line1.cycleSeconds = 720;
+    } else if (modifyLine1) {
+        line1.stops = {
+            {"0x2000000010001", 0, 90},
+            {"0x2000000020001", 780, 780},
+        };
+        line1.cycleSeconds = 780;
+    } else {
+        line1.stops = {
+            {"0x2000000010001", 0, 60},
+            {"0x2000000020001", 660, 660},
+        };
+        line1.cycleSeconds = 660;
+    }
+    parsed.timetables.lineTimetables.push_back(std::move(line1));
+
+    NimbyRawOperatingGroup grp1;
+    grp1.scheduleId = "0x6000000090001";
+    grp1.scheduleName = "排班1";
+    grp1.groupName = "Default";
+    grp1.entries = {
+        {"0x4000000010001", 21600, 0x01, 0, modifyLine1 ? 3 : 2, false, 2, 1, 1, 1, {}, false, 101},
+    };
+    grp1.distributions.resize(10);
+    grp1.distributions[0] = NimbyRawOffsetDistribution{0, 900, 0, {}};
+    parsed.timetables.operatingGroups.push_back(std::move(grp1));
+    parsed.timetables.assignments.push_back({"0x6000000090001", 2, {"0x4000000010001"}});
+
+    // 运行线 2：B -> D
+    if (!removeLine2 && !removeStationD) {
+        NimbyRawLineTimetable line2;
+        line2.scheduleId = "0x6000000020001";
+        line2.lineId = "0x4000000020001";
+        line2.name = "支线普客";
+        line2.code = "LC2";
+        line2.colorHex = "#0066CC";
+        line2.stops = {
+            {"0x2000000020001", 0, 60},
+            {"0x2000000040001", 600, 600},
+        };
+        line2.cycleSeconds = 600;
+        parsed.timetables.lineTimetables.push_back(std::move(line2));
+
+        NimbyRawOperatingGroup grp2;
+        grp2.scheduleId = "0x60000000a0001";
+        grp2.scheduleName = "排班2";
+        grp2.groupName = "Default";
+        grp2.entries = {
+            {"0x4000000020001", 25200, 0x01, 0, 1, false, 2, 1, 1, 1, {}, false, 202},
+        };
+        grp2.distributions.resize(10);
+        grp2.distributions[0] = NimbyRawOffsetDistribution{0, 1200, 0, {}};
+        parsed.timetables.operatingGroups.push_back(std::move(grp2));
+        parsed.timetables.assignments.push_back({"0x60000000a0001", 1, {"0x4000000020001"}});
+    }
+
+    return parsed;
+}
+
+void performInitialM2FullImport(ProjectSession& session,
+                                const NimbySaveParseResult& parsed,
+                                const NimbyStationImportOptions& stOpts,
+                                const NimbyTimetableImportOptions& ttOpts) {
+    const LayoutID layId = session.activeLayoutId();
+    const auto stPlan =
+        NimbySaveStationImporter::buildImportPlan(session.document(), layId, parsed, stOpts);
+    auto macro =
+        NimbySaveStationImporter::buildImportCommand(session.document(), layId, stPlan, stOpts);
+    const RailwayNetwork effNet = NimbySaveStationImporter::buildEffectiveNetworkPreview(
+        session.document(), layId, stPlan, stOpts);
+    const auto ttPlan = NimbySaveTimetableImporter::buildTimetablePlan(
+        session.document(), effNet, parsed.timetables, ttOpts);
+    NimbySaveTimetableImporter::appendImportCommands(session.document(), ttPlan, ttOpts, *macro);
+    assert(session.execute(std::move(macro), false).success);
+    assert(!ProjectValidator::hasBlockingErrors(
+        ProjectValidator::validateAll(session.document(), false)));
+}
+
+void testM2FullImportPopulatesNimbySourceAndBaselines() {
+    ProjectSession session;
+    NimbyStationImportOptions stOpts;
+    stOpts.importTrackSections = true;
+    stOpts.autoCreateSignalBoxes = false;
+    stOpts.autoInferLevelFromPlatforms = true;
+
+    NimbyTimetableImportOptions ttOpts;
+    ttOpts.importTimetables = true;
+    ttOpts.expandScheduledDispatches = true;
+    ttOpts.operatingDayBit = 0;
+
+    const auto parsed = makeSyntheticM2Save(false, false, false, false, false);
+    performInitialM2FullImport(session, parsed, stOpts, ttOpts);
+
+    // 2 条运行线：Line 1 (1 模板 + 4 派生) + Line 2 (1 模板 + 1 派生) = 7 车次
+    assert(session.document().trains.size() == 7);
+
+    int line1TplCount = 0;
+    int line1RunCount = 0;
+    std::set<int> line1DispatchIndices;
+    for (const auto& [_, tr] : session.document().trains) {
+        assert(tr.nimbySource.has_value());
+        const auto& src = *tr.nimbySource;
+        assert(!src.scheduleId.empty());
+        assert(!src.lineId.empty());
+        assert(src.legIndex == 0);
+        assert(!src.operatingGroupId.empty());
+        assert(src.importedFirstDeparture.has_value());
+        assert(src.importedStopBaselines.size() == 2);
+        assert(src.importedStopBaselines[0].dwellSec == 0);
+        assert(src.importedStopBaselines[0].runFromPrevSec == 0);
+        assert(src.importedStopBaselines[1].runFromPrevSec > 0);
+
+        if (src.scheduleId == "0x6000000010001") {
+            assert(src.lineId == "0x4000000010001");
+            assert(src.operatingGroupId == "0x6000000090001");
+            if (tr.isTemplateOnly) {
+                ++line1TplCount;
+                assert(src.operatingEntryIndex == -1);
+                assert(src.dispatchIndex == -1);
+                assert(src.importedFirstDeparture->seconds == 0);
+            } else {
+                ++line1RunCount;
+                assert(src.operatingEntryIndex == 0);
+                assert(src.operatingOrderId == 101);
+                assert(src.dispatchIndex >= 0);
+                assert(src.importedFirstDeparture->seconds == tr.baseTimeOffsetSeconds);
+                line1DispatchIndices.insert(src.dispatchIndex);
+            }
+        }
+    }
+    assert(line1TplCount == 1);
+    assert(line1RunCount == 4);
+    assert(line1DispatchIndices.size() == 4);
+}
+
+void testM2SecondSyncProducesZeroDuplicates() {
+    ProjectSession session;
+    NimbyStationImportOptions stOpts;
+    stOpts.importTrackSections = true;
+    stOpts.autoCreateSignalBoxes = false;
+    stOpts.autoInferLevelFromPlatforms = true;
+
+    NimbyTimetableImportOptions ttOpts;
+    ttOpts.importTimetables = true;
+    ttOpts.expandScheduledDispatches = true;
+    ttOpts.operatingDayBit = 0;
+
+    const auto parsed = makeSyntheticM2Save(false, false, false, false, false);
+    performInitialM2FullImport(session, parsed, stOpts, ttOpts);
+
+    const std::size_t stCountBefore = session.document().railwayNetwork.stations().size();
+    const std::size_t secCountBefore = session.document().railwayNetwork.sections().size();
+    const std::size_t trCountBefore = session.document().trains.size();
+
+    const auto diff = NimbySaveSyncDiff::buildSyncDiffPlan(
+        session.document(), session.activeLayoutId(), parsed, stOpts, ttOpts);
+    assert(diff.totalChangesCount() == 0);
+    assert(diff.addedStationCount == 0);
+    assert(diff.modifiedStationCount == 0);
+    assert(diff.removedStationCount == 0);
+    assert(diff.addedSectionPairCount == 0);
+    assert(diff.splitProposalCount == 0);
+    assert(diff.addedLineCount == 0);
+    assert(diff.modifiedLineCount == 0);
+    assert(diff.removedLineCount == 0);
+    for (const auto& s : diff.stationItems) {
+        assert(s.category == SyncDiffCategory::Unchanged);
+        assert(!s.selected);
+    }
+    for (const auto& t : diff.timetableItems) {
+        assert(t.category == SyncDiffCategory::Unchanged);
+        assert(!t.selected);
+    }
+
+    auto cmd = NimbySaveSyncDiff::buildIncrementalSyncCommand(
+        session.document(), session.activeLayoutId(), diff, stOpts, ttOpts, {}, false, false);
+    assert(cmd->isEmpty());
+    assert(session.document().railwayNetwork.stations().size() == stCountBefore);
+    assert(session.document().railwayNetwork.sections().size() == secCountBefore);
+    assert(session.document().trains.size() == trCountBefore);
+}
+
+void testM2StationAttributeUpdatePreservesCanvasCoordinates() {
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+    NimbyStationImportOptions stOpts;
+    stOpts.importTrackSections = true;
+    stOpts.autoCreateSignalBoxes = false;
+    stOpts.autoInferLevelFromPlatforms = true;
+
+    NimbyTimetableImportOptions ttOpts;
+    ttOpts.importTimetables = true;
+    ttOpts.expandScheduledDispatches = true;
+    ttOpts.operatingDayBit = 0;
+
+    const auto parsedV1 = makeSyntheticM2Save(false, false, false, false, false);
+    performInitialM2FullImport(session, parsedV1, stOpts, ttOpts);
+
+    const StationID idB = NimbySaveStationImporter::makeStableStationId("0x2000000020001");
+    const Point2D customPos{777.5, -333.25};
+    assert(session.execute(std::make_unique<MoveStationCommand>(
+                               layId, std::unordered_map<StationID, Point2D>{{idB, customPos}}),
+                           false)
+               .success);
+
+    const auto parsedV2 = makeSyntheticM2Save(false, true, false, false, false);
+    const auto diff = NimbySaveSyncDiff::buildSyncDiffPlan(
+        session.document(), layId, parsedV2, stOpts, ttOpts);
+    assert(diff.modifiedStationCount == 1);
+    assert(diff.addedStationCount == 0);
+    bool foundModifiedB = false;
+    for (const auto& item : diff.stationItems) {
+        if (item.stationId == idB) {
+            foundModifiedB = true;
+            assert(item.category == SyncDiffCategory::Modified);
+            assert(item.selected);
+            assert(item.oldName == "乙站");
+            assert(item.newName == "新乙站");
+            assert(item.oldShortName == "Beta");
+            assert(item.newShortName == "NewBeta");
+            assert(item.oldLevel == 2);
+            assert(item.newLevel == 4);
+        }
+    }
+    assert(foundModifiedB);
+
+    auto cmd = NimbySaveSyncDiff::buildIncrementalSyncCommand(
+        session.document(), layId, diff, stOpts, ttOpts);
+    assert(session.execute(std::move(cmd), false).success);
+
+    const Station* stB = session.document().railwayNetwork.getStation(idB);
+    assert(stB != nullptr);
+    assert(stB->name == "新乙站");
+    assert(stB->shortName == "NewBeta");
+    assert(stB->level == 4);
+    const Point2D afterPos = session.document().networkLayouts.at(layId).stationLayouts.at(idB).pos;
+    assert(std::abs(afterPos.x - customPos.x) < 1e-6);
+    assert(std::abs(afterPos.y - customPos.y) < 1e-6);
+}
+
+void testM2InsertIntermediateStationSplitsSectionAndMigratesLine() {
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+    NimbyStationImportOptions stOpts;
+    stOpts.importTrackSections = true;
+    stOpts.autoCreateSignalBoxes = false;
+    stOpts.autoInferLevelFromPlatforms = true;
+
+    NimbyTimetableImportOptions ttOpts;
+    ttOpts.importTimetables = true;
+    ttOpts.expandScheduledDispatches = true;
+    ttOpts.operatingDayBit = 0;
+
+    const auto parsedV1 = makeSyntheticM2Save(false, false, false, false, false);
+    performInitialM2FullImport(session, parsedV1, stOpts, ttOpts);
+
+    const StationID idA = NimbySaveStationImporter::makeStableStationId("0x2000000010001");
+    const StationID idB = NimbySaveStationImporter::makeStableStationId("0x2000000020001");
+    const StationID idC = NimbySaveStationImporter::makeStableStationId("0x2000000030001");
+
+    const auto abSections = session.document().railwayNetwork.getSectionsBetween(idA, idB);
+    assert(abSections.size() == 2);
+
+    // 创建一个跨越 A—B 复线的逻辑线路（同时包含正向与反向 SectionID）
+    Line userLine;
+    userLine.id = "user_line_ab";
+    userLine.name = "既有干线";
+    userLine.stationIds = {idA, idB};
+    userLine.sectionIds = {abSections[0]->id};
+    userLine.reverseSectionIds = {abSections[1]->id};
+    assert(session.execute(
+                      std::make_unique<CreateLineCommand>(userLine, layId, "#1188CC", 3.0), false)
+               .success);
+
+    // 新存档在 A—B 中间插入新站 C
+    const auto parsedV2 = makeSyntheticM2Save(true, false, false, false, false);
+    const auto diff = NimbySaveSyncDiff::buildSyncDiffPlan(
+        session.document(), layId, parsedV2, stOpts, ttOpts);
+    assert(diff.addedStationCount == 1);
+    assert(diff.splitProposalCount == 2);
+    assert(diff.splitProposals.size() == 2);
+    for (const auto& prop : diff.splitProposals) {
+        assert(prop.selected);
+        assert(prop.insertedStationId == idC);
+    }
+
+    auto cmd = NimbySaveSyncDiff::buildIncrementalSyncCommand(
+        session.document(), layId, diff, stOpts, ttOpts);
+    assert(session.execute(std::move(cmd), false).success);
+
+    // 验证 A—B 无损拆分为 A—C—B
+    assert(session.document().railwayNetwork.getStation(idC) != nullptr);
+    assert(session.document().railwayNetwork.getSectionsBetween(idA, idB).empty());
+    assert(session.document().railwayNetwork.getSectionsBetween(idA, idC).size() == 2);
+    assert(session.document().railwayNetwork.getSectionsBetween(idC, idB).size() == 2);
+
+    // 验证既有逻辑 Line 已无损迁移为 [A, C, B]
+    const Line* migratedLine = session.document().railwayNetwork.getLine("user_line_ab");
+    assert(migratedLine != nullptr);
+    assert(migratedLine->stationIds.size() == 3);
+    assert(migratedLine->stationIds[0] == idA);
+    assert(migratedLine->stationIds[1] == idC);
+    assert(migratedLine->stationIds[2] == idB);
+    assert(migratedLine->sectionIds.size() == 2);
+    assert(!ProjectValidator::hasBlockingErrors(
+        ProjectValidator::validateAll(session.document(), false)));
+}
+
+void testM2PartialTimetableReplacementPreservesManualEntities() {
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+    NimbyStationImportOptions stOpts;
+    stOpts.importTrackSections = true;
+    stOpts.autoCreateSignalBoxes = false;
+    stOpts.autoInferLevelFromPlatforms = true;
+
+    NimbyTimetableImportOptions ttOpts;
+    ttOpts.importTimetables = true;
+    ttOpts.expandScheduledDispatches = true;
+    ttOpts.operatingDayBit = 0;
+
+    const auto parsedV1 = makeSyntheticM2Save(false, false, false, false, false);
+    performInitialM2FullImport(session, parsedV1, stOpts, ttOpts);
+
+    const StationID idA = NimbySaveStationImporter::makeStableStationId("0x2000000010001");
+    const StationID idB = NimbySaveStationImporter::makeStableStationId("0x2000000020001");
+    const Point2D customPosA{123.0, 456.0};
+    assert(session.execute(std::make_unique<MoveStationCommand>(
+                               layId, std::unordered_map<StationID, Point2D>{{idA, customPosA}}),
+                           false)
+               .success);
+
+    // 手工创建逻辑 Line、DiagramConfig 及手工自建车次（无 nimbySource）
+    const auto abSections = session.document().railwayNetwork.getSectionsBetween(idA, idB);
+    assert(!abSections.empty());
+    Line manualLine;
+    manualLine.id = "manual_line_1";
+    manualLine.name = "手工线路";
+    manualLine.stationIds = {idA, idB};
+    manualLine.sectionIds = {abSections[0]->id};
+    assert(session.execute(std::make_unique<CreateLineCommand>(manualLine, layId, "#22AA44", 3.0),
+                           false)
+               .success);
+
+    DiagramConfig manualDiag;
+    manualDiag.id = "manual_diag_1";
+    manualDiag.name = "手工运行图";
+    manualDiag.diagramRoute.occurrences = {{"d_occ_0", idA}, {"d_occ_1", idB}};
+    manualDiag.diagramRoute.sectionIds = {abSections[0]->id};
+    assert(session.execute(std::make_unique<CreateDiagramConfigCommand>(manualDiag), false).success);
+
+    Train manualTrain;
+    manualTrain.id = "manual_tr_1";
+    manualTrain.trainNumber = "MAN-999";
+    manualTrain.trainName = "手工临客";
+    manualTrain.trainTypeId = session.document().trainTypes.begin()->first;
+    manualTrain.route.occurrences = {{"m_occ_0", idA}, {"m_occ_1", idB}};
+    manualTrain.route.sectionIds = {abSections[0]->id};
+    manualTrain.route.directions = {TraversalDirection::StartToEnd};
+    manualTrain.schedule.id = "sched_manual_tr_1";
+    manualTrain.schedule.records = {
+        {"m_occ_0", idA, std::nullopt, ServiceTime{36000}, StopType::Stop, ""},
+        {"m_occ_1", idB, ServiceTime{36600}, std::nullopt, StopType::Stop, ""},
+    };
+    assert(session.execute(std::make_unique<CreateTrainCommand>(manualTrain), false).success);
+
+    // 修改运行线 1 的停站时刻与班次数（4 趟 -> 6 趟）
+    const auto parsedV2 = makeSyntheticM2Save(false, false, false, true, false);
+    const auto diff = NimbySaveSyncDiff::buildSyncDiffPlan(
+        session.document(), layId, parsedV2, stOpts, ttOpts);
+    assert(diff.modifiedLineCount == 1);
+    assert(diff.addedLineCount == 0);
+    assert(diff.removedLineCount == 0);
+
+    auto cmd = NimbySaveSyncDiff::buildIncrementalSyncCommand(
+        session.document(), layId, diff, stOpts, ttOpts);
+    assert(session.execute(std::move(cmd), false).success);
+
+    // 验证手工车次、逻辑 Line、DiagramConfig 与既有站坐标完好保留
+    assert(session.document().trains.count("manual_tr_1") == 1);
+    assert(session.document().trains.at("manual_tr_1").trainNumber == "MAN-999");
+    assert(!session.document().trains.at("manual_tr_1").nimbySource.has_value());
+    assert(session.document().railwayNetwork.getLine("manual_line_1") != nullptr);
+    assert(session.document().diagramConfigs.count("manual_diag_1") == 1);
+    const Point2D posAAfter = session.document().networkLayouts.at(layId).stationLayouts.at(idA).pos;
+    assert(std::abs(posAAfter.x - customPosA.x) < 1e-6);
+    assert(std::abs(posAAfter.y - customPosA.y) < 1e-6);
+
+    // 验证 Line 1 局部替换后已更新为 6 趟派生车次 + 新基线（780 - 90 = 690s）
+    int line1Runs = 0;
+    for (const auto& [_, tr] : session.document().trains) {
+        if (tr.nimbySource && tr.nimbySource->scheduleId == "0x6000000010001" &&
+            !tr.isTemplateOnly) {
+            ++line1Runs;
+            assert(tr.nimbySource->importedStopBaselines.size() == 2);
+            assert(tr.nimbySource->importedStopBaselines[1].runFromPrevSec == 690);
+        }
+    }
+    assert(line1Runs == 6);
+    assert(!ProjectValidator::hasBlockingErrors(
+        ProjectValidator::validateAll(session.document(), false)));
+}
+
+void testM2RemovedInSaveDefaultPreserved() {
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+    NimbyStationImportOptions stOpts;
+    stOpts.importTrackSections = true;
+    stOpts.autoCreateSignalBoxes = false;
+    stOpts.autoInferLevelFromPlatforms = true;
+
+    NimbyTimetableImportOptions ttOpts;
+    ttOpts.importTimetables = true;
+    ttOpts.expandScheduledDispatches = true;
+    ttOpts.operatingDayBit = 0;
+
+    const auto parsedV1 = makeSyntheticM2Save(false, false, false, false, false);
+    performInitialM2FullImport(session, parsedV1, stOpts, ttOpts);
+
+    const StationID idD = NimbySaveStationImporter::makeStableStationId("0x2000000040001");
+    assert(session.document().railwayNetwork.getStation(idD) != nullptr);
+
+    // 新存档删除了丁站 D 和运行线 2
+    const auto parsedV2 = makeSyntheticM2Save(false, false, true, false, true);
+    const auto diff = NimbySaveSyncDiff::buildSyncDiffPlan(
+        session.document(), layId, parsedV2, stOpts, ttOpts);
+    assert(diff.removedStationCount == 1);
+    assert(diff.removedLineCount == 1);
+
+    bool foundRemovedD = false;
+    for (const auto& s : diff.stationItems) {
+        if (s.stationId == idD) {
+            foundRemovedD = true;
+            assert(s.category == SyncDiffCategory::RemovedInSave);
+            assert(!s.selected);  // 默认不勾选删除
+        }
+    }
+    assert(foundRemovedD);
+
+    bool foundRemovedLine2 = false;
+    for (const auto& t : diff.timetableItems) {
+        if (t.scheduleId == "0x6000000020001") {
+            foundRemovedLine2 = true;
+            assert(t.category == SyncDiffCategory::RemovedInSave);
+            assert(!t.selected);  // 默认不勾选删除
+        }
+    }
+    assert(foundRemovedLine2);
+
+    // 执行默认勾选的同步后，旧站 D 与旧运行线 2 应默认保留
+    auto cmd = NimbySaveSyncDiff::buildIncrementalSyncCommand(
+        session.document(), layId, diff, stOpts, ttOpts);
+    assert(session.execute(std::move(cmd), false).success);
+    assert(session.document().railwayNetwork.getStation(idD) != nullptr);
+    int line2TrainCount = 0;
+    for (const auto& [_, tr] : session.document().trains) {
+        if (tr.nimbySource && tr.nimbySource->scheduleId == "0x6000000020001") {
+            ++line2TrainCount;
+        }
+    }
+    assert(line2TrainCount == 2);  // 1 模板 + 1 派生
+}
+
+void testM2SingleStepUndoRestoresFullState() {
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+    NimbyStationImportOptions stOpts;
+    stOpts.importTrackSections = true;
+    stOpts.autoCreateSignalBoxes = false;
+    stOpts.autoInferLevelFromPlatforms = true;
+
+    NimbyTimetableImportOptions ttOpts;
+    ttOpts.importTimetables = true;
+    ttOpts.expandScheduledDispatches = true;
+    ttOpts.operatingDayBit = 0;
+
+    const auto parsedV1 = makeSyntheticM2Save(false, false, false, false, false);
+    performInitialM2FullImport(session, parsedV1, stOpts, ttOpts);
+
+    const StationID idA = NimbySaveStationImporter::makeStableStationId("0x2000000010001");
+    const StationID idB = NimbySaveStationImporter::makeStableStationId("0x2000000020001");
+    const auto abSections = session.document().railwayNetwork.getSectionsBetween(idA, idB);
+    assert(abSections.size() == 2);
+    Line userLine;
+    userLine.id = "undo_line_ab";
+    userLine.name = "撤销测试线";
+    userLine.stationIds = {idA, idB};
+    userLine.sectionIds = {abSections[0]->id};
+    assert(session.execute(std::make_unique<CreateLineCommand>(userLine, layId, "#CC3300", 3.0),
+                           false)
+               .success);
+
+    // 记录同步前完整快照
+    const std::size_t prevStationCount = session.document().railwayNetwork.stations().size();
+    const std::size_t prevSectionCount = session.document().railwayNetwork.sections().size();
+    const std::size_t prevTrainCount = session.document().trains.size();
+    const Station prevStationB = *session.document().railwayNetwork.getStation(idB);
+    const Line prevLine = *session.document().railwayNetwork.getLine("undo_line_ab");
+    const NimbySyncBinding prevBinding = session.document().nimbySyncBinding;
+    std::unordered_map<TrainID, std::string> prevTrainNumbers;
+    for (const auto& [tid, tr] : session.document().trains) {
+        prevTrainNumbers[tid] = tr.trainNumber;
+    }
+
+    // 同步复合变更：新增中间站 C 拆分 A—B + 改名/升级乙站 B + 运行线 1 变更 + 更新绑定
+    const auto parsedV2 = makeSyntheticM2Save(true, true, false, true, false);
+    const auto diff = NimbySaveSyncDiff::buildSyncDiffPlan(
+        session.document(), layId, parsedV2, stOpts, ttOpts, "mock_v2.nimbyrails5");
+    assert(diff.totalChangesCount() > 0);
+
+    auto cmd = NimbySaveSyncDiff::buildIncrementalSyncCommand(
+        session.document(), layId, diff, stOpts, ttOpts, "mock_v2.nimbyrails5", true, true);
+    assert(session.execute(std::move(cmd), false).success);
+
+    // 确认同步已生效
+    assert(session.document().railwayNetwork.stations().size() == prevStationCount + 1);
+    assert(session.document().railwayNetwork.getStation(idB)->name == "新乙站");
+    assert(session.document().railwayNetwork.getLine("undo_line_ab")->stationIds.size() == 3);
+    assert(session.document().nimbySyncBinding.boundSavePath == "mock_v2.nimbyrails5");
+    assert(session.document().nimbySyncBinding.autoWatchSave);
+
+    // 单步 undo 100% 完整还原增量同步前状态
+    assert(session.undo().success);
+    assert(session.document().railwayNetwork.stations().size() == prevStationCount);
+    assert(session.document().railwayNetwork.sections().size() == prevSectionCount);
+    assert(session.document().trains.size() == prevTrainCount);
+    const Station* restoredB = session.document().railwayNetwork.getStation(idB);
+    assert(restoredB != nullptr);
+    assert(restoredB->name == prevStationB.name);
+    assert(restoredB->shortName == prevStationB.shortName);
+    assert(restoredB->level == prevStationB.level);
+    const Line* restoredLine = session.document().railwayNetwork.getLine("undo_line_ab");
+    assert(restoredLine != nullptr);
+    assert(restoredLine->stationIds == prevLine.stationIds);
+    assert(restoredLine->sectionIds == prevLine.sectionIds);
+    assert(session.document().nimbySyncBinding.boundSavePath == prevBinding.boundSavePath);
+    assert(session.document().nimbySyncBinding.autoWatchSave == prevBinding.autoWatchSave);
+    assert(session.document().nimbySyncBinding.lastSaveRelease == prevBinding.lastSaveRelease);
+    for (const auto& [tid, num] : prevTrainNumbers) {
+        assert(session.document().trains.count(tid) == 1);
+        assert(session.document().trains.at(tid).trainNumber == num);
+    }
+    assert(!ProjectValidator::hasBlockingErrors(
+        ProjectValidator::validateAll(session.document(), false)));
+}
+
+void testM2ZstdCodecRoundTripHeaderAndFingerprint() {
+    // 1. Zstd 压缩/解压往返一致（常规载荷 + 空载荷）
+    std::vector<uint8_t> payload;
+    payload.reserve(4096);
+    for (int i = 0; i < 4096; ++i) {
+        payload.push_back(static_cast<uint8_t>((i * 31 + 17) & 0xFF));
+    }
+    std::vector<uint8_t> compressed;
+    std::string err;
+    assert(compressZstdFrame(payload.data(), payload.size(), 3, compressed, err));
+    assert(err.empty());
+    assert(compressed.size() >= 4);
+    assert(findZstdFrameOffset(compressed) == 0);
+
+    std::vector<uint8_t> decompressed;
+    assert(decompressZstdFrame(compressed.data(), compressed.size(), decompressed, err));
+    assert(err.empty());
+    assert(decompressed == payload);
+
+    std::vector<uint8_t> emptyComp;
+    assert(compressZstdFrame(nullptr, 0, 1, emptyComp, err));
+    std::vector<uint8_t> emptyDecomp;
+    assert(decompressZstdFrame(emptyComp.data(), emptyComp.size(), emptyDecomp, err));
+    assert(emptyDecomp.empty());
+
+    // 2. isVerified11910Header 正负例
+    const std::vector<uint8_t> validHeader = {
+        0x4E, 0x4D, 0x42, 0x59, 0x02, 0x00, 0x01, 0x00, 0x13, 0x00, 0x0A, 0x00, 0x01, 0x02};
+    assert(isVerified11910Header(validHeader));
+    std::vector<uint8_t> badVersionHeader = validHeader;
+    badVersionHeader[10] = 0x0B;  // 1.19.11
+    assert(!isVerified11910Header(badVersionHeader));
+    std::vector<uint8_t> shortHeader(validHeader.begin(), validHeader.begin() + 11);
+    assert(!isVerified11910Header(shortHeader));
+    std::vector<uint8_t> badMagicHeader = validHeader;
+    badMagicHeader[0] = 0x00;
+    assert(!isVerified11910Header(badMagicHeader));
+
+    // 3. computeSaveFileFingerprint（临时模拟存档文件 + 真实存档文件若存在）
+    std::vector<uint8_t> fakeSaveBytes = validHeader;
+    fakeSaveBytes.insert(fakeSaveBytes.end(), compressed.begin(), compressed.end());
+    assert(findZstdFrameOffset(fakeSaveBytes) == validHeader.size());
+
+    const fs::path tmpDir = fs::exists("build") ? fs::path("build") : fs::current_path();
+    const fs::path tmpSavePath = tmpDir / "railweave_m2_zstd_fingerprint_test.nimbyrails5";
+    {
+        std::ofstream ofs(tmpSavePath, std::ios::binary | std::ios::trunc);
+        assert(ofs.is_open());
+        ofs.write(reinterpret_cast<const char*>(fakeSaveBytes.data()),
+                  static_cast<std::streamsize>(fakeSaveBytes.size()));
+    }
+    std::string fp1;
+    std::string fp2;
+    assert(computeSaveFileFingerprint(tmpSavePath.u8string(), fp1, err));
+    assert(!fp1.empty());
+    assert(computeSaveFileFingerprint(tmpSavePath.u8string(), fp2, err));
+    assert(fp1 == fp2);
+
+    // 修改文件内容后指纹应变化
+    fakeSaveBytes.push_back(0xAA);
+    {
+        std::ofstream ofs(tmpSavePath, std::ios::binary | std::ios::trunc);
+        assert(ofs.is_open());
+        ofs.write(reinterpret_cast<const char*>(fakeSaveBytes.data()),
+                  static_cast<std::streamsize>(fakeSaveBytes.size()));
+    }
+    std::string fp3;
+    assert(computeSaveFileFingerprint(tmpSavePath.u8string(), fp3, err));
+    assert(fp3 != fp1);
+    std::error_code rmEc;
+    fs::remove(tmpSavePath, rmEc);
+
+    // 若真实测试存档存在，也验证指纹计算成功且可复现
+#ifdef RAILWEAVE_NIMBY_TEST_SAVE
+    const fs::path realSave = fs::u8path(RAILWEAVE_NIMBY_TEST_SAVE);
+    if (fs::exists(realSave)) {
+        std::string realFp1;
+        std::string realFp2;
+        assert(computeSaveFileFingerprint(realSave.u8string(), realFp1, err));
+        assert(computeSaveFileFingerprint(realSave.u8string(), realFp2, err));
+        assert(!realFp1.empty() && realFp1 == realFp2);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1255,6 +1985,14 @@ int main() {
     testLongExpressPassingTrackEdgeAbsorbed();
     testStaggeredShinkansenFlyingJunctionMergesToDoubleTrack();
     testSyntheticTimetableTurnbackSplitAndDispatchExpansion();
+    testM2FullImportPopulatesNimbySourceAndBaselines();
+    testM2SecondSyncProducesZeroDuplicates();
+    testM2StationAttributeUpdatePreservesCanvasCoordinates();
+    testM2InsertIntermediateStationSplitsSectionAndMigratesLine();
+    testM2PartialTimetableReplacementPreservesManualEntities();
+    testM2RemovedInSaveDefaultPreserved();
+    testM2SingleStepUndoRestoresFullState();
+    testM2ZstdCodecRoundTripHeaderAndFingerprint();
     testRealNimbySaveFileIfPresent();
     std::cout << "All NIMBY save station & section import tests passed!\n";
     return 0;

@@ -1,4 +1,5 @@
 #include "import/NimbySaveStationImporter.h"
+#include "import/NimbyZstdCodec.h"
 
 #include <algorithm>
 #include <cctype>
@@ -17,15 +18,6 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
-
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 namespace railweave::import {
 
@@ -1051,171 +1043,6 @@ std::vector<NimbyRawStation> parseHeuristicStations(const uint8_t* raw, std::siz
     return out;
 }
 
-// ============================================================================
-// 动态加载 Zstd 库（不增加构建时强依赖）
-// ============================================================================
-
-struct ZstdApi {
-    using GetFrameSizeFn = unsigned long long (*)(const void* src, std::size_t srcSize);
-    using DecompressFn =
-        std::size_t (*)(void* dst, std::size_t dstCapacity, const void* src, std::size_t compressedSize);
-    using IsErrorFn = unsigned int (*)(std::size_t code);
-    using GetErrorNameFn = const char* (*)(std::size_t code);
-
-    struct InBuffer {
-        const void* src;
-        std::size_t size;
-        std::size_t pos;
-    };
-    struct OutBuffer {
-        void* dst;
-        std::size_t size;
-        std::size_t pos;
-    };
-    using CreateDStreamFn = void* (*)();
-    using FreeDStreamFn = std::size_t (*)(void* zds);
-    using InitDStreamFn = std::size_t (*)(void* zds);
-    using DecompressStreamFn = std::size_t (*)(void* zds, OutBuffer* output, InBuffer* input);
-
-    GetFrameSizeFn getFrameContentSize = nullptr;
-    DecompressFn decompress = nullptr;
-    IsErrorFn isError = nullptr;
-    GetErrorNameFn getErrorName = nullptr;
-    CreateDStreamFn createDStream = nullptr;
-    FreeDStreamFn freeDStream = nullptr;
-    InitDStreamFn initDStream = nullptr;
-    DecompressStreamFn decompressStream = nullptr;
-
-    bool loaded() const {
-        return getFrameContentSize && decompress && isError && getErrorName;
-    }
-};
-
-#ifdef _WIN32
-template <typename FnPtr>
-bool loadWinSymbol(HMODULE mod, const char* name, FnPtr& out) {
-    FARPROC proc = GetProcAddress(mod, name);
-    if (!proc) return false;
-    const auto addr = reinterpret_cast<std::uintptr_t>(proc);
-    static_assert(sizeof(addr) == sizeof(out));
-    std::memcpy(&out, &addr, sizeof(out));
-    return true;
-}
-
-bool tryLoadZstdFromHandle(HMODULE mod, ZstdApi& api) {
-    if (!mod) return false;
-    ZstdApi tmp;
-    if (!loadWinSymbol(mod, "ZSTD_getFrameContentSize", tmp.getFrameContentSize) ||
-        !loadWinSymbol(mod, "ZSTD_decompress", tmp.decompress) ||
-        !loadWinSymbol(mod, "ZSTD_isError", tmp.isError) ||
-        !loadWinSymbol(mod, "ZSTD_getErrorName", tmp.getErrorName)) {
-        return false;
-    }
-    loadWinSymbol(mod, "ZSTD_createDStream", tmp.createDStream);
-    loadWinSymbol(mod, "ZSTD_freeDStream", tmp.freeDStream);
-    loadWinSymbol(mod, "ZSTD_initDStream", tmp.initDStream);
-    loadWinSymbol(mod, "ZSTD_decompressStream", tmp.decompressStream);
-    api = tmp;
-    return true;
-}
-
-bool ensureZstdApi(const std::string& extraLibHint, ZstdApi& apiOut, std::string& errOut) {
-    static ZstdApi cached;
-    if (cached.loaded()) {
-        apiOut = cached;
-        return true;
-    }
-
-    std::vector<std::wstring> candidates;
-    auto pushUtf8Candidate = [&](const std::string& p) {
-        if (!p.empty()) {
-            candidates.push_back(pathFromUtf8(p).wstring());
-        }
-    };
-    pushUtf8Candidate(extraLibHint);
-    if (const char* envLib = std::getenv("NIMBY_LIBZSTD")) {
-        pushUtf8Candidate(envLib);
-    }
-
-    wchar_t exeBuf[MAX_PATH] = {};
-    const DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
-    if (exeLen > 0 && exeLen < MAX_PATH) {
-        const fs::path exeDir = fs::path(exeBuf).parent_path();
-        candidates.push_back((exeDir / L"libzstd.dll").wstring());
-        candidates.push_back((exeDir / L"zstd.dll").wstring());
-        candidates.push_back((exeDir.parent_path() / L"src/import/nimbySavesParser/src/libzstd.dll").wstring());
-    }
-    candidates.push_back(L"src\\import\\nimbySavesParser\\src\\libzstd.dll");
-    candidates.push_back(L"D:\\CODE\\C\\msys\\mingw64\\bin\\libzstd.dll");
-    candidates.push_back(L"C:\\msys64\\mingw64\\bin\\libzstd.dll");
-    candidates.push_back(L"C:\\Program Files\\Git\\mingw64\\bin\\libzstd.dll");
-    candidates.push_back(L"C:\\Program Files (x86)\\Git\\mingw64\\bin\\libzstd.dll");
-    candidates.push_back(L"libzstd.dll");
-    candidates.push_back(L"zstd.dll");
-
-    for (const auto& wpath : candidates) {
-        HMODULE mod = LoadLibraryW(wpath.c_str());
-        if (tryLoadZstdFromHandle(mod, cached)) {
-            apiOut = cached;
-            return true;
-        }
-        if (mod) {
-            FreeLibrary(mod);
-        }
-    }
-
-    errOut = "未找到可用的 libzstd.dll 运行库（可设置环境变量 NIMBY_LIBZSTD 或将 libzstd.dll 置于程序目录）。";
-    return false;
-}
-#else
-template <typename FnPtr>
-bool loadPosixSymbol(void* handle, const char* name, FnPtr& out) {
-    void* sym = dlsym(handle, name);
-    if (!sym) return false;
-    std::memcpy(&out, &sym, sizeof(out));
-    return true;
-}
-
-bool ensureZstdApi(const std::string& extraLibHint, ZstdApi& apiOut, std::string& errOut) {
-    static ZstdApi cached;
-    if (cached.loaded()) {
-        apiOut = cached;
-        return true;
-    }
-
-    std::vector<std::string> candidates;
-    if (!extraLibHint.empty()) candidates.push_back(extraLibHint);
-    if (const char* envLib = std::getenv("NIMBY_LIBZSTD")) {
-        if (*envLib) candidates.emplace_back(envLib);
-    }
-    candidates.emplace_back("libzstd.so.1");
-    candidates.emplace_back("libzstd.so");
-    candidates.emplace_back("libzstd.dylib");
-
-    for (const auto& path : candidates) {
-        void* h = dlopen(path.c_str(), RTLD_LAZY);
-        if (!h) continue;
-        ZstdApi tmp;
-        if (loadPosixSymbol(h, "ZSTD_getFrameContentSize", tmp.getFrameContentSize) &&
-            loadPosixSymbol(h, "ZSTD_decompress", tmp.decompress) &&
-            loadPosixSymbol(h, "ZSTD_isError", tmp.isError) &&
-            loadPosixSymbol(h, "ZSTD_getErrorName", tmp.getErrorName)) {
-            loadPosixSymbol(h, "ZSTD_createDStream", tmp.createDStream);
-            loadPosixSymbol(h, "ZSTD_freeDStream", tmp.freeDStream);
-            loadPosixSymbol(h, "ZSTD_initDStream", tmp.initDStream);
-            loadPosixSymbol(h, "ZSTD_decompressStream", tmp.decompressStream);
-            cached = tmp;
-            apiOut = cached;
-            return true;
-        }
-        dlclose(h);
-    }
-
-    errOut = "未找到可用的 libzstd 共享库（可安装 libzstd 或设置 NIMBY_LIBZSTD）。";
-    return false;
-}
-#endif
-
 }  // namespace
 
 std::pair<std::string, std::string> NimbySaveStationImporter::splitStationNameAndAlias(
@@ -1307,80 +1134,14 @@ OperationResult<std::vector<uint8_t>> NimbySaveStationImporter::decompressZstdFr
     const uint8_t* data,
     std::size_t size,
     const std::string& extraLibHint) {
-    if (!data || size < 4) {
-        return OperationResult<std::vector<uint8_t>>::fail(
-            "INVALID_ZSTD_FRAME", "输入的 Zstd 数据为空或长度不足。");
+    if (!extraLibHint.empty()) {
+        setNimbyZstdSearchHint(extraLibHint);
     }
-
-    ZstdApi api;
-    std::string loadErr;
-    if (!ensureZstdApi(extraLibHint, api, loadErr)) {
-        return OperationResult<std::vector<uint8_t>>::fail("ZSTD_NOT_FOUND", loadErr);
-    }
-
-    constexpr unsigned long long kContentSizeUnknown = std::numeric_limits<unsigned long long>::max();
-    constexpr unsigned long long kContentSizeError = std::numeric_limits<unsigned long long>::max() - 1ULL;
-    const unsigned long long contentSize = api.getFrameContentSize(data, size);
-    if (contentSize == kContentSizeError) {
-        return OperationResult<std::vector<uint8_t>>::fail(
-            "ZSTD_INVALID_HEADER", "Zstd 帧头损坏，无法解析存档数据。");
-    }
-
-    if (contentSize != kContentSizeUnknown) {
-        if (contentSize > 512ULL * 1024ULL * 1024ULL) {
-            return OperationResult<std::vector<uint8_t>>::fail(
-                "ZSTD_TOO_LARGE", "存档解压后体积超过 512 MB 安全上限。");
-        }
-        std::vector<uint8_t> out(static_cast<std::size_t>(contentSize));
-        const std::size_t actual = api.decompress(out.data(), out.size(), data, size);
-        if (api.isError(actual)) {
-            return OperationResult<std::vector<uint8_t>>::fail(
-                "ZSTD_DECOMPRESS_FAILED",
-                std::string("Zstd 解压失败: ") + api.getErrorName(actual));
-        }
-        out.resize(actual);
-        return OperationResult<std::vector<uint8_t>>::ok(std::move(out));
-    }
-
-    if (!api.createDStream || !api.initDStream || !api.decompressStream || !api.freeDStream) {
-        return OperationResult<std::vector<uint8_t>>::fail(
-            "ZSTD_SIZE_UNKNOWN", "Zstd 帧未声明解压大小且运行时不支持流式解压。");
-    }
-
-    void* zds = api.createDStream();
-    if (!zds) {
-        return OperationResult<std::vector<uint8_t>>::fail(
-            "ZSTD_STREAM_INIT_FAILED", "无法分配 Zstd 解压流上下文。");
-    }
-    const std::size_t initRes = api.initDStream(zds);
-    if (api.isError(initRes)) {
-        api.freeDStream(zds);
-        return OperationResult<std::vector<uint8_t>>::fail(
-            "ZSTD_STREAM_INIT_FAILED",
-            std::string("Zstd 流初始化失败: ") + api.getErrorName(initRes));
-    }
-
     std::vector<uint8_t> out;
-    std::vector<uint8_t> chunk(1024 * 1024);
-    ZstdApi::InBuffer inBuf{data, size, 0};
-    while (inBuf.pos < inBuf.size) {
-        ZstdApi::OutBuffer outBuf{chunk.data(), chunk.size(), 0};
-        const std::size_t ret = api.decompressStream(zds, &outBuf, &inBuf);
-        if (api.isError(ret)) {
-            const std::string err = api.getErrorName(ret);
-            api.freeDStream(zds);
-            return OperationResult<std::vector<uint8_t>>::fail(
-                "ZSTD_DECOMPRESS_FAILED", "Zstd 流式解压失败: " + err);
-        }
-        out.insert(out.end(), chunk.data(), chunk.data() + outBuf.pos);
-        if (out.size() > 512ULL * 1024ULL * 1024ULL) {
-            api.freeDStream(zds);
-            return OperationResult<std::vector<uint8_t>>::fail(
-                "ZSTD_TOO_LARGE", "存档解压后体积超过 512 MB 安全上限。");
-        }
-        if (ret == 0) break;
+    std::string errMsg;
+    if (!railweave::import::decompressZstdFrame(data, size, out, errMsg)) {
+        return OperationResult<std::vector<uint8_t>>::fail("ZSTD_DECOMPRESS_FAILED", errMsg);
     }
-    api.freeDStream(zds);
     return OperationResult<std::vector<uint8_t>>::ok(std::move(out));
 }
 

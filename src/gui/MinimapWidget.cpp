@@ -16,6 +16,7 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace railweave::gui {
 
@@ -125,9 +126,11 @@ void MinimapWidget::setExpanded(bool expanded) {
 }
 
 void MinimapWidget::invalidateCache() {
+    if (cacheDirty_) {
+        return;
+    }
     cacheDirty_ = true;
     if (expanded_ && canvas_) {
-        rebuildCacheIfNeeded(canvas_->size());
         canvas_->update();
     }
 }
@@ -213,6 +216,25 @@ void MinimapWidget::rebuildCacheIfNeeded(const QSize& canvasSize) {
     const auto* hiddenLines = netScene ? &netScene->renderOptions().hiddenLines : nullptr;
     const auto* hiddenNets = netScene ? &netScene->renderOptions().hiddenNets : nullptr;
 
+    // 预构建被线路筛选隐藏的区间集合，避免区间循环内重复线性遍历 net.lines()
+    std::unordered_set<core::SectionID> hiddenSections;
+    if (hiddenLines && !hiddenLines->empty()) {
+        std::unordered_map<core::SectionID, std::pair<int, int>> secLineCounts;
+        for (const auto& [lineId, line] : net.lines()) {
+            const bool isVisible = (hiddenLines->count(lineId) == 0);
+            for (const auto& sid : line.sectionIds) {
+                auto& cnt = secLineCounts[sid];
+                ++cnt.first;
+                if (isVisible) ++cnt.second;
+            }
+        }
+        for (const auto& [sid, cnt] : secLineCounts) {
+            if (cnt.first > 0 && cnt.second == 0) {
+                hiddenSections.insert(sid);
+            }
+        }
+    }
+
     // 预构建 区间 -> 首条可见线路颜色 映射，与主画布默认按线路着色保持一致
     std::unordered_map<core::SectionID, QColor> secLineColor;
     const auto& doc = bridge_->document();
@@ -233,7 +255,7 @@ void MinimapWidget::rebuildCacheIfNeeded(const QSize& canvasSize) {
         const core::Section* sec = net.getSection(secId);
         if (!sec) continue;
         if (hiddenNets && hiddenNets->count(sec->sectionNetId) > 0) continue;
-        if (hiddenLines && isSectionHiddenByLineFilter(net, secId, *hiddenLines)) continue;
+        if (!hiddenSections.empty() && hiddenSections.count(secId) > 0) continue;
         auto itA = nl->stationLayouts.find(sec->startStationId);
         auto itB = nl->stationLayouts.find(sec->endStationId);
         if (itA == nl->stationLayouts.end() || itB == nl->stationLayouts.end()) continue;

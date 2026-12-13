@@ -18,6 +18,7 @@ class QListWidget;
 class QPushButton;
 class QTabWidget;
 class QTableWidget;
+class QTimer;
 class QToolButton;
 
 namespace railweave::gui {
@@ -150,6 +151,7 @@ private:
     QComboBox* allowedNetCombo_ = nullptr;
     QListWidget* forbiddenNetsList_ = nullptr;
     QLineEdit* avoidStationSearchEdit_ = nullptr;
+    QTimer* avoidSearchDebounceTimer_ = nullptr;
     QListWidget* avoidStationsList_ = nullptr;
     QCheckBox* ignoreDirectionCheck_ = nullptr;
 

@@ -986,6 +986,7 @@ void SchedulingWorkbench::onDataChanged(const std::vector<core::DataChangedEvent
             case core::DataChangedEvent::EntityType::TrainNumberRange:
             case core::DataChangedEvent::EntityType::Layout:
             case core::DataChangedEvent::EntityType::ProjectDefaults:
+            case core::DataChangedEvent::EntityType::NimbySyncBinding:
                 break;
         }
     }

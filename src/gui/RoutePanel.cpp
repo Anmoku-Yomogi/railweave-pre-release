@@ -26,6 +26,7 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -520,8 +521,13 @@ void RoutePanel::connectSignals() {
     connect(viaPickBtn_, &QToolButton::clicked, this, [this]() {
         openStationPickerForCombo(viaAddCombo_, QStringLiteral("筛选途经站"));
     });
+    avoidSearchDebounceTimer_ = new QTimer(this);
+    avoidSearchDebounceTimer_->setSingleShot(true);
+    avoidSearchDebounceTimer_->setInterval(150);
+    connect(avoidSearchDebounceTimer_, &QTimer::timeout, this,
+            [this]() { filterAvoidStations(); });
     connect(avoidStationSearchEdit_, &QLineEdit::textChanged, this,
-            [this](const QString&) { filterAvoidStations(); });
+            [this](const QString&) { avoidSearchDebounceTimer_->start(); });
     connect(toggleViaKindBtn_, &QPushButton::clicked, this, &RoutePanel::onToggleViaKind);
     connect(moveViaUpBtn_, &QPushButton::clicked, this, [this]() { onMoveVia(-1); });
     connect(moveViaDownBtn_, &QPushButton::clicked, this, [this]() { onMoveVia(1); });
@@ -1933,6 +1939,7 @@ void RoutePanel::filterAvoidStations() {
     if (!avoidStationsList_) {
         return;
     }
+    avoidStationsList_->setUpdatesEnabled(false);
     const QString key =
         avoidStationSearchEdit_ ? avoidStationSearchEdit_->text().trimmed().toLower() : QString();
     for (int i = 0; i < avoidStationsList_->count(); ++i) {
@@ -1940,6 +1947,7 @@ void RoutePanel::filterAvoidStations() {
         const bool match = key.isEmpty() || item->text().toLower().contains(key);
         item->setHidden(!match);
     }
+    avoidStationsList_->setUpdatesEnabled(true);
 }
 
 void RoutePanel::onClearDraft() {

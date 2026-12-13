@@ -6,9 +6,12 @@
 #include "gui/MainWindow.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/SchedulingWorkbench.h"
+#include "gui/TimetableEditorDialog.h"
 #include "logic/ConflictChecker.h"
 
 #include <QApplication>
+#include <QCheckBox>
+#include <QLabel>
 #include <QSettings>
 #include <QTabWidget>
 #include <QTableWidget>
@@ -172,6 +175,152 @@ int main(int argc, char* argv[]) {
     assert(assistWin.bridge()->undo().success);
     QApplication::processEvents();
     assert(wb->globalConflictPanel()->conflictCount() == initialConflicts);
+
+    // 5. NIMBY 写回兼容模式 GUI 冒烟（AssistFixDialog + TimetableEditorDialog）
+    {
+        // 非 NIMBY 冲突的 AssistFixDialog 应隐藏且不勾选兼容模式
+        assert(fixDlg.nimbyCompatCheckBox() != nullptr);
+        assert(!fixDlg.nimbyCompatCheckBox()->isChecked());
+        assert(fixDlg.nimbyCompatCheckBox()->isHidden());
+
+        // 普通非 NIMBY 车次的 TimetableEditorDialog 应隐藏 nimbyHintLabel
+        TimetableEditorDialog plainTtDlg(assistWin.bridge(), "tr_k901", &assistWin);
+        assert(plainTtDlg.nimbyHintLabel() != nullptr);
+        assert(plainTtDlg.nimbyHintLabel()->isHidden());
+
+        // 创建 NIMBY 模板 + 2 趟同步派生班次 + 对向锁定冲突车
+        Train nimbyTpl;
+        nimbyTpl.id = "tpl_nimby";
+        nimbyTpl.trainNumber = "N-TPL";
+        nimbyTpl.trainTypeId = "tt_local";
+        nimbyTpl.isTemplateOnly = true;
+        nimbyTpl.route.occurrences = {{"nt1", "sC"}, {"nt2", "sB"}, {"nt3", "sA"}};
+        nimbyTpl.route.sectionIds = {"secBC", "secAB"};
+        nimbyTpl.route.directions = {TraversalDirection::EndToStart, TraversalDirection::EndToStart};
+        nimbyTpl.schedule.id = "sched_tpl_nimby";
+        nimbyTpl.schedule.records = {
+            {"nt1", "sC", std::nullopt, ServiceTime{0}, StopType::Stop, ""},
+            {"nt2", "sB", ServiceTime{300}, ServiceTime{360}, StopType::Stop, ""},
+            {"nt3", "sA", ServiceTime{660}, std::nullopt, StopType::Stop, ""},
+        };
+        {
+            NimbyTrainSourceMeta meta;
+            meta.scheduleId = "0x6000000090001";
+            meta.lineId = "0x4000000090001";
+            nimbyTpl.nimbySource = meta;
+        }
+
+        auto makeDerived = [&](const std::string& id, const std::string& num, int64_t offset, int dispIdx) {
+            Train tr = nimbyTpl;
+            tr.id = id;
+            tr.trainNumber = num;
+            tr.isTemplateOnly = false;
+            tr.baseTrainId = nimbyTpl.id;
+            tr.syncWithBase = true;
+            tr.baseTimeOffsetSeconds = offset;
+            tr.route.occurrences = {{id + "_o1", "sC"}, {id + "_o2", "sB"}, {id + "_o3", "sA"}};
+            tr.schedule.id = "sched_" + id;
+            tr.schedule.records = {
+                {id + "_o1", "sC", std::nullopt, ServiceTime{offset}, StopType::Stop, ""},
+                {id + "_o2", "sB", ServiceTime{offset + 300}, ServiceTime{offset + 360}, StopType::Stop, ""},
+                {id + "_o3", "sA", ServiceTime{offset + 660}, std::nullopt, StopType::Stop, ""},
+            };
+            tr.nimbySource->dispatchIndex = dispIdx;
+            tr.nimbySource->importedFirstDeparture = ServiceTime{offset};
+            return tr;
+        };
+
+        Train nimbyRun1 = makeDerived("tr_nimby_1", "N101", 10 * 3600, 0);
+        Train nimbyRun2 = makeDerived("tr_nimby_2", "N103", 11 * 3600, 1);
+
+        // 对向车在 secAB (10:03..10:08) 与 nimbyRun1 (10:06..10:11) 单线对向相撞
+        Train nimbyOpp;
+        nimbyOpp.id = "tr_nimby_opp";
+        nimbyOpp.trainNumber = "N-EXP";
+        nimbyOpp.trainTypeId = "tt_express";
+        nimbyOpp.isTemplateOnly = false;
+        nimbyOpp.route.occurrences = {{"no1", "sA"}, {"no2", "sB"}, {"no3", "sC"}};
+        nimbyOpp.route.sectionIds = {"secAB", "secBC"};
+        nimbyOpp.route.directions = {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd};
+        nimbyOpp.schedule.id = "sched_nimby_opp";
+        nimbyOpp.schedule.records = {
+            {"no1", "sA", std::nullopt, ServiceTime{10 * 3600 + 180}, StopType::Stop, ""},
+            {"no2", "sB", ServiceTime{10 * 3600 + 480}, ServiceTime{10 * 3600 + 540}, StopType::Stop, ""},
+            {"no3", "sC", ServiceTime{10 * 3600 + 840}, std::nullopt, StopType::Stop, ""},
+        };
+
+        assert(assistWin.bridge()->execute(std::make_unique<CreateTrainCommand>(nimbyTpl), false).success);
+        assert(assistWin.bridge()->execute(std::make_unique<CreateTrainCommand>(nimbyRun1), false).success);
+        assert(assistWin.bridge()->execute(std::make_unique<CreateTrainCommand>(nimbyRun2), false).success);
+        assert(assistWin.bridge()->execute(std::make_unique<CreateTrainCommand>(nimbyOpp), false).success);
+        QApplication::processEvents();
+
+        // 验证 TimetableEditorDialog::nimbyHintLabel() 对模板与派生车次的可见性与文案
+        TimetableEditorDialog tplTtDlg(assistWin.bridge(), "tpl_nimby", &assistWin);
+        assert(tplTtDlg.nimbyHintLabel() != nullptr);
+        assert(!tplTtDlg.nimbyHintLabel()->isHidden());
+        assert(tplTtDlg.nimbyHintLabel()->text().contains(QStringLiteral("NIMBY 线路模板")));
+        assert(tplTtDlg.nimbyHintLabel()->text().contains(QStringLiteral("2")));
+
+        TimetableEditorDialog runTtDlg(assistWin.bridge(), "tr_nimby_1", &assistWin);
+        assert(runTtDlg.nimbyHintLabel() != nullptr);
+        assert(!runTtDlg.nimbyHintLabel()->isHidden());
+        assert(runTtDlg.nimbyHintLabel()->text().contains(QStringLiteral("NIMBY 派生班次")));
+
+        // 定位 nimbyRun1 与 nimbyOpp 在 secAB 的冲突
+        const auto allConflicts = ConflictChecker::checkAll(assistWin.bridge()->document(), {});
+        std::optional<GlobalConflict> nimbyConflict;
+        for (const auto& c : allConflicts) {
+            if (c.sectionId == "secAB" &&
+                ((c.trainA == "tr_nimby_1" && c.trainB == "tr_nimby_opp") ||
+                 (c.trainA == "tr_nimby_opp" && c.trainB == "tr_nimby_1"))) {
+                nimbyConflict = c;
+                break;
+            }
+        }
+        assert(nimbyConflict.has_value());
+
+        AssistFixDialog nimbyFixDlg(assistWin.bridge(), *nimbyConflict, {}, &assistWin);
+        assert(nimbyFixDlg.nimbyCompatCheckBox() != nullptr);
+        assert(nimbyFixDlg.nimbyCompatCheckBox()->isChecked());
+        assert(!nimbyFixDlg.nimbyCompatCheckBox()->isHidden());
+        nimbyFixDlg.setTrainLocked("tr_nimby_opp", true);
+        QApplication::processEvents();
+        assert(nimbyFixDlg.proposalCount() >= 1);
+
+        // 查找模板停站延长方案（包含 "同步修改基底模板"）
+        int tplRow = -1;
+        for (int r = 0; r < nimbyFixDlg.proposalTable()->rowCount(); ++r) {
+            if (nimbyFixDlg.proposalTable()->item(r, 0)->text().contains(QStringLiteral("同步修改基底模板"))) {
+                tplRow = r;
+                break;
+            }
+        }
+        assert(tplRow >= 0);
+
+        const int64_t origRun1DepB =
+            assistWin.bridge()->document().trains.at("tr_nimby_1").schedule.records[1].departureTime->seconds;
+        const int64_t origRun2DepB =
+            assistWin.bridge()->document().trains.at("tr_nimby_2").schedule.records[1].departureTime->seconds;
+
+        assert(nimbyFixDlg.applyProposalAt(tplRow));
+        QApplication::processEvents();
+
+        const int64_t newRun1DepB =
+            assistWin.bridge()->document().trains.at("tr_nimby_1").schedule.records[1].departureTime->seconds;
+        const int64_t newRun2DepB =
+            assistWin.bridge()->document().trains.at("tr_nimby_2").schedule.records[1].departureTime->seconds;
+        assert(newRun1DepB > origRun1DepB);
+        assert(newRun2DepB - origRun2DepB == newRun1DepB - origRun1DepB);
+
+        // 单步 Undo 完整还原模板及所有派生子车次
+        assert(assistWin.bridge()->undo().success);
+        QApplication::processEvents();
+        assert(assistWin.bridge()->document().trains.at("tr_nimby_1").schedule.records[1].departureTime->seconds ==
+               origRun1DepB);
+        assert(assistWin.bridge()->document().trains.at("tr_nimby_2").schedule.records[1].departureTime->seconds ==
+               origRun2DepB);
+    }
 
     std::cout << "Stage56GuiSmokeTest: ALL PASSED!\n";
     return 0;

@@ -14,7 +14,7 @@
 |  Qt6 Widgets · 双独立工作台 (MainWindow / NetworkScene / SchedulingWorkbench)|
 |  QtSessionBridge · DiagramCanvasWidget · GraphicsItems · MinimapWidget      |
 |  SignalBoxEditorDialog · TrainPickerWidget · RouteOverlay                   |
-|  NimbySaveImportDialog                                                      |
+|  NimbySaveImportDialog · NimbySaveWatcher · NimbySaveExportDialog           |
 +-----------------------------------------------------------------------------+
       |  触发 EditorCommand / MacroCommand
       v
@@ -30,9 +30,11 @@
       |         +-----------------------------------------+
       |         |      Import Layer (railweave_import)    |
       |         |  纯 C++17（零 Qt 依赖，链接 app）：      |
-      |         |  NimbySaveStationImporter             |
-      |         |  NimbySaveTimetableImporter           |
-      |         |  (运行时动态加载 libzstd.dll 解压存档)   |
+      |         |  NimbyZstdCodec · NimbySaveSyncDiff     |
+      |         |  NimbySaveStationImporter               |
+      |         |  NimbySaveTimetableImporter             |
+      |         |  NimbySaveTimetableWriter               |
+      |         |  (运行时动态加载 libzstd.dll 解压/压缩)  |
       |         +-----------------------------------------+
       v                        |
 +-----------------------------------------------------------------------------+
@@ -245,8 +247,10 @@
 | `baseTrainId` | `std::optional<TrainID>` | `nullopt` | 可选父/基底列车 ID，用于记录批量生成衍生关系并在车次树中折叠归组。 |
 | `syncWithBase` | `bool` | `false` | `true` 时随基底列车修改停站或时刻表，通过命令系统自动按 `baseTimeOffsetSeconds` 同步更新时刻表（支持原子 Undo/Redo）。 |
 | `baseTimeOffsetSeconds` | `int64_t` | `0` | 相对基底列车首站发车时刻的时间偏移（秒）。 |
+| `nimbySource` | `std::optional<NimbyTrainSourceMeta>` | `nullopt` | 可选 NIMBY Rails 存档溯源与写回基线元数据（Stage 8 M1 已实现；历史存档缺省安全回退 `nullopt`）。 |
 
-> **Stage 8 演进预留（[StagePlan.md](file:///d:/CODE/Project/RailWeave/design/StagePlan.md)）**：若需支持与 NIMBY Rails 存档持续增量差异同步及受限安全写回，可在 `Train` 扩展可选 `std::optional<NimbyTrainSourceMeta> nimbySource`（记录 `scheduleId`、`lineId`、`legIndex` 及导入基线停站时长快照），历史存档缺省安全回退 `nullopt`。
+- **`NimbyStopBaseline`**（单个锚点停站的导入基线快照）：`occurrenceId`、`stationId`、`rawStopIndex`（NIMBY `0x6` 原始停站下标，合成闭合末站为 `-1`）、`dwellSec`（基线停站秒数）、`runFromPrevSec`（自上一锚点至本站到达的基线纯行驶秒数）。
+- **`NimbyTrainSourceMeta`**（列车溯源元数据）：`scheduleId`（路线模板 `0x6` ID）、`lineId`（逻辑线路 `0x4` ID）、`legIndex`（拓扑拆趟程序号）、`operatingGroupId`（排班组宿主 `0x6` ID）、`operatingEntryIndex`、`operatingStackedIndex`、`operatingOrderId`、`dispatchIndex`、`importedTemplateCycleSec`、`importedFirstDeparture`（`std::optional<ServiceTime>`）与 `importedStopBaselines`（`std::vector<NimbyStopBaseline>`）。
 
 ### 5. `TrainNumberRange`（多层级自定义车次号段）
 用于定义支持多级嵌套的车次编号规范（例如顶层 `K1-K999 / 快速列车` 下设子号段 `K1-K199 / 快速`、`K200-K399 / 特快` 等任意深度层级），支持新建列车或按时间段批量生成车次时自动扫描并分配尚未占用的车次号（`allocateUnusedTrainNumbers` 会按步长依次尝试区间内编号并跳过已被现有列车占用的车次号）。`ProjectDocument` 提供 `getEffectiveNumberRangeTrainTypeId`（沿 `parentRangeId` 向上继承）、`getNumberRangeDepth`、`isNumberRangeDescendantOf` 与 `findMostSpecificNumberRange`（匹配最深且编号跨度最窄的号段）。
@@ -284,7 +288,8 @@
   2. **View Coordinates（视图坐标）**：用户缩放、平移仅改变 `QGraphicsView`（`NetworkView`）的变换矩阵，绝不修改布局数据。
   3. **Local Coordinates（局部坐标）**：图元内部绘制使用局部坐标；区间控制点采用相对于起讫站点的局部偏移。
 - **实际图形图元映射（[GraphicsItems.h](file:///d:/CODE/Project/RailWeave/src/gui/GraphicsItems.h) 与 [RouteOverlay.h](file:///d:/CODE/Project/RailWeave/src/gui/RouteOverlay.h)）**：
-  - `NetworkScene`（继承 `QGraphicsScene`）中的核心交互图元包括：**`StationGraphicsItem`**（含子图元 **`StationLabelItem`**，支持阻尼逆缩放自适应分级 LOD、站名 Halo 描边与防碰撞剔除）、**`SectionGraphicsItem`**、**`ControlPointHandleItem`**（选中区间后显示的贝塞尔曲线控制点手柄或路径点 `Waypoint` 手柄）、**`LineBadgeGraphicsItem`**（按线路着色时的路旁线路名称标志牌，含主支线样式与方向避让），以及纯视觉路径叠加层 **`RouteOverlay`**（绘制列车运行路径、方向箭头与站序徽标，不修改模型）。
+  - `NetworkScene`（继承 `QGraphicsScene`）中的核心交互图元包括：**`StationGraphicsItem`**（含子图元 **`StationLabelItem`**，支持阻尼逆缩放自适应分级 LOD、站名 Halo 描边、字体/度量缓存、偏移超阈值辅助引导线 `showLabelLeaderLines` 与屏幕空间网格防碰撞剔除）、**`SectionGraphicsItem`**、**`ControlPointHandleItem`**（选中区间后显示的贝塞尔曲线控制点手柄或路径点 `Waypoint` 手柄）、**`LineBadgeGraphicsItem`**（按线路着色时的路旁线路名称标志牌，含视口裁剪与屏幕空间网格避让），以及纯视觉路径叠加层 **`RouteOverlay`**（绘制列车运行路径、方向箭头与站序徽标，不修改模型）。
+  - 渲染性能优化机制：`NetworkScene::setRenderOptions` 与无实体增删的 `Layout` 修改均采用 `RenderFilterCache` 就地增量同步（避免全图销毁重建）；`NetworkView` 采用 `SmartViewportUpdate` 局部重绘与滚轮缩放 16ms 合并防抖。
   - 配合可折叠离屏缓存 **`MinimapWidget`**（现代纯彩色线缩略图，支持 `waypoints` 折线投影与点击/拖拽视口定位）与独立 **`SignalBoxEditorDialog`**（TM:PE 风格咽喉进路编辑器）。
   - 逻辑线路 `Line` **不存在单独的 `LineGraphicsItem` 图元**，而是通过视图参数 `RenderOptions`（`ColoringMode::ByLine` / `BySectionNet` / `Uniform` 及 `highlightedLineId`）动态为各物理区间 `SectionGraphicsItem` 着色与高亮。
   - 拖动车站、控制点或路径点时，图元向 `NetworkScene` 转发回调并生成 `MoveStationCommand` / `ModifySectionLayoutCommand`（平行复线编辑路径点时通过 `MacroCommand` 联动同步）修改 `NetworkLayout`，再通过变更事件局部同步图元。
@@ -314,8 +319,8 @@ ProjectDocument (src/core/Data.h)
 ├── networkLayouts       (多套独立线路图布局：layout_default, ...)
 ├── diagramConfigs       (多套独立运行图配置)
 ├── trainNumberRanges    (自定义列车车次号段集合：unordered_map<NumberRangeID, TrainNumberRange>)
-└── editorDefaults       (工程默认编辑配置：ProjectEditorDefaults，含默认引出区间类型与新建车站默认等级)
-                         [Stage 8 演进规划预留: 可选 nimbySyncBinding (NimbySyncBinding) 记录绑定存档与监听状态]
+├── editorDefaults       (工程默认编辑配置：ProjectEditorDefaults，含默认引出区间类型与新建车站默认等级)
+└── nimbySyncBinding     (工程级 NIMBY 存档绑定与增量同步状态：NimbySyncBinding，含 boundSavePath / autoWatchSave / lastSaveRelease / lastSyncFingerprint / ignoredNimbyScheduleIds)
 ```
 
 ---
@@ -326,10 +331,10 @@ ProjectDocument (src/core/Data.h)
 所有对核心数据或布局数据的修改统一封装为纯 C++17 命令对象 `EditorCommand`（定义于 [Commands.h](file:///d:/CODE/Project/RailWeave/src/app/Commands.h) 与 [TrainCommands.h](file:///d:/CODE/Project/RailWeave/src/app/TrainCommands.h)），由纯 C++ 会话容器 **`app::ProjectSession`**（[ProjectSession.h](file:///d:/CODE/Project/RailWeave/src/app/ProjectSession.h)，**不使用 `QUndoStack`**）直接管理撤销/重做栈（`stack_` 与 `cursor_`）、保存点游标（`savedCursor_` 与 `isDirty()`）、稳定 ID 生成器（`generateId`）、命令合并与批量更新守卫：
 
 - **代表性命令与复合命令构造器（均已实现）**：
-  - 车站与布局：`CreateStationCommand`、`ModifyStationCommand`、`MoveStationCommand`、`MoveStationLabelCommand`、`SetStationVisibleCommand`、`ModifyStationLevelConfigCommand`、`ModifyProjectEditorDefaultsCommand`、`CreateLayoutCommand`、`ModifyLayoutCommand`、`DeleteLayoutCommand`、`AddStationToLayoutCommand`、`RemoveStationFromLayoutCommand`、`AddSectionToLayoutCommand`、`RemoveSectionFromLayoutCommand`
+  - 车站与布局：`CreateStationCommand`、`ModifyStationCommand`、`MoveStationCommand`、`MoveStationLabelCommand`、`BatchMoveStationLabelsCommand`、`SetStationVisibleCommand`、`ModifyStationLevelConfigCommand`、`ModifyProjectEditorDefaultsCommand`、`ModifyNimbySyncBindingCommand`、`CreateLayoutCommand`、`ModifyLayoutCommand`、`DeleteLayoutCommand`、`AddStationToLayoutCommand`、`RemoveStationFromLayoutCommand`、`AddSectionToLayoutCommand`、`RemoveSectionFromLayoutCommand`
   - 区间与逻辑线：`CreateSectionCommand`、`RebalanceParallelSectionsCommand`、`DeleteSectionRawCommand`、`ModifySectionCommand`、`ChangeSectionNetCommand`、`FlipSectionDirectionCommand`、`ModifySectionLayoutCommand`、`CreateSectionNetCommand`、`ModifySectionNetCommand`、`DeleteSectionNetCommand`、`CreateLineCommand`、`EditLineCommand`、`DeleteLineCommand`、`ModifyLineLayoutCommand`
   - 级联与拓扑宏命令构造器：`buildCascadeDeleteStationCommand`、`buildCascadeDeleteSectionCommand`、`buildCreateDoubleTrackCommand`、`buildSplitSectionWithStationCommand`、`buildSplitSectionsWithSignalBoxCommand`（支持勾选部分或全部平行区间插入信号场及无损迁移路径/时刻）、`buildPasteSelectionCommand`；上述删改区间命令与 `FlipSectionDirectionCommand` 同步自动清理/重映射节点 `forbiddenTransitions`。
-  - 运行图配置与车次/种别/号段：`CreateDiagramConfigCommand`、`ModifyDiagramConfigCommand`、`DeleteDiagramConfigCommand`、`CreateTrainTypeCommand`、`ModifyTrainTypeCommand`、`DeleteTrainTypeCommand`、`ResetDefaultTrainTypesCommand`、`CreateTrainCommand`、`ModifyTrainCommand`、`DeleteTrainCommand`、`SetTrainTemplateOptionsCommand`、`SetTrainRouteCommand`、`ClearTrainRouteCommand`、`CreateTrainNumberRangeCommand`、`ModifyTrainNumberRangeCommand`、`DeleteTrainNumberRangeCommand`
+  - 运行图配置与车次/种别/号段：`CreateDiagramConfigCommand`、`ModifyDiagramConfigCommand`、`DeleteDiagramConfigCommand`、`CreateTrainTypeCommand`、`ModifyTrainTypeCommand`、`DeleteTrainTypeCommand`、`ResetDefaultTrainTypesCommand`、`CreateTrainCommand`、`ModifyTrainCommand`、`ReplaceTrainCommand`、`DeleteTrainCommand`、`SetTrainTemplateOptionsCommand`、`SetTrainRouteCommand`、`ClearTrainRouteCommand`、`CreateTrainNumberRangeCommand`、`ModifyTrainNumberRangeCommand`、`DeleteTrainNumberRangeCommand`
   - 时刻表与批量派生：`ModifyScheduleCommand`、`InitializeScheduleCommand`、`ShiftScheduleCommand`、`FillInterpolationCommand`、`buildBatchGenerateByTimeRangeCommand`、`buildBatchDuplicateTrainsCommand`、`buildReverseDuplicateTrainCommand`（其中修改基底列车时刻/停站时，上述时刻命令会按 `baseTimeOffsetSeconds` 自动级联同步所有 `syncWithBase == true` 的子车次，并在单步 `Undo` 中原子还原）
 - **命令合并（`mergeWith`）**：`ProjectSession::execute(cmd, allowMerge)` 在栈顶同 `commandId()` 命令兼容时调用 `EditorCommand::mergeWith()`（如 `MoveStationCommand`、`ModifySectionLayoutCommand`、`ModifyStationCommand`、`ModifySectionCommand`、`ModifyScheduleCommand` 等），将连续拖拽或属性微调合并为单步撤销。
 - **`MacroCommand`（复合命令）**：包含一组有序子命令，作为**单个原子操作**入栈。`execute()` 正序执行所有子命令并在任一步失败时自动回滚；`undo()` 逆序撤回。用于封装级联删除、拆站、批量移动、多车次生成以及 NIMBY Rails 存档全量/增量导入。
@@ -352,7 +357,8 @@ struct DataChangedEvent {
         Layout,
         DiagramConfig,
         TrainNumberRange,
-        ProjectDefaults
+        ProjectDefaults,
+        NimbySyncBinding
     };
     enum class ChangeType { Created, Modified, Deleted };
     EntityType entity;
@@ -365,7 +371,7 @@ struct DataChangedEvent {
 在 `Logic` 与 `GUI` 之间，画布与表格不直接拼接 `Train`、`TrainRoute`、`Schedule` 原始数据，而是由纯 C++17 服务预先整理派生投影后交由 Qt 视图渲染：
 - **`DiagramService` & `DiagramDisplayData`**：构建 `DiagramAxis`、运行线分段（自动完成未填时刻 `Pass` 站线性插值）、纵轴对齐时刻矩阵 `AxisTimetableColumn` 与区间冲突高亮，并自动过滤 `Train::isTemplateOnly == true` 的基底模板车次；配合 `TrainSchedulePlan` 与 `StationStopRule` 支持单站定制排图推算。
 - **`StationTimetableService`**：按车站查询停靠/通过列车列表，同样自动过滤 `isTemplateOnly` 车次。
-- **`ConflictChecker` / `MeetingAnalyzer` / `AssistScheduler` / `RunTimeCalibrator`**：提供全网/增量冲突扫描（`SingleTrackHeadOn`、`HeadwayViolation`、`IllegalOvertake`、`PlatformOverlap`）、单线会车与避让站推荐、沙箱冲突消解建议（`FixProposal` / `TimeWindowCandidate`）及区间基准运行时间标定。
+- **`ConflictChecker` / `MeetingAnalyzer` / `AssistScheduler` / `RunTimeCalibrator`**：提供全网/增量冲突扫描（`SingleTrackHeadOn`、`HeadwayViolation`、`IllegalOvertake`、`PlatformOverlap`）、单线会车与避让站推荐、沙箱冲突消解建议（`FixProposal` / `TimeWindowCandidate`，支持「NIMBY 写回兼容模式」按基底模板联动停站、按 `OperatingEntry` 分组联动平移并自动过滤不可写回的新增停站策略）及区间基准运行时间标定。
 - **按需/局部刷新**：`NetworkScene`、`SchedulingWorkbench`、`MainWindow` 监听 `QtSessionBridge::dataChanged` 与 `documentReset`，按事件类型与 `entityId` 局部更新图元或按需重建运行图投影，避免无关重算。
 
 ### 4. 统一错误传播机制（`OperationResult`）
@@ -393,7 +399,7 @@ struct OperationResult {
 
 | 校验级别 | 触发时机 | 已实现典型校验规则与错误码 |
 | :--- | :--- | :--- |
-| **基础校验 (`Basic`)** | 每次字段/命令修改 | `schemaVersion > 0`（`INVALID_SCHEMA_VERSION`）；实体 ID 非空且与容器键一致（`INVALID_*_ID`）；车站/集合/线路/种别名称非空与车次号非空；`Station.level` 在 `0–10`；`Duration` 与 `ServiceTime` 非负（`NEGATIVE_DURATION` / `NEGATIVE_SERVICE_TIME`）；`TrainType` `runTimeFactor > 0` 且两层继承无环（`SELF_PARENT_TRAIN_TYPE` / `MISSING_PARENT_TRAIN_TYPE` / `TRAIN_TYPE_DEPTH_EXCEEDED`）；`DiagramConfig` 时段合法；`TrainNumberRange` 纯 ASCII 字母前缀、起止步长边界（`INVALID_NUMBER_RANGE_PREFIX` / `INVALID_NUMBER_RANGE_BOUNDS`）及多层级父子号段约束（`SELF_PARENT_NUMBER_RANGE` / `MISSING_PARENT_NUMBER_RANGE` / `NUMBER_RANGE_CYCLE` / `NUMBER_RANGE_PARENT_PREFIX_MISMATCH` / `NUMBER_RANGE_OUTSIDE_PARENT_BOUNDS`）。 |
+| **基础校验 (`Basic`)** | 每次字段/命令修改 | `schemaVersion > 0`（`INVALID_SCHEMA_VERSION`）；实体 ID 非空且与容器键一致（`INVALID_*_ID`）；车站/集合/线路/种别名称非空与车次号非空；`Station.level` 在 `0–10`；`Duration` 与 `ServiceTime` 非负（`NEGATIVE_DURATION` / `NEGATIVE_SERVICE_TIME`）；`TrainType` `runTimeFactor > 0` 且两层继承无环（`SELF_PARENT_TRAIN_TYPE` / `MISSING_PARENT_TRAIN_TYPE` / `TRAIN_TYPE_DEPTH_EXCEEDED`）；`DiagramConfig` 时段合法；`TrainNumberRange` 纯 ASCII 字母前缀、起止步长边界（`INVALID_NUMBER_RANGE_PREFIX` / `INVALID_NUMBER_RANGE_BOUNDS`）及多层级父子号段约束（`SELF_PARENT_NUMBER_RANGE` / `MISSING_PARENT_NUMBER_RANGE` / `NUMBER_RANGE_CYCLE` / `NUMBER_RANGE_PARENT_PREFIX_MISMATCH` / `NUMBER_RANGE_OUTSIDE_PARENT_BOUNDS`）；`Train::nimbySource` 非空时 `scheduleId` 非空与索引/时长基线合法（`EMPTY_NIMBY_SOURCE_SCHEDULE_ID` / `INVALID_NIMBY_LEG_INDEX` / `INVALID_NIMBY_ENTRY_INDEX` / `NEGATIVE_NIMBY_ORDER_ID` / `INVALID_NIMBY_DISPATCH_INDEX` / `NEGATIVE_NIMBY_DURATION` / `INVALID_NIMBY_STOP_INDEX`）。 |
 | **结构校验 (`Structural`)** | 实体增删或拓扑修改后 | `Section` 端点存在且非自环（`MISSING_SECTION_ENDPOINT` / `SELF_LOOP_SECTION`），并满足所属 `SectionNet` 的 `isDoubleLine` 单/复线物理方向合法组合；`Line` 站点/区间连续性、遍历方向匹配与支线 `parentLineId` 无环；`Train` 关联种别存在；`TrainRoute` `occurrenceId` 非空不重复、区间端点/方向匹配、独立信号场禁止作首末站（`SIGNAL_BOX_ENDPOINT_FORBIDDEN`）及进路不违反 `forbiddenTransitions` 或信号场同轨折返限制（`NODE_TRANSITION_FORBIDDEN`）；`ScheduleRecord` 与 `TrainRoute` 一致、独立信号场禁止停车（`SIGNAL_BOX_STOP_FORBIDDEN`）且符合 `StopType` 语义（`STOP_TYPE_NONE_HAS_TIME`、`PASS_HAS_ARRIVAL_TIME`、`ARRIVAL_AFTER_DEPARTURE`）。 |
 | **全局校验 (`Global`)** | 保存、导入、手动全局检查 | 是否包含默认 `SectionNet`（`MISSING_DEFAULT_NET`）；检测无连接区间的孤立车站（`ISOLATED_STATION`——`ProjectValidator::hasBlockingErrors` 明确将其作为非阻断提醒）；`NetworkLayout` 与 `DiagramConfig` 中悬空实体引用（`LAYOUT_DANGLING_*` / `DIAGRAM_DANGLING_*`）；以及节点 `forbiddenTransitions` 悬空区间引用（`NODE_STALE_TRANSITION`）。 |
 | **业务警告 (`BusinessWarning`)** | 用户主动检查或排图分析 | 单站不完整路径（`INCOMPLETE_ROUTE`）；跨站时刻倒流（`SCHEDULE_TIME_INVERSION`）；同区间时空重叠（`SECTION_TIME_CONFLICT`）；同向追踪间隔不足 `minHeadway`（`HEADWAY_VIOLATION`）；重复车次号（`DUPLICATE_TRAIN_NUMBER`）；同级兄弟车次号段区间重叠（`NUMBER_RANGE_SIBLING_OVERLAP`）。标记 `Train::isTemplateOnly == true` 的模板基底车次自动排除在重复车次号与区间占用冲突告警之外。 |
@@ -404,7 +410,7 @@ struct OperationResult {
 
 当前持久化实现位于 [Persistence.cpp](file:///d:/CODE/Project/RailWeave/src/core/Persistence.cpp)：
 
-1. **纯 C++17 JSON 序列化与向后兼容**：使用基于自研 `railweave::json::JsonValue` 的 `ProjectParser` 与 `ProjectWriter` 处理 `ProjectDocument`（默认格式 `.ndproj`，100% 兼容打开 `.rwproj` 与 `.json`），包含 `schemaVersion` 字段（当前 `kCurrentSchemaVersion = 1`）与逐级迁移入口 `ProjectParser::migrateJsonIfNeeded`。针对扩展字段（如 `Station.{kind, forbiddenTransitions}`、`StationLayout.locked`、`SectionLayout.waypoints`、`LineLayout.useParentColor`、`TrainRoute.anchorOccurrenceIds`、`Train.{isTemplateOnly, baseTrainId, syncWithBase, baseTimeOffsetSeconds}`、`trainNumberRanges` 及 `editorDefaults`）在旧存档缺省时自动安全回退默认值，确保历史工程向后兼容。
+1. **纯 C++17 JSON 序列化与向后兼容**：使用基于自研 `railweave::json::JsonValue` 的 `ProjectParser` 与 `ProjectWriter` 处理 `ProjectDocument`（默认格式 `.ndproj`，100% 兼容打开 `.rwproj` 与 `.json`），包含 `schemaVersion` 字段（当前 `kCurrentSchemaVersion = 1`）与逐级迁移入口 `ProjectParser::migrateJsonIfNeeded`。针对扩展字段（如 `Station.{kind, forbiddenTransitions}`、`StationLayout.locked`、`SectionLayout.waypoints`、`LineLayout.useParentColor`、`TrainRoute.anchorOccurrenceIds`、`Train.{isTemplateOnly, baseTrainId, syncWithBase, baseTimeOffsetSeconds, nimbySource}`、`trainNumberRanges`、`editorDefaults` 及 `nimbySyncBinding`）在旧存档缺省时自动安全回退默认值，且全空/`nullopt` 时省略写出，确保历史工程向后兼容。
 2. **Windows UTF-8 路径支持**：`ProjectParser` 与 `ProjectWriter` 统一使用 `std::filesystem::u8path`（`pathFromUtf8`）构造文件系统路径（`loadFromFile` 在打开失败时保留 `fs::path` 回退），原生兼容 Windows 中文及多语种目录与文件名。
 3. **原子保存与二进制流 `.bak` 覆盖写入**：`writeAtomicFile` 写入时先创建父目录并写 `<目标>.tmp` 临时文件且 `flush` 校验完整；若启用备份且目标文件已存在，通过二进制流覆盖工具 **`copyFileOverwrite`**（先移除旧 `.bak` 再以 `std::ios::binary | std::ios::trunc` 拷贝）生成 `<目标>.bak`，随后以 `fs::rename` 原子替换目标文件（跨文件系统或占用场景下移除旧目标后重试 `rename`）。
 4. **加载时平行区间重叠兼容修复**：`ProjectParser::parseFromString` 反序列化完成后自动调用 `rebalanceOverlappingParallelSectionsOnLoad`，对各 `NetworkLayout` 中可见平行区间的 `parallelOffset` 做重叠检测并自动均匀重排，防止历史工程打开后多线视觉重合。
@@ -412,5 +418,5 @@ struct OperationResult {
    - NIMBY Rails 存档全量导入（`NimbySaveStationImporter::buildImportCommand` 生成车站、信号场、默认复线区间/路径点与 `forbiddenTransitions` 进路约束，`NimbySaveTimetableImporter::appendImportCommands` 追加列车种别、模板车次与全天派生班次）先在只读预览与重映射阶段生成候选数据，经用户确认后再打包为单个 **`app::MacroCommand`** 一次性事务写入 `ProjectDocument`，严禁解析过程中途篡改现有工程，并确保单步 `Undo/Redo` 完整回退。
 6. **自动恢复（Auto-Recovery）**：`QtSessionBridge` 启动 3 分钟周期定时器，在工程已绑定文件路径且 `isDirty()` 时调用 `ProjectWriter::saveRecoverySnapshot` 写出 `<项目名>.ndrecovery`（兼读旧版 `.rwrecovery`，底层同样走 `writeAtomicFile`）；正常退出或手动保存后由 `removeRecoverySnapshot` 清理；启动打开文件发现残留恢复文件时提示用户恢复或丢弃。
 7. **演进扩展预留**：
-   - **`【Stage 8 演进规划】`**：将在 `ProjectDocument`（`NimbySyncBinding`）与 `Train`（`NimbyTrainSourceMeta`）增加可选只读/差异溯源元数据，缺省时无缝回退空值，保持向后兼容，并配合 `NimbySaveTimetableWriter` 实现受限安全的 `.nimbyrails5` 副本回写（详见 [StagePlan.md](file:///d:/CODE/Project/RailWeave/design/StagePlan.md)）。
+   - **`【Stage 8 已落地（待最终验收与游戏实机联测）】`**：M1–M5 已完整落地 `NimbySyncBinding`/`NimbyTrainSourceMeta`/`NimbyStopBaseline`、`NimbyZstdCodec`（线程安全解压+压缩+指纹+1.19.10 版本白名单）、`NimbySaveSyncDiff`（四态差异增量同步）、`NimbySaveWatcher`（父目录监听+防抖）与 `NimbySaveImportDialog` 差异模式，以及 `NimbySaveTimetableWriter`（受限安全二进制写回+五项护栏+内存双复核）与 `NimbySaveExportDialog` 三区块导出向导（详见 [StagePlan.md](file:///d:/CODE/Project/RailWeave/design/StagePlan.md)）。
    - **大工程分片存储预留**：当前使用单一 JSON 文件存储整个 `ProjectDocument`；未来如工程规模扩展至数百车站、上千列车，可在 `migrateJsonIfNeeded` 迁移框架下扩展主文件引用相对路径子文件。

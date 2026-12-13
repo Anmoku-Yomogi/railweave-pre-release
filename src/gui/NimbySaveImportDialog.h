@@ -1,12 +1,14 @@
 #pragma once
 
 #include "import/NimbySaveStationImporter.h"
+#include "import/NimbySaveSyncDiff.h"
 #include "import/NimbySaveTimetableImporter.h"
 
 #include <QDialog>
 #include <QHash>
 #include <QPointF>
 #include <QString>
+#include <memory>
 
 class QCheckBox;
 class QComboBox;
@@ -14,8 +16,11 @@ class QDoubleSpinBox;
 class QDragEnterEvent;
 class QDragLeaveEvent;
 class QDropEvent;
+class QGroupBox;
 class QLabel;
 class QLineEdit;
+class QListWidget;
+class QListWidgetItem;
 class QPushButton;
 class QTabWidget;
 class QTableWidget;
@@ -40,9 +45,16 @@ public:
     /// 编程辅助接口：加载 `.nimbyrails5` 存档并构建增量导入预演计划。
     bool loadSaveFile(const QString& filePath, QString* outError = nullptr);
 
-    /// 执行当前勾选的增量导入计划（单步可撤销 MacroCommand）。
+    /// 以四态差异增量同步模式打开存档（可复用后台线程预解析结果以避免二次解压）。
+    bool openInSyncDiffMode(
+        const QString& savePath,
+        std::shared_ptr<import::NimbySaveParseResult> preParsed = nullptr,
+        QString* outError = nullptr);
+
+    /// 执行当前勾选的增量导入或差异同步计划（单步可撤销 MacroCommand）。
     bool acceptImportNow();
 
+    bool isSyncDiffMode() const { return syncDiffMode_; }
     int importedStationCount() const { return importedStationCount_; }
     int importedSignalBoxCount() const { return importedSignalBoxCount_; }
     int importedSectionCount() const { return importedSectionCount_; }
@@ -51,6 +63,7 @@ public:
     int importedDispatchedTrainCount() const { return importedDispatchedTrainCount_; }
     const import::NimbyImportPlan& currentPlan() const { return plan_; }
     const import::NimbyTimetableImportPlan& currentTimetablePlan() const { return ttPlan_; }
+    const import::NimbySyncDiffPlan& currentSyncDiffPlan() const { return diffPlan_; }
     QTabWidget* tabWidget() const { return tabs_; }
     QDoubleSpinBox* scaleMultiplierSpin() const { return spnScaleMultiplier_; }
     QDoubleSpinBox* targetSpacingSpin() const { return spnTargetSpacing_; }
@@ -66,6 +79,9 @@ public:
     QComboBox* operatingDayCombo() const { return cmbOperatingDay_; }
     QTableWidget* previewTable() const { return table_; }
     QTableWidget* timetablePreviewTable() const { return ttTable_; }
+    QCheckBox* onlyDiffCheckBox() const { return chkOnlyDiff_; }
+    QCheckBox* bindAndWatchCheckBox() const { return chkBindAndWatch_; }
+    QGroupBox* splitProposalGroup() const { return splitProposalGroup_; }
 
 protected:
     void dragEnterEvent(QDragEnterEvent* event) override;
@@ -89,6 +105,8 @@ private slots:
     void onTtSelectScheduledOnly();
     void onTtBatchSetTrainType();
     void onTtTableItemChanged(QTableWidgetItem* item);
+    void onOnlyDiffToggled(bool checked);
+    void onSplitProposalItemChanged(QListWidgetItem* item);
 
 private:
     void buildUi();
@@ -96,10 +114,12 @@ private:
     import::NimbyTimetableImportOptions currentTimetableOptions() const;
     void setDropHighlight(bool active);
     void rebuildPlan();
+    void rebuildSyncDiffPlan();
     void rebuildSectionsOnly();
     void refreshEffectiveNetworkAndTimetables();
     void rebuildTimetablesOnly();
     void refreshTable();
+    void refreshSplitProposalsUi();
     void refreshTimetableTable();
     void updateSummaryLabels();
 
@@ -108,15 +128,21 @@ private:
     QPointF fallbackCenter_;
     app::DoubleTrackHandedness defaultHandedness_ = app::DoubleTrackHandedness::Left;
 
+    bool syncDiffMode_ = false;
+    QString loadedSavePath_;
     import::NimbySaveParseResult parseResult_;
     bool hasLoadedSave_ = false;
     import::NimbyImportPlan plan_;
+    import::NimbySyncDiffPlan diffPlan_;
     core::RailwayNetwork effectiveNetwork_;
     bool hasEffectiveNetwork_ = false;
     import::NimbyTimetableImportPlan ttPlan_;
     QHash<QString, bool> manualCheckOverrides_;
     QHash<QString, bool> ttSelectionOverrides_;
     QHash<QString, QString> ttTrainTypeOverrides_;
+    QHash<QString, bool> diffStationOverrides_;
+    QHash<QString, bool> diffSplitOverrides_;
+    QHash<QString, bool> diffTimetableOverrides_;
     int importedStationCount_ = 0;
     int importedSignalBoxCount_ = 0;
     int importedSectionCount_ = 0;
@@ -143,10 +169,13 @@ private:
 
     QLineEdit* editSearch_ = nullptr;
     QCheckBox* chkOnlyIncremental_ = nullptr;
+    QCheckBox* chkOnlyDiff_ = nullptr;
     QPushButton* btnSelectVisible_ = nullptr;
     QPushButton* btnUnselectVisible_ = nullptr;
     QPushButton* btnUnselectDepots_ = nullptr;
     QTableWidget* table_ = nullptr;
+    QGroupBox* splitProposalGroup_ = nullptr;
+    QListWidget* splitProposalList_ = nullptr;
 
     // 选项卡 2：列车种别与时刻表
     QCheckBox* chkImportTimetables_ = nullptr;
@@ -161,6 +190,7 @@ private:
     QPushButton* btnTtBatchTrainType_ = nullptr;
     QTableWidget* ttTable_ = nullptr;
 
+    QCheckBox* chkBindAndWatch_ = nullptr;
     QLabel* lblSelectionFooter_ = nullptr;
     QPushButton* btnImport_ = nullptr;
 };

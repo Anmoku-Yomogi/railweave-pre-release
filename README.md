@@ -1,9 +1,9 @@
-# NetDia (`beta-1.1.0-pre1`)
+# NetDia (`beta-1.1.0-pre2`)
 
 NetDia（原 RailWeave）是一款基于 **C++17 + Qt6 Widgets** 开发的桌面端铁路网络拓扑规划、列车时刻表编辑与列车运行图（排图）综合编辑器。
 
 > **架构设计文档**：详见 [design/ArchitectureDesign.md](design/ArchitectureDesign.md)  
-> **版本更新记录**：详见 [version/version.md](version/version.md)（当前版本：`beta-1.1.0-pre1`）
+> **版本更新记录**：详见 [version/version.md](version/version.md)（当前版本：`beta-1.1.0-pre2`）
 
 ---
 
@@ -33,8 +33,8 @@ NetDia（原 RailWeave）是一款基于 **C++17 + Qt6 Widgets** 开发的桌面
 - **交互式运行图编辑**：支持单站定制排图、无时刻通过站按区间基准运行时分权重线性插值绘线、运行线画布直接拖拽微调、多套 `DiagramConfig` 配置持久化管理及运行图 PNG 导出。
 
 ### 4. 导入与高阶辅助排图
-- **NIMBY Rails 存档一体化导入**：纯 C++17 直读 `.nimbyrails5`（菜单「导入NimbyRails存档...」，支持拖放文件加载），支持车站/副站名/等级与坐标导入、按物理连接自动提取默认复线区间与弯曲弧线路径点、识别野外分叉信号场并写入咽喉禁行进路联锁，以及将运行线映射为列车种别、按纯拓扑折返拆趟并按星期规则展开全天模板与派生班次（自动识别并跳过存档全零未模拟线）。
-- **排图分析工具**：区间基准运行时间统计校准、全网追踪/占有冲突检查、单线交会与待避分析。
+- **NIMBY Rails 存档一体化导入、实时同步与受限安全写回**：纯 C++17 直读 `.nimbyrails5`（菜单「导入NimbyRails存档...」，支持拖放文件加载），支持车站/副站名/等级与坐标导入、默认复线与弯曲弧线路径点提取、分叉信号场进路联锁及全天模板/派生班次展开；支持绑定存档并后台目录监听（双工作台顶部非侵入横幅提示、四态差异增量同步与中间插站自动拆分），并支持将模板级停站时长与排班发车时刻安全导出为新存档副本（`1.19.10` 版本白名单、防覆写原存档、单趟偏离副线路引导清单与 Zstd 反向复读校验）。
+- **排图分析与智能消解**：区间基准运行时间统计校准、全网追踪/占有冲突检查、单线交会与待避分析，以及支持「NIMBY 写回兼容模式」的沙箱冲突智能消解。
 
 ---
 
@@ -45,10 +45,10 @@ NetDia（原 RailWeave）是一款基于 **C++17 + Qt6 Widgets** 开发的桌面
 - `src/core/` (`railweave_core`)：核心数据模型、四级工程校验、纯 C++17 JSON 解析与原子持久化。
 - `src/logic/` (`railweave_logic`)：BFS/Yen 寻路、径路服务、时间工具、时刻表与运行图计算、冲突与交会分析。
 - `src/app/` (`railweave_app`)：撤销/重做命令栈（`EditorCommand` / `MacroCommand`）、`ProjectSession` 会话管理与排版格式化。
-- `src/import/` (`railweave_import`)：`.nimbyrails5` 存档车站、轨道拓扑、信号场联锁与时刻表直读重映射导入（`NimbySaveStationImporter` / `NimbySaveTimetableImporter`）。
-- `src/gui/` (`railweave_gui` & `NetDia`)：Qt6 Widgets 图形视图、信号场联锁编辑器、纯彩色线缩略图、双悬浮抽屉/属性卡片、排图工作台与导入/分析对话框。
+- `src/import/` (`railweave_import`)：`.nimbyrails5` 存档车站、轨道拓扑、信号场联锁、时刻表直读导入、四态差异增量同步与受限安全二进制写回（`NimbyZstdCodec` / `NimbySaveStationImporter` / `NimbySaveTimetableImporter` / `NimbySaveSyncDiff` / `NimbySaveTimetableWriter`）。
+- `src/gui/` (`railweave_gui` & `NetDia`)：Qt6 Widgets 图形视图、信号场联锁编辑器、纯彩色线缩略图、双悬浮抽屉/属性卡片、排图工作台、后台监听服务与导入/导出/分析对话框。
 - `version/`：版本发布与变更记录（[version/version.md](version/version.md)）。
-- `tests/`：覆盖全部 12 个 CTest 自动化测试套件。
+- `tests/`：覆盖全部 13 个 CTest 自动化测试套件。
 
 ---
 
