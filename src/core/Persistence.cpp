@@ -63,13 +63,15 @@ void rebalanceOverlappingParallelSectionsOnLoad(ProjectDocument& doc,
 
         for (auto& [pairKey, peers] : groups) {
             if (peers.size() < 2) continue;
-            std::sort(peers.begin(), peers.end());
+            auto visualOffset = [&](const SectionID& id) {
+                const auto* sec = doc.railwayNetwork.getSection(id);
+                const double raw = nl.sectionLayouts.at(id).parallelOffset;
+                return sec->startStationId == pairKey.first ? raw : -raw;
+            };
             std::vector<double> visualOffsets;
             visualOffsets.reserve(peers.size());
             for (const auto& secId : peers) {
-                const Section* sec = doc.railwayNetwork.getSection(secId);
-                const double raw = nl.sectionLayouts.at(secId).parallelOffset;
-                visualOffsets.push_back((sec && sec->startStationId == pairKey.first) ? raw : -raw);
+                visualOffsets.push_back(visualOffset(secId));
             }
             std::sort(visualOffsets.begin(), visualOffsets.end());
             double minGap = 1e9;
@@ -77,6 +79,23 @@ void rebalanceOverlappingParallelSectionsOnLoad(ProjectDocument& doc,
                 minGap = std::min(minGap, visualOffsets[i] - visualOffsets[i - 1]);
             }
             if (minGap >= overlapThreshold) continue;
+
+            // 与命令期重排一致，只有重叠时才按屏幕正向分组、保留网内视觉顺序。
+            const auto aPos = nl.stationLayouts.find(pairKey.first);
+            const auto bPos = nl.stationLayouts.find(pairKey.second);
+            bool reverseNets = false;
+            if (aPos != nl.stationLayouts.end() && bPos != nl.stationLayouts.end()) {
+                const double dx = bPos->second.pos.x - aPos->second.pos.x;
+                reverseNets = dx < -1e-6 || (std::abs(dx) <= 1e-6 && bPos->second.pos.y < aPos->second.pos.y);
+            }
+            std::sort(peers.begin(), peers.end(), [&](const SectionID& a, const SectionID& b) {
+                const auto& na = doc.railwayNetwork.getSection(a)->sectionNetId;
+                const auto& nb = doc.railwayNetwork.getSection(b)->sectionNetId;
+                if (na != nb) return reverseNets ? na > nb : na < nb;
+                const double va = visualOffset(a);
+                const double vb = visualOffset(b);
+                return va != vb ? va < vb : a < b;
+            });
 
             const std::size_t n = peers.size();
             const double center = static_cast<double>(n - 1) * 0.5;
@@ -1279,7 +1298,6 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
                 std::clamp(static_cast<int>(v->asInt()), StationLevelConfig::kMinLevel,
                            StationLevelConfig::kMaxLevel);
         }
-        result.document.hasSavedEditorDefaults = true;
     }
 
     // 8. 解析 NimbySyncBinding（向后兼容旧版无此字段的存档）

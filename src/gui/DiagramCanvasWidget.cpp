@@ -1,4 +1,5 @@
 #include "gui/DiagramCanvasWidget.h"
+#include "gui/GuiUtils.h"
 #include "gui/QtSessionBridge.h"
 
 #include <QColor>
@@ -39,7 +40,30 @@ constexpr double kMinZoomY = 0.15;
 constexpr double kMaxZoomY = 8.0;
 constexpr double kHitThresholdPx = 7.0;
 constexpr int kScrollBarExtent = 14;
+constexpr int kStationLabelWidth = 152;
+constexpr int kCorridorBadgeWidth = 56;
 constexpr double kPi = 3.14159265358979323846;
+
+bool showNetBadge(const logic::DiagramStationRow& row) {
+    return row.nextHopHasParallelNets ||
+           (!row.nextHopSectionNetId.empty() &&
+            row.nextHopSectionNetId != core::RailwayNetwork::kDefaultNetId);
+}
+
+QString compactNetName(const logic::DiagramStationRow& row) {
+    if (row.nextHopSectionNetId == core::RailwayNetwork::kDefaultNetId) {
+        return QStringLiteral("主");
+    }
+    const QString name = QtSessionBridge::toQString(row.nextHopSectionNetName).trimmed();
+    auto prefixEnd = name.size();
+    while (prefixEnd > 0 && name[prefixEnd - 1].isDigit()) {
+        --prefixEnd;
+    }
+    if (prefixEnd < name.size()) {
+        return QStringLiteral("网") + name.mid(prefixEnd);
+    }
+    return name.left(2);
+}
 
 Qt::PenStyle toQtPenStyle(core::LineStyleEnum style) {
     switch (style) {
@@ -113,7 +137,14 @@ struct DiagramCanvasWidget::State {
         QPointF p2;
     };
 
-    int leftAxisWidth = 152;
+    struct NetBadgeHit {
+        int displayRowIndex;
+        QRectF rect;
+        bool switchable;
+        QString tooltip;
+    };
+
+    int leftAxisWidth = kStationLabelWidth;
     int topRulerHeight = 36;
     int rightPad = 24;
     int bottomPad = 24;
@@ -168,6 +199,14 @@ struct DiagramCanvasWidget::State {
 
     QString lastEmittedHoverInfo;
     mutable std::vector<HitSegment> hitSegments;
+    mutable std::vector<NetBadgeHit> netBadges;
+
+    const NetBadgeHit* hitTestNetBadge(const QPointF& pos) const {
+        for (const auto& hit : netBadges) {
+            if (hit.rect.contains(pos)) return &hit;
+        }
+        return nullptr;
+    }
 
     QRect plotRectForSize(const QRect& targetRect, bool forExport = false) const {
         const int left = targetRect.left() + leftAxisWidth;
@@ -395,6 +434,7 @@ struct DiagramCanvasWidget::State {
         const logic::DiagramStationRow* best = nullptr;
         double bestDist = maxDist;
         for (const auto& row : data.stationRows) {
+            if (row.isSignalBox && !showSignalBoxes) continue;
             const double rowY = normYToY(row.yNormalized, plotRect, zoomY, panY);
             const double d = std::abs(rowY - y);
             if (d <= bestDist) {
@@ -701,6 +741,42 @@ struct DiagramCanvasWidget::State {
         }
     }
 
+    void drawCorridorBadges(QPainter& p, std::size_t i, double right, double midY,
+                            double spacing, const QFont& badgeFont, bool forExport) const {
+        const auto& row = data.stationRows[i];
+        p.setFont(badgeFont);
+        if (spacing >= 16.0 && (row.nextHopBidirectionalSingle || row.nextHopHasOppositeTrack)) {
+            const bool single = row.nextHopBidirectionalSingle;
+            const QRectF rect(right - 25.0, midY - 7.0, 18.0, 14.0);
+            p.setPen(QPen(QColor(single ? "#D97706" : "#CBD5E1"), 0.9));
+            p.setBrush(QColor(single ? "#FEF3C7" : "#F1F5F9"));
+            p.drawRoundedRect(rect, 3.0, 3.0);
+            p.setPen(QColor(single ? "#B45309" : "#64748B"));
+            p.drawText(rect, Qt::AlignCenter, single ? QStringLiteral("单") : QStringLiteral("复"));
+        }
+        if (!showNetBadge(row)) return;
+
+        // 缩至无法容纳文字时保留色条及命中区域。
+        const double h = std::clamp(spacing - 1.0, 1.0, 15.0);
+        const QRectF rect(right - 61.0, midY - h / 2, 33.0, h);
+        const QColor color = deterministicNetColor(row.nextHopSectionNetId);
+        QColor tint = color;
+        tint.setAlpha(32);
+        p.setBrush(tint);
+        p.setPen(QPen(color, row.nextHopHasParallelNets ? 1.0 : 0.4));
+        p.drawRoundedRect(rect, 3.0, 3.0);
+        if (h >= 12.0) {
+            p.setPen(color.darker(175));
+            const QString label = QFontMetrics(badgeFont).elidedText(compactNetName(row), Qt::ElideRight, 31);
+            p.drawText(rect, Qt::AlignCenter, label);
+        }
+        if (!forExport) {
+            QString tip = QStringLiteral("区间线网: %1").arg(QtSessionBridge::toQString(row.nextHopSectionNetName));
+            if (row.nextHopHasParallelNets) tip += QStringLiteral("（点击切换平行复线网）");
+            netBadges.push_back({static_cast<int>(i), rect, row.nextHopHasParallelNets, tip});
+        }
+    }
+
     void paintTo(QPainter& p,
                  const QRect& targetRect,
                  double overrideZoomX,
@@ -716,6 +792,7 @@ struct DiagramCanvasWidget::State {
 
         if (!forExport) {
             hitSegments.clear();
+            netBadges.clear();
         }
 
         if (data.stationRows.size() < 2) {
@@ -1071,6 +1148,18 @@ struct DiagramCanvasWidget::State {
                     continue;
                 }
                 const double y = normYToY(row.yNormalized, plotRect, useZoomY, usePanY);
+                // 以相邻可见站为界。即使首站滚出视口，跨站徽标也可能仍在视口内。
+                std::size_t next = i + 1;
+                while (!showSignalBoxes && next < data.stationRows.size() && data.stationRows[next].isSignalBox) {
+                    ++next;
+                }
+                if (next < data.stationRows.size()) {
+                    const double yNext = normYToY(data.stationRows[next].yNormalized, plotRect, useZoomY, usePanY);
+                    const double mid = (y + yNext) / 2;
+                    if (mid >= leftColRect.top() && mid <= leftColRect.bottom()) {
+                        drawCorridorBadges(p, i, plotRect.left(), mid, yNext - y, badgeFont, forExport);
+                    }
+                }
                 if (y < leftColRect.top() - 20.0 || y > leftColRect.bottom() + 20.0) {
                     continue;
                 }
@@ -1078,33 +1167,6 @@ struct DiagramCanvasWidget::State {
                 // Tick mark
                 p.setPen(QPen(QColor(row.level >= 4 ? QStringLiteral("#94A3B8") : QStringLiteral("#CBD5E1")), 1.0));
                 p.drawLine(QPointF(plotRect.left() - 5.0, y), QPointF(plotRect.left(), y));
-
-                // Corridor badge between row i and i+1
-                if (i + 1 < data.stationRows.size()) {
-                    const double yNext = normYToY(data.stationRows[i + 1].yNormalized, plotRect, useZoomY, usePanY);
-                    if (std::abs(yNext - y) >= 18.0) {
-                        const double yMid = 0.5 * (y + yNext);
-                        if (yMid >= leftColRect.top() + 8.0 && yMid <= leftColRect.bottom() - 8.0) {
-                            if (row.nextHopBidirectionalSingle) {
-                                const QRectF tagRect(plotRect.left() - 25.0, yMid - 7.0, 18.0, 14.0);
-                                p.setPen(QPen(QColor(QStringLiteral("#D97706")), 0.9));
-                                p.setBrush(QColor(QStringLiteral("#FEF3C7")));
-                                p.drawRoundedRect(tagRect, 3.0, 3.0);
-                                p.setFont(badgeFont);
-                                p.setPen(QColor(QStringLiteral("#B45309")));
-                                p.drawText(tagRect, Qt::AlignCenter, QStringLiteral("单"));
-                            } else if (row.nextHopHasOppositeTrack) {
-                                const QRectF tagRect(plotRect.left() - 25.0, yMid - 7.0, 18.0, 14.0);
-                                p.setPen(QPen(QColor(QStringLiteral("#CBD5E1")), 0.9));
-                                p.setBrush(QColor(QStringLiteral("#F1F5F9")));
-                                p.drawRoundedRect(tagRect, 3.0, 3.0);
-                                p.setFont(badgeFont);
-                                p.setPen(QColor(QStringLiteral("#64748B")));
-                                p.drawText(tagRect, Qt::AlignCenter, QStringLiteral("复"));
-                            }
-                        }
-                    }
-                }
 
                 // 防重叠过滤（在默认站距 >= 34px 下全部可见，缩小时保持可读间距）
                 const bool isEndpoint = (i == 0 || i + 1 == data.stationRows.size());
@@ -1124,7 +1186,7 @@ struct DiagramCanvasWidget::State {
 
                 const bool showLevelBadge = (!row.isSignalBox && row.level >= 4);
                 const int rightReserve = showLevelBadge ? 34 : 10;
-                const int textWidth = std::max(24, leftAxisWidth - 8 - rightReserve);
+                const int textWidth = kStationLabelWidth - 8 - rightReserve;
 
                 const QRectF textRect(targetRect.left() + 8.0, y - 9.0, textWidth, 18.0);
                 const QString rawName =
@@ -1140,7 +1202,7 @@ struct DiagramCanvasWidget::State {
 
                 if (showLevelBadge) {
                     const QString lvText = QStringLiteral("L%1").arg(row.level);
-                    const QRectF lvRect(plotRect.left() - 32.0, y - 7.0, 22.0, 14.0);
+                    const QRectF lvRect(targetRect.left() + kStationLabelWidth - 32.0, y - 7.0, 22.0, 14.0);
                     p.setPen(QPen(QColor(QStringLiteral("#CBD5E1")), 0.8));
                     p.setBrush(QColor(QStringLiteral("#F8FAFC")));
                     p.drawRoundedRect(lvRect, 3.0, 3.0);
@@ -1295,6 +1357,9 @@ DiagramCanvasWidget::~DiagramCanvasWidget() = default;
 
 void DiagramCanvasWidget::setDisplayData(const logic::DiagramDisplayData& data) {
     state_->data = data;
+    state_->netBadges.clear();
+    const bool hasBadges = std::any_of(data.stationRows.begin(), data.stationRows.end(), showNetBadge);
+    state_->leftAxisWidth = kStationLabelWidth + (hasBadges ? kCorridorBadgeWidth : 0);
     state_->isDraggingNode = false;
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
@@ -1620,6 +1685,16 @@ void DiagramCanvasWidget::mousePressEvent(QMouseEvent* event) {
     const QPointF pos = event->position();
     const QRect plotRect = state_->plotRectForSize(rect(), false);
 
+    if (event->button() == Qt::LeftButton || event->button() == Qt::RightButton) {
+        if (const auto* hit = state_->hitTestNetBadge(pos)) {
+            if (hit->switchable) {
+                emit axisHopNetClicked(hit->displayRowIndex, event->globalPosition().toPoint());
+            }
+            event->accept();
+            return;
+        }
+    }
+
     if (event->button() == Qt::LeftButton) {
         if (pos.x() < plotRect.left() && pos.y() >= plotRect.top() &&
             pos.y() <= plotRect.bottom() && state_->data.stationRows.size() >= 2) {
@@ -1789,7 +1864,10 @@ void DiagramCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
             state_->hitTestSelectedTrainNode(pos, plotRect, kHitThresholdPx);
         setCursor(nodeHit ? Qt::SizeHorCursor : (hit ? Qt::PointingHandCursor : Qt::ArrowCursor));
     } else if (pos.x() < plotRect.left() && pos.y() >= plotRect.top() && pos.y() <= plotRect.bottom()) {
-        if (const auto* st = state_->nearestStationAtY(pos.y(), plotRect, 28.0)) {
+        if (const auto* badge = state_->hitTestNetBadge(pos)) {
+            info = badge->tooltip;
+            setCursor(badge->switchable ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        } else if (const auto* st = state_->nearestStationAtY(pos.y(), plotRect, 28.0)) {
             info = QStringLiteral("车站: %1 (等级 Lv.%2)")
                        .arg(QtSessionBridge::toQString(st->stationName))
                        .arg(st->level);

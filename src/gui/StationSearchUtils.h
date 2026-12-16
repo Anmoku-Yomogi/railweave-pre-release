@@ -60,4 +60,12 @@ private:
     std::unordered_map<core::StationID, QString> cachedStationLineLabels_;
 };
 
+/// 弹出车站多条件选择对话框并将所选车站同步回目标 QComboBox（按 Qt::UserRole 数据匹配）。
+/// 返回 true 表示用户确认并选中了有效车站，false 表示取消或未选中。
+bool pickStationIntoCombo(const core::RailwayNetwork& net,
+                          QComboBox* targetCombo,
+                          const QString& title,
+                          QWidget* parent = nullptr,
+                          bool includeSignalBoxes = true);
+
 }  // namespace railweave::gui

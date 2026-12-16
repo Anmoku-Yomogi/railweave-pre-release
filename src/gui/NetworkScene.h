@@ -72,9 +72,6 @@ public:
     const core::SectionNetID& activeSectionNetId() const { return activeNetId_; }
     void setActiveSectionNetId(const core::SectionNetID& netId) { activeNetId_ = netId; }
 
-    bool quickDoubleTrackMode() const { return quickDoubleTrack_; }
-    void setQuickDoubleTrackMode(bool dbl) { quickDoubleTrack_ = dbl; }
-
     QuickSectionType branchSectionType() const { return branchSectionType_; }
     void setBranchSectionType(QuickSectionType type);
 
@@ -223,9 +220,6 @@ public:
     const std::optional<core::StationID>& pendingSectionStart() const {
         return pendingSectionStart_;
     }
-    QPointF snapBranchPositionToFixedAngle(const QPointF& origin,
-                                            const QPointF& rawScenePos,
-                                            double* outAngleDeg = nullptr) const;
     QPointF snapBranchPositionSmart(const core::StationID& fromStationId,
                                     const QPointF& rawScenePos,
                                     bool showGuides = true,
@@ -272,6 +266,8 @@ protected:
     void contextMenuEvent(QGraphicsSceneContextMenuEvent* event) override;
 
 private:
+    const RenderFilterCache& ensureFilterCache() const;
+    void invalidateFilterCache();
     void syncSingleStation(const core::StationID& id);
     void syncSingleSection(const core::SectionID& id);
     void syncConnectedSectionsForStation(const core::StationID& stationId);
@@ -310,8 +306,9 @@ private:
     QtSessionBridge* bridge_ = nullptr;
     EditorTool toolMode_ = EditorTool::Select;
     RenderOptions renderOptions_;
+    mutable RenderFilterCache filterCache_;
+    mutable bool filterCacheDirty_ = true;
     core::SectionNetID activeNetId_ = core::RailwayNetwork::kDefaultNetId;
-    bool quickDoubleTrack_ = false;
     QuickSectionType branchSectionType_ = QuickSectionType::Bidirectional;
     int defaultNewStationLevel_ = 0;
     QuickSectionType quickSectionType_ = QuickSectionType::DoubleTrack;

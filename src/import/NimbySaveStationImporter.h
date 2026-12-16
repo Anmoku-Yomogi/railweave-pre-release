@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -43,6 +44,9 @@ struct NimbyRawTrackNode {
     uint64_t branchParentId = 0;  ///< 若为道岔分支起点，指向所汇入的主线 TrackID
     uint8_t branchSide = 0;       ///< 1=接入父节点 Port 0 (connA 侧)，2=接入父节点 Port 1 (connB 侧)，0=未知/几何推导
     std::vector<uint64_t> childBranchIds;
+    uint32_t variant = 0;         ///< NIMBY 轨道样式/轨种变体 ID
+    uint16_t levelCode = 0;       ///< NIMBY 轨道高程/层编码（0=地面，1/2=高架，200=地下隧道等）
+    uint16_t platformIndex = 0;   ///< NIMBY 站台编号（由原始 uvarint platIdx / 2 解码）
 };
 
 /// `.nimbyrails5` 存档读取摘要与车站/轨道集合。
@@ -76,6 +80,8 @@ struct NimbyStationImportOptions {
     bool autoCreateSignalBoxes = true;        ///< 是否自动识别野外三岔/立交分叉点并创建独立信号场与通行限制
     double waypointSimplifyTolerancePx = 3.5; ///< 路径点 Douglas-Peucker 抽稀容差（场景像素）
     app::DoubleTrackHandedness doubleTrackHandedness = app::DoubleTrackHandedness::Left;
+    bool splitMultiTrackCorridors = true;     ///< 是否将真多复复线走廊拆分至多个平行复线 SectionNet
+    int maxParallelCorridorPairs = 3;         ///< 单站对最多拆分的平行复线组数（默认 3 组 = 6 线）
 };
 
 /// 单个待评估车站的增量匹配与坐标落点计划。
@@ -105,7 +111,47 @@ struct NimbyPlannedSectionEdge {
     int physicalTrackCount = 0;      ///< Voronoi 边界跨越的物理平行股道数
     double physicalLengthMeters = 0.0;
     std::vector<core::Point2D> waypoints;  ///< 按 stationA -> stationB 排序的场景路径点
-    bool alreadyConnected = false;   ///< 既有 NetDia 路网中两站之间已存在区间（增量跳过）
+    bool alreadyConnected = false;   ///< 既有 NetDia 路网中两站之间（同网）已存在区间（增量跳过）
+    int corridorBundleIndex = 0;     ///< 平行复线束下标（0=DefaultNet, 1=nimby_net_2, 2=nimby_net_3）
+    core::SectionNetID targetNetId;  ///< 目标 SectionNet ID（空则默认 RailwayNetwork::kDefaultNetId）
+    uint16_t representativeLevelCode = 0;         ///< 该束代表轨道高程/层编码
+    std::vector<uint64_t> corridorTrackNodeIds;   ///< 归属本束走廊的物理轨道节点 TrackID 列表
+    std::vector<uint64_t> endpointPlatformTracksA;  ///< A 端关联的站台轨道 TrackID 列表
+    std::vector<uint64_t> endpointPlatformTracksB;  ///< B 端关联的站台轨道 TrackID 列表
+};
+
+/// 轨道节点与站台到平行复线网（SectionNet）的归属索引，供时刻表精准配轨使用。
+struct NimbyTrackCorridorIndex {
+    static std::string makeStationPairKey(const core::StationID& a, const core::StationID& b) {
+        return (a <= b) ? (a + "|" + b) : (b + "|" + a);
+    }
+    static std::string makePairPlatformKey(const core::StationID& a,
+                                           const core::StationID& b,
+                                           uint64_t platformTrackId) {
+        return makeStationPairKey(a, b) + "|" + std::to_string(platformTrackId);
+    }
+
+    std::unordered_map<uint64_t, core::SectionNetID> trackIdToNetId;
+    std::unordered_map<std::string, std::vector<core::SectionNetID>> stationPairNets;
+    std::unordered_map<std::string, core::SectionNetID> pairPlatformToNetId;
+    using HopNets = std::unordered_map<std::string, core::SectionNetID>;
+    // 以有序停站端点和完整经由序列去重，避免哈希碰撞或反向车次串用。
+    static std::string makeSegmentKey(const core::StationID& a, const core::StationID& b,
+                                      uint64_t start, uint64_t end,
+                                      const std::vector<uint64_t>& via) {
+        std::string key = a + "|" + b + "|" + std::to_string(start) + "|" + std::to_string(end);
+        for (auto id : via) key += "|" + std::to_string(id);
+        return key;
+    }
+    std::unordered_map<std::string, HopNets> segmentCorridorNets;
+};
+
+/// 信号场按平行复线网细分的禁行进路项。
+struct NimbyForbiddenNetLegTransition {
+    core::StationID fromStationId;
+    core::SectionNetID fromNetId;
+    core::StationID toStationId;
+    core::SectionNetID toNetId;
 };
 
 /// 方案 A 自动识别生成的野外分叉独立信号场与进路禁止表规划。
@@ -115,6 +161,7 @@ struct NimbyPlannedSignalBox {
     core::Point2D finalPos;
     bool alreadyExists = false;
     std::vector<std::pair<core::StationID, core::StationID>> forbiddenLegPairs;  ///< (入站/信号场, 禁行出站/信号场)
+    std::vector<NimbyForbiddenNetLegTransition> forbiddenNetLegTransitions;      ///< 细分至 (入站, 入网) -> (出站, 出网) 的禁行进路
 };
 
 /// 完整车站与轨道区间增量导入计划。
@@ -150,6 +197,10 @@ struct NimbyImportPlan {
     std::vector<NimbyPlannedSignalBox> plannedSignalBoxes;
     std::size_t plannedSignalBoxCount = 0;
     std::size_t plannedForbiddenTransitionPairCount = 0;
+
+    // L1-2A 多复复线走廊拆分汇总与配轨索引
+    std::size_t plannedMultiTrackCorridorCount = 0;  ///< 物理拆分出 >= 2 束平行网的站对数
+    NimbyTrackCorridorIndex corridorIndex;
 };
 
 /// 纯 C++17 NIMBY Rails 存档车站与轨道直读及增量导入器（零 Qt 依赖）。
@@ -208,7 +259,8 @@ public:
         const core::LayoutID& activeLayoutId,
         const std::vector<NimbyRawTrackNode>& trackNodes,
         const NimbyStationImportOptions& options,
-        NimbyImportPlan& plan);
+        NimbyImportPlan& plan,
+        const NimbyRawTimetableBundle* timetables = nullptr);
 
     /// 为选中的增量车站构建单步可撤销 MacroCommand（仅创建车站）。
     static std::unique_ptr<app::MacroCommand> buildImportStationsCommand(

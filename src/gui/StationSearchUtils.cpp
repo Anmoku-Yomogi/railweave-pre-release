@@ -1,4 +1,6 @@
 #include "gui/StationSearchUtils.h"
+
+#include "gui/GuiUtils.h"
 #include "gui/QtSessionBridge.h"
 
 #include <QAbstractItemView>
@@ -193,11 +195,7 @@ void StationPickerDialog::buildUi() {
         QStringLiteral("规模等级"),
         QStringLiteral("所属逻辑线路"),
     });
-    table_->verticalHeader()->setVisible(false);
-    table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table_->setSelectionMode(QAbstractItemView::SingleSelection);
-    table_->setAlternatingRowColors(true);
+    configureStandardTable(table_);
     table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
@@ -369,6 +367,31 @@ void StationPickerDialog::repopulateTable() {
         table_->selectRow(selectRow);
     }
     table_->setUpdatesEnabled(true);
+}
+
+bool pickStationIntoCombo(const core::RailwayNetwork& net,
+                          QComboBox* targetCombo,
+                          const QString& title,
+                          QWidget* parent,
+                          bool includeSignalBoxes) {
+    if (!targetCombo) {
+        return false;
+    }
+    const core::StationID initialId =
+        QtSessionBridge::fromQString(targetCombo->currentData().toString());
+    StationPickerDialog dlg(net, title, initialId, parent, includeSignalBoxes);
+    if (dlg.exec() != QDialog::Accepted) {
+        return false;
+    }
+    const auto picked = dlg.selectedStationId();
+    if (!picked.has_value()) {
+        return false;
+    }
+    const int idx = targetCombo->findData(QtSessionBridge::toQString(*picked));
+    if (idx >= 0) {
+        targetCombo->setCurrentIndex(idx);
+    }
+    return true;
 }
 
 }  // namespace railweave::gui

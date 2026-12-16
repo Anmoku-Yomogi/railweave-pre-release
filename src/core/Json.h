@@ -63,7 +63,6 @@ public:
     double asDouble(double fallback = 0.0) const;
     const std::string& asString() const;
     const JsonArray& asArray() const;
-    JsonArray& mutableArray();
     const JsonObject& asObject() const;
     JsonObject& mutableObject();
 

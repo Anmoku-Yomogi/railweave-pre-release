@@ -260,7 +260,7 @@ void testJsonAndPersistenceRoundTrip() {
     const fs::path tempDir = fs::temp_directory_path() / "railweave_phase1_test";
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
-    const std::string projPath = (tempDir / "demo.rwproj").string();
+    const std::string projPath = (tempDir / "demo.ndproj").string();
 
     // 第一次保存
     assert(ProjectWriter::saveToFile(doc, projPath).success);
@@ -537,7 +537,7 @@ void testLineReverseSectionsAndStationLockPersistence() {
     const fs::path tempDir = fs::temp_directory_path() / "railweave_phase1_rev_lock_test";
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
-    const std::string projPath = (tempDir / "mix.rwproj").string();
+    const std::string projPath = (tempDir / "mix.ndproj").string();
     assert(ProjectWriter::saveToFile(doc, projPath).success);
     auto loadedRes = ProjectParser::loadFromFile(projPath);
     fs::remove_all(tempDir);
@@ -584,12 +584,11 @@ void testEditorDefaultsPersistenceAndValidation() {
     assert(jsonRes.success);
     auto rtRes = ProjectParser::parseFromString(jsonRes.value);
     assert(rtRes.success);
-    assert(rtRes.value.document.hasSavedEditorDefaults);
     assert(rtRes.value.document.editorDefaults.defaultBranchSectionType ==
            DefaultBranchSectionType::DoubleTrack);
     assert(rtRes.value.document.editorDefaults.defaultNewStationLevel == 6);
 
-    // 旧版存档缺省 editorDefaults 字段时应向后兼容并保留 hasSavedEditorDefaults=false
+    // 缺省 editorDefaults 字段时应回退到默认值
     JsonValue legacyVal;
     std::string parseErr;
     assert(JsonValue::parse(jsonRes.value, legacyVal, parseErr) && legacyVal.isObject());
@@ -597,7 +596,6 @@ void testEditorDefaultsPersistenceAndValidation() {
     legacyObj.erase("editorDefaults");
     auto legacyLoad = ProjectParser::parseFromString(JsonValue(std::move(legacyObj)).dump(2));
     assert(legacyLoad.success);
-    assert(!legacyLoad.value.document.hasSavedEditorDefaults);
     assert(legacyLoad.value.document.editorDefaults.defaultBranchSectionType ==
            DefaultBranchSectionType::Bidirectional);
     assert(legacyLoad.value.document.editorDefaults.defaultNewStationLevel == 0);

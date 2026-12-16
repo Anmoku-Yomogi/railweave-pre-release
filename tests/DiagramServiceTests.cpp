@@ -562,6 +562,221 @@ void testSignalBoxAndOuterEndpointSpans() {
     assert(std::abs(hiddenDisp.stationRows[0].yNormalized - 0.0) < 1e-9);
     assert(std::abs(hiddenDisp.stationRows[1].yNormalized - 0.5) < 1e-9);
     assert(std::abs(hiddenDisp.stationRows[2].yNormalized - 1.0) < 1e-9);
+    assert(hiddenDisp.stationRows[0].nextHopSectionId == "sec_ASB");
+    assert(!hiddenDisp.stationRows[0].nextHopHasParallelNets);
+
+    // 仅信号场后的物理区间可切换；折叠与倒置后仍须定位到同一段。
+    auto& net = doc.railwayNetwork;
+    assert(net.addSectionNet(SectionNet{"n2", "平行复线网 2"}).success);
+    assert(net.addSection(makeSec("sec_BSB_2", "n2", "B", "SB",
+                                  SectionDirection::BackwardOnly)).success);
+    auto axis = axisRes.value;
+    const auto expanded = DiagramService::buildDisplayData(doc, axis, opts);
+    assert(!expanded.stationRows[0].nextHopHasParallelNets);
+    assert(expanded.stationRows[1].nextHopHasParallelNets);
+    assert(DiagramService::switchAxisAllParallelHopsToNet(net, axis, "n2") == 1);
+    assert(axis.sectionIds == (std::vector<SectionID>{"sec_ASB", "sec_BSB_2"}));
+    assert(axis.directions[1] == TraversalDirection::EndToStart);
+    assert(!axis.hopIsBidirectionalSingleTrack[1] && axis.oppositeSectionIds[1].empty());
+    const auto inverted = DiagramService::invertAxis(net, axis);
+    for (const auto& view : {axis, inverted}) {
+        const auto folded = DiagramService::buildDisplayData(doc, view, hiddenOpts);
+        const auto& row = folded.stationRows.front();
+        assert(row.nextHopSectionId == "sec_BSB_2");
+        assert(row.nextHopHasParallelNets && row.nextHopSectionNetId == "n2");
+        assert(row.nextHopSectionNetName == "平行复线网 2");
+    }
+    auto reverse = DiagramService::invertAxis(net, axisRes.value);
+    assert(DiagramService::switchAxisHopSectionNet(net, reverse, 0, "n2"));
+    assert(reverse.sectionIds == inverted.sectionIds && reverse.directions == inverted.directions);
+    assert(DiagramService::switchAxisHopSectionNet(net, reverse, 0, RailwayNetwork::kDefaultNetId));
+    assert(reverse.hopIsBidirectionalSingleTrack[0]);
+}
+
+void testParallelNetsSymmetryAndInvert() {
+    ProjectDocument doc;
+    auto& net = doc.railwayNetwork;
+    assert(net.addStation(makeSt("st_A", "甲站", 5)).success);
+    assert(net.addStation(makeSt("st_B", "乙站", 3)).success);
+    assert(net.addStation(makeSt("st_C", "丙站", 5)).success);
+
+    SectionNet net2;
+    net2.id = "nimby_net_2";
+    net2.name = "平行复线网2";
+    assert(net.addSectionNet(net2).success);
+
+    // 复复线走廊：DefaultNet 与 nimby_net_2 各自拥有正反向单向区间
+    assert(net.addSection(makeSec("sec_def_AB", RailwayNetwork::kDefaultNetId, "st_A", "st_B",
+                                  SectionDirection::ForwardOnly, 180))
+               .success);
+    assert(net.addSection(makeSec("sec_def_BA", RailwayNetwork::kDefaultNetId, "st_B", "st_A",
+                                  SectionDirection::ForwardOnly, 180))
+               .success);
+    assert(net.addSection(makeSec("sec_def_BC", RailwayNetwork::kDefaultNetId, "st_B", "st_C",
+                                  SectionDirection::ForwardOnly, 240))
+               .success);
+    assert(net.addSection(makeSec("sec_def_CB", RailwayNetwork::kDefaultNetId, "st_C", "st_B",
+                                  SectionDirection::ForwardOnly, 240))
+               .success);
+
+    assert(net.addSection(makeSec("sec_n2_AB", "nimby_net_2", "st_A", "st_B",
+                                  SectionDirection::ForwardOnly, 180))
+               .success);
+    assert(net.addSection(makeSec("sec_n2_BA", "nimby_net_2", "st_B", "st_A",
+                                  SectionDirection::ForwardOnly, 180))
+               .success);
+    assert(net.addSection(makeSec("sec_n2_BC", "nimby_net_2", "st_B", "st_C",
+                                  SectionDirection::ForwardOnly, 240))
+               .success);
+    assert(net.addSection(makeSec("sec_n2_CB", "nimby_net_2", "st_C", "st_B",
+                                  SectionDirection::ForwardOnly, 240))
+               .success);
+
+    Line defLine;
+    defLine.id = "line_quad_def";
+    defLine.name = "默认网主线";
+    defLine.stationIds = {"st_A", "st_B", "st_C"};
+    defLine.sectionIds = {"sec_def_AB", "sec_def_BC"};
+    assert(net.addLine(defLine).success);
+
+    TrainType tt;
+    tt.id = "tt_quad";
+    tt.name = "快速";
+    tt.diaName = "快";
+    tt.color = "#2563EB";
+    doc.trainTypes[tt.id] = tt;
+
+    // DefaultNet 正/反向 2 趟车 + nimby_net_2 正/反向 2 趟车，共 4 趟车
+    doc.trains["tr_def_fwd"] = makeTimedTrain(
+        "tr_def_fwd", "D101", "tt_quad", {"st_A", "st_B", "st_C"},
+        {"sec_def_AB", "sec_def_BC"},
+        {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd}, 8 * 3600, 180);
+    doc.trains["tr_def_rev"] = makeTimedTrain(
+        "tr_def_rev", "D102", "tt_quad", {"st_C", "st_B", "st_A"},
+        {"sec_def_CB", "sec_def_BA"},
+        {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd}, 8 * 3600 + 300, 180);
+    doc.trains["tr_n2_fwd"] = makeTimedTrain(
+        "tr_n2_fwd", "C201", "tt_quad", {"st_A", "st_B", "st_C"},
+        {"sec_n2_AB", "sec_n2_BC"},
+        {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd}, 9 * 3600, 180);
+    doc.trains["tr_n2_rev"] = makeTimedTrain(
+        "tr_n2_rev", "C202", "tt_quad", {"st_C", "st_B", "st_A"},
+        {"sec_n2_CB", "sec_n2_BA"},
+        {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd}, 9 * 3600 + 300, 180);
+
+    auto axisRes = DiagramService::buildAxisFromLine(net, "line_quad_def");
+    assert(axisRes.success);
+    const DiagramAxis& axis = axisRes.value;
+
+    // oppositeSectionIds 仅包含同网对向区间，绝不混入 nimby_net_2
+    assert(axis.oppositeSectionIds.size() == 2);
+    assert(axis.oppositeSectionIds[0] == std::vector<SectionID>{"sec_def_BA"});
+    assert(axis.oppositeSectionIds[1] == std::vector<SectionID>{"sec_def_CB"});
+
+    auto hasTrain = [](const DiagramDisplayData& d, const TrainID& tid) {
+        for (const auto& r : d.trainRuns) {
+            if (r.trainId == tid) return true;
+        }
+        return false;
+    };
+
+    // 1. includeOtherParallelNets == false：仅显示 DefaultNet 正/反向 2 趟车（正反向严格对称，绝不漏出 nimby_net_2 反向车）
+    DiagramRenderOptions optsOwnNet;
+    optsOwnNet.includeOppositeTrack = true;
+    optsOwnNet.includeOtherParallelNets = false;
+    auto dispOwn = DiagramService::buildDisplayData(doc, axis, optsOwnNet);
+    assert(dispOwn.trainRuns.size() == 2);
+    assert(hasTrain(dispOwn, "tr_def_fwd"));
+    assert(hasTrain(dispOwn, "tr_def_rev"));
+    assert(!hasTrain(dispOwn, "tr_n2_fwd"));
+    assert(!hasTrain(dispOwn, "tr_n2_rev"));
+
+    // 2. includeOtherParallelNets == true：正/反向全部 4 趟车完整显示
+    DiagramRenderOptions optsAllNets;
+    optsAllNets.includeOppositeTrack = true;
+    optsAllNets.includeOtherParallelNets = true;
+    auto dispAll = DiagramService::buildDisplayData(doc, axis, optsAllNets);
+    assert(dispAll.trainRuns.size() == 4);
+    assert(hasTrain(dispAll, "tr_def_fwd"));
+    assert(hasTrain(dispAll, "tr_def_rev"));
+    assert(hasTrain(dispAll, "tr_n2_fwd"));
+    assert(hasTrain(dispAll, "tr_n2_rev"));
+    for (const auto& r : dispAll.trainRuns) {
+        assert(r.segments.size() == 1);
+        assert(r.segments[0].points.size() == 4);
+    }
+
+    // 3. 倒置纵轴后仍严格对称：关闭平行网仅 2 趟 DefaultNet，开启平行网全部 4 趟完整显示
+    const DiagramAxis inv = DiagramService::invertAxis(net, axis);
+    assert(inv.sectionIds == (std::vector<SectionID>{"sec_def_CB", "sec_def_BA"}));
+    assert(inv.oppositeSectionIds.size() == 2);
+    assert(inv.oppositeSectionIds[0] == std::vector<SectionID>{"sec_def_BC"});
+    assert(inv.oppositeSectionIds[1] == std::vector<SectionID>{"sec_def_AB"});
+
+    auto dispInvOwn = DiagramService::buildDisplayData(doc, inv, optsOwnNet);
+    assert(dispInvOwn.trainRuns.size() == 2);
+    assert(hasTrain(dispInvOwn, "tr_def_fwd"));
+    assert(hasTrain(dispInvOwn, "tr_def_rev"));
+    assert(!hasTrain(dispInvOwn, "tr_n2_fwd"));
+    assert(!hasTrain(dispInvOwn, "tr_n2_rev"));
+
+    auto dispInvAll = DiagramService::buildDisplayData(doc, inv, optsAllNets);
+    assert(dispInvAll.trainRuns.size() == 4);
+    assert(hasTrain(dispInvAll, "tr_def_fwd"));
+    assert(hasTrain(dispInvAll, "tr_def_rev"));
+    assert(hasTrain(dispInvAll, "tr_n2_fwd"));
+    assert(hasTrain(dispInvAll, "tr_n2_rev"));
+    for (const auto& r : dispInvAll.trainRuns) {
+        assert(r.segments.size() == 1);
+        assert(r.segments[0].points.size() == 4);
+    }
+
+    const auto& first = dispOwn.stationRows.front();
+    assert(first.nextHopSectionId == "sec_def_AB" && first.nextHopHasParallelNets);
+    assert(first.nextHopSectionNetId == RailwayNetwork::kDefaultNetId);
+    assert(first.nextHopSectionNetName == RailwayNetwork::kDefaultNetName);
+    assert(dispOwn.stationRows.back().nextHopSectionNetId.empty());
+    assert(!dispOwn.stationRows.back().nextHopHasParallelNets);
+
+    auto switched = axis;
+    assert(!DiagramService::switchAxisHopSectionNet(net, switched, 2, net2.id));
+    assert(!DiagramService::switchAxisHopSectionNet(net, switched, 0, "missing"));
+    assert(DiagramService::switchAxisHopSectionNet(net, switched, 0, net2.id));
+    assert(switched.sectionIds == (std::vector<SectionID>{"sec_n2_AB", "sec_def_BC"}));
+    assert(switched.oppositeSectionIds[0] == std::vector<SectionID>{"sec_n2_BA"});
+    assert(switched.oppositeSectionIds[1] == axis.oppositeSectionIds[1]);
+    const auto mixedInv = DiagramService::invertAxis(net, switched);
+    assert(mixedInv.sectionIds == (std::vector<SectionID>{"sec_def_CB", "sec_n2_BA"}));
+    const auto mixedRows = DiagramService::buildDisplayData(doc, mixedInv).stationRows;
+    assert(mixedRows[0].nextHopSectionNetId == RailwayNetwork::kDefaultNetId);
+    assert(mixedRows[1].nextHopSectionNetId == net2.id);
+    assert(DiagramService::switchAxisAllParallelHopsToNet(net, switched, net2.id) == 1);
+    assert(DiagramService::switchAxisAllParallelHopsToNet(net, switched, net2.id) == 0);
+    const auto inv2 = DiagramService::invertAxis(net, switched);
+    assert(inv2.sectionIds == (std::vector<SectionID>{"sec_n2_CB", "sec_n2_BA"}));
+    for (const auto& view : {switched, inv2}) {
+        const auto data = DiagramService::buildDisplayData(doc, view, optsOwnNet);
+        assert(data.trainRuns.size() == 2 && data.timetableColumns.size() == 2);
+        assert(hasTrain(data, "tr_n2_fwd") && hasTrain(data, "tr_n2_rev"));
+        assert(data.stationRows.front().nextHopSectionNetName == net2.name);
+        assert(data.stationRows.front().nextHopSectionId == view.sectionIds.front());
+        assert(data.stationRows.front().nextHopHasParallelNets);
+    }
+    assert(DiagramService::switchAxisAllParallelHopsToNet(net, switched, RailwayNetwork::kDefaultNetId) == 2);
+    assert(switched.sectionIds == axis.sectionIds && switched.oppositeSectionIds == axis.oppositeSectionIds);
+
+    // 指定偏好后，默认网衔接段不阻断寻路，也不应覆盖后续平行走廊的偏好。
+    assert(net.addStation(makeSt("st_Z", "接入站")).success);
+    assert(net.addSection(makeSec("sec_ZA", RailwayNetwork::kDefaultNetId, "st_Z", "st_A",
+                                  SectionDirection::Bidirectional)).success);
+    PathFinder::RouteRequest req;
+    req.origin = "st_Z";
+    req.destination = "st_C";
+    req.constraints.preferredNets.push_back(net2.id);
+    const auto axes = DiagramService::buildAxesFromCustomEndpoints(net, req);
+    assert(axes.success && !axes.value.empty());
+    assert(axes.value.front().sectionIds ==
+           (std::vector<SectionID>{"sec_ZA", "sec_n2_AB", "sec_n2_BC"}));
 }
 
 }  // namespace
@@ -572,6 +787,7 @@ int main() {
     testDiagramExcludesTemplateOnlyTrains();
     testUntimedPassSegmentDrawing();
     testSignalBoxAndOuterEndpointSpans();
+    testParallelNetsSymmetryAndInvert();
     std::cout << "DiagramServiceTests: ALL PASSED\n";
     return 0;
 }

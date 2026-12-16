@@ -69,14 +69,6 @@ bool rebalanceParallelSectionPair(
         const double rawOff = nl.sectionLayouts.at(secId).parallelOffset;
         return sec ? canonicalVisualOffset(*sec, rawOff, pairKey) : rawOff;
     };
-    std::sort(peers.begin(), peers.end(), [&](const SectionID& a, const SectionID& b) {
-        const double va = peerVisualOffset(a);
-        const double vb = peerVisualOffset(b);
-        if (std::abs(va - vb) > 1e-6) {
-            return va < vb;
-        }
-        return a < b;
-    });
 
     if (peers.size() == 1) {
         if (!forceRecenterSingle) {
@@ -107,6 +99,23 @@ bool rebalanceParallelSectionPair(
     if (!forceRecenterGroup && minGap >= minClearance) {
         return false;
     }
+
+    // 线网按屏幕正向排列，网内保留原来的视觉顺序。
+    const auto aPos = nl.stationLayouts.find(pairKey.first);
+    const auto bPos = nl.stationLayouts.find(pairKey.second);
+    bool reverseNets = false;
+    if (aPos != nl.stationLayouts.end() && bPos != nl.stationLayouts.end()) {
+        const double dx = bPos->second.pos.x - aPos->second.pos.x;
+        reverseNets = dx < -1e-6 || (std::abs(dx) <= 1e-6 && bPos->second.pos.y < aPos->second.pos.y);
+    }
+    std::sort(peers.begin(), peers.end(), [&](const SectionID& a, const SectionID& b) {
+        const auto& na = doc.railwayNetwork.getSection(a)->sectionNetId;
+        const auto& nb = doc.railwayNetwork.getSection(b)->sectionNetId;
+        if (na != nb) return reverseNets ? na > nb : na < nb;
+        const double va = peerVisualOffset(a);
+        const double vb = peerVisualOffset(b);
+        return va != vb ? va < vb : a < b;
+    });
 
     const std::size_t n = peers.size();
     const double center = static_cast<double>(n - 1) * 0.5;
@@ -963,9 +972,7 @@ OperationResult<void> ModifyProjectEditorDefaultsCommand::execute(ProjectDocumen
                                            "Default new station level must be in range 0..10.");
     }
     oldDefaults_ = doc.editorDefaults;
-    oldHadSaved_ = doc.hasSavedEditorDefaults;
     doc.editorDefaults = newDefaults_;
-    doc.hasSavedEditorDefaults = true;
     events_ = {{DataChangedEvent::EntityType::ProjectDefaults,
                 DataChangedEvent::ChangeType::Modified, "editorDefaults"}};
     undoEvents_ = events_;
@@ -974,7 +981,6 @@ OperationResult<void> ModifyProjectEditorDefaultsCommand::execute(ProjectDocumen
 
 OperationResult<void> ModifyProjectEditorDefaultsCommand::undo(ProjectDocument& doc) {
     doc.editorDefaults = oldDefaults_;
-    doc.hasSavedEditorDefaults = oldHadSaved_;
     return OperationResult<void>::ok();
 }
 

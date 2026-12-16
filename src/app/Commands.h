@@ -212,7 +212,6 @@ public:
 private:
     core::ProjectEditorDefaults newDefaults_;
     core::ProjectEditorDefaults oldDefaults_;
-    bool oldHadSaved_ = false;
 };
 
 class ModifyNimbySyncBindingCommand : public EditorCommand {

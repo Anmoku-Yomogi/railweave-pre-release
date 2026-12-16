@@ -1,5 +1,7 @@
 #include "gui/NimbySaveExportDialog.h"
 
+#include "gui/GuiUtils.h"
+
 #include "gui/QtSessionBridge.h"
 
 #include <QAbstractItemView>
@@ -508,7 +510,7 @@ void NimbySaveExportDialog::onBrowseSourceSave() {
     const QString initial = sourcePathEdit_->text().trimmed();
     const QString path = QFileDialog::getOpenFileName(
         this, QStringLiteral("选择 NIMBY Rails 源存档"), initial,
-        QStringLiteral("NIMBY Rails 存档 (*.nimbyrails5);;所有文件 (*.*)"));
+        GuiFileFilters::kNimbySave());
     if (path.isEmpty()) {
         return;
     }
@@ -521,7 +523,7 @@ void NimbySaveExportDialog::onBrowseTargetSave() {
                                 : buildDefaultTargetPath(sourcePathEdit_->text());
     const QString path = QFileDialog::getSaveFileName(
         this, QStringLiteral("另存为 NIMBY 存档副本"), initial,
-        QStringLiteral("NIMBY Rails 存档 (*.nimbyrails5);;所有文件 (*.*)"));
+        GuiFileFilters::kNimbySave());
     if (path.isEmpty()) {
         return;
     }

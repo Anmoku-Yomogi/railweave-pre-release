@@ -232,14 +232,6 @@ std::vector<std::string> ProjectSession::historyDescriptions() const {
     return out;
 }
 
-void ProjectSession::clearUndoStack() {
-    stack_.clear();
-    cursor_ = 0;
-    savedCursor_ = 0;
-    dirtyOverride_ = false;
-    notifyStateChanged();
-}
-
 void ProjectSession::markDirty() {
     dirtyOverride_ = true;
     notifyStateChanged();
@@ -287,16 +279,6 @@ std::string ProjectSession::generateId(const std::string& prefix) {
 
 std::vector<ValidationResult> ProjectSession::validateAll(bool includeBusinessWarnings) const {
     return validation::ProjectValidator::validateAll(doc_, includeBusinessWarnings);
-}
-
-void ProjectSession::initEditorDefaultsIfUnset(const ProjectEditorDefaults& defaults) {
-    if (doc_.hasSavedEditorDefaults) {
-        return;
-    }
-    doc_.editorDefaults = defaults;
-    doc_.editorDefaults.defaultNewStationLevel =
-        std::clamp(doc_.editorDefaults.defaultNewStationLevel,
-                   StationLevelConfig::kMinLevel, StationLevelConfig::kMaxLevel);
 }
 
 void ProjectSession::ensureValidActiveLayout() {

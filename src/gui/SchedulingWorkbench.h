@@ -50,6 +50,8 @@ public:
     void selectLineAxis(const core::LineID& lineId);
     void selectTrainAxis(const core::TrainID& trainId);
     void setCustomEndpoints(const core::StationID& origin, const core::StationID& dest);
+    bool switchAxisHopSectionNet(std::size_t hopIndex, const core::SectionNetID& targetNetId);
+    std::size_t switchAxisAllParallelHopsToNet(const core::SectionNetID& targetNetId);
 
     void setIncludeOppositeTrack(bool include);
     bool includeOppositeTrack() const;
@@ -58,6 +60,7 @@ public:
     bool isAxisInverted() const;
 
     void selectTrainForScheduling(const core::TrainID& trainId);
+    bool switchCurrentTrainHopSection(std::size_t hopIndex, const core::SectionID& targetSectionId);
     void setStationStopTypeInPlan(std::size_t row,
                                   core::StopType stopType,
                                   std::optional<int64_t> customDwellSec = std::nullopt);
@@ -87,12 +90,15 @@ public:
     QCheckBox* syncWithBaseCheck() const { return syncWithBaseCheck_; }
     QCheckBox* showSignalBoxesCheck() const { return showSignalBoxesCheck_; }
     QCheckBox* showExternalLabelsCheck() const { return showExternalLabelsCheck_; }
+    QCheckBox* parallelNetsCheckBox() const { return parallelNetsCheck_; }
     QPushButton* numberRangeBtn() const { return numberRangeBtn_; }
     RoutePanel* routePanel() const { return routePanel_; }
     TrainPickerWidget* axisTrainPicker() const { return axisTrainPicker_; }
     TrainPickerWidget* schedTrainPicker() const { return schedTrainPicker_; }
     QComboBox* customOriginCombo() const { return customOriginCombo_; }
     QComboBox* customDestCombo() const { return customDestCombo_; }
+    QComboBox* customNetCombo() const { return customNetCombo_; }
+    QComboBox* customCandidateCombo() const { return customCandidateCombo_; }
 
     bool applyDiagramConfig(const core::DiagramID& diagramId);
     core::DiagramID saveCurrentAsDiagramConfig(const QString& name);
@@ -120,6 +126,7 @@ private slots:
     void onFindCustomAxis();
     void onCustomCandidateChanged(int index);
     void onOppositeTrackToggled(bool checked);
+    void onParallelNetsToggled(bool checked);
     void onInvertAxisClicked();
     void onTimeRangeChanged(int index);
     void onProportionalYToggled(bool checked);
@@ -151,6 +158,7 @@ private slots:
     void onCanvasTrainClicked(const QString& trainId);
     void onCanvasTrainDoubleClicked(const QString& trainId);
     void onCanvasStationClicked(const QString& stationId);
+    void onCanvasAxisHopNetClicked(int displayRowIndex, const QPoint& globalPos);
     void onCanvasNodeTimeDragged(const QString& trainId,
                                  const QString& occurrenceId,
                                  bool isArrival,
@@ -158,6 +166,11 @@ private slots:
                                  bool cascadeFollowing);
 
 private:
+    enum PlanColumn {
+        PlanSequence, PlanStation, PlanStopType, PlanDwell, PlanRunTime, PlanNet,
+        PlanPlatform, PlanLock, PlanArrival, PlanDeparture, PlanColumnCount
+    };
+
     void buildUi();
     void connectSignals();
 
@@ -169,6 +182,7 @@ private:
                                                    const std::string& name) const;
     void rebuildAxisAndDisplay(bool fitTimeRangeIfAuto = true);
     void rebuildDisplayData(bool fitTimeRangeIfAuto = true);
+    void refreshSwitchedAxis(const core::SectionNetID& targetNetId, std::size_t changed);
     void populateAxisTimetableTable();
 
     void loadPlanForTrain(const core::TrainID& trainId);
@@ -176,6 +190,7 @@ private:
     void syncPlanUiFromCurrentPlan();
     void syncCurrentPlanFromUiParams();
     void populatePlanTable();
+    void populatePlanNetCell(int row, const core::Train* train);
     void refreshPlanTableTimesOnly();
     void applyPlanTableFilter();
     void cacheCurrentPlan();
@@ -213,10 +228,12 @@ private:
     QComboBox* customDestCombo_ = nullptr;
     QToolButton* customDestPickBtn_ = nullptr;
     QComboBox* customViaCombo_ = nullptr;
+    QComboBox* customNetCombo_ = nullptr;
     QPushButton* findCustomAxisBtn_ = nullptr;
     QComboBox* customCandidateCombo_ = nullptr;
 
     QCheckBox* oppositeTrackCheck_ = nullptr;
+    QCheckBox* parallelNetsCheck_ = nullptr;
     QPushButton* invertAxisBtn_ = nullptr;
     QComboBox* timeRangeCombo_ = nullptr;
     QCheckBox* proportionalYCheck_ = nullptr;

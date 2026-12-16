@@ -214,7 +214,7 @@ int main(int argc, char* argv[]) {
     // 6. 保存与重加载闭环验证
     QTemporaryDir tmpDir;
     assert(tmpDir.isValid());
-    const QString savePath = tmpDir.filePath(QStringLiteral("phase34_gui_smoke.rwproj"));
+    const QString savePath = tmpDir.filePath(QStringLiteral("phase34_gui_smoke.ndproj"));
     assert(win.bridge()->saveAs(savePath).success);
 
     MainWindow winReloaded;

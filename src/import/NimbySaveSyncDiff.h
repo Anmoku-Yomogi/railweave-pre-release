@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace railweave::import {
@@ -68,6 +69,7 @@ struct NimbySyncDiffPlan {
     std::string saveFingerprint;
     NimbyImportPlan stationPlan;
     NimbyTimetableImportPlan timetablePlan;
+    std::unordered_map<core::SectionID, core::SectionNetID> previewSectionNetById;
     std::vector<NimbyStationDiffItem> stationItems;
     std::vector<NimbySplitSectionProposal> splitProposals;
     std::vector<NimbyTimetableDiffItem> timetableItems;

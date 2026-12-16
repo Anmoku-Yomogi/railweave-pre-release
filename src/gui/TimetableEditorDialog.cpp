@@ -1,4 +1,6 @@
 #include "gui/TimetableEditorDialog.h"
+
+#include "gui/GuiUtils.h"
 #include "app/TrainCommands.h"
 #include "gui/AppSettings.h"
 #include "gui/QtSessionBridge.h"
@@ -38,29 +40,6 @@
 namespace railweave::gui {
 
 namespace {
-
-class ScopedBoolGuard {
-public:
-    explicit ScopedBoolGuard(bool& flag) : flag_(flag), prev_(flag) { flag_ = true; }
-    ~ScopedBoolGuard() { flag_ = prev_; }
-
-private:
-    bool& flag_;
-    bool prev_;
-};
-
-QString formatTotalDurationHms(core::Duration dur) {
-    const int64_t secs = dur.seconds < 0 ? 0 : dur.seconds;
-    const int64_t hours = secs / 3600;
-    const int64_t mins = (secs % 3600) / 60;
-    const int64_t remSecs = secs % 60;
-    char buf[32]{};
-    std::snprintf(buf, sizeof(buf), "%02lld:%02lld:%02lld",
-                  static_cast<long long>(hours),
-                  static_cast<long long>(mins),
-                  static_cast<long long>(remSecs));
-    return QString::fromLatin1(buf);
-}
 
 QString completenessText(logic::TimetableCompleteness comp) {
     switch (comp) {
@@ -465,7 +444,7 @@ void TimetableEditorDialog::updateHeaderAndSummary(const core::ProjectDocument& 
 
     const logic::TimetableSummary summary = logic::TimetableService::computeSummary(train.schedule);
     const QString durText = summary.totalDuration.has_value()
-                                ? formatTotalDurationHms(*summary.totalDuration)
+                                ? formatDurationHms(*summary.totalDuration)
                                 : QStringLiteral("--:--:--");
     summaryLabel_->setText(
         QStringLiteral("历时 %1 · 停 %2 / 通 %3 · %4")

@@ -66,13 +66,13 @@ public:
     const import::NimbySyncDiffPlan& currentSyncDiffPlan() const { return diffPlan_; }
     QTabWidget* tabWidget() const { return tabs_; }
     QDoubleSpinBox* scaleMultiplierSpin() const { return spnScaleMultiplier_; }
-    QDoubleSpinBox* targetSpacingSpin() const { return spnTargetSpacing_; }
     QDoubleSpinBox* minSpacingSpin() const { return spnMinSpacing_; }
     QCheckBox* autoInferLevelCheck() const { return chkAutoInferLevel_; }
     QCheckBox* importTrackSectionsCheck() const { return chkImportTrackSections_; }
     QCheckBox* includePlannedTracksCheck() const { return chkIncludePlannedTracks_; }
     QCheckBox* importTrackWaypointsCheck() const { return chkImportTrackWaypoints_; }
     QCheckBox* autoCreateSignalBoxesCheck() const { return chkAutoCreateSignalBoxes_; }
+    QCheckBox* splitMultiTrackCheckBox() const { return chkSplitMultiTrack_; }
     QCheckBox* importTimetablesCheck() const { return chkImportTimetables_; }
     QCheckBox* splitRoundTripsCheck() const { return chkSplitRoundTrips_; }
     QCheckBox* expandDispatchesCheck() const { return chkExpandDispatches_; }
@@ -81,7 +81,6 @@ public:
     QTableWidget* timetablePreviewTable() const { return ttTable_; }
     QCheckBox* onlyDiffCheckBox() const { return chkOnlyDiff_; }
     QCheckBox* bindAndWatchCheckBox() const { return chkBindAndWatch_; }
-    QGroupBox* splitProposalGroup() const { return splitProposalGroup_; }
 
 protected:
     void dragEnterEvent(QDragEnterEvent* event) override;
@@ -166,6 +165,7 @@ private:
     QCheckBox* chkIncludePlannedTracks_ = nullptr;
     QCheckBox* chkImportTrackWaypoints_ = nullptr;
     QCheckBox* chkAutoCreateSignalBoxes_ = nullptr;
+    QCheckBox* chkSplitMultiTrack_ = nullptr;
 
     QLineEdit* editSearch_ = nullptr;
     QCheckBox* chkOnlyIncremental_ = nullptr;

@@ -512,18 +512,6 @@ struct DiagramRoute {
     std::vector<SectionID> sectionIds;
 };
 
-/// 列车实际路径与运行图展示轴之间的映射（预留边界）。
-struct DiagramRouteMapping {
-    struct Entry {
-        OccurrenceID trainOccurrenceId;
-        OccurrenceID diagramOccurrenceId;
-        std::size_t diagramIndex = 0;
-    };
-
-    TrainID trainId;
-    std::vector<Entry> entries;
-};
-
 struct DiagramViewState {
     double zoomX = 1.0;
     double zoomY = 1.0;
@@ -595,7 +583,6 @@ struct ProjectDocument {
     std::unordered_map<DiagramID, DiagramConfig> diagramConfigs;
     std::unordered_map<NumberRangeID, TrainNumberRange> trainNumberRanges;
     ProjectEditorDefaults editorDefaults;
-    bool hasSavedEditorDefaults = false;
     NimbySyncBinding nimbySyncBinding;
 
     /// 获取列车种别实际生效等级（若存在父种别则返回父种别等级）。

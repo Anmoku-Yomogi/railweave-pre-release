@@ -1,6 +1,6 @@
 # NetDia（原 RailWeave）核心架构与数据模型设计文档
 
-本文档基于 [ProjectPlan.md](file:///d:/CODE/Project/RailWeave/design/ProjectPlan.md) 的总体定位与设计原则，结合当前代码基线（主开发线 `beta-1.1.0-pre1` / 公开测试版 `beta-1.0.0`，`12/12` CTest 全量通过，纯 C++17 核心 + Qt6 GUI）与 [StagePlan.md](file:///d:/CODE/Project/RailWeave/design/StagePlan.md) 的后续演进规划，明确**核心架构分层**、**各核心实体的字段定义与作用**、**图形与业务映射边界**以及**分级校验与持久化规则**，同时标注 **`【Stage 8 演进规划】`** 预留扩展边界。
+本文档基于 [ProjectPlan.md](file:///d:/CODE/Project/RailWeave/design/ProjectPlan.md) 的总体定位与设计原则，结合当前代码基线（主开发线 `beta-1.1.0-pre3` / 公开测试版 `beta-1.0.0`，`13/13` CTest 全量通过，纯 C++17 核心 + Qt6 GUI）与 [StagePlan.md](file:///d:/CODE/Project/RailWeave/design/StagePlan.md) 的后续演进规划，明确**核心架构分层**、**各核心实体的字段定义与作用**、**图形与业务映射边界**以及**分级校验与持久化规则**，同时标注 **`【Stage 8 演进规划】`** 预留扩展边界。
 
 ---
 
@@ -55,7 +55,7 @@
 ```
 
 ### 核心架构边界约束
-1. **Core / Logic / App / Import 全链路纯 C++17 且零 Qt 依赖**：`railweave_core` 不依赖任何外部库，使用自研轻量 [Json.h](file:///d:/CODE/Project/RailWeave/src/core/Json.h)（`railweave::json::JsonValue`，区分 `int64_t` 与 `double` 以保障时刻与 ID 精度），使核心模型、逻辑算法、命令事务与 12 项 CTest 中的纯核心测试可完全脱离 Qt 事件循环独立运行。
+1. **Core / Logic / App / Import 全链路纯 C++17 且零 Qt 依赖**：`railweave_core` 不依赖任何外部库，使用自研轻量 [Json.h](file:///d:/CODE/Project/RailWeave/src/core/Json.h)（`railweave::json::JsonValue`，区分 `int64_t` 与 `double` 以保障时刻与 ID 精度），使核心模型、逻辑算法、命令事务与 13 项 CTest 中的纯核心测试可完全脱离 Qt 事件循环独立运行。
 2. **NIMBY 存档直读运行时隔离**：`railweave_import` 通过 `LoadLibraryW` / `dlopen` 按需动态加载 `libzstd.dll` 解压 `.nimbyrails5`，不引入构建期三方二进制库链接；后续 Stage 8B 安全写回模块同样复用此纯 C++17 零 Qt 边界。
 3. **拓扑与布局严格分离**：坐标、控制点、路径锚点、颜色、标签偏移与锁定状态等视觉信息保存在独立的多套 `NetworkLayout` 中，不写入 `Station` 或 `Section`。
 4. **单一权威来源**：
@@ -288,7 +288,7 @@
   2. **View Coordinates（视图坐标）**：用户缩放、平移仅改变 `QGraphicsView`（`NetworkView`）的变换矩阵，绝不修改布局数据。
   3. **Local Coordinates（局部坐标）**：图元内部绘制使用局部坐标；区间控制点采用相对于起讫站点的局部偏移。
 - **实际图形图元映射（[GraphicsItems.h](file:///d:/CODE/Project/RailWeave/src/gui/GraphicsItems.h) 与 [RouteOverlay.h](file:///d:/CODE/Project/RailWeave/src/gui/RouteOverlay.h)）**：
-  - `NetworkScene`（继承 `QGraphicsScene`）中的核心交互图元包括：**`StationGraphicsItem`**（含子图元 **`StationLabelItem`**，支持阻尼逆缩放自适应分级 LOD、站名 Halo 描边、字体/度量缓存、偏移超阈值辅助引导线 `showLabelLeaderLines` 与屏幕空间网格防碰撞剔除）、**`SectionGraphicsItem`**、**`ControlPointHandleItem`**（选中区间后显示的贝塞尔曲线控制点手柄或路径点 `Waypoint` 手柄）、**`LineBadgeGraphicsItem`**（按线路着色时的路旁线路名称标志牌，含视口裁剪与屏幕空间网格避让），以及纯视觉路径叠加层 **`RouteOverlay`**（绘制列车运行路径、方向箭头与站序徽标，不修改模型）。
+  - `NetworkScene`（继承 `QGraphicsScene`）中的核心交互图元包括：**`StationGraphicsItem`**（含子图元 **`StationLabelItem`**，支持阻尼逆缩放自适应分级 LOD、横跨多条平行区间自动切换为垂直于通道方向的圆角长条矩形并在极小全览态回退圆点、站名 Halo 描边、字体/度量缓存、偏移超阈值辅助引导线 `showLabelLeaderLines` 与屏幕空间网格防碰撞剔除）、**`SectionGraphicsItem`**、**`ControlPointHandleItem`**（选中区间后显示的贝塞尔曲线控制点手柄或路径点 `Waypoint` 手柄）、**`LineBadgeGraphicsItem`**（按线路着色时的路旁线路名称标志牌，含视口裁剪与屏幕空间网格避让），以及纯视觉路径叠加层 **`RouteOverlay`**（绘制列车运行路径、方向箭头与站序徽标，不修改模型）。
   - 渲染性能优化机制：`NetworkScene::setRenderOptions` 与无实体增删的 `Layout` 修改均采用 `RenderFilterCache` 就地增量同步（避免全图销毁重建）；`NetworkView` 采用 `SmartViewportUpdate` 局部重绘与滚轮缩放 16ms 合并防抖。
   - 配合可折叠离屏缓存 **`MinimapWidget`**（现代纯彩色线缩略图，支持 `waypoints` 折线投影与点击/拖拽视口定位）与独立 **`SignalBoxEditorDialog`**（TM:PE 风格咽喉进路编辑器）。
   - 逻辑线路 `Line` **不存在单独的 `LineGraphicsItem` 图元**，而是通过视图参数 `RenderOptions`（`ColoringMode::ByLine` / `BySectionNet` / `Uniform` 及 `highlightedLineId`）动态为各物理区间 `SectionGraphicsItem` 着色与高亮。
@@ -305,9 +305,10 @@
 - **工作台实际坐标映射（[DiagramCanvasWidget.h](file:///d:/CODE/Project/RailWeave/src/gui/DiagramCanvasWidget.h) 与 [DiagramService.h](file:///d:/CODE/Project/RailWeave/src/logic/DiagramService.h)）**：
   - 运行图工作台采用 **横轴 X = 运营日时间（`ServiceTime`）、纵轴 Y = 站序路径（`diagramRoute` / `DiagramAxis`）**。
   - `DiagramViewState`（以及画布运行时缩放/平移、`DiagramRenderOptions`）仅表示视图展示状态，绝不污染路网拓扑与时刻数据。
-- **`DiagramRouteMapping` 与运行图派生数据结构（非持久化运行时数据）**：
-  - `DiagramRouteMapping`（`Data.h` 中的结构边界）与 `DiagramService` 生成的 `DiagramAxis`、`DiagramDisplayData`、`DiagramStationRow`（含 `isSignalBox`）、`DiagramTrainRun`、`DiagramTrainSegment`、`AxisTimetableSpan`、`AxisTimetableColumn`、`TrainSchedulePlan`、`StationStopRule` 均为运行时派生结构，按需重建而不写入 `.ndproj`/`.rwproj` 文件。
+- **运行时派生数据结构（非持久化运行时数据）**：
+  - `DiagramService` 生成的 `DiagramAxis`、`DiagramDisplayData`、`DiagramStationRow`（含 `isSignalBox`）、`DiagramTrainRun`、`DiagramTrainSegment`、`AxisTimetableSpan`、`AxisTimetableColumn`、`TrainSchedulePlan`、`StationStopRule` 均为运行时派生结构，按需重建而不写入 `.ndproj` 文件。
   - **信号场行与不完全车次轴外起终点标注（已实现）**：`DiagramRenderOptions::showSignalBoxes` 控制是否展示信号场 `[信]` 灰底行；当车次仅部分区间落在当前纵轴上时，`AxisTimetableSpan` 自动派生首末外线驶入/驶离标记，供 `SchedulingWorkbench` 外延行/邻格徽标与 `DiagramCanvasWidget` 斜标绘制。
+  - **多复复线平行线网对称展示与交互切换（已实现）**：`populateAxisMetadata` 仅将同 `SectionNet` 的对向区间写入 `axis.oppositeSectionIds`（同时保留逻辑线路显式 `reverseSectionIds` 绑定），同走廊其余平行 `SectionNet` 区间由 `DiagramRenderOptions::includeOtherParallelNets` 正反对称控制（倒置纵轴后仍严格对称），并由运行图工作台顶栏「含平行线网」复选框驱动；`DiagramStationRow` 携带每跳 `nextHopSectionId`/`nextHopSectionNetId`/`nextHopSectionNetName`/`nextHopHasParallelNets` 供 `DiagramCanvasWidget` 绘制可点击线网徽标，并支持经由 `DiagramService::switchAxisHopSectionNet`/`switchAxisAllParallelHopsToNet` 逐段或整轴切换线网，左侧排图停站表同步提供所属线网列与逐段可撤销切轨下拉。
 
 ### 4. `ProjectDocument`（工程文件顶层结构）
 ```text
@@ -410,13 +411,13 @@ struct OperationResult {
 
 当前持久化实现位于 [Persistence.cpp](file:///d:/CODE/Project/RailWeave/src/core/Persistence.cpp)：
 
-1. **纯 C++17 JSON 序列化与向后兼容**：使用基于自研 `railweave::json::JsonValue` 的 `ProjectParser` 与 `ProjectWriter` 处理 `ProjectDocument`（默认格式 `.ndproj`，100% 兼容打开 `.rwproj` 与 `.json`），包含 `schemaVersion` 字段（当前 `kCurrentSchemaVersion = 1`）与逐级迁移入口 `ProjectParser::migrateJsonIfNeeded`。针对扩展字段（如 `Station.{kind, forbiddenTransitions}`、`StationLayout.locked`、`SectionLayout.waypoints`、`LineLayout.useParentColor`、`TrainRoute.anchorOccurrenceIds`、`Train.{isTemplateOnly, baseTrainId, syncWithBase, baseTimeOffsetSeconds, nimbySource}`、`trainNumberRanges`、`editorDefaults` 及 `nimbySyncBinding`）在旧存档缺省时自动安全回退默认值，且全空/`nullopt` 时省略写出，确保历史工程向后兼容。
+1. **纯 C++17 JSON 序列化与规范**：使用基于自研 `railweave::json::JsonValue` 的 `ProjectParser` 与 `ProjectWriter` 处理 `ProjectDocument`（统一 `.ndproj` / `.json` 格式，已移除旧版 `.rwproj` 与 `hasSavedEditorDefaults` 兼容包袱），包含 `schemaVersion` 字段（当前 `kCurrentSchemaVersion = 1`）与版本护栏 `ProjectParser::migrateJsonIfNeeded`。针对可选扩展字段（如 `Station.{kind, forbiddenTransitions}`、`StationLayout.locked`、`SectionLayout.waypoints`、`LineLayout.useParentColor`、`TrainRoute.anchorOccurrenceIds`、`Train.{isTemplateOnly, baseTrainId, syncWithBase, baseTimeOffsetSeconds, nimbySource}`、`trainNumberRanges`、`editorDefaults` 及 `nimbySyncBinding`）在全空/`nullopt` 时省略写出，缺省读取安全回退默认值。
 2. **Windows UTF-8 路径支持**：`ProjectParser` 与 `ProjectWriter` 统一使用 `std::filesystem::u8path`（`pathFromUtf8`）构造文件系统路径（`loadFromFile` 在打开失败时保留 `fs::path` 回退），原生兼容 Windows 中文及多语种目录与文件名。
 3. **原子保存与二进制流 `.bak` 覆盖写入**：`writeAtomicFile` 写入时先创建父目录并写 `<目标>.tmp` 临时文件且 `flush` 校验完整；若启用备份且目标文件已存在，通过二进制流覆盖工具 **`copyFileOverwrite`**（先移除旧 `.bak` 再以 `std::ios::binary | std::ios::trunc` 拷贝）生成 `<目标>.bak`，随后以 `fs::rename` 原子替换目标文件（跨文件系统或占用场景下移除旧目标后重试 `rename`）。
 4. **加载时平行区间重叠兼容修复**：`ProjectParser::parseFromString` 反序列化完成后自动调用 `rebalanceOverlappingParallelSectionsOnLoad`，对各 `NetworkLayout` 中可见平行区间的 `parallelOffset` 做重叠检测并自动均匀重排，防止历史工程打开后多线视觉重合。
 5. **NIMBY 存档的单步 `MacroCommand` 事务导入**：
-   - NIMBY Rails 存档全量导入（`NimbySaveStationImporter::buildImportCommand` 生成车站、信号场、默认复线区间/路径点与 `forbiddenTransitions` 进路约束，`NimbySaveTimetableImporter::appendImportCommands` 追加列车种别、模板车次与全天派生班次）先在只读预览与重映射阶段生成候选数据，经用户确认后再打包为单个 **`app::MacroCommand`** 一次性事务写入 `ProjectDocument`，严禁解析过程中途篡改现有工程，并确保单步 `Undo/Redo` 完整回退。
-6. **自动恢复（Auto-Recovery）**：`QtSessionBridge` 启动 3 分钟周期定时器，在工程已绑定文件路径且 `isDirty()` 时调用 `ProjectWriter::saveRecoverySnapshot` 写出 `<项目名>.ndrecovery`（兼读旧版 `.rwrecovery`，底层同样走 `writeAtomicFile`）；正常退出或手动保存后由 `removeRecoverySnapshot` 清理；启动打开文件发现残留恢复文件时提示用户恢复或丢弃。
+   - NIMBY Rails 存档全量导入（`NimbySaveStationImporter::buildImportCommand` 在 `splitMultiTrackCorridors` 默认开启下，通过走廊级 2-Port 顶点不相交最大流、信号场/连续复复线短段延续、规范几何朝向居中对称排布、跨站物理连通束对齐与紧密四线共享中心折线，生成车站、信号场、可复用平行 `SectionNet` 如 `nimby_net_2`、复线区间/路径点、按束分网的 `forbiddenTransitions` 进路约束及含停站段物理追踪 `segmentCorridorNets` 的 `NimbyTrackCorridorIndex`；`NimbySaveTimetableImporter::appendImportCommands` 与 `NimbySaveSyncDiff` 结合物理轨道追踪逐跳提示与 `0x6` 主站台/显式途经 `TrackID` 执行精准走廊线网重映射与增量同步线网保留，追加列车种别、模板车次与全天派生班次）先在只读预览与重映射阶段生成候选数据，经用户确认后再打包为单个 **`app::MacroCommand`** 一次性事务写入 `ProjectDocument`，严禁解析过程中途篡改现有工程，并确保单步 `Undo/Redo` 完整回退。
+6. **自动恢复（Auto-Recovery）**：`QtSessionBridge` 启动 3 分钟周期定时器，在工程已绑定文件路径且 `isDirty()` 时调用 `ProjectWriter::saveRecoverySnapshot` 写出 `<项目名>.ndrecovery`（底层同样走 `writeAtomicFile`，已移除旧 `.rwrecovery` 兼容）；正常退出或手动保存后由 `removeRecoverySnapshot` 清理；启动打开文件发现残留恢复文件时提示用户恢复或丢弃。
 7. **演进扩展预留**：
    - **`【Stage 8 已落地（待最终验收与游戏实机联测）】`**：M1–M5 已完整落地 `NimbySyncBinding`/`NimbyTrainSourceMeta`/`NimbyStopBaseline`、`NimbyZstdCodec`（线程安全解压+压缩+指纹+1.19.10 版本白名单）、`NimbySaveSyncDiff`（四态差异增量同步）、`NimbySaveWatcher`（父目录监听+防抖）与 `NimbySaveImportDialog` 差异模式，以及 `NimbySaveTimetableWriter`（受限安全二进制写回+五项护栏+内存双复核）与 `NimbySaveExportDialog` 三区块导出向导（详见 [StagePlan.md](file:///d:/CODE/Project/RailWeave/design/StagePlan.md)）。
    - **大工程分片存储预留**：当前使用单一 JSON 文件存储整个 `ProjectDocument`；未来如工程规模扩展至数百车站、上千列车，可在 `migrateJsonIfNeeded` 迁移框架下扩展主文件引用相对路径子文件。

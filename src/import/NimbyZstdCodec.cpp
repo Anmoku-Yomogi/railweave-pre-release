@@ -1,5 +1,7 @@
 #include "import/NimbyZstdCodec.h"
 
+#include "import/NimbyBinaryUtils.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -31,9 +33,7 @@ constexpr std::array<uint8_t, 4> kZstdMagic = {0x28, 0xB5, 0x2F, 0xFD};
 constexpr std::array<uint8_t, 12> kVerified11910Header = {
     0x4E, 0x4D, 0x42, 0x59, 0x02, 0x00, 0x01, 0x00, 0x13, 0x00, 0x0A, 0x00};
 
-fs::path pathFromUtf8(const std::string& utf8Path) {
-    return fs::u8path(utf8Path);
-}
+using binary::pathFromUtf8;
 
 struct ZstdApi {
     using GetFrameSizeFn = unsigned long long (*)(const void* src, std::size_t srcSize);

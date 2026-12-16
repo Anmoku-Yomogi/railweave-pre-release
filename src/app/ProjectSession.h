@@ -66,7 +66,6 @@ public:
     std::string redoText() const;
     std::vector<std::string> historyDescriptions() const;
     std::size_t currentHistoryIndex() const { return cursor_; }
-    void clearUndoStack();
 
     // --- 状态与访问 ---
     bool isDirty() const { return dirtyOverride_ || (cursor_ != savedCursor_); }
@@ -76,7 +75,6 @@ public:
     void setFilePath(std::string path) { filePath_ = std::move(path); notifyStateChanged(); }
     const core::ProjectDocument& document() const { return doc_; }
     core::ProjectDocument& mutableDocumentUnchecked() { return doc_; }
-    void initEditorDefaultsIfUnset(const core::ProjectEditorDefaults& defaults);
 
     const core::LayoutID& activeLayoutId() const { return activeLayoutId_; }
     const core::NetworkLayout* activeLayout() const;

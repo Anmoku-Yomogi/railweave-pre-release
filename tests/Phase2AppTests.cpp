@@ -287,7 +287,7 @@ void testLargeScaleAndRoundTrip() {
     const fs::path tempDir = fs::temp_directory_path() / "railweave_phase2_app_test";
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
-    const std::string projPath = (tempDir / "scale_test.rwproj").string();
+    const std::string projPath = (tempDir / "scale_test.ndproj").string();
 
     assert(session.saveAs(projPath).success);
     assert(!session.isDirty());
@@ -376,7 +376,7 @@ void testUtf8FilePathPersistence() {
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
 
-    const std::string utf8FilePath = tempDir.u8string() + "/北海道鉄道_测试.rwproj";
+    const std::string utf8FilePath = tempDir.u8string() + "/北海道鉄道_测试.ndproj";
     assert(session.saveAs(utf8FilePath).success);
     assert(fs::exists(fs::u8path(utf8FilePath)));
 
