@@ -1,0 +1,50 @@
+#pragma once
+
+#include "core/Data.h"
+
+#include <QWidget>
+#include <vector>
+
+class QPushButton;
+class QTreeWidget;
+
+namespace railweave::gui {
+
+class QtSessionBridge;
+
+/// 列车种别管理面板（支持两层继承结构、颜色/线型配置、关联列车数统计与安全迁移删除）。
+class TrainTypesPage : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit TrainTypesPage(QtSessionBridge* bridge, QWidget* parent = nullptr);
+
+    QTreeWidget* tree() const { return tree_; }
+
+public slots:
+    void refresh();
+
+private slots:
+    void onDataChanged(const std::vector<railweave::core::DataChangedEvent>& events);
+    void onCreateRoot();
+    void onCreateChild();
+    void onEditSelected();
+    void onDeleteSelected();
+    void onResetDefaults();
+
+private:
+    void buildUi();
+    void openTrainTypeDialog(bool isNew, const core::TrainType& initial);
+    core::TrainTypeID selectedTypeId() const;
+
+    QtSessionBridge* bridge_ = nullptr;
+    bool populating_ = false;
+    QTreeWidget* tree_ = nullptr;
+    QPushButton* addRootBtn_ = nullptr;
+    QPushButton* addChildBtn_ = nullptr;
+    QPushButton* editBtn_ = nullptr;
+    QPushButton* deleteBtn_ = nullptr;
+    QPushButton* resetBtn_ = nullptr;
+};
+
+}  // namespace railweave::gui

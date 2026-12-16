@@ -398,7 +398,7 @@ void testNumberRangeValidationAllocationAndBatchGenerateSyncUndo() {
     assert(session.document().trains.at("tr_child_1").schedule.records[2].arrivalTime == ServiceTime{9 * 3600 + 720});
 
     // JSON persistence round-trip preserves trainNumberRanges and template/sync fields
-    const std::string jsonPath = "phase34_batch_range_roundtrip.rwproj";
+    const std::string jsonPath = "phase34_batch_range_roundtrip.ndproj";
     assert(session.saveAs(jsonPath).success);
     ProjectSession reloaded;
     auto loaded = reloaded.loadFromFile(jsonPath);

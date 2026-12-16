@@ -18,6 +18,9 @@
 #include <QComboBox>
 #include <QCompleter>
 #include <QImage>
+#include <QMenu>
+#include <QMouseEvent>
+#include <QScrollBar>
 #include <QTableWidget>
 #include <QTreeWidget>
 #include <cassert>
@@ -854,6 +857,241 @@ int main(int argc, char* argv[]) {
 
         trainsPage->setFilterCriteria(TrainFilterCriteria{});
         assert(findTrainTreeItem(QStringLiteral("tr_fwd")) != nullptr);
+    }
+
+    // 14. 复复线走廊“含平行线网”开关默认不勾选（仅主网）与勾选合并展示全走廊车次冒烟验证
+    {
+        win.setWorkspaceMode(WorkspaceMode::Scheduling);
+        QApplication::processEvents();
+
+        SectionNet net2;
+        net2.id = "nimby_net_2";
+        net2.name = "平行复线网2";
+        assert(win.bridge()->execute(std::make_unique<CreateSectionNetCommand>(net2), false).success);
+
+        makeSt("st_P1", "复线甲", 4, 0.0);
+        makeSt("st_P2", "复线乙", 4, 200.0);
+
+        auto makeNetSec = [&](const std::string& id,
+                              const std::string& netId,
+                              const std::string& fromId,
+                              const std::string& toId,
+                              double offset) {
+            Section sec;
+            sec.id = id;
+            sec.name = id;
+            sec.sectionNetId = netId;
+            sec.startStationId = fromId;
+            sec.endStationId = toId;
+            sec.direction = SectionDirection::ForwardOnly;
+            sec.baseRunTime = Duration{180};
+            assert(win.bridge()
+                       ->execute(std::make_unique<CreateSectionCommand>(sec, lid, offset), false)
+                       .success);
+        };
+        makeNetSec("sec_p_def_f", RailwayNetwork::kDefaultNetId, "st_P1", "st_P2", -6.0);
+        makeNetSec("sec_p_def_b", RailwayNetwork::kDefaultNetId, "st_P2", "st_P1", 6.0);
+        makeNetSec("sec_p_n2_f", "nimby_net_2", "st_P1", "st_P2", -18.0);
+        makeNetSec("sec_p_n2_b", "nimby_net_2", "st_P2", "st_P1", 18.0);
+
+        Line quadLine;
+        quadLine.id = "line_quad_def";
+        quadLine.name = "复复线主网走廊";
+        quadLine.stationIds = {"st_P1", "st_P2"};
+        quadLine.sectionIds = {"sec_p_def_f"};
+        assert(win.bridge()->execute(std::make_unique<CreateLineCommand>(quadLine, lid), false).success);
+
+        createTimedTrain("tr_p_def_fwd", "Q101", {"st_P1", "st_P2"}, {"sec_p_def_f"},
+                         {TraversalDirection::StartToEnd}, 12 * 3600);
+        createTimedTrain("tr_p_def_rev", "Q102", {"st_P2", "st_P1"}, {"sec_p_def_b"},
+                         {TraversalDirection::StartToEnd}, 12 * 3600 + 300);
+        createTimedTrain("tr_p_n2_fwd", "Q201", {"st_P1", "st_P2"}, {"sec_p_n2_f"},
+                         {TraversalDirection::StartToEnd}, 13 * 3600);
+        createTimedTrain("tr_p_n2_rev", "Q202", {"st_P2", "st_P1"}, {"sec_p_n2_b"},
+                         {TraversalDirection::StartToEnd}, 13 * 3600 + 300);
+
+        wb->setAxisMode(DiagramAxisMode::ByLine);
+        wb->selectLineAxis("line_quad_def");
+        wb->setIncludeOppositeTrack(true);
+        QApplication::processEvents();
+
+        assert(wb->parallelNetsCheckBox() != nullptr);
+        assert(!wb->parallelNetsCheckBox()->isChecked());
+
+        auto hasDispTrain = [&](const TrainID& tid) {
+            for (const auto& r : wb->diagramCanvas()->displayData().trainRuns) {
+                if (r.trainId == tid) return true;
+            }
+            return false;
+        };
+
+        // 默认不勾选：仅显示 DefaultNet 正/反向 2 趟车
+        assert(wb->diagramCanvas()->displayData().trainRuns.size() == 2);
+        assert(hasDispTrain("tr_p_def_fwd"));
+        assert(hasDispTrain("tr_p_def_rev"));
+        assert(!hasDispTrain("tr_p_n2_fwd"));
+        assert(!hasDispTrain("tr_p_n2_rev"));
+
+        // 勾选“含平行线网”：合并展示两网全部 4 趟车
+        wb->parallelNetsCheckBox()->setChecked(true);
+        QApplication::processEvents();
+        assert(wb->diagramCanvas()->displayData().trainRuns.size() == 4);
+        assert(hasDispTrain("tr_p_def_fwd"));
+        assert(hasDispTrain("tr_p_def_rev"));
+        assert(hasDispTrain("tr_p_n2_fwd"));
+        assert(hasDispTrain("tr_p_n2_rev"));
+
+        // 取消勾选恢复仅主网 2 趟车
+        wb->parallelNetsCheckBox()->setChecked(false);
+        QApplication::processEvents();
+        assert(wb->diagramCanvas()->displayData().trainRuns.size() == 2);
+
+        // 15. 自定义轴偏好线网自动重寻路，切换展示轴不改列车实际路径。
+        auto* canvas = wb->diagramCanvas();
+        auto* nets = wb->customNetCombo();
+        assert(nets && nets->itemText(0) == QStringLiteral("自动") && nets->itemData(0).toString().isEmpty());
+        assert(nets->itemData(1).toString() == QStringLiteral("default"));
+        const int net2Index = nets->findData(QStringLiteral("nimby_net_2"));
+        assert(net2Index > 1);
+        wb->setCustomEndpoints("st_P1", "st_P2");
+        nets->setCurrentIndex(1);
+        assert(wb->customCandidateCombo()->currentText().contains(QStringLiteral("DefaultNet")));
+        nets->setCurrentIndex(net2Index);
+        assert(wb->customCandidateCombo()->currentText().contains(QStringLiteral("平行复线网2")));
+        assert(canvas->displayData().axis.sectionIds == std::vector<SectionID>{"sec_p_n2_f"});
+        assert(hasDispTrain("tr_p_n2_fwd") && hasDispTrain("tr_p_n2_rev"));
+        assert(!hasDispTrain("tr_p_def_fwd") && !hasDispTrain("tr_p_def_rev"));
+        const auto* header = wb->axisTimetableTable()->verticalHeaderItem(0);
+        assert(header->text() == QStringLiteral("复线甲"));
+        assert(header->toolTip().contains(QStringLiteral("平行复线网2")));
+        assert(wb->switchAxisHopSectionNet(0, RailwayNetwork::kDefaultNetId));
+        assert(hasDispTrain("tr_p_def_fwd") && !hasDispTrain("tr_p_n2_fwd"));
+        assert(wb->customCandidateCombo()->currentText().contains(QStringLiteral("DefaultNet")));
+        assert(wb->switchAxisAllParallelHopsToNet(net2.id) == 1);
+        assert(wb->switchAxisAllParallelHopsToNet(net2.id) == 0);
+        wb->toggleInvertAxis();
+        assert(canvas->displayData().axis.sectionIds.front() == "sec_p_n2_b");
+
+        // 真实命中纵轴中点，导出不应把屏幕命中框替换成离屏坐标。
+        canvas->resetZoom();
+        QApplication::processEvents();
+        canvas->repaint();
+        assert(!canvas->renderToImage(1600, 1200).isNull());
+        QPoint badge;
+        for (const auto* bar : canvas->findChildren<QScrollBar*>()) {
+            if (bar->orientation() == Qt::Horizontal) badge.setX(bar->x() - 44);
+            else badge.setY(bar->geometry().center().y());
+        }
+        QString hover;
+        const auto hoverConnection = QObject::connect(canvas, &DiagramCanvasWidget::hoveredInfoChanged,
+                                                     [&](const QString& value) { hover = value; });
+        QMouseEvent move(QEvent::MouseMove, badge, canvas->mapToGlobal(badge),
+                         Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(canvas, &move);
+        QObject::disconnect(hoverConnection);
+        assert(hover.contains(QStringLiteral("平行复线网2")) && canvas->cursor().shape() == Qt::PointingHandCursor);
+        QMouseEvent press(QEvent::MouseButtonPress, badge, canvas->mapToGlobal(badge),
+                          Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+        QApplication::sendEvent(canvas, &press);
+        auto* popup = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        assert(popup && popup->actions().size() == 4);
+        assert(popup->actions().at(1)->isChecked() && popup->actions().last()->menu());
+        popup->actions().first()->trigger();
+        popup->close();
+        assert(canvas->displayData().axis.sectionIds.front() == "sec_p_def_b");
+        assert(win.bridge()->document().trains.at("tr_p_n2_rev").route.sectionIds.front() == "sec_p_n2_b");
+
+        // 16. 单网衔接 + 复复线，逐段改轨、撤销、重做均保留全部时刻及锚点。
+        makeSt("st_P0", "接入站", 3, -200.0);
+        makeSec("sec_p_link", "st_P0", "st_P1", SectionDirection::Bidirectional, 180, 0.0);
+        assert(nets->currentData().toString() == QStringLiteral("nimby_net_2"));
+        wb->setCustomEndpoints("st_P0", "st_P2");
+        assert(canvas->displayData().axis.sectionIds ==
+               (std::vector<SectionID>{"sec_p_link", "sec_p_n2_f"}));
+        assert(wb->customCandidateCombo()->currentText().contains(QStringLiteral("DefaultNet+平行复线网2")));
+        const TrainID tid = "tr_p_mixed";
+        createTimedTrain(tid, "Q301", {"st_P0", "st_P1", "st_P2"}, {"sec_p_link", "sec_p_def_f"},
+                         {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd}, 14 * 3600);
+        auto anchored = win.bridge()->document().trains.at(tid).route;
+        anchored.anchorOccurrenceIds = {anchored.occurrences[1].occurrenceId};
+        assert(win.bridge()->execute(std::make_unique<SetTrainRouteCommand>(tid, anchored), false).success);
+        wb->selectTrainForScheduling(tid);
+        auto* plan = wb->planTable();
+        assert(plan->columnCount() == 10 && plan->horizontalHeaderItem(5)->text() == QStringLiteral("线网"));
+        assert(plan->item(0, 5)->text() == QStringLiteral("—") && !(plan->item(0, 5)->flags() & Qt::ItemIsEditable));
+        assert(plan->item(1, 5)->text() == QStringLiteral("DefaultNet"));
+        assert(plan->item(1, 5)->toolTip().contains(QStringLiteral("sec_p_link")));
+        assert(!(plan->item(1, 5)->flags() & Qt::ItemIsEditable));
+        assert(!wb->switchCurrentTrainHopSection(1, "sec_p_n2_b"));
+        assert(!wb->switchCurrentTrainHopSection(0, "sec_p_n2_f"));
+        plan->item(1, 6)->setText(QStringLiteral("3站台"));
+        plan->item(1, 7)->setCheckState(Qt::Checked);
+        assert(plan->item(1, 8)->text() == QStringLiteral("14:04"));
+        assert(plan->item(1, 9)->text() == QStringLiteral("14:05"));
+        const auto before = win.bridge()->document().trains.at(tid);
+        auto verifyTrain = [&](const SectionID& section) {
+            const auto& after = win.bridge()->document().trains.at(tid);
+            assert(after.route.sectionIds == (std::vector<SectionID>{"sec_p_link", section}));
+            assert(after.route.directions == before.route.directions);
+            assert(after.route.anchorOccurrenceIds == anchored.anchorOccurrenceIds);
+            assert(after.route.occurrences.size() == anchored.occurrences.size());
+            assert(after.schedule.id == before.schedule.id);
+            assert(after.schedule.records.size() == before.schedule.records.size());
+            for (std::size_t i = 0; i < anchored.occurrences.size(); ++i) {
+                assert(after.route.occurrences[i].occurrenceId == anchored.occurrences[i].occurrenceId);
+                assert(after.route.occurrences[i].stationId == anchored.occurrences[i].stationId);
+                const auto& a = after.schedule.records[i];
+                const auto& b = before.schedule.records[i];
+                assert(a.occurrenceId == b.occurrenceId && a.stationId == b.stationId);
+                assert(a.arrivalTime == b.arrivalTime && a.departureTime == b.departureTime);
+                assert(a.stopType == b.stopType && a.platform == b.platform);
+            }
+            auto* cell = qobject_cast<QComboBox*>(plan->cellWidget(2, 5));
+            assert(cell && cell->currentData().toString() == QtSessionBridge::toQString(section));
+            assert(plan->item(1, 6)->text() == QStringLiteral("3站台"));
+            assert(plan->item(1, 7)->checkState() == Qt::Checked && wb->hasUnsavedPlanChanges());
+        };
+        auto* netCell = qobject_cast<QComboBox*>(plan->cellWidget(2, 5));
+        assert(netCell && netCell->count() == 2 && netCell->currentText() == QStringLiteral("DefaultNet"));
+        netCell->setCurrentIndex(netCell->findData(QStringLiteral("sec_p_n2_f")));
+        verifyTrain("sec_p_n2_f");
+        assert(win.bridge()->undo().success);
+        verifyTrain("sec_p_def_f");
+        assert(win.bridge()->redo().success);
+        verifyTrain("sec_p_n2_f");
+
+        // 到发列左侧新增线网后，直接编辑仍应分别更新正确的时刻。
+        plan->item(1, 8)->setText(QStringLiteral("14:03"));
+        assert(win.bridge()->document().trains.at(tid).schedule.records[1].arrivalTime == ServiceTime{14 * 3600 + 180});
+        plan->item(1, 9)->setText(QStringLiteral("14:06"));
+        assert(win.bridge()->document().trains.at(tid).schedule.records[1].departureTime == ServiceTime{14 * 3600 + 360});
+        assert(plan->item(1, 7)->checkState() == Qt::Checked);
+
+        // 17. 倒置并隐藏信号场后，C 下方的徽标应命中 SB -> B，而非 C -> SB。
+        const auto splitLine = win.bridge()->document().railwayNetwork.lines().at("line_main");
+        const auto& signalBox = splitLine.stationIds.at(2);
+        makeNetSec("sec_p_sb_b", net2.id, signalBox, "st_B", 18.0);
+        wb->selectLineAxis(splitLine.id);
+        wb->toggleInvertAxis();
+        wb->showSignalBoxesCheck()->setChecked(false);
+        const auto originalSections = canvas->displayData().axis.sectionIds;
+        assert(canvas->displayData().stationRows[0].nextHopSectionId == splitLine.sectionIds[1]);
+        emit canvas->axisHopNetClicked(0, canvas->mapToGlobal(badge));
+        auto* foldedMenu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        assert(foldedMenu && foldedMenu->actions().first()->isChecked());
+        foldedMenu->actions().at(1)->trigger();
+        foldedMenu->close();
+        auto expectedSections = originalSections;
+        expectedSections[1] = "sec_p_sb_b";
+        assert(canvas->displayData().axis.sectionIds == expectedSections);
+        assert(canvas->displayData().stationRows[0].nextHopSectionNetName == net2.name);
+        emit canvas->axisHopNetClicked(0, canvas->mapToGlobal(badge));
+        auto* allMenu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        assert(allMenu && allMenu->actions().last()->menu());
+        allMenu->actions().last()->menu()->actions().first()->trigger();
+        allMenu->close();
+        assert(canvas->displayData().axis.sectionIds == originalSections);
+        wb->showSignalBoxesCheck()->setChecked(true);
     }
 
     std::cout << "Phase5WorkbenchSmokeTest: ALL PASSED\n";

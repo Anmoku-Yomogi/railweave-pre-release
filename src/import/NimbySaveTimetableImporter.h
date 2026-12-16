@@ -12,17 +12,15 @@
 
 namespace railweave::import {
 
+struct NimbyTrackCorridorIndex;
+
 /// NIMBY Rails 存档单条运行线上的有序停站及相对运行时刻。
 struct NimbyRawTimetableStop {
     std::string stationNimbyId;
     int64_t arrivalSec = 0;    ///< 相对运行起点的累计到达秒数
     int64_t departureSec = 0;  ///< 相对运行起点的累计出发秒数
-};
-
-/// NIMBY Rails 路由局部站序选择器条目（selector ID -> route_index）。
-struct NimbyRawSelectorEntry {
-    int selector = 0;
-    int routeIndex = 0;
+    uint64_t primaryPlatformTrackId = 0;               ///< 主停靠站台轨道 TrackID（0x1，0 表示未知）
+    std::vector<uint64_t> viaTrackIdsFromPrev = {};    ///< 自上一停站至本站之间经由的显式 Waypoint TrackID 列表
 };
 
 /// 从 `.nimbyrails5` 中直读的单个运行线模板（0x6 路由段 + 精确停站时刻）。
@@ -34,7 +32,6 @@ struct NimbyRawLineTimetable {
     std::string colorHex;    ///< 已转换为 #RRGGBB；若无自带颜色则为空
     int64_t cycleSeconds = 0;
     std::vector<NimbyRawTimetableStop> stops;
-    std::vector<NimbyRawSelectorEntry> selectors;
 };
 
 /// NIMBY Rails 排班指令列表中的单条发车指令（含堆叠子指令）。
@@ -124,12 +121,15 @@ struct NimbyPlannedRouteLeg {
     int matchedStopCount = 0;
     core::TrainRoute route;
     core::Schedule baseSchedule;              ///< 首站出发时刻归零为 00:00:00 的相对基准时刻表
-    std::vector<int64_t> dispatchOffsetsSec;  ///< 已排序去重的全天各班次发车秒数 [0, 172800)
-    std::vector<NimbyPlannedDispatch> plannedDispatches;  ///< 与 dispatchOffsetsSec 一一同步的排班溯源记录
+    std::vector<NimbyPlannedDispatch> plannedDispatches;  ///< 已排序去重的全天各班次发车及排班溯源记录 [0, 172800)
     std::vector<int> anchorRawStopIndices;    ///< 各锚点停站对应 rawLine.stops 原始下标（闭合合成末站为 -1）
     std::vector<int64_t> anchorDwellsSec;     ///< 各锚点停站基线停站时长（秒）
     std::vector<int64_t> anchorRunFromPrevSec;  ///< 各锚点自上一锚点出发至本站到达的基线行驶时长（秒）
     bool usedDirectionFallback = false;
+
+    std::size_t dispatchCount() const { return plannedDispatches.size(); }
+    bool hasDispatches() const { return !plannedDispatches.empty(); }
+    int64_t dispatchOffsetAt(std::size_t idx) const { return plannedDispatches[idx].offsetSec; }
 };
 
 /// 单条 NIMBY 运行线在 NetDia 中的种别与车次导入预览项。
@@ -179,7 +179,8 @@ public:
         const NimbyRawTimetableBundle& bundle,
         const NimbyTimetableImportOptions& options = {},
         const std::unordered_map<std::string, std::string>& trainTypeOverrides = {},
-        const std::unordered_map<std::string, bool>& selectionOverrides = {});
+        const std::unordered_map<std::string, bool>& selectionOverrides = {},
+        const NimbyTrackCorridorIndex* corridorIndex = nullptr);
 
     /// 将勾选的列车种别、基底模板及全天派生车次追加进单步可撤销 MacroCommand。
     static void appendImportCommands(const core::ProjectDocument& doc,

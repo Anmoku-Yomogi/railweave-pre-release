@@ -1,5 +1,7 @@
 #include "gui/RoutePanel.h"
 
+#include "gui/GuiUtils.h"
+
 #include "app/Commands.h"
 #include "app/TrainCommands.h"
 #include "gui/QtSessionBridge.h"
@@ -1494,30 +1496,14 @@ QString RoutePanel::stationDisplayName(const core::StationID& stationId) const {
     if (!bridge_) {
         return QtSessionBridge::toQString(stationId);
     }
-    const core::Station* st = bridge_->document().railwayNetwork.getStation(stationId);
-    if (!st) {
-        return QtSessionBridge::toQString(stationId);
-    }
-    return st->isSignalBox() ? QStringLiteral("[信] %1").arg(QtSessionBridge::toQString(st->name))
-                             : QtSessionBridge::toQString(st->name);
+    return formatStationLabel(bridge_->document().railwayNetwork, stationId, true);
 }
 
 QString RoutePanel::sectionDisplayName(const core::SectionID& sectionId) const {
     if (!bridge_) {
         return QtSessionBridge::toQString(sectionId);
     }
-    const auto& net = bridge_->document().railwayNetwork;
-    const core::Section* sec = net.getSection(sectionId);
-    if (!sec) {
-        return QtSessionBridge::toQString(sectionId);
-    }
-    const core::SectionNet* snet = net.getSectionNet(sec->sectionNetId);
-    const QString secName = sec->name.empty() ? QtSessionBridge::toQString(sec->id)
-                                            : QtSessionBridge::toQString(sec->name);
-    if (snet) {
-        return QStringLiteral("%1 [%2]").arg(secName, QtSessionBridge::toQString(snet->name));
-    }
-    return secName;
+    return formatSectionLabel(bridge_->document().railwayNetwork, sectionId, true);
 }
 
 void RoutePanel::onQuickCreateTrain() {
@@ -1917,22 +1903,9 @@ void RoutePanel::openStationPickerForCombo(QComboBox* targetCombo, const QString
     if (!bridge_ || !targetCombo) {
         return;
     }
-    const core::StationID initId =
-        QtSessionBridge::fromQString(targetCombo->currentData().toString());
     const bool includeSignalBoxes = (targetCombo != originCombo_ && targetCombo != destCombo_);
-    StationPickerDialog dlg(bridge_->document().railwayNetwork, title, initId, this,
-                            includeSignalBoxes);
-    if (dlg.exec() != QDialog::Accepted) {
-        return;
-    }
-    const auto picked = dlg.selectedStationId();
-    if (!picked.has_value()) {
-        return;
-    }
-    const int idx = targetCombo->findData(QtSessionBridge::toQString(*picked));
-    if (idx >= 0) {
-        targetCombo->setCurrentIndex(idx);
-    }
+    pickStationIntoCombo(bridge_->document().railwayNetwork, targetCombo, title, this,
+                         includeSignalBoxes);
 }
 
 void RoutePanel::filterAvoidStations() {

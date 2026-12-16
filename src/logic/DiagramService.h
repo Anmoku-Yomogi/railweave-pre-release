@@ -56,6 +56,10 @@ struct DiagramStationRow {
     int64_t cumulativeRunSeconds = 0;
     bool nextHopBidirectionalSingle = false;
     bool nextHopHasOppositeTrack = false;
+    core::SectionID nextHopSectionId{};
+    core::SectionNetID nextHopSectionNetId{};
+    std::string nextHopSectionNetName{};
+    bool nextHopHasParallelNets = false;
 };
 
 /// 运行线上单个时空坐标点。
@@ -195,6 +199,17 @@ public:
 
     /// 倒置运行图纵轴（反转起终点、站点序列、行进方向并优先切换复线对向主区间）。
     static DiagramAxis invertAxis(const core::RailwayNetwork& net, const DiagramAxis& axis);
+
+    /// 按当前轴序切换一跳的线网。目标不可用或区间未变化时返回 false。
+    static bool switchAxisHopSectionNet(const core::RailwayNetwork& net,
+                                        DiagramAxis& axis,
+                                        std::size_t hopIndex,
+                                        const core::SectionNetID& targetNetId);
+
+    /// 仅切换存在目标平行区间的跳，返回实际变更数。
+    static std::size_t switchAxisAllParallelHopsToNet(const core::RailwayNetwork& net,
+                                                     DiagramAxis& axis,
+                                                     const core::SectionNetID& targetNetId);
 
     /// 将工程中的所有列车、区间特性、冲突及对齐时刻表投影为运行图展示数据。
     static DiagramDisplayData buildDisplayData(const core::ProjectDocument& doc,

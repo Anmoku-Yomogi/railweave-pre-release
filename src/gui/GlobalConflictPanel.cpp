@@ -1,0 +1,603 @@
+#include "gui/GlobalConflictPanel.h"
+#include "gui/AppSettings.h"
+#include "gui/AssistDialogUtils.h"
+#include "gui/AssistFixDialog.h"
+#include "gui/QtSessionBridge.h"
+
+#include <QAbstractItemView>
+#include <QBrush>
+#include <QCheckBox>
+#include <QColor>
+#include <QComboBox>
+#include <QFont>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QPushButton>
+#include <QSignalBlocker>
+#include <QTableWidget>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <unordered_set>
+
+namespace railweave::gui {
+
+// ============================================================================
+// GlobalConflictPanel
+// ============================================================================
+
+GlobalConflictPanel::GlobalConflictPanel(QtSessionBridge* bridge, QWidget* parent)
+    : QWidget(parent), bridge_(bridge) {
+    buildUi();
+    connectSignals();
+    repopulateFilterCombos();
+    refreshAll();
+}
+
+void GlobalConflictPanel::buildUi() {
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(6, 6, 6, 6);
+    root->setSpacing(6);
+
+    auto* filterBar = new QHBoxLayout();
+    filterBar->setSpacing(6);
+
+    typeFilterCombo_ = new QComboBox(this);
+    typeFilterCombo_->addItem(QStringLiteral("全部类型"), -1);
+    typeFilterCombo_->addItem(QStringLiteral("单线对向相撞"),
+                              static_cast<int>(logic::GlobalConflictType::SingleTrackHeadOn));
+    typeFilterCombo_->addItem(QStringLiteral("追踪间隔不足"),
+                              static_cast<int>(logic::GlobalConflictType::HeadwayViolation));
+    typeFilterCombo_->addItem(QStringLiteral("区间越行"),
+                              static_cast<int>(logic::GlobalConflictType::IllegalOvertake));
+    typeFilterCombo_->addItem(QStringLiteral("同站台冲突"),
+                              static_cast<int>(logic::GlobalConflictType::PlatformOverlap));
+
+    lineFilterCombo_ = new QComboBox(this);
+    lineFilterCombo_->addItem(QStringLiteral("全部线路"), QString());
+
+    trainFilterCombo_ = new QComboBox(this);
+    trainFilterCombo_->addItem(QStringLiteral("全部车次"), QString());
+
+    platformOverlapCheck_ = new QCheckBox(QStringLiteral("检测站台重叠"), this);
+    showIgnoredCheck_ = new QCheckBox(QStringLiteral("显示已忽略"), this);
+    scanNowBtn_ = new QPushButton(QStringLiteral("立即全网扫描"), this);
+
+    filterBar->addWidget(new QLabel(QStringLiteral("类型:"), this));
+    filterBar->addWidget(typeFilterCombo_);
+    filterBar->addWidget(new QLabel(QStringLiteral("线路:"), this));
+    filterBar->addWidget(lineFilterCombo_);
+    filterBar->addWidget(new QLabel(QStringLiteral("车次:"), this));
+    filterBar->addWidget(trainFilterCombo_);
+    filterBar->addWidget(platformOverlapCheck_);
+    filterBar->addWidget(showIgnoredCheck_);
+    filterBar->addStretch(1);
+    filterBar->addWidget(scanNowBtn_);
+    root->addLayout(filterBar);
+
+    table_ = new QTableWidget(this);
+    table_->setColumnCount(6);
+    table_->setHorizontalHeaderLabels({
+        QStringLiteral("类型"),
+        QStringLiteral("区间或车站"),
+        QStringLiteral("涉事车次A"),
+        QStringLiteral("涉事车次B"),
+        QStringLiteral("冲突时段"),
+        QStringLiteral("说明"),
+    });
+    table_->verticalHeader()->setVisible(false);
+    table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table_->setSelectionMode(QAbstractItemView::SingleSelection);
+    table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table_->setAlternatingRowColors(true);
+    auto* hdr = table_->horizontalHeader();
+    hdr->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    hdr->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    hdr->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    hdr->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    hdr->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+    hdr->setSectionResizeMode(5, QHeaderView::Stretch);
+    root->addWidget(table_, 1);
+
+    auto* actionBar = new QHBoxLayout();
+    summaryLabel_ = new QLabel(this);
+    summaryLabel_->setStyleSheet(QStringLiteral("color: #334155; font-size: 12px;"));
+    toggleIgnoreBtn_ = new QPushButton(QStringLiteral("忽略/恢复选中冲突"), this);
+    assistFixBtn_ = new QPushButton(QStringLiteral("智能消解..."), this);
+    clearIgnoredBtn_ = new QPushButton(QStringLiteral("清空已忽略"), this);
+
+    actionBar->addWidget(summaryLabel_, 1);
+    actionBar->addWidget(toggleIgnoreBtn_);
+    actionBar->addWidget(assistFixBtn_);
+    actionBar->addWidget(clearIgnoredBtn_);
+    root->addLayout(actionBar);
+}
+
+void GlobalConflictPanel::connectSignals() {
+    if (bridge_) {
+        connect(bridge_, &QtSessionBridge::dataChanged,
+                this, &GlobalConflictPanel::onDataChanged);
+        connect(bridge_, &QtSessionBridge::documentReset,
+                this, &GlobalConflictPanel::onDocumentReset);
+    }
+    connect(&AppSettings::instance(), &AppSettings::settingsChanged,
+            this, &GlobalConflictPanel::onSettingsChanged);
+
+    connect(typeFilterCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &GlobalConflictPanel::onFilterChanged);
+    connect(lineFilterCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &GlobalConflictPanel::onFilterChanged);
+    connect(trainFilterCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &GlobalConflictPanel::onFilterChanged);
+    connect(platformOverlapCheck_, &QCheckBox::toggled,
+            this, &GlobalConflictPanel::onPlatformCheckToggled);
+    connect(showIgnoredCheck_, &QCheckBox::toggled,
+            this, &GlobalConflictPanel::onFilterChanged);
+    connect(scanNowBtn_, &QPushButton::clicked, this, &GlobalConflictPanel::refreshAll);
+
+    connect(table_, &QTableWidget::cellDoubleClicked,
+            this, &GlobalConflictPanel::onCellDoubleClicked);
+    connect(table_, &QTableWidget::itemSelectionChanged,
+            this, &GlobalConflictPanel::onSelectionChanged);
+    connect(toggleIgnoreBtn_, &QPushButton::clicked,
+            this, &GlobalConflictPanel::onToggleIgnoreClicked);
+    connect(assistFixBtn_, &QPushButton::clicked,
+            this, &GlobalConflictPanel::onAssistFixClicked);
+    connect(clearIgnoredBtn_, &QPushButton::clicked,
+            this, &GlobalConflictPanel::onClearIgnoredClicked);
+}
+
+int GlobalConflictPanel::conflictCount() const {
+    return table_->rowCount();
+}
+
+logic::ConflictCheckOptions GlobalConflictPanel::currentScanOptions() const {
+    logic::ConflictCheckOptions opts;
+    opts.checkPlatformOverlap = platformOverlapCheck_->isChecked();
+    return opts;
+}
+
+void GlobalConflictPanel::refreshAll() {
+    allConflicts_.clear();
+    if (bridge_) {
+        allConflicts_ = logic::ConflictChecker::checkAll(bridge_->document(), currentScanOptions());
+    }
+    hasScanned_ = true;
+    repopulateFilterCombos();
+    applyFilterAndPopulateTable();
+}
+
+void GlobalConflictPanel::repopulateFilterCombos() {
+    populatingFilters_ = true;
+    const QString prevLine = lineFilterCombo_->currentData().toString();
+    const QString prevTrain = trainFilterCombo_->currentData().toString();
+
+    lineFilterCombo_->clear();
+    lineFilterCombo_->addItem(QStringLiteral("全部线路"), QString());
+    trainFilterCombo_->clear();
+    trainFilterCombo_->addItem(QStringLiteral("全部车次"), QString());
+
+    if (bridge_) {
+        const auto& doc = bridge_->document();
+        std::vector<const core::Line*> lines;
+        lines.reserve(doc.railwayNetwork.lines().size());
+        for (const auto& [lid, ln] : doc.railwayNetwork.lines()) {
+            (void)lid;
+            lines.push_back(&ln);
+        }
+        std::sort(lines.begin(), lines.end(),
+                  [](const core::Line* a, const core::Line* b) {
+                      if (a->name != b->name) {
+                          return a->name < b->name;
+                      }
+                      return a->id < b->id;
+                  });
+        for (const core::Line* ln : lines) {
+            const QString label = ln->name.empty() ? QtSessionBridge::toQString(ln->id)
+                                                   : QtSessionBridge::toQString(ln->name);
+            lineFilterCombo_->addItem(label, QtSessionBridge::toQString(ln->id));
+        }
+
+        std::vector<const core::Train*> trains;
+        trains.reserve(doc.trains.size());
+        for (const auto& [tid, tr] : doc.trains) {
+            (void)tid;
+            if (!tr.isTemplateOnly) {
+                trains.push_back(&tr);
+            }
+        }
+        std::sort(trains.begin(), trains.end(),
+                  [](const core::Train* a, const core::Train* b) {
+                      if (a->trainNumber != b->trainNumber) {
+                          return a->trainNumber < b->trainNumber;
+                      }
+                      return a->id < b->id;
+                  });
+        for (const core::Train* tr : trains) {
+            const QString label = tr->trainNumber.empty() ? QtSessionBridge::toQString(tr->id)
+                                                          : QtSessionBridge::toQString(tr->trainNumber);
+            trainFilterCombo_->addItem(label, QtSessionBridge::toQString(tr->id));
+        }
+    }
+
+    const int lineIdx = lineFilterCombo_->findData(prevLine);
+    lineFilterCombo_->setCurrentIndex(lineIdx >= 0 ? lineIdx : 0);
+    const int trainIdx = trainFilterCombo_->findData(prevTrain);
+    trainFilterCombo_->setCurrentIndex(trainIdx >= 0 ? trainIdx : 0);
+    populatingFilters_ = false;
+}
+
+QString GlobalConflictPanel::formatLocationLabel(const logic::GlobalConflict& c) const {
+    if (!bridge_) {
+        return QtSessionBridge::toQString(!c.sectionId.empty() ? c.sectionId : c.stationId);
+    }
+    const auto& doc = bridge_->document();
+    if (!c.sectionId.empty()) {
+        return sectionDisplayLabel(doc, c.sectionId);
+    }
+    return stationDisplayLabel(doc, c.stationId);
+}
+
+QString GlobalConflictPanel::formatTrainName(const core::TrainID& trainId) const {
+    if (!bridge_) {
+        return QtSessionBridge::toQString(trainId);
+    }
+    return trainDisplayLabel(bridge_->document(), trainId);
+}
+
+void GlobalConflictPanel::applyFilterAndPopulateTable() {
+    filteredConflicts_.clear();
+    table_->setRowCount(0);
+
+    const int typeFilter = typeFilterCombo_->currentData().toInt();
+    const core::LineID lineFilter = QtSessionBridge::fromQString(lineFilterCombo_->currentData().toString());
+    const core::TrainID trainFilter = QtSessionBridge::fromQString(trainFilterCombo_->currentData().toString());
+    const bool showIgnored = showIgnoredCheck_->isChecked();
+
+    std::unordered_set<core::SectionID> lineSections;
+    std::unordered_set<core::StationID> lineStations;
+    if (!lineFilter.empty() && bridge_) {
+        if (const core::Line* ln = bridge_->document().railwayNetwork.getLine(lineFilter)) {
+            lineSections.insert(ln->sectionIds.begin(), ln->sectionIds.end());
+            for (const auto& rs : ln->reverseSectionIds) {
+                if (rs) lineSections.insert(*rs);
+            }
+            lineStations.insert(ln->stationIds.begin(), ln->stationIds.end());
+        }
+    }
+
+    std::unordered_set<std::string> ignoredSet;
+    for (const QString& k : AppSettings::instance().ignoredConflictKeys()) {
+        ignoredSet.insert(QtSessionBridge::fromQString(k));
+    }
+
+    int ignoredTotal = 0;
+    for (const auto& c : allConflicts_) {
+        const bool isIgnored = ignoredSet.count(c.conflictKey) > 0;
+        if (isIgnored) {
+            ++ignoredTotal;
+            if (!showIgnored) {
+                continue;
+            }
+        }
+        if (typeFilter >= 0 && static_cast<int>(c.type) != typeFilter) {
+            continue;
+        }
+        if (!lineFilter.empty()) {
+            const bool secMatch = !c.sectionId.empty() && lineSections.count(c.sectionId) > 0;
+            const bool stMatch = !c.stationId.empty() && lineStations.count(c.stationId) > 0;
+            if (!secMatch && !stMatch) {
+                continue;
+            }
+        }
+        if (!trainFilter.empty() && c.trainA != trainFilter && c.trainB != trainFilter) {
+            continue;
+        }
+        filteredConflicts_.push_back(c);
+    }
+
+    table_->setRowCount(static_cast<int>(filteredConflicts_.size()));
+    for (int i = 0; i < static_cast<int>(filteredConflicts_.size()); ++i) {
+        const auto& c = filteredConflicts_[static_cast<std::size_t>(i)];
+        const bool isIgnored = ignoredSet.count(c.conflictKey) > 0;
+
+        QString typeText = conflictTypeDisplay(c.type);
+        if (isIgnored) {
+            typeText = QStringLiteral("[已忽略] ") + typeText;
+        }
+        auto* typeItem = new QTableWidgetItem(typeText);
+        typeItem->setData(Qt::UserRole, QtSessionBridge::toQString(c.conflictKey));
+        typeItem->setForeground(QBrush(isIgnored ? QColor(QStringLiteral("#64748B"))
+                                                 : conflictTypeColor(c.type)));
+        table_->setItem(i, 0, typeItem);
+
+        auto* locItem = new QTableWidgetItem(formatLocationLabel(c));
+        auto* trAItem = new QTableWidgetItem(formatTrainName(c.trainA));
+        auto* trBItem = new QTableWidgetItem(formatTrainName(c.trainB));
+        auto* timeItem = new QTableWidgetItem(formatTimeWindow(c.startSeconds, c.endSeconds));
+        timeItem->setTextAlignment(Qt::AlignCenter);
+        auto* descItem = new QTableWidgetItem(QtSessionBridge::toQString(c.description));
+
+        if (isIgnored) {
+            const QBrush muted(QColor(QStringLiteral("#64748B")));
+            locItem->setForeground(muted);
+            trAItem->setForeground(muted);
+            trBItem->setForeground(muted);
+            timeItem->setForeground(muted);
+            descItem->setForeground(muted);
+        }
+
+        table_->setItem(i, 1, locItem);
+        table_->setItem(i, 2, trAItem);
+        table_->setItem(i, 3, trBItem);
+        table_->setItem(i, 4, timeItem);
+        table_->setItem(i, 5, descItem);
+    }
+
+    const int activeTotal = static_cast<int>(allConflicts_.size()) - ignoredTotal;
+    summaryLabel_->setText(
+        QStringLiteral("当前显示 %1 条 · 全网活跃冲突 %2 条 · 已忽略 %3 条")
+            .arg(filteredConflicts_.size())
+            .arg(activeTotal)
+            .arg(ignoredTotal));
+    clearIgnoredBtn_->setEnabled(!AppSettings::instance().ignoredConflictKeys().isEmpty());
+    updateButtonStates();
+}
+
+void GlobalConflictPanel::updateButtonStates() {
+    const auto sel = selectedConflict();
+    const bool hasSel = sel.has_value();
+    toggleIgnoreBtn_->setEnabled(hasSel);
+    assistFixBtn_->setEnabled(hasSel);
+    if (hasSel) {
+        const QString keyQ = QtSessionBridge::toQString(sel->conflictKey);
+        const bool isIgnored = AppSettings::instance().ignoredConflictKeys().contains(keyQ);
+        toggleIgnoreBtn_->setText(isIgnored ? QStringLiteral("恢复选中冲突")
+                                            : QStringLiteral("忽略选中冲突"));
+    } else {
+        toggleIgnoreBtn_->setText(QStringLiteral("忽略/恢复选中冲突"));
+    }
+}
+
+std::optional<logic::GlobalConflict> GlobalConflictPanel::selectedConflict() const {
+    const int row = table_->currentRow();
+    if (row < 0 || row >= static_cast<int>(filteredConflicts_.size())) {
+        return std::nullopt;
+    }
+    return filteredConflicts_[static_cast<std::size_t>(row)];
+}
+
+bool GlobalConflictPanel::toggleIgnoreSelected() {
+    const auto sel = selectedConflict();
+    if (!sel.has_value()) {
+        return false;
+    }
+    const QString keyQ = QtSessionBridge::toQString(sel->conflictKey);
+    QStringList keys = AppSettings::instance().ignoredConflictKeys();
+    if (keys.contains(keyQ)) {
+        keys.removeAll(keyQ);
+        AppSettings::instance().setIgnoredConflictKeys(keys);
+    } else {
+        AppSettings::instance().addIgnoredConflictKey(keyQ);
+    }
+    return true;
+}
+
+bool GlobalConflictPanel::openAssistFixForSelected() {
+    if (!bridge_) {
+        return false;
+    }
+    const auto sel = selectedConflict();
+    if (!sel.has_value()) {
+        return false;
+    }
+    AssistFixDialog dlg(bridge_, *sel, currentScanOptions(), this);
+    return dlg.exec() == QDialog::Accepted;
+}
+
+void GlobalConflictPanel::onDataChanged(const std::vector<core::DataChangedEvent>& events) {
+    if (!bridge_) {
+        return;
+    }
+    if (!hasScanned_) {
+        refreshAll();
+        return;
+    }
+
+    bool needFullScan = false;
+    bool needRepopulateCombos = false;
+    bool needTableRefresh = false;
+
+    std::unordered_set<core::SectionID> affectedSections;
+    std::unordered_set<core::StationID> affectedStations;
+    std::unordered_set<core::TrainID> dirtyTrainIds;
+
+    const auto& doc = bridge_->document();
+    const bool checkPlatforms = platformOverlapCheck_->isChecked();
+
+    auto collectTrainScope = [&](const core::TrainID& tid) {
+        dirtyTrainIds.insert(tid);
+        for (const auto& c : allConflicts_) {
+            if (c.trainA == tid || c.trainB == tid) {
+                if (!c.sectionId.empty()) {
+                    affectedSections.insert(c.sectionId);
+                }
+                if (!c.stationId.empty()) {
+                    affectedStations.insert(c.stationId);
+                }
+            }
+        }
+        auto it = doc.trains.find(tid);
+        if (it != doc.trains.end() && !it->second.isTemplateOnly) {
+            for (const auto& secId : it->second.route.sectionIds) {
+                affectedSections.insert(secId);
+            }
+            if (checkPlatforms) {
+                for (const auto& occ : it->second.route.occurrences) {
+                    affectedStations.insert(occ.stationId);
+                }
+            }
+        }
+    };
+
+    for (const auto& ev : events) {
+        switch (ev.entity) {
+            case core::DataChangedEvent::EntityType::SectionNet:
+                needFullScan = true;
+                break;
+            case core::DataChangedEvent::EntityType::Section:
+                if (ev.change == core::DataChangedEvent::ChangeType::Created ||
+                    ev.change == core::DataChangedEvent::ChangeType::Deleted) {
+                    needFullScan = true;
+                } else {
+                    affectedSections.insert(ev.entityId);
+                    // 若列车路径经过该区间，区间基准时分变化可能影响同趟车未填时刻 Pass 站线性插值
+                    for (const auto& [tid, tr] : doc.trains) {
+                        (void)tid;
+                        if (tr.isTemplateOnly) {
+                            continue;
+                        }
+                        if (std::find(tr.route.sectionIds.begin(), tr.route.sectionIds.end(),
+                                      ev.entityId) != tr.route.sectionIds.end()) {
+                            for (const auto& sid : tr.route.sectionIds) {
+                                affectedSections.insert(sid);
+                            }
+                        }
+                    }
+                }
+                break;
+            case core::DataChangedEvent::EntityType::Station:
+                if (ev.change == core::DataChangedEvent::ChangeType::Deleted) {
+                    needFullScan = true;
+                } else if (ev.change == core::DataChangedEvent::ChangeType::Modified) {
+                    needTableRefresh = true;
+                }
+                break;
+            case core::DataChangedEvent::EntityType::Line:
+                needRepopulateCombos = true;
+                needTableRefresh = true;
+                break;
+            case core::DataChangedEvent::EntityType::Train:
+                needRepopulateCombos = true;
+                if (ev.change == core::DataChangedEvent::ChangeType::Deleted) {
+                    needFullScan = true;
+                } else {
+                    collectTrainScope(ev.entityId);
+                }
+                break;
+            case core::DataChangedEvent::EntityType::Schedule:
+                collectTrainScope(ev.entityId);
+                break;
+            case core::DataChangedEvent::EntityType::StationLevelConfig:
+            case core::DataChangedEvent::EntityType::TrainType:
+            case core::DataChangedEvent::EntityType::Layout:
+            case core::DataChangedEvent::EntityType::DiagramConfig:
+            case core::DataChangedEvent::EntityType::TrainNumberRange:
+            case core::DataChangedEvent::EntityType::ProjectDefaults:
+            case core::DataChangedEvent::EntityType::NimbySyncBinding:
+                break;
+        }
+        if (needFullScan) {
+            break;
+        }
+    }
+
+    if (needFullScan) {
+        refreshAll();
+        return;
+    }
+
+    const bool hasIncrementalScope = !affectedSections.empty() ||
+                                     (checkPlatforms && !affectedStations.empty()) ||
+                                     !dirtyTrainIds.empty();
+    if (hasIncrementalScope) {
+        allConflicts_.erase(
+            std::remove_if(allConflicts_.begin(), allConflicts_.end(),
+                           [&](const logic::GlobalConflict& c) {
+                               if (!c.sectionId.empty() && affectedSections.count(c.sectionId) > 0) {
+                                   return true;
+                               }
+                               if (checkPlatforms && !c.stationId.empty() &&
+                                   affectedStations.count(c.stationId) > 0) {
+                                   return true;
+                               }
+                               return dirtyTrainIds.count(c.trainA) > 0 ||
+                                      dirtyTrainIds.count(c.trainB) > 0;
+                           }),
+            allConflicts_.end());
+
+        const auto incremental = logic::ConflictChecker::checkSections(
+            doc, affectedSections, affectedStations, currentScanOptions());
+
+        std::unordered_set<std::string> existingKeys;
+        existingKeys.reserve(allConflicts_.size() + incremental.size());
+        for (const auto& c : allConflicts_) {
+            existingKeys.insert(c.conflictKey);
+        }
+        for (const auto& c : incremental) {
+            if (existingKeys.insert(c.conflictKey).second) {
+                allConflicts_.push_back(c);
+            }
+        }
+        sortConflictsDeterministically(allConflicts_);
+        needTableRefresh = true;
+    }
+
+    if (needRepopulateCombos) {
+        repopulateFilterCombos();
+    }
+    if (needTableRefresh || needRepopulateCombos) {
+        applyFilterAndPopulateTable();
+    }
+}
+
+void GlobalConflictPanel::onDocumentReset() {
+    refreshAll();
+}
+
+void GlobalConflictPanel::onSettingsChanged() {
+    applyFilterAndPopulateTable();
+}
+
+void GlobalConflictPanel::onFilterChanged() {
+    if (populatingFilters_) {
+        return;
+    }
+    applyFilterAndPopulateTable();
+}
+
+void GlobalConflictPanel::onPlatformCheckToggled(bool checked) {
+    (void)checked;
+    refreshAll();
+}
+
+void GlobalConflictPanel::onCellDoubleClicked(int row, int col) {
+    (void)col;
+    if (row < 0 || row >= static_cast<int>(filteredConflicts_.size())) {
+        return;
+    }
+    const auto& c = filteredConflicts_[static_cast<std::size_t>(row)];
+    emit jumpToConflictRequested(QtSessionBridge::toQString(c.trainA),
+                                 QtSessionBridge::toQString(c.sectionId),
+                                 QtSessionBridge::toQString(c.occA));
+}
+
+void GlobalConflictPanel::onSelectionChanged() {
+    updateButtonStates();
+}
+
+void GlobalConflictPanel::onToggleIgnoreClicked() {
+    toggleIgnoreSelected();
+}
+
+void GlobalConflictPanel::onAssistFixClicked() {
+    openAssistFixForSelected();
+}
+
+void GlobalConflictPanel::onClearIgnoredClicked() {
+    AppSettings::instance().clearIgnoredConflictKeys();
+}
+
+
+}  // namespace railweave::gui

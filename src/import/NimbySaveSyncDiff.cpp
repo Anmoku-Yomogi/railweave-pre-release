@@ -1,6 +1,8 @@
 #include "import/NimbySaveSyncDiff.h"
 
 #include "app/TrainCommands.h"
+#include "import/NimbyImportCommon.h"
+#include "import/NimbyTrackVoronoiBuilder.h"
 #include "import/NimbyZstdCodec.h"
 #include "logic/TimetableService.h"
 
@@ -9,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -30,38 +33,12 @@ std::string makeUndirectedEdgeKey(const StationID& a, const StationID& b) {
     return p.first + '\0' + p.second;
 }
 
-std::string trimAscii(const std::string& s) {
-    std::size_t start = 0;
-    while (start < s.size() &&
-           (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
-        ++start;
-    }
-    std::size_t end = s.size();
-    while (end > start &&
-           (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
-        --end;
-    }
-    return s.substr(start, end - start);
-}
-
-std::string deriveShortDiaName(const std::string& fullName, const std::string& code) {
-    const std::string c = trimAscii(code);
-    if (!c.empty() && c.size() <= 12) return c;
-    const std::string n = trimAscii(fullName);
-    if (n.empty()) return "NB";
-    std::size_t bytes = 0;
-    int chars = 0;
-    while (bytes < n.size() && chars < 4) {
-        const unsigned char b = static_cast<unsigned char>(n[bytes]);
-        std::size_t step = 1;
-        if ((b & 0xE0) == 0xC0) step = 2;
-        else if ((b & 0xF0) == 0xE0) step = 3;
-        else if ((b & 0xF8) == 0xF0) step = 4;
-        if (bytes + step > n.size()) break;
-        bytes += step;
-        ++chars;
-    }
-    return n.substr(0, bytes);
+std::string makeUndirectedNetEdgeKey(const StationID& a,
+                                     const StationID& b,
+                                     const SectionNetID& netId) {
+    const SectionNetID effNet =
+        netId.empty() ? SectionNetID(RailwayNetwork::kDefaultNetId) : netId;
+    return makeUndirectedEdgeKey(a, b) + '\0' + effNet;
 }
 
 std::vector<StationID> extractAnchorStationIds(const TrainRoute& route) {
@@ -87,81 +64,74 @@ std::vector<StationID> extractAnchorStationIds(const TrainRoute& route) {
     return out;
 }
 
-std::vector<NimbyStopBaseline> buildLegStopBaselines(const NimbyPlannedRouteLeg& leg) {
-    std::unordered_map<OccurrenceID, StationID> occToStation;
-    occToStation.reserve(leg.route.occurrences.size());
-    for (const auto& occ : leg.route.occurrences) {
-        occToStation.emplace(occ.occurrenceId, occ.stationId);
-    }
-    std::vector<NimbyStopBaseline> baselines;
-    baselines.reserve(leg.route.anchorOccurrenceIds.size());
-    for (std::size_t ai = 0; ai < leg.route.anchorOccurrenceIds.size(); ++ai) {
-        const auto& occId = leg.route.anchorOccurrenceIds[ai];
-        NimbyStopBaseline b;
-        b.occurrenceId = occId;
-        if (auto it = occToStation.find(occId); it != occToStation.end()) {
-            b.stationId = it->second;
-        }
-        b.rawStopIndex =
-            (ai < leg.anchorRawStopIndices.size()) ? leg.anchorRawStopIndices[ai] : -1;
-        b.dwellSec = (ai < leg.anchorDwellsSec.size()) ? leg.anchorDwellsSec[ai] : 0;
-        b.runFromPrevSec =
-            (ai < leg.anchorRunFromPrevSec.size()) ? leg.anchorRunFromPrevSec[ai] : 0;
-        baselines.push_back(std::move(b));
-    }
-    return baselines;
-}
-
-bool isSectionDirAllowed(const Section& sec, const StationID& from, const StationID& to) {
-    if (sec.direction == SectionDirection::Bidirectional) return true;
-    if (sec.direction == SectionDirection::ForwardOnly) {
-        return sec.startStationId == from && sec.endStationId == to;
-    }
-    if (sec.direction == SectionDirection::BackwardOnly) {
-        return sec.endStationId == from && sec.startStationId == to;
-    }
-    return false;
-}
-
-void remapRouteSectionIds(TrainRoute& route,
-                          const std::unordered_map<SectionID, Section>& actualSections) {
+void remapRouteSectionIds(
+    TrainRoute& route,
+    const std::unordered_map<SectionID, Section>& actualSections,
+    const std::unordered_map<SectionID, SectionNetID>& previewSectionNetById) {
     if (route.occurrences.size() < 2 ||
         route.sectionIds.size() + 1 != route.occurrences.size()) {
         return;
     }
     route.directions.resize(route.sectionIds.size(), TraversalDirection::StartToEnd);
 
+    auto normNet = [](const SectionNetID& id) -> SectionNetID {
+        return id.empty() ? SectionNetID(RailwayNetwork::kDefaultNetId) : id;
+    };
+
     for (std::size_t h = 0; h < route.sectionIds.size(); ++h) {
         const StationID& u = route.occurrences[h].stationId;
         const StationID& v = route.occurrences[h + 1].stationId;
+
+        SectionNetID desiredNetId;
+        if (auto pIt = previewSectionNetById.find(route.sectionIds[h]);
+            pIt != previewSectionNetById.end()) {
+            desiredNetId = normNet(pIt->second);
+        }
+
         const auto existingIt = actualSections.find(route.sectionIds[h]);
         if (existingIt != actualSections.end()) {
             const Section& sec = existingIt->second;
             const bool connects = (sec.startStationId == u && sec.endStationId == v) ||
                                   (sec.startStationId == v && sec.endStationId == u);
-            if (connects) {
+            const bool netMatches =
+                desiredNetId.empty() || (normNet(sec.sectionNetId) == desiredNetId);
+            if (connects && netMatches && isSectionDirAllowed(sec, u, v)) {
                 route.directions[h] = (sec.startStationId == u) ? TraversalDirection::StartToEnd
                                                                 : TraversalDirection::EndToStart;
                 continue;
             }
         }
 
+        const Section* bestSameNetDirOk = nullptr;
+        const Section* bestSameNetAny = nullptr;
         const Section* bestDirOk = nullptr;
         const Section* bestAny = nullptr;
         for (const auto& [_, sec] : actualSections) {
             const bool connects = (sec.startStationId == u && sec.endStationId == v) ||
                                   (sec.startStationId == v && sec.endStationId == u);
             if (!connects) continue;
+            const bool sameNet =
+                !desiredNetId.empty() && (normNet(sec.sectionNetId) == desiredNetId);
+            const bool dirOk = isSectionDirAllowed(sec, u, v);
+            if (sameNet) {
+                if (!bestSameNetAny || sec.id < bestSameNetAny->id) {
+                    bestSameNetAny = &sec;
+                }
+                if (dirOk && (!bestSameNetDirOk || sec.id < bestSameNetDirOk->id)) {
+                    bestSameNetDirOk = &sec;
+                }
+            }
             if (!bestAny || sec.id < bestAny->id) {
                 bestAny = &sec;
             }
-            if (isSectionDirAllowed(sec, u, v)) {
-                if (!bestDirOk || sec.id < bestDirOk->id) {
-                    bestDirOk = &sec;
-                }
+            if (dirOk && (!bestDirOk || sec.id < bestDirOk->id)) {
+                bestDirOk = &sec;
             }
         }
-        const Section* chosen = bestDirOk ? bestDirOk : bestAny;
+        const Section* chosen = bestSameNetDirOk ? bestSameNetDirOk
+                                : bestSameNetAny ? bestSameNetAny
+                                : bestDirOk      ? bestDirOk
+                                                 : bestAny;
         if (chosen) {
             route.sectionIds[h] = chosen->id;
             route.directions[h] = (chosen->startStationId == u) ? TraversalDirection::StartToEnd
@@ -555,24 +525,56 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
             prop.summary = nameA + "—" + nameB + " 拆入 " + nameC;
             plan.splitProposals.push_back(std::move(prop));
             ++plan.splitProposalCount;
-            splitCoveredEdgeKeys.insert(makeUndirectedEdgeKey(stA, candidateC));
-            splitCoveredEdgeKeys.insert(makeUndirectedEdgeKey(candidateC, stB));
+            const SectionNetID secNet =
+                sec->sectionNetId.empty() ? SectionNetID(RailwayNetwork::kDefaultNetId)
+                                          : sec->sectionNetId;
+            splitCoveredEdgeKeys.insert(makeUndirectedNetEdgeKey(stA, candidateC, secNet));
+            splitCoveredEdgeKeys.insert(makeUndirectedNetEdgeKey(candidateC, stB, secNet));
         }
     }
 
+    const auto [defaultSyncNetId, _defaultSyncNetDouble] =
+        NimbyTrackVoronoiBuilder::resolveImportTargetSectionNet(doc.railwayNetwork);
+    (void)_defaultSyncNetDouble;
     for (const auto& edge : plan.stationPlan.plannedSections) {
         if (edge.alreadyConnected) continue;
-        if (splitCoveredEdgeKeys.count(makeUndirectedEdgeKey(edge.stationAId, edge.stationBId)) > 0) {
+        const SectionNetID edgeNet = edge.targetNetId.empty() ? defaultSyncNetId : edge.targetNetId;
+        if (splitCoveredEdgeKeys.count(
+                makeUndirectedNetEdgeKey(edge.stationAId, edge.stationBId, edgeNet)) > 0) {
             continue;
         }
         ++plan.addedSectionPairCount;
     }
 
-    // 3. 运行线时刻表四态差异比对
-    const RailwayNetwork previewNet = NimbySaveStationImporter::buildEffectiveNetworkPreview(
+    // 3. 运行线时刻表四态差异比对（若存在即将执行的区间拆分建议，在预览路网中同步移除旧直连边，确保越站车次按拆分后拓扑寻路）
+    RailwayNetwork previewNet = NimbySaveStationImporter::buildEffectiveNetworkPreview(
         doc, activeLayoutId, plan.stationPlan, stationOpts);
+    if (!plan.splitProposals.empty()) {
+        std::vector<LineID> previewLineIds;
+        previewLineIds.reserve(previewNet.lines().size());
+        for (const auto& [lid, _] : previewNet.lines()) {
+            previewLineIds.push_back(lid);
+        }
+        for (const auto& lid : previewLineIds) {
+            previewNet.removeLine(lid);
+        }
+        for (const auto& prop : plan.splitProposals) {
+            if (prop.selected &&
+                !previewNet.getSectionsBetween(prop.endpointA, prop.insertedStationId).empty() &&
+                !previewNet.getSectionsBetween(prop.insertedStationId, prop.endpointB).empty()) {
+                previewNet.removeSection(prop.existingSectionId);
+            }
+        }
+    }
+    plan.previewSectionNetById.reserve(previewNet.sections().size());
+    for (const auto& [secId, sec] : previewNet.sections()) {
+        plan.previewSectionNetById.emplace(
+            secId, sec.sectionNetId.empty() ? SectionNetID(RailwayNetwork::kDefaultNetId)
+                                            : sec.sectionNetId);
+    }
     plan.timetablePlan = NimbySaveTimetableImporter::buildTimetablePlan(
-        doc, previewNet, parsedSave.timetables, timetableOpts);
+        doc, previewNet, parsedSave.timetables, timetableOpts, {}, {},
+        &plan.stationPlan.corridorIndex);
 
     std::unordered_set<std::string> ignoredSchedIds(
         doc.nimbySyncBinding.ignoredNimbyScheduleIds.begin(),
@@ -662,7 +664,7 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
             std::size_t plannedRunCount = 0;
             if (timetableOpts.expandScheduledDispatches && item.hasSimulatedTimings) {
                 for (const auto& leg : item.legs) {
-                    plannedRunCount += leg.dispatchOffsetsSec.size();
+                    plannedRunCount += leg.dispatchCount();
                 }
             }
             tDiff.category = SyncDiffCategory::Added;
@@ -688,7 +690,7 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
         std::size_t newTotalRuns = 0;
         if (timetableOpts.expandScheduledDispatches && item.hasSimulatedTimings) {
             for (const auto& leg : item.legs) {
-                newTotalRuns += leg.dispatchOffsetsSec.size();
+                newTotalRuns += leg.dispatchCount();
             }
         }
         const std::size_t oldTotalRuns = matchedRuns.size();
@@ -774,11 +776,11 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
                 if (timetableOpts.expandScheduledDispatches && item.hasSimulatedTimings) {
                     auto& oldOffs = oldOffsetsByLeg[leg.legIndex];
                     std::sort(oldOffs.begin(), oldOffs.end());
-                    if (oldOffs.size() != leg.dispatchOffsetsSec.size()) {
+                    if (oldOffs.size() != leg.dispatchCount()) {
                         dispatchCountChanged = true;
                     } else {
                         for (std::size_t di = 0; di < oldOffs.size(); ++di) {
-                            if (std::llabs(oldOffs[di] - leg.dispatchOffsetsSec[di]) > 1) {
+                            if (std::llabs(oldOffs[di] - leg.dispatchOffsetAt(di)) > 1) {
                                 timingChanged = true;
                                 break;
                             }
@@ -887,15 +889,21 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
         return cand;
     };
 
-    // 收集选中的拆分建议涉及的新站与覆盖边
+    // 收集选中的拆分建议涉及的新站与覆盖边（按 SectionNet 精准覆盖，避免误跳过其他平行复线网）
     std::unordered_set<StationID> splitInsertedStationIds;
     std::unordered_set<std::string> splitCoveredEdgeKeys;
     for (const auto& prop : diffPlan.splitProposals) {
         if (!prop.selected) continue;
-        if (doc.railwayNetwork.getSection(prop.existingSectionId) == nullptr) continue;
+        const Section* oldSec = doc.railwayNetwork.getSection(prop.existingSectionId);
+        if (oldSec == nullptr) continue;
+        const SectionNetID oldNet =
+            oldSec->sectionNetId.empty() ? SectionNetID(RailwayNetwork::kDefaultNetId)
+                                         : oldSec->sectionNetId;
         splitInsertedStationIds.insert(prop.insertedStationId);
-        splitCoveredEdgeKeys.insert(makeUndirectedEdgeKey(prop.endpointA, prop.insertedStationId));
-        splitCoveredEdgeKeys.insert(makeUndirectedEdgeKey(prop.insertedStationId, prop.endpointB));
+        splitCoveredEdgeKeys.insert(
+            makeUndirectedNetEdgeKey(prop.endpointA, prop.insertedStationId, oldNet));
+        splitCoveredEdgeKeys.insert(
+            makeUndirectedNetEdgeKey(prop.insertedStationId, prop.endpointB, oldNet));
     }
 
     // 辅助按 stationId 查找 stationPlan 项
@@ -1014,12 +1022,71 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
         activeStationIds.erase(sItem.stationId);
     }
 
-    // 1b. 创建其余新增区间（跳过已存在与已由拆分建议生成的边）
+    // 1b. 创建其余新增区间与所需多复复线 SectionNet（跳过已存在与已由拆分建议生成的边）
     if (stationOpts.importTrackSections) {
+        const auto [defaultNetId, defaultNetIsDouble] =
+            NimbyTrackVoronoiBuilder::resolveImportTargetSectionNet(doc.railwayNetwork);
+        auto resolveEdgeNetId = [&](const NimbyPlannedSectionEdge& edge) -> SectionNetID {
+            return edge.targetNetId.empty() ? defaultNetId : edge.targetNetId;
+        };
+
+        std::set<SectionNetID> netsToCreate;
         for (const auto& edge : diffPlan.stationPlan.plannedSections) {
-            if (edge.alreadyConnected) continue;
-            if (splitCoveredEdgeKeys.count(makeUndirectedEdgeKey(edge.stationAId, edge.stationBId)) >
-                0) {
+            if (edge.alreadyConnected || edge.physicalTrackCount <= 0) continue;
+            const SectionNetID edgeNetId = resolveEdgeNetId(edge);
+            if (splitCoveredEdgeKeys.count(
+                    makeUndirectedNetEdgeKey(edge.stationAId, edge.stationBId, edgeNetId)) > 0) {
+                continue;
+            }
+            if (activeStationIds.count(edge.stationAId) == 0 ||
+                activeStationIds.count(edge.stationBId) == 0) {
+                continue;
+            }
+            if (doc.railwayNetwork.getSectionNet(edgeNetId) == nullptr) {
+                netsToCreate.insert(edgeNetId);
+            }
+        }
+        for (const SectionNetID& newNetId : netsToCreate) {
+            SectionNet sn;
+            sn.id = newNetId;
+            sn.name = NimbyTrackVoronoiBuilder::parallelSectionNetDisplayName(newNetId);
+            sn.isDoubleLine = true;
+            sn.isDefault = false;
+            macro->addCommand(std::make_unique<CreateSectionNetCommand>(std::move(sn)));
+        }
+
+        auto isEdgeNetDouble = [&](const SectionNetID& netId) -> bool {
+            if (const SectionNet* sn = doc.railwayNetwork.getSectionNet(netId)) {
+                return sn->isDoubleLine;
+            }
+            return (netId == defaultNetId) ? defaultNetIsDouble : true;
+        };
+
+        std::map<std::pair<StationID, StationID>, std::vector<SectionID>> dirSecs;
+        std::map<std::tuple<StationID, StationID, SectionNetID>, std::vector<SectionID>> dirSecsByNet;
+        auto recordDirSection = [&](const Section& sec) {
+            const SectionNetID secNetId =
+                sec.sectionNetId.empty() ? defaultNetId : sec.sectionNetId;
+            if (sec.direction == SectionDirection::Bidirectional ||
+                sec.direction == SectionDirection::ForwardOnly) {
+                dirSecs[{sec.startStationId, sec.endStationId}].push_back(sec.id);
+                dirSecsByNet[{sec.startStationId, sec.endStationId, secNetId}].push_back(sec.id);
+            }
+            if (sec.direction == SectionDirection::Bidirectional ||
+                sec.direction == SectionDirection::BackwardOnly) {
+                dirSecs[{sec.endStationId, sec.startStationId}].push_back(sec.id);
+                dirSecsByNet[{sec.endStationId, sec.startStationId, secNetId}].push_back(sec.id);
+            }
+        };
+        for (const auto& [_, sec] : actualSections) {
+            recordDirSection(sec);
+        }
+
+        for (const auto& edge : diffPlan.stationPlan.plannedSections) {
+            if (edge.alreadyConnected || edge.physicalTrackCount <= 0) continue;
+            const SectionNetID edgeNetId = resolveEdgeNetId(edge);
+            if (splitCoveredEdgeKeys.count(
+                    makeUndirectedNetEdgeKey(edge.stationAId, edge.stationBId, edgeNetId)) > 0) {
                 continue;
             }
             if (activeStationIds.count(edge.stationAId) == 0 ||
@@ -1030,7 +1097,11 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
             const std::vector<Point2D> wps =
                 stationOpts.importTrackWaypoints ? edge.waypoints : std::vector<Point2D>{};
             const std::string baseName = edge.stationAName + " - " + edge.stationBName;
-            if (edge.physicalTrackCount >= 2) {
+            const double bundleCenter =
+                NimbyTrackVoronoiBuilder::parallelBundleCenterOffset(edge.corridorBundleIndex);
+            const bool edgeNetIsDouble = isEdgeNetDouble(edgeNetId);
+
+            if (edgeNetIsDouble && edge.physicalTrackCount >= 2) {
                 const SectionID fwdId = allocSectionId("nimby_sec_");
                 const SectionID bwdId = allocSectionId("nimby_sec_");
 
@@ -1040,7 +1111,7 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
                 fwd.startStationId = edge.stationAId;
                 fwd.endStationId = edge.stationBId;
                 fwd.direction = SectionDirection::ForwardOnly;
-                fwd.sectionNetId = RailwayNetwork::kDefaultNetId;
+                fwd.sectionNetId = edgeNetId;
 
                 Section bwd;
                 bwd.id = bwdId;
@@ -1048,13 +1119,15 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
                 bwd.startStationId = edge.stationAId;
                 bwd.endStationId = edge.stationBId;
                 bwd.direction = SectionDirection::BackwardOnly;
-                bwd.sectionNetId = RailwayNetwork::kDefaultNetId;
+                bwd.sectionNetId = edgeNetId;
 
-                const double fwdOff = doubleTrackOffsetForDirection(
+                const double fwdOff = bundleCenter + doubleTrackOffsetForDirection(
                     SectionDirection::ForwardOnly, stationOpts.doubleTrackHandedness);
-                const double bwdOff = doubleTrackOffsetForDirection(
+                const double bwdOff = bundleCenter + doubleTrackOffsetForDirection(
                     SectionDirection::BackwardOnly, stationOpts.doubleTrackHandedness);
 
+                recordDirSection(fwd);
+                recordDirSection(bwd);
                 actualSections.emplace(fwdId, fwd);
                 actualSections.emplace(bwdId, bwd);
                 macro->addCommand(std::make_unique<CreateSectionCommand>(
@@ -1069,11 +1142,67 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
                 sec.startStationId = edge.stationAId;
                 sec.endStationId = edge.stationBId;
                 sec.direction = SectionDirection::Bidirectional;
-                sec.sectionNetId = RailwayNetwork::kDefaultNetId;
+                sec.sectionNetId = edgeNetId;
 
+                recordDirSection(sec);
                 actualSections.emplace(secId, sec);
                 macro->addCommand(std::make_unique<CreateSectionCommand>(
-                    std::move(sec), activeLayoutId, 0.0, "#E60033", wps));
+                    std::move(sec), activeLayoutId, bundleCenter, "#E60033", wps));
+            }
+        }
+
+        // 为本次增量同步涉及的信号场同步写入按平行网细分的禁行进路表
+        if (stationOpts.autoCreateSignalBoxes) {
+            for (const auto& psb : diffPlan.stationPlan.plannedSignalBoxes) {
+                if (activeStationIds.count(psb.signalBoxId) == 0) continue;
+                if (psb.forbiddenNetLegTransitions.empty() && psb.forbiddenLegPairs.empty()) continue;
+                Station updatedSb;
+                if (const Station* existingSb = doc.railwayNetwork.getStation(psb.signalBoxId)) {
+                    updatedSb = *existingSb;
+                } else {
+                    updatedSb.id = psb.signalBoxId;
+                    updatedSb.name = psb.name;
+                    updatedSb.level = 0;
+                    updatedSb.kind = StationKind::SignalBox;
+                }
+                bool addedAny = false;
+                auto appendForb = [&](const std::vector<SectionID>& inIds,
+                                      const std::vector<SectionID>& outIds) {
+                    for (const SectionID& inSecId : inIds) {
+                        for (const SectionID& outSecId : outIds) {
+                            if (inSecId == outSecId) continue;
+                            const SectionTransition tr{inSecId, outSecId};
+                            if (std::find(updatedSb.forbiddenTransitions.begin(),
+                                          updatedSb.forbiddenTransitions.end(),
+                                          tr) == updatedSb.forbiddenTransitions.end()) {
+                                updatedSb.forbiddenTransitions.push_back(tr);
+                                addedAny = true;
+                            }
+                        }
+                    }
+                };
+                if (!psb.forbiddenNetLegTransitions.empty()) {
+                    for (const auto& fnt : psb.forbiddenNetLegTransitions) {
+                        const SectionNetID fromNet =
+                            fnt.fromNetId.empty() ? defaultNetId : fnt.fromNetId;
+                        const SectionNetID toNet =
+                            fnt.toNetId.empty() ? defaultNetId : fnt.toNetId;
+                        auto inIt = dirSecsByNet.find({fnt.fromStationId, psb.signalBoxId, fromNet});
+                        auto outIt = dirSecsByNet.find({psb.signalBoxId, fnt.toStationId, toNet});
+                        if (inIt == dirSecsByNet.end() || outIt == dirSecsByNet.end()) continue;
+                        appendForb(inIt->second, outIt->second);
+                    }
+                } else {
+                    for (const auto& [fromLegId, toLegId] : psb.forbiddenLegPairs) {
+                        auto inIt = dirSecs.find({fromLegId, psb.signalBoxId});
+                        auto outIt = dirSecs.find({psb.signalBoxId, toLegId});
+                        if (inIt == dirSecs.end() || outIt == dirSecs.end()) continue;
+                        appendForb(inIt->second, outIt->second);
+                    }
+                }
+                if (addedAny) {
+                    macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updatedSb)));
+                }
             }
         }
     }
@@ -1088,14 +1217,7 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
         }
     }
 
-    std::unordered_set<TrainID> usedTrainIds;
-    std::unordered_set<std::string> usedTrainNumbers;
-    for (const auto& [trId, tr] : doc.trains) {
-        usedTrainIds.insert(trId);
-        if (!tr.isTemplateOnly && !tr.trainNumber.empty()) {
-            usedTrainNumbers.insert(tr.trainNumber);
-        }
-    }
+    NimbyTrainIdAllocator trainAlloc = NimbyTrainIdAllocator::fromDocument(doc);
 
     // 被替换或删除的既有车次释放其车次号占用
     for (const auto& tItem : diffPlan.timetableItems) {
@@ -1104,33 +1226,13 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
             tItem.category == SyncDiffCategory::RemovedInSave) {
             for (const auto& rid : tItem.matchedDerivedTrainIds) {
                 if (auto it = doc.trains.find(rid); it != doc.trains.end()) {
-                    usedTrainNumbers.erase(it->second.trainNumber);
+                    trainAlloc.usedTrainNumbers.erase(it->second.trainNumber);
                 }
             }
         }
     }
 
     std::size_t nextTypeSeq = 1;
-    std::size_t nextTrainSeq = 1;
-    auto allocTrainId = [&](const char* prefix) -> TrainID {
-        TrainID cand;
-        do {
-            cand = std::string(prefix) + std::to_string(nextTrainSeq++);
-        } while (usedTrainIds.count(cand) > 0);
-        usedTrainIds.insert(cand);
-        return cand;
-    };
-    auto allocUniqueTrainNumber = [&](const std::string& baseCode, int seqHint) -> std::string {
-        const std::string base =
-            trimAscii(baseCode).empty() ? std::string("NB") : trimAscii(baseCode);
-        std::string cand = base + "-" + std::to_string(seqHint);
-        int retry = 2;
-        while (usedTrainNumbers.count(cand) > 0) {
-            cand = base + "-" + std::to_string(seqHint) + "_" + std::to_string(retry++);
-        }
-        usedTrainNumbers.insert(cand);
-        return cand;
-    };
 
     auto ensureTrainType = [&](const NimbyPlannedTimetableLine& item) -> TrainTypeID {
         const std::string tName =
@@ -1159,128 +1261,8 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
         return newTypeId;
     };
 
-    auto buildTrainsForLine = [&](const NimbyPlannedTimetableLine& item,
-                                  const TrainTypeID& typeId,
-                                  const std::vector<TrainID>& reuseTplIds,
-                                  const std::vector<TrainID>& reuseRunIds,
-                                  std::vector<Train>& outTemplates,
-                                  std::vector<Train>& outRuns) {
-        const std::string tName =
-            item.targetTrainTypeName.empty() ? item.name : item.targetTrainTypeName;
-        const std::string baseCode =
-            !item.code.empty() ? item.code : deriveShortDiaName(tName, {});
-        std::size_t runReuseCursor = 0;
-
-        for (std::size_t li = 0; li < item.legs.size(); ++li) {
-            const auto& leg = item.legs[li];
-            const std::string legSuffix =
-                (item.legs.size() > 1) ? (" (" + std::to_string(li + 1) + ")") : std::string();
-            const std::string dirText = leg.originStationName + "→" + leg.destStationName;
-
-            TrainRoute legRoute = leg.route;
-            remapRouteSectionIds(legRoute, actualSections);
-            const auto legBaselines = buildLegStopBaselines(leg);
-
-            Train tpl;
-            tpl.id = (li < reuseTplIds.size()) ? reuseTplIds[li] : allocTrainId("nimby_tpl_");
-            tpl.trainNumber = baseCode + legSuffix + "-TPL";
-            tpl.trainName = item.name + legSuffix;
-            tpl.trainTypeId = typeId;
-            tpl.directionLabel = dirText;
-            tpl.route = legRoute;
-            tpl.schedule = leg.baseSchedule;
-            tpl.schedule.id = "sched_" + tpl.id;
-            tpl.isTemplateOnly = true;
-            {
-                NimbyTrainSourceMeta meta;
-                meta.scheduleId = item.scheduleId;
-                meta.lineId = item.lineId;
-                meta.legIndex = leg.legIndex;
-                if (!leg.plannedDispatches.empty()) {
-                    meta.operatingGroupId = leg.plannedDispatches.front().operatingGroupId;
-                }
-                meta.operatingEntryIndex = -1;
-                meta.operatingStackedIndex = -1;
-                meta.operatingOrderId = 0;
-                meta.dispatchIndex = -1;
-                meta.importedTemplateCycleSec = std::max<int64_t>(0, item.cycleSeconds);
-                if (!tpl.schedule.records.empty()) {
-                    meta.importedFirstDeparture = tpl.schedule.records.front().departureTime;
-                }
-                meta.importedStopBaselines = legBaselines;
-                tpl.nimbySource = std::move(meta);
-            }
-
-            const TrainID tplId = tpl.id;
-            const Schedule tplBaseSched = tpl.schedule;
-            outTemplates.push_back(std::move(tpl));
-
-            const bool hasDispatches = timetableOpts.expandScheduledDispatches &&
-                                       item.hasSimulatedTimings && !leg.dispatchOffsetsSec.empty();
-            if (hasDispatches) {
-                for (std::size_t di = 0; di < leg.dispatchOffsetsSec.size(); ++di) {
-                    const int64_t offsetSec = leg.dispatchOffsetsSec[di];
-                    Train run;
-                    run.id = (runReuseCursor < reuseRunIds.size())
-                                 ? reuseRunIds[runReuseCursor++]
-                                 : allocTrainId("nimby_tr_");
-                    run.trainNumber = allocUniqueTrainNumber(
-                        baseCode + (item.legs.size() > 1 ? ("L" + std::to_string(li + 1)) : ""),
-                        static_cast<int>(di + 1));
-                    run.trainName = item.name + legSuffix;
-                    run.trainTypeId = typeId;
-                    run.directionLabel = dirText;
-                    run.route = legRoute;
-                    run.schedule.id = "sched_" + run.id;
-                    run.schedule.records.resize(tplBaseSched.records.size());
-                    for (std::size_t ri = 0; ri < tplBaseSched.records.size(); ++ri) {
-                        const auto& bRec = tplBaseSched.records[ri];
-                        auto& cRec = run.schedule.records[ri];
-                        cRec.occurrenceId = bRec.occurrenceId;
-                        cRec.stationId = bRec.stationId;
-                        cRec.stopType = bRec.stopType;
-                        cRec.platform = bRec.platform;
-                        cRec.arrivalTime =
-                            bRec.arrivalTime
-                                ? std::optional<ServiceTime>(ServiceTime{
-                                      std::max<int64_t>(0, bRec.arrivalTime->seconds + offsetSec)})
-                                : std::nullopt;
-                        cRec.departureTime =
-                            bRec.departureTime
-                                ? std::optional<ServiceTime>(ServiceTime{
-                                      std::max<int64_t>(0, bRec.departureTime->seconds + offsetSec)})
-                                : std::nullopt;
-                        TimetableService::normalizeRecord(
-                            cRec, ri == 0, ri + 1 == tplBaseSched.records.size());
-                    }
-                    run.isTemplateOnly = false;
-                    run.baseTrainId = tplId;
-                    run.syncWithBase = true;
-                    run.baseTimeOffsetSeconds = offsetSec;
-                    {
-                        NimbyTrainSourceMeta meta;
-                        meta.scheduleId = item.scheduleId;
-                        meta.lineId = item.lineId;
-                        meta.legIndex = leg.legIndex;
-                        if (di < leg.plannedDispatches.size()) {
-                            const auto& dp = leg.plannedDispatches[di];
-                            meta.operatingGroupId = dp.operatingGroupId;
-                            meta.operatingEntryIndex = dp.operatingEntryIndex;
-                            meta.operatingStackedIndex = dp.operatingStackedIndex;
-                            meta.operatingOrderId = dp.operatingOrderId;
-                            meta.dispatchIndex = dp.dispatchIndex;
-                        } else {
-                            meta.dispatchIndex = static_cast<int>(di);
-                        }
-                        meta.importedTemplateCycleSec = std::max<int64_t>(0, item.cycleSeconds);
-                        meta.importedFirstDeparture = ServiceTime{std::max<int64_t>(0, offsetSec)};
-                        meta.importedStopBaselines = legBaselines;
-                        run.nimbySource = std::move(meta);
-                    }
-                    outRuns.push_back(std::move(run));
-                }
-            }
-        }
+    auto remapRoute = [&](TrainRoute& route) {
+        remapRouteSectionIds(route, actualSections, diffPlan.previewSectionNetById);
     };
 
     for (const auto& tItem : diffPlan.timetableItems) {
@@ -1292,15 +1274,9 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
             if (!plannedLine.routeValid || plannedLine.legs.empty()) continue;
 
             const TrainTypeID typeId = ensureTrainType(plannedLine);
-            std::vector<Train> newTpls;
-            std::vector<Train> newRuns;
-            buildTrainsForLine(plannedLine, typeId, {}, {}, newTpls, newRuns);
-            for (auto& tpl : newTpls) {
-                macro->addCommand(std::make_unique<CreateTrainCommand>(std::move(tpl)));
-            }
-            for (auto& run : newRuns) {
-                macro->addCommand(std::make_unique<CreateTrainCommand>(std::move(run)));
-            }
+            appendPlannedLineTrainCommands(
+                plannedLine, typeId, timetableOpts, trainAlloc, *macro, nullptr, nullptr,
+                remapRoute);
         } else if (tItem.category == SyncDiffCategory::Modified) {
             if (tItem.timetablePlanIndex >= diffPlan.timetablePlan.items.size()) continue;
             const auto& plannedLine = diffPlan.timetablePlan.items[tItem.timetablePlanIndex];
@@ -1309,8 +1285,9 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
             const TrainTypeID typeId = ensureTrainType(plannedLine);
             std::vector<Train> newTpls;
             std::vector<Train> newRuns;
-            buildTrainsForLine(plannedLine, typeId, tItem.matchedTemplateTrainIds,
-                               tItem.matchedDerivedTrainIds, newTpls, newRuns);
+            buildPlannedLineTrains(plannedLine, typeId, timetableOpts, trainAlloc, newTpls,
+                                   newRuns, tItem.matchedTemplateTrainIds,
+                                   tItem.matchedDerivedTrainIds, remapRoute);
 
             // 先删除多余的旧派生班次，再删除多余的旧模板
             for (std::size_t ri = newRuns.size(); ri < tItem.matchedDerivedTrainIds.size(); ++ri) {

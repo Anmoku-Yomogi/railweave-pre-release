@@ -75,10 +75,24 @@ railweave_apply_warnings(railweave_app)
 
 # 2b. Import 模块（纯 C++17：.nimbyrails5 存档路网与时刻表直读导入，零 Qt 依赖）
 add_library(railweave_import STATIC
+    src/import/NimbyBinaryUtils.cpp
+    src/import/NimbyBinaryUtils.h
+    src/import/NimbyImportCommon.cpp
+    src/import/NimbyImportCommon.h
+    src/import/NimbyRouteRemapper.cpp
+    src/import/NimbyRouteRemapper.h
+    src/import/NimbySaveRawParser.cpp
+    src/import/NimbySaveRawParser.h
     src/import/NimbySaveStationImporter.cpp
     src/import/NimbySaveStationImporter.h
     src/import/NimbySaveTimetableImporter.cpp
     src/import/NimbySaveTimetableImporter.h
+    src/import/NimbyStationLayoutPlanner.cpp
+    src/import/NimbyStationLayoutPlanner.h
+    src/import/NimbyTimetableBinaryParser.cpp
+    src/import/NimbyTimetableBinaryParser.h
+    src/import/NimbyTrackVoronoiBuilder.cpp
+    src/import/NimbyTrackVoronoiBuilder.h
     src/import/NimbyZstdCodec.cpp
     src/import/NimbyZstdCodec.h
     src/import/NimbySaveSyncDiff.cpp
@@ -99,50 +113,97 @@ find_package(Qt6 REQUIRED COMPONENTS Widgets)
 add_library(railweave_gui STATIC
     src/gui/AppSettings.cpp
     src/gui/AppSettings.h
-    src/gui/AssistDialogs.cpp
+    src/gui/AssistDialogUtils.h
     src/gui/AssistDialogs.h
+    src/gui/AssistFixDialog.cpp
+    src/gui/AssistFixDialog.h
+    src/gui/BatchGenerateTrainsDialog.cpp
+    src/gui/BatchGenerateTrainsDialog.h
     src/gui/DiagramCanvasWidget.cpp
     src/gui/DiagramCanvasWidget.h
     src/gui/Dialogs.cpp
     src/gui/Dialogs.h
-    src/gui/GraphicsItems.cpp
+    src/gui/FloatingPropertyDrawer.cpp
+    src/gui/FloatingPropertyDrawer.h
+    src/gui/GlobalConflictPanel.cpp
+    src/gui/GlobalConflictPanel.h
     src/gui/GraphicsItems.h
+    src/gui/GuiUtils.cpp
+    src/gui/GuiUtils.h
     src/gui/IconFactory.cpp
     src/gui/IconFactory.h
+    src/gui/LineBadgeGraphicsItem.cpp
+    src/gui/LineBadgeGraphicsItem.h
     src/gui/MainWindow.cpp
     src/gui/MainWindow.h
+    src/gui/MainWindowFloatingBars.cpp
+    src/gui/MainWindowMenus.cpp
+    src/gui/MainWindowProjectIo.cpp
+    src/gui/MeetingTableDialog.cpp
+    src/gui/MeetingTableDialog.h
     src/gui/MinimapWidget.cpp
     src/gui/MinimapWidget.h
     src/gui/NetworkScene.cpp
     src/gui/NetworkScene.h
+    src/gui/NetworkSceneContextMenu.cpp
+    src/gui/NetworkSceneCurveTools.cpp
+    src/gui/NetworkSceneLod.cpp
+    src/gui/NetworkSceneSnap.cpp
+    src/gui/NetworkSceneTools.cpp
     src/gui/NetworkView.cpp
     src/gui/NetworkView.h
     src/gui/NimbySaveExportDialog.cpp
     src/gui/NimbySaveExportDialog.h
     src/gui/NimbySaveImportDialog.cpp
     src/gui/NimbySaveImportDialog.h
+    src/gui/NimbySaveImportDialogTables.cpp
     src/gui/NimbySaveWatcher.cpp
     src/gui/NimbySaveWatcher.h
-    src/gui/Panels.cpp
     src/gui/Panels.h
     src/gui/QtSessionBridge.cpp
     src/gui/QtSessionBridge.h
+    src/gui/RenderFilterCache.cpp
+    src/gui/RenderOptions.h
     src/gui/RouteOverlay.cpp
     src/gui/RouteOverlay.h
     src/gui/RoutePanel.cpp
     src/gui/RoutePanel.h
+    src/gui/RunTimeCalibrationDialog.cpp
+    src/gui/RunTimeCalibrationDialog.h
     src/gui/SchedulingWorkbench.cpp
     src/gui/SchedulingWorkbench.h
+    src/gui/SchedulingWorkbenchAxisTable.cpp
+    src/gui/SchedulingWorkbenchDialogs.cpp
+    src/gui/SchedulingWorkbenchPlanPanel.cpp
+    src/gui/SecondaryManagerDrawer.cpp
+    src/gui/SecondaryManagerDrawer.h
+    src/gui/SectionGraphicsItem.cpp
+    src/gui/SectionGraphicsItem.h
+    src/gui/SettingsDialog.cpp
+    src/gui/SettingsDialog.h
+    src/gui/SignalBoxCanvasWidget.cpp
+    src/gui/SignalBoxCanvasWidget.h
     src/gui/SignalBoxEditorDialog.cpp
     src/gui/SignalBoxEditorDialog.h
+    src/gui/StationGraphicsItem.cpp
+    src/gui/StationGraphicsItem.h
     src/gui/StationSearchUtils.cpp
     src/gui/StationSearchUtils.h
+    src/gui/StationTimetablePage.cpp
+    src/gui/StationTimetablePage.h
     src/gui/TimetableEditorDialog.cpp
     src/gui/TimetableEditorDialog.h
-    src/gui/TrainPanels.cpp
+    src/gui/TrainFilterIndex.cpp
+    src/gui/TrainFilterIndex.h
+    src/gui/TrainNumberRangeDialog.cpp
+    src/gui/TrainNumberRangeDialog.h
     src/gui/TrainPanels.h
     src/gui/TrainPickerWidget.cpp
     src/gui/TrainPickerWidget.h
+    src/gui/TrainTypesPage.cpp
+    src/gui/TrainTypesPage.h
+    src/gui/TrainsPage.cpp
+    src/gui/TrainsPage.h
 )
 
 set_target_properties(railweave_gui PROPERTIES AUTOMOC ON)
@@ -178,7 +239,7 @@ add_test(NAME Phase2AppTests COMMAND phase2_app_tests)
 add_executable(phase2_gui_smoke_test tests/Phase2GuiSmokeTest.cpp)
 target_link_libraries(phase2_gui_smoke_test PRIVATE railweave_gui)
 target_compile_definitions(phase2_gui_smoke_test PRIVATE
-    RAILWEAVE_KYUSHU_SAMPLE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/samples/kyushu_station_lines.rwproj"
+    RAILWEAVE_KYUSHU_SAMPLE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/samples/kyushu_station_lines.ndproj"
 )
 railweave_apply_warnings(phase2_gui_smoke_test)
 add_test(NAME Phase2GuiSmokeTest COMMAND phase2_gui_smoke_test)

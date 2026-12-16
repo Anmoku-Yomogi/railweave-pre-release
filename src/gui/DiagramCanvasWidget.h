@@ -64,6 +64,7 @@ signals:
     void trainClicked(const QString& trainId);
     void trainDoubleClicked(const QString& trainId);
     void stationClicked(const QString& stationId);
+    void axisHopNetClicked(int displayRowIndex, const QPoint& globalPos);
     void hoveredInfoChanged(const QString& info);
     void trainNodeTimeDragged(const QString& trainId,
                               const QString& occurrenceId,

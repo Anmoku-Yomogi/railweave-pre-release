@@ -35,45 +35,33 @@ TraversalDirection traversalDirectionFor(const Section& sec,
     return TraversalDirection::EndToStart;
 }
 
+void populateAxisHopMetadata(const RailwayNetwork& net, DiagramAxis& axis, std::size_t k) {
+    const Section* sec = net.getSection(axis.sectionIds[k]);
+    auto& opposite = axis.oppositeSectionIds[k];
+    opposite.clear();
+    axis.hopIsBidirectionalSingleTrack[k] = sec && sec->direction == SectionDirection::Bidirectional;
+    if (!sec || axis.hopIsBidirectionalSingleTrack[k]) {
+        return;
+    }
+
+    // 其他网的区间由 includeOtherParallelNets 控制，不作为本跳的对向车道。
+    const auto& u = axis.occurrences[k].stationId;
+    const auto& v = axis.occurrences[k + 1].stationId;
+    for (const Section* cand : net.getSectionsBetween(v, u)) {
+        if (cand->id != sec->id && cand->sectionNetId == sec->sectionNetId &&
+            canSectionTraverse(*cand, v, u)) {
+            opposite.push_back(cand->id);
+        }
+    }
+    std::sort(opposite.begin(), opposite.end());
+}
+
 void populateAxisMetadata(const RailwayNetwork& net, DiagramAxis& axis) {
-    const std::size_t n = axis.occurrences.size();
-    const std::size_t hops = (n >= 2) ? (n - 1) : 0;
-    axis.hopIsBidirectionalSingleTrack.assign(hops, false);
-    axis.oppositeSectionIds.assign(hops, {});
-
+    const std::size_t hops = axis.sectionIds.size();
+    axis.hopIsBidirectionalSingleTrack.resize(hops);
+    axis.oppositeSectionIds.resize(hops);
     for (std::size_t k = 0; k < hops; ++k) {
-        const Section* sec = net.getSection(axis.sectionIds[k]);
-        const StationID& u = axis.occurrences[k].stationId;
-        const StationID& v = axis.occurrences[k + 1].stationId;
-
-        if (!sec) {
-            continue;
-        }
-        if (sec->direction == SectionDirection::Bidirectional) {
-            axis.hopIsBidirectionalSingleTrack[k] = true;
-            continue;
-        }
-
-        // 收集站对 (u, v) 上方向为 v -> u 的对向区间（优先同 SectionNet）
-        std::vector<SectionID> sameNetOpposite;
-        std::vector<SectionID> otherNetOpposite;
-        for (const Section* cand : net.getSectionsBetween(v, u)) {
-            if (!cand || cand->id == sec->id) {
-                continue;
-            }
-            if (canSectionTraverse(*cand, v, u)) {
-                if (cand->sectionNetId == sec->sectionNetId) {
-                    sameNetOpposite.push_back(cand->id);
-                } else {
-                    otherNetOpposite.push_back(cand->id);
-                }
-            }
-        }
-        std::sort(sameNetOpposite.begin(), sameNetOpposite.end());
-        std::sort(otherNetOpposite.begin(), otherNetOpposite.end());
-        auto& out = axis.oppositeSectionIds[k];
-        out.insert(out.end(), sameNetOpposite.begin(), sameNetOpposite.end());
-        out.insert(out.end(), otherNetOpposite.begin(), otherNetOpposite.end());
+        populateAxisHopMetadata(net, axis, k);
     }
 }
 
@@ -118,7 +106,9 @@ bool matchTrainHopToAxisHop(const DiagramAxis& axis,
         return false;
     }
     const auto& opp = axis.oppositeSectionIds[axisHopIdx];
-    if (std::find(opp.begin(), opp.end(), trainSecId) != opp.end()) {
+    // 目标网仅有反向单行区间时，纵轴本身即使用该区间。
+    if (trainSecId == axis.sectionIds[axisHopIdx] ||
+        std::find(opp.begin(), opp.end(), trainSecId) != opp.end()) {
         return true;
     }
     return opts.includeOtherParallelNets;
@@ -319,6 +309,50 @@ DiagramAxis DiagramService::invertAxis(const RailwayNetwork& net, const DiagramA
     return inv;
 }
 
+bool DiagramService::switchAxisHopSectionNet(const RailwayNetwork& net,
+                                             DiagramAxis& axis,
+                                             std::size_t hopIndex,
+                                             const SectionNetID& targetNetId) {
+    const auto hops = axis.sectionIds.size();
+    if (hopIndex >= hops || axis.occurrences.size() != hops + 1 ||
+        axis.directions.size() != hops || axis.hopIsBidirectionalSingleTrack.size() != hops ||
+        axis.oppositeSectionIds.size() != hops) {
+        return false;
+    }
+    const auto& u = axis.occurrences[hopIndex].stationId;
+    const auto& v = axis.occurrences[hopIndex + 1].stationId;
+    const Section* target = nullptr;
+    for (const Section* sec : net.getSectionsBetween(u, v)) {
+        if (sec->sectionNetId == targetNetId) {
+            target = sec;
+            if (canSectionTraverse(*sec, u, v)) {
+                break;
+            }
+        }
+    }
+    if (!target || target->id == axis.sectionIds[hopIndex]) {
+        return false;
+    }
+    axis.sectionIds[hopIndex] = target->id;
+    axis.directions[hopIndex] = traversalDirectionFor(*target, u, v);
+    populateAxisHopMetadata(net, axis, hopIndex);
+    return true;
+}
+
+std::size_t DiagramService::switchAxisAllParallelHopsToNet(const RailwayNetwork& net,
+                                                          DiagramAxis& axis,
+                                                          const SectionNetID& targetNetId) {
+    std::size_t changed = 0;
+    for (std::size_t k = 0; k < axis.sectionIds.size(); ++k) {
+        const auto* current = net.getSection(axis.sectionIds[k]);
+        if (current && current->sectionNetId != targetNetId &&
+            switchAxisHopSectionNet(net, axis, k, targetNetId)) {
+            ++changed;
+        }
+    }
+    return changed;
+}
+
 DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
                                                     const DiagramAxis& axis,
                                                     const DiagramRenderOptions& opts) {
@@ -378,6 +412,46 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
             row.nextHopHasOppositeTrack =
                 (i < axis.oppositeSectionIds.size()) &&
                 !axis.oppositeSectionIds[i].empty();
+            if (const auto* sec = net.getSection(axis.sectionIds[i])) {
+                row.nextHopSectionId = sec->id;
+                row.nextHopSectionNetId = sec->sectionNetId;
+                const auto* sectionNet = net.getSectionNet(sec->sectionNetId);
+                row.nextHopSectionNetName = sectionNet && !sectionNet->name.empty()
+                                                ? sectionNet->name : sec->sectionNetId;
+                for (const auto* other : net.getSectionsBetween(row.stationId,
+                                                                axis.occurrences[i + 1].stationId)) {
+                    if (other->sectionNetId != sec->sectionNetId) {
+                        row.nextHopHasParallelNets = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 折叠信号场仅影响展示，不改变投影和时刻表的物理索引。跨多跳时优先标示
+    // 可切换的实际区间，其次为非默认网。保留区间 ID 供画布点选时定位。
+    if (!opts.showSignalBoxes) {
+        auto priority = [](const DiagramStationRow& row) {
+            if (row.nextHopHasParallelNets) return 2;
+            if (row.nextHopSectionNetId == RailwayNetwork::kDefaultNetId) return 0;
+            return row.nextHopSectionNetId.empty() ? -1 : 1;
+        };
+        for (std::size_t k = 1; k < visibleIndices.size(); ++k) {
+            const auto start = visibleIndices[k - 1];
+            const auto end = visibleIndices[k];
+            auto& row = data.stationRows[start];
+            for (std::size_t j = start + 1; j < end; ++j) {
+                const auto& hop = data.stationRows[j];
+                // 多个平行区间同优先级时，倒置后仍指向原轴的首个可选区间。
+                if (priority(hop) > priority(row) ||
+                    (axis.inverted && hop.nextHopHasParallelNets && row.nextHopHasParallelNets)) {
+                    row.nextHopSectionId = hop.nextHopSectionId;
+                    row.nextHopSectionNetId = hop.nextHopSectionNetId;
+                    row.nextHopSectionNetName = hop.nextHopSectionNetName;
+                    row.nextHopHasParallelNets = hop.nextHopHasParallelNets;
+                }
+            }
         }
     }
 

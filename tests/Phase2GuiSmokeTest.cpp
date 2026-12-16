@@ -44,6 +44,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSpinBox>
+#include <QStyleOptionGraphicsItem>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTextEdit>
@@ -63,8 +64,91 @@ using namespace railweave::core;
 using namespace railweave::app;
 using namespace railweave::gui;
 
+static void testParallelStationShapes() {
+    QtSessionBridge bridge;
+    NetworkScene scene(&bridge);
+    scene.setRenderOptions(RenderOptions{});
+    const auto lid = bridge.activeLayoutId();
+    auto execute = [&](std::unique_ptr<EditorCommand> command) {
+        assert(bridge.execute(std::move(command), false).success);
+    };
+    execute(std::make_unique<CreateStationCommand>(
+        Station{"a", "甲站", "", 5, ""}, lid, Point2D{0, 0}));
+    execute(std::make_unique<CreateStationCommand>(
+        Station{"b", "乙信号场", "", 0, "", StationKind::SignalBox, {}}, lid, Point2D{200, 0}));
+    execute(std::make_unique<CreateStationCommand>(
+        Station{"c", "丙站", "", 5, ""}, lid, Point2D{0, 200}));
+    execute(std::make_unique<CreateSectionNetCommand>(SectionNet{"second", "第二复线网"}));
+
+    auto station = [&] { return scene.findStationItem("a"); };
+    for (int i = 0; i < 4; ++i) {
+        Section sec;
+        sec.id = sec.name = "track" + std::to_string(i);
+        sec.startStationId = "a";
+        sec.endStationId = "b";
+        sec.sectionNetId = i < 2 ? RailwayNetwork::kDefaultNetId : "second";
+        sec.direction = i % 2 == 0 ? SectionDirection::ForwardOnly : SectionDirection::BackwardOnly;
+        execute(std::make_unique<CreateSectionCommand>(sec, lid, -12.0 + 8.0 * i));
+        assert(station()->isPillShape() == (i >= 2));
+    }
+    assert(scene.findStationItem("b")->isSignalBox());
+    assert(!scene.findStationItem("b")->isPillShape());
+    assert(station()->pillHalfSpan() == 14.5 && station()->pillHalfSpan() > station()->radius());
+    assert(std::abs(std::abs(station()->pillAngleDeg()) - 90.0) < 1e-6);
+    assert(station()->boundingRect().contains(station()->shape().boundingRect()));
+    assert(station()->shape().contains(QPointF(0, 17)));
+    assert(station()->shape().contains(QPointF(0, -17)));
+    assert(!station()->shape().contains(QPointF(17, 0)));
+
+    auto render = [&](double zoom) {
+        QImage image(80, 80, QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.translate(40, 40);
+        painter.scale(zoom, zoom);
+        QStyleOptionGraphicsItem option;
+        station()->paint(&painter, &option, nullptr);
+        painter.end();
+        return image;
+    };
+    assert(qAlpha(render(1.0).pixel(40, 55)) > 0);
+    assert(qAlpha(render(0.4).pixel(40, 48)) > 0);
+    const auto overview = render(0.15);
+    assert(qAlpha(overview.pixel(40, 40)) > 0);
+    assert(qAlpha(overview.pixel(40, 48)) == 0);
+
+    auto opts = scene.renderOptions();
+    opts.hiddenNets.insert("second");
+    scene.setRenderOptions(opts);
+    assert(!station()->isPillShape() && station()->pillHalfSpan() == 0.0);
+    scene.setRenderOptions(RenderOptions{});
+    assert(station()->isPillShape());
+
+    for (const auto* id : {"track2", "track3"}) {
+        Section changed = *bridge.document().railwayNetwork.getSection(id);
+        changed.startStationId = "c";
+        execute(std::make_unique<ModifySectionCommand>(changed));
+    }
+    assert(!station()->isPillShape());
+    assert(bridge.undo().success && bridge.undo().success);
+    assert(station()->isPillShape());
+    for (int i = 0; i < 4; ++i) {
+        const auto id = "track" + std::to_string(i);
+        auto layout = bridge.activeLayout()->sectionLayouts.at(id);
+        layout.waypoints = {{50, 50}};
+        if (i == 3) layout.parallelOffset = 20.0;
+        execute(std::make_unique<ModifySectionLayoutCommand>(lid, id, layout));
+    }
+    assert(station()->pillHalfSpan() == 22.5);
+    assert(std::abs(station()->pillAngleDeg() - 135.0) < 1e-6);
+    assert(station()->shape().contains(QPointF(-16, 16)));
+    assert(station()->shape().contains(QPointF(16, -16)));
+    assert(station()->boundingRect().contains(station()->shape().boundingRect()));
+}
+
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
+    testParallelStationShapes();
 
     MainWindow win;
     win.show();
@@ -129,7 +213,7 @@ int main(int argc, char* argv[]) {
     const fs::path tempDir = fs::temp_directory_path() / "railweave_phase2_gui_smoke";
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
-    const QString projPath = QtSessionBridge::toQString((tempDir / "gui_smoke.rwproj").string());
+    const QString projPath = QtSessionBridge::toQString((tempDir / "gui_smoke.ndproj").string());
 
     assert(bridge->saveAs(projPath).success);
 
@@ -161,9 +245,9 @@ int main(int argc, char* argv[]) {
                .success);
     assert(winSample.scene()->sceneRect().contains(QPointF(30000.0, 5000.0)));
 
-    // 验证含日文/汉字的非 ASCII 路径存档（北海道鉄道.rwproj）可在主窗口正常打开
+    // 验证含日文/汉字的非 ASCII 路径存档（北海道鉄道.ndproj）可在主窗口正常打开
     const QString hokkaidoPath =
-        QFileInfo(kyushuPath).dir().filePath(QString::fromUtf8("saves/北海道鉄道.rwproj"));
+        QFileInfo(kyushuPath).dir().filePath(QString::fromUtf8("saves/北海道鉄道.ndproj"));
     if (QFileInfo::exists(hokkaidoPath)) {
         MainWindow winHokkaido;
         winHokkaido.show();
@@ -172,11 +256,11 @@ int main(int argc, char* argv[]) {
         assert(!winHokkaido.bridge()->document().railwayNetwork.sections().empty());
     }
 
-    // 确定性验证非 ASCII 路径（北海道鉄道_测试.rwproj）打开与同站对复线零偏移自动分离
+    // 确定性验证非 ASCII 路径（北海道鉄道_测试.ndproj）打开与同站对复线零偏移自动分离
     {
         const QString hkTestPath =
             QDir(QtSessionBridge::toQString(tempDir.string()))
-                .filePath(QString::fromUtf8("北海道鉄道_测试.rwproj"));
+                .filePath(QString::fromUtf8("北海道鉄道_测试.ndproj"));
         ProjectDocument hkDoc;
         NetworkLayout hkLay;
         hkLay.id = "lay_main";
@@ -1907,7 +1991,6 @@ int main(int argc, char* argv[]) {
 
         su->updateProjectEditorDefaults(QuickSectionType::DoubleTrack, 4);
         QApplication::processEvents();
-        assert(bu->document().hasSavedEditorDefaults);
         assert(bu->document().editorDefaults.defaultBranchSectionType ==
                DefaultBranchSectionType::DoubleTrack);
         assert(bu->document().editorDefaults.defaultNewStationLevel == 4);
@@ -1933,7 +2016,7 @@ int main(int argc, char* argv[]) {
         }
 
         const QString savedProjPath =
-            QtSessionBridge::toQString((tempDir / "editor_defaults.rwproj").string());
+            QtSessionBridge::toQString((tempDir / "editor_defaults.ndproj").string());
         assert(bu->saveAs(savedProjPath).success);
 
         // 变更全局偏好后再加载存档，验证存档自带默认类型与默认等级覆盖全局设置并自动恢复
@@ -2122,10 +2205,12 @@ int main(int argc, char* argv[]) {
             assert(nimbyDlg.includePlannedTracksCheck() != nullptr);
             assert(nimbyDlg.importTrackWaypointsCheck() != nullptr);
             assert(nimbyDlg.autoCreateSignalBoxesCheck() != nullptr);
+            assert(nimbyDlg.splitMultiTrackCheckBox() != nullptr);
             assert(nimbyDlg.importTrackSectionsCheck()->isChecked());
             assert(!nimbyDlg.includePlannedTracksCheck()->isChecked());
             assert(nimbyDlg.importTrackWaypointsCheck()->isChecked());
             assert(nimbyDlg.autoCreateSignalBoxesCheck()->isChecked());
+            assert(nimbyDlg.splitMultiTrackCheckBox()->isChecked());
 
             assert(nimbyDlg.importTimetablesCheck() != nullptr);
             assert(nimbyDlg.splitRoundTripsCheck() != nullptr);

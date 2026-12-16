@@ -49,7 +49,7 @@ enum class WorkspaceMode {
     Scheduling = 1
 };
 
-/// RailWeave 铁路网络与列车排图综合编辑器主窗口（双独立工作台模式：线路图编辑 + 列车排图与运行图）。
+/// NetDia 铁路网络与列车排图综合编辑器主窗口（双独立工作台模式：线路图编辑 + 列车排图与运行图）。
 class MainWindow : public QMainWindow {
     Q_OBJECT
 

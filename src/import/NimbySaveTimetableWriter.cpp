@@ -1,5 +1,6 @@
 #include "import/NimbySaveTimetableWriter.h"
 
+#include "import/NimbyBinaryUtils.h"
 #include "import/NimbySaveStationImporter.h"
 #include "import/NimbyZstdCodec.h"
 
@@ -24,17 +25,32 @@ namespace railweave::import {
 namespace {
 
 using namespace railweave::core;
+using binary::IntFieldSpan;
+using binary::ScheduleHeadRecord;
+using binary::encodeUvarint;
+using binary::findScheduleHeads;
+using binary::kMaxIntervalSeconds;
+using binary::kMaxTimeSeconds;
+using binary::kOffsetGroupCount;
+using binary::kOrderParamCount;
+using binary::kTypeLine;
+using binary::kTypeSchedule;
+using binary::kTypeStation;
+using binary::kTypeTrain;
+using binary::pathFromUtf8;
+using binary::readFileBytes;
+using binary::scanOperatingGroupsWithSpans;
+using binary::toHexId;
+using binary::toPublicOperatingGroup;
+using binary::tryReadF32LE;
+using binary::tryReadTypedObjectId;
+using binary::tryReadUvarint;
 
-constexpr uint64_t kTypeStation = 0x2ULL;
-constexpr uint64_t kTypeLine = 0x4ULL;
-constexpr uint64_t kTypeTrain = 0x5ULL;
-constexpr uint64_t kTypeSchedule = 0x6ULL;
+using InternalOperatingEntry = binary::ParsedOperatingEntry;
+using InternalOffsetDistribution = binary::ParsedOperatingDistribution;
+using InternalOperatingGroup = binary::ParsedOperatingGroup;
 
 constexpr uint64_t kMaxStopTimeHalf = 7200ULL;
-constexpr int64_t kMaxTimeSeconds = 172800;
-constexpr int64_t kMaxIntervalSeconds = 86400;
-constexpr std::size_t kOrderParamCount = 8;
-constexpr std::size_t kOffsetGroupCount = 10;
 
 constexpr std::array<uint8_t, 8> kInheritMode = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
@@ -43,15 +59,9 @@ constexpr std::array<uint8_t, 8> kManualMode = {
     0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x02
 };
 
-std::string toHexId(uint64_t ident) {
-    std::ostringstream oss;
-    oss << "0x" << std::hex << std::nouppercase << ident;
-    return oss.str();
-}
-
 std::string normalizePathForCompare(const std::string& utf8Path) {
     std::error_code ec;
-    fs::path p = fs::u8path(utf8Path);
+    fs::path p = pathFromUtf8(utf8Path);
     fs::path canon = fs::weakly_canonical(p, ec);
     if (ec) {
         canon = p.lexically_normal();
@@ -70,257 +80,14 @@ bool pathsReferToSameFile(const std::string& pathA, const std::string& pathB) {
         return false;
     }
     std::error_code ec;
-    const fs::path pA = fs::u8path(pathA);
-    const fs::path pB = fs::u8path(pathB);
+    const fs::path pA = pathFromUtf8(pathA);
+    const fs::path pB = pathFromUtf8(pathB);
     if (fs::exists(pA, ec) && !ec && fs::exists(pB, ec) && !ec) {
         if (fs::equivalent(pA, pB, ec) && !ec) {
             return true;
         }
     }
     return normalizePathForCompare(pathA) == normalizePathForCompare(pathB);
-}
-
-bool readFileBytes(const std::string& utf8Path,
-                   std::vector<uint8_t>& outBytes,
-                   std::string& errorMessage) {
-    outBytes.clear();
-    std::ifstream ifs(fs::u8path(utf8Path), std::ios::binary | std::ios::ate);
-    if (!ifs.is_open()) {
-        errorMessage = "无法打开存档文件: " + utf8Path;
-        return false;
-    }
-    const std::streamsize sz = ifs.tellg();
-    if (sz <= 0) {
-        errorMessage = "存档文件为空或读取失败: " + utf8Path;
-        return false;
-    }
-    ifs.seekg(0, std::ios::beg);
-    outBytes.resize(static_cast<std::size_t>(sz));
-    if (!ifs.read(reinterpret_cast<char*>(outBytes.data()), sz)) {
-        outBytes.clear();
-        errorMessage = "读取存档字节流失败: " + utf8Path;
-        return false;
-    }
-    return true;
-}
-
-std::vector<uint8_t> encodeUvarint(uint64_t value) {
-    std::vector<uint8_t> out;
-    out.reserve(10);
-    do {
-        uint8_t byte = static_cast<uint8_t>(value & 0x7FULL);
-        value >>= 7;
-        if (value != 0ULL) {
-            byte |= 0x80U;
-        }
-        out.push_back(byte);
-    } while (value != 0ULL);
-    return out;
-}
-
-bool tryReadUvarint(const uint8_t* raw,
-                    std::size_t size,
-                    std::size_t offset,
-                    uint64_t& valueOut,
-                    std::size_t& nextOffsetOut,
-                    std::size_t maxBytes = 10) {
-    uint64_t val = 0;
-    unsigned int shift = 0;
-    for (std::size_t k = 0; k < maxBytes; ++k) {
-        if (offset + k >= size) {
-            return false;
-        }
-        const uint8_t b = raw[offset + k];
-        if (shift >= 64 || (shift == 63 && b > 1)) {
-            return false;
-        }
-        val |= static_cast<uint64_t>(b & 0x7FULL) << shift;
-        if (b < 0x80) {
-            valueOut = val;
-            nextOffsetOut = offset + k + 1;
-            return true;
-        }
-        shift += 7;
-    }
-    return false;
-}
-
-bool isValidUtf8NoCtrl(const uint8_t* bytes, std::size_t len) {
-    std::size_t i = 0;
-    while (i < len) {
-        const uint8_t c = bytes[i];
-        if (c < 0x80) {
-            if (c < 0x20 && c != '\t') {
-                return false;
-            }
-            ++i;
-            continue;
-        }
-        std::size_t extra = 0;
-        uint32_t cp = 0;
-        if ((c & 0xE0) == 0xC0) {
-            extra = 1;
-            cp = c & 0x1F;
-            if (cp < 2) return false;
-        } else if ((c & 0xF0) == 0xE0) {
-            extra = 2;
-            cp = c & 0x0F;
-        } else if ((c & 0xF8) == 0xF0) {
-            extra = 3;
-            cp = c & 0x07;
-        } else {
-            return false;
-        }
-        if (i + extra >= len) {
-            return false;
-        }
-        for (std::size_t j = 1; j <= extra; ++j) {
-            const uint8_t cc = bytes[i + j];
-            if ((cc & 0xC0) != 0x80) {
-                return false;
-            }
-            cp = (cp << 6) | (cc & 0x3F);
-        }
-        if (extra == 2 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) {
-            return false;
-        }
-        if (extra == 3 && (cp < 0x10000 || cp > 0x10FFFF)) {
-            return false;
-        }
-        i += extra + 1;
-    }
-    return true;
-}
-
-bool tryReadName(const uint8_t* raw,
-                 std::size_t size,
-                 std::size_t offset,
-                 std::size_t minLen,
-                 std::size_t maxLen,
-                 std::string& nameOut,
-                 std::size_t& nextOffsetOut) {
-    uint64_t len = 0;
-    std::size_t afterLen = 0;
-    if (!tryReadUvarint(raw, size, offset, len, afterLen, 4)) {
-        return false;
-    }
-    if (len < minLen || len > maxLen || afterLen + len > size) {
-        return false;
-    }
-    if (!isValidUtf8NoCtrl(raw + afterLen, static_cast<std::size_t>(len))) {
-        return false;
-    }
-    nameOut.assign(reinterpret_cast<const char*>(raw + afterLen), static_cast<std::size_t>(len));
-    nextOffsetOut = afterLen + static_cast<std::size_t>(len);
-    return true;
-}
-
-bool tryReadTypedId(const uint8_t* raw,
-                    std::size_t size,
-                    std::size_t offset,
-                    uint64_t expectedType,
-                    uint64_t& idOut,
-                    std::size_t& nextOffsetOut) {
-    if (offset + 8 > size || raw[offset + 7] != expectedType) {
-        return false;
-    }
-    uint64_t val = 0;
-    std::size_t nxt = 0;
-    if (!tryReadUvarint(raw, size, offset, val, nxt, 10)) {
-        return false;
-    }
-    if ((val & 1ULL) != 0ULL || (nxt - offset) != 8) {
-        return false;
-    }
-    const uint64_t ident = val >> 1;
-    if ((ident & 0xFFFFULL) > 0x100ULL) {
-        return false;
-    }
-    if ((ident >> 48) != expectedType || (ident & ((1ULL << 48) - 1ULL)) == 0ULL) {
-        return false;
-    }
-    idOut = ident;
-    nextOffsetOut = nxt;
-    return true;
-}
-
-bool tryReadNameAfterId(const uint8_t* raw,
-                        std::size_t size,
-                        std::size_t offset,
-                        std::string& nameOut,
-                        std::size_t& nextOffsetOut,
-                        int skipMax = 2) {
-    std::size_t p = offset;
-    for (int s = 0; s <= skipMax; ++s) {
-        if (tryReadName(raw, size, p, 2, 80, nameOut, nextOffsetOut)) {
-            return true;
-        }
-        uint64_t tmp = 0;
-        std::size_t nxt = 0;
-        if (!tryReadUvarint(raw, size, p, tmp, nxt, 10) || nxt == p) {
-            break;
-        }
-        p = nxt;
-    }
-    return false;
-}
-
-bool tryReadF32(const uint8_t* raw, std::size_t size, std::size_t offset, float& outVal) {
-    if (offset + 4 > size) {
-        return false;
-    }
-    float v = 0.0f;
-    std::memcpy(&v, raw + offset, sizeof(float));
-    if (!std::isfinite(v)) {
-        return false;
-    }
-    outVal = v;
-    return true;
-}
-
-struct ScheduleHeadRecord {
-    std::size_t pos = 0;
-    uint64_t id = 0;
-    std::string name;
-    std::size_t nameEnd = 0;
-};
-
-void findScheduleHeads(const uint8_t* raw,
-                       std::size_t size,
-                       std::vector<ScheduleHeadRecord>& outAllHeads,
-                       std::vector<ScheduleHeadRecord>& outDedupHeads) {
-    outAllHeads.clear();
-    outDedupHeads.clear();
-    if (size < 12) return;
-
-    std::unordered_set<uint64_t> seenIds;
-    std::size_t i = 0;
-    while (i + 12 < size) {
-        if (raw[i + 7] != kTypeSchedule) {
-            ++i;
-            continue;
-        }
-        uint64_t ident = 0;
-        std::size_t afterId = 0;
-        std::string name;
-        std::size_t nameEnd = 0;
-        if (tryReadTypedId(raw, size, i, kTypeSchedule, ident, afterId) &&
-            tryReadNameAfterId(raw, size, afterId, name, nameEnd, 2)) {
-            ScheduleHeadRecord rec{i, ident, std::move(name), nameEnd};
-            outAllHeads.push_back(rec);
-            if (seenIds.insert(ident).second) {
-                outDedupHeads.push_back(std::move(rec));
-            }
-            i = afterId;
-            continue;
-        }
-        ++i;
-    }
-    auto byPos = [](const ScheduleHeadRecord& a, const ScheduleHeadRecord& b) {
-        return a.pos < b.pos;
-    };
-    std::sort(outAllHeads.begin(), outAllHeads.end(), byPos);
-    std::sort(outDedupHeads.begin(), outDedupHeads.end(), byPos);
 }
 
 struct ByteSpanEdit {
@@ -401,7 +168,7 @@ std::vector<NimbyInspectedStopField> findStopTimeFields(const uint8_t* raw,
         }
         float distance = 0.0f;
         float speed = 0.0f;
-        if (!tryReadF32(raw, end, i, distance) || !tryReadF32(raw, end, i + 4, speed)) {
+        if (!tryReadF32LE(raw, end, i, distance) || !tryReadF32LE(raw, end, i + 4, speed)) {
             ++i;
             continue;
         }
@@ -445,9 +212,9 @@ std::optional<NimbyInspectedStopField> findDefaultStopTimeInRange(const uint8_t*
         float cruise = 0.0f;
         float accel = 0.0f;
         float brake = 0.0f;
-        if (!tryReadF32(raw, end, i, cruise) ||
-            !tryReadF32(raw, end, i + 5, accel) ||
-            !tryReadF32(raw, end, i + 10, brake)) {
+        if (!tryReadF32LE(raw, end, i, cruise) ||
+            !tryReadF32LE(raw, end, i + 5, accel) ||
+            !tryReadF32LE(raw, end, i + 10, brake)) {
             continue;
         }
         if (!(cruise >= 0.5f && cruise < 1500.0f) ||
@@ -459,7 +226,7 @@ std::optional<NimbyInspectedStopField> findDefaultStopTimeInRange(const uint8_t*
         if (refPos + 8 < end && raw[refPos + 7] == kTypeTrain) {
             uint64_t tid = 0;
             std::size_t afterRef = 0;
-            if (tryReadTypedId(raw, end, refPos, kTypeTrain, tid, afterRef)) {
+            if (tryReadTypedObjectId(raw, end, refPos, kTypeTrain, tid, afterRef)) {
                 uint64_t half = 0;
                 std::size_t afterDef = 0;
                 if (tryReadUvarint(raw, end, afterRef, half, afterDef, 10) &&
@@ -497,7 +264,7 @@ std::optional<NimbyInspectedStopField> findDefaultStopTimeInRange(const uint8_t*
         }
         uint64_t tid = 0;
         std::size_t afterRef = 0;
-        if (tryReadTypedId(raw, end, i, kTypeTrain, tid, afterRef)) {
+        if (tryReadTypedObjectId(raw, end, i, kTypeTrain, tid, afterRef)) {
             uint64_t half = 0;
             std::size_t afterDef = 0;
             if (tryReadUvarint(raw, end, afterRef, half, afterDef, 10) &&
@@ -576,245 +343,8 @@ bool checkLineTimingRoundtripIdentity(const std::vector<uint8_t>& raw,
 }
 
 // ============================================================================
-// 作用域 B：OperatingGroup 扫描（含精确字段 Span）
+// 作用域 B：OperatingGroup 扫描与 roundtrip_identity（扫描复用 NimbyBinaryUtils）
 // ============================================================================
-
-struct IntFieldSpan {
-    std::size_t off = 0;
-    std::size_t length = 0;
-    uint64_t raw = 0;
-};
-
-struct InternalOperatingEntry {
-    std::string lineId;
-    IntFieldSpan timeField;
-    IntFieldSpan daysField;
-    IntFieldSpan offsetGroupField;
-    IntFieldSpan sequenceField;
-    IntFieldSpan lineField;
-    std::array<IntFieldSpan, kOrderParamCount> paramFields{};
-    std::vector<InternalOperatingEntry> stackedEntries;
-
-    int64_t timeSeconds() const { return static_cast<int64_t>(timeField.raw / 2ULL); }
-    uint8_t daysMask() const { return static_cast<uint8_t>(daysField.raw >> 1); }
-    int offsetGroupIndex() const { return static_cast<int>(offsetGroupField.raw >> 1); }
-    int64_t orderId() const { return static_cast<int64_t>(sequenceField.raw >> 1); }
-    std::optional<int> repeatCount() const {
-        if (paramFields[0].raw == 0ULL) return std::nullopt;
-        return static_cast<int>(paramFields[0].raw / 2ULL);
-    }
-    bool repeatIsMax() const { return paramFields[0].raw == 0ULL; }
-};
-
-struct InternalOffsetDistribution {
-    int groupIndex = 0;
-    IntFieldSpan modeField;
-    IntFieldSpan fixedIntervalField;
-    IntFieldSpan manualDurationField;
-    IntFieldSpan durationLineField;
-    std::string durationLineId;
-
-    int mode() const { return static_cast<int>(modeField.raw); }
-    int64_t fixedIntervalSeconds() const {
-        return static_cast<int64_t>(fixedIntervalField.raw / 2ULL);
-    }
-    int64_t manualDurationSeconds() const {
-        return static_cast<int64_t>(manualDurationField.raw / 2ULL);
-    }
-};
-
-struct InternalOperatingGroup {
-    std::string scheduleId;
-    std::string scheduleName;
-    std::string groupName;
-    std::size_t recordStart = 0;
-    std::size_t groupStart = 0;
-    IntFieldSpan countField;
-    std::vector<InternalOperatingEntry> entries;
-    std::vector<InternalOffsetDistribution> distributions;
-};
-
-bool readIntField(const uint8_t* raw,
-                  std::size_t size,
-                  std::size_t& p,
-                  IntFieldSpan& out,
-                  std::size_t maxBytes = 10) {
-    uint64_t val = 0;
-    std::size_t nxt = 0;
-    if (!tryReadUvarint(raw, size, p, val, nxt, maxBytes)) {
-        return false;
-    }
-    out = IntFieldSpan{p, nxt - p, val};
-    p = nxt;
-    return true;
-}
-
-bool parseOperatingEntryWithSpansAt(const uint8_t* raw,
-                                    std::size_t size,
-                                    std::size_t start,
-                                    bool allowStacked,
-                                    InternalOperatingEntry& outEntry,
-                                    int& outStackedCount,
-                                    std::size_t& outEnd) {
-    std::size_t p = start;
-    InternalOperatingEntry ent;
-    if (!readIntField(raw, size, p, ent.timeField) ||
-        !readIntField(raw, size, p, ent.daysField) ||
-        !readIntField(raw, size, p, ent.offsetGroupField) ||
-        !readIntField(raw, size, p, ent.sequenceField)) {
-        return false;
-    }
-    if (ent.timeField.raw > static_cast<uint64_t>(kMaxTimeSeconds) * 2ULL) return false;
-    if ((ent.daysField.raw & 1ULL) != 0ULL) return false;
-    const uint64_t daysMask = ent.daysField.raw >> 1;
-    if (daysMask < 1ULL || daysMask > 0x7FULL) return false;
-    if ((ent.offsetGroupField.raw & 1ULL) != 0ULL ||
-        (ent.offsetGroupField.raw >> 1) >= kOffsetGroupCount) {
-        return false;
-    }
-    if (ent.sequenceField.raw == 0ULL || (ent.sequenceField.raw & 1ULL) != 0ULL) return false;
-
-    const std::size_t lineStart = p;
-    uint64_t lineId = 0;
-    if (!tryReadTypedId(raw, size, p, kTypeLine, lineId, p)) {
-        return false;
-    }
-    ent.lineId = toHexId(lineId);
-    ent.lineField = IntFieldSpan{lineStart, p - lineStart, lineId * 2ULL};
-
-    for (std::size_t k = 0; k < kOrderParamCount; ++k) {
-        if (!readIntField(raw, size, p, ent.paramFields[k])) {
-            return false;
-        }
-    }
-    if ((ent.paramFields[0].raw & 1ULL) != 0ULL || ent.paramFields[0].raw > 200ULL) return false;
-    if (ent.paramFields[1].raw > 1ULL) return false;
-    if (ent.paramFields[2].raw != 0ULL && ent.paramFields[2].raw != 2ULL &&
-        ent.paramFields[2].raw != 4ULL) {
-        return false;
-    }
-    for (std::size_t k = 3; k <= 5; ++k) {
-        const uint64_t v = ent.paramFields[k].raw;
-        if (v < 1ULL || (v != 1ULL && (v & 1ULL) != 0ULL)) {
-            return false;
-        }
-    }
-    if (ent.paramFields[6].raw > 2ULL || ent.paramFields[7].raw > 32ULL) return false;
-    if (!allowStacked && ent.paramFields[7].raw != 0ULL) return false;
-
-    outStackedCount = static_cast<int>(ent.paramFields[7].raw);
-    outEntry = std::move(ent);
-    outEnd = p;
-    return true;
-}
-
-bool parseOperatingGroupWithSpansAt(const uint8_t* raw,
-                                    std::size_t size,
-                                    std::size_t groupStart,
-                                    const ScheduleHeadRecord& sched,
-                                    InternalOperatingGroup& outGroup) {
-    std::string groupName;
-    std::size_t p = 0;
-    if (!tryReadName(raw, size, groupStart, 1, 80, groupName, p)) {
-        return false;
-    }
-    IntFieldSpan countField;
-    if (!readIntField(raw, size, p, countField, 4) ||
-        countField.raw < 1ULL || countField.raw > 32ULL) {
-        return false;
-    }
-
-    std::vector<InternalOperatingEntry> entries;
-    entries.reserve(static_cast<std::size_t>(countField.raw));
-    for (uint64_t ei = 0; ei < countField.raw; ++ei) {
-        InternalOperatingEntry ent;
-        int stackedCount = 0;
-        if (!parseOperatingEntryWithSpansAt(raw, size, p, true, ent, stackedCount, p)) {
-            return false;
-        }
-        ent.stackedEntries.reserve(static_cast<std::size_t>(stackedCount));
-        for (int si = 0; si < stackedCount; ++si) {
-            InternalOperatingEntry child;
-            int childStacked = 0;
-            if (!parseOperatingEntryWithSpansAt(raw, size, p, false, child, childStacked, p)) {
-                return false;
-            }
-            ent.stackedEntries.push_back(std::move(child));
-        }
-        entries.push_back(std::move(ent));
-    }
-
-    std::vector<InternalOffsetDistribution> dists;
-    dists.reserve(kOffsetGroupCount);
-    for (std::size_t gi = 0; gi < kOffsetGroupCount; ++gi) {
-        InternalOffsetDistribution d;
-        d.groupIndex = static_cast<int>(gi);
-        if (!readIntField(raw, size, p, d.modeField, 4) ||
-            !readIntField(raw, size, p, d.fixedIntervalField, 10) ||
-            !readIntField(raw, size, p, d.manualDurationField, 10) ||
-            !readIntField(raw, size, p, d.durationLineField, 10)) {
-            return false;
-        }
-        if (d.modeField.raw != 0ULL && d.modeField.raw != 2ULL && d.modeField.raw != 4ULL) {
-            return false;
-        }
-        if ((d.fixedIntervalField.raw & 1ULL) != 0ULL ||
-            (d.manualDurationField.raw & 1ULL) != 0ULL) {
-            return false;
-        }
-        if (std::max(d.fixedIntervalField.raw, d.manualDurationField.raw) >
-            static_cast<uint64_t>(kMaxIntervalSeconds) * 2ULL) {
-            return false;
-        }
-        if (d.durationLineField.raw != 0ULL) {
-            if ((d.durationLineField.raw & 1ULL) != 0ULL) return false;
-            const uint64_t ident = d.durationLineField.raw >> 1;
-            if ((ident >> 48) != kTypeLine || (ident & ((1ULL << 48) - 1ULL)) == 0ULL) {
-                return false;
-            }
-            d.durationLineId = toHexId(ident);
-        }
-        dists.push_back(std::move(d));
-    }
-
-    // 重要放宽规则：仅当 mode == 4 (line-duration) 时要求 duration_line_id != 0；
-    // mode == 0 (fixed) 与 mode == 2 (manual-duration) 允许保留 duration_line_id == 0。
-    if (dists[0].durationLineField.raw == 0ULL && dists[0].modeField.raw == 4ULL) {
-        return false;
-    }
-
-    outGroup = InternalOperatingGroup{};
-    outGroup.scheduleId = toHexId(sched.id);
-    outGroup.scheduleName = sched.name;
-    outGroup.groupName = std::move(groupName);
-    outGroup.recordStart = sched.pos;
-    outGroup.groupStart = groupStart;
-    outGroup.countField = countField;
-    outGroup.entries = std::move(entries);
-    outGroup.distributions = std::move(dists);
-    return true;
-}
-
-std::vector<InternalOperatingGroup> scanOperatingGroups(const uint8_t* raw, std::size_t size) {
-    std::vector<ScheduleHeadRecord> allHeads;
-    std::vector<ScheduleHeadRecord> dedupHeads;
-    findScheduleHeads(raw, size, allHeads, dedupHeads);
-
-    std::vector<InternalOperatingGroup> out;
-    for (std::size_t hi = 0; hi < allHeads.size(); ++hi) {
-        const auto& head = allHeads[hi];
-        const std::size_t nextHeadPos = (hi + 1 < allHeads.size()) ? allHeads[hi + 1].pos : size;
-        const std::size_t scanLimit = std::min(nextHeadPos, head.nameEnd + std::size_t(256));
-        for (std::size_t q = head.nameEnd; q < scanLimit; ++q) {
-            InternalOperatingGroup grp;
-            if (parseOperatingGroupWithSpansAt(raw, size, q, head, grp)) {
-                out.push_back(std::move(grp));
-                break;
-            }
-        }
-    }
-    return out;
-}
 
 bool checkOperatingGroupRoundtripIdentity(const std::vector<uint8_t>& raw,
                                           const InternalOperatingGroup& grp,
@@ -856,50 +386,6 @@ bool checkOperatingGroupRoundtripIdentity(const std::vector<uint8_t>& raw,
         return false;
     }
     return true;
-}
-
-NimbyRawOperatingEntry toPublicOperatingEntry(const InternalOperatingEntry& e) {
-    NimbyRawOperatingEntry out;
-    out.lineId = e.lineId;
-    out.timeSeconds = e.timeSeconds();
-    out.daysMask = e.daysMask();
-    out.offsetGroupIndex = e.offsetGroupIndex();
-    out.repeatCount = e.repeatCount();
-    out.repeatIsMax = e.repeatIsMax();
-    out.timingEvent = static_cast<int>(e.paramFields[2].raw);
-    out.enterSelector = static_cast<int>(e.paramFields[3].raw);
-    out.exitSelector = static_cast<int>(e.paramFields[4].raw);
-    out.timingSelector = static_cast<int>(e.paramFields[5].raw);
-    out.continueIntoNext = (e.paramFields[1].raw != 0ULL);
-    out.orderId = e.orderId();
-    out.stackedEntries.reserve(e.stackedEntries.size());
-    for (const auto& ch : e.stackedEntries) {
-        out.stackedEntries.push_back(toPublicOperatingEntry(ch));
-    }
-    return out;
-}
-
-NimbyRawOperatingGroup toPublicOperatingGroup(const InternalOperatingGroup& g) {
-    NimbyRawOperatingGroup out;
-    out.scheduleId = g.scheduleId;
-    out.scheduleName = g.scheduleName;
-    out.groupName = g.groupName;
-    out.entries.reserve(g.entries.size());
-    for (const auto& e : g.entries) {
-        out.entries.push_back(toPublicOperatingEntry(e));
-    }
-    out.distributions.reserve(g.distributions.size());
-    for (const auto& d : g.distributions) {
-        out.distributions.push_back(NimbyRawOffsetDistribution{
-            d.mode(),
-            d.fixedIntervalSeconds(),
-            d.manualDurationSeconds(),
-            d.durationLineId});
-    }
-    if (!out.distributions.empty()) {
-        out.primaryDurationLineId = out.distributions[0].durationLineId;
-    }
-    return out;
 }
 
 // ============================================================================
@@ -1177,7 +663,7 @@ NimbySaveTimetableWriter::inspectOperatingGroupsFromSave(const std::string& save
     if (!decompressZstdFrame(fileBytes.data() + frameOff, fileBytes.size() - frameOff, raw, err)) {
         return OperationResult<std::vector<NimbyRawOperatingGroup>>::fail("DECOMPRESS_FAILED", err);
     }
-    auto internalGroups = scanOperatingGroups(raw.data(), raw.size());
+    auto internalGroups = scanOperatingGroupsWithSpans(raw.data(), raw.size());
     std::vector<NimbyRawOperatingGroup> out;
     out.reserve(internalGroups.size());
     for (const auto& g : internalGroups) {
@@ -1259,7 +745,7 @@ NimbyWriteBackPlan NimbySaveTimetableWriter::buildWriteBackPlan(
     }
 
     const auto lineTimings = scanLineTimings(raw0.data(), raw0.size());
-    const auto opGroups = scanOperatingGroups(raw0.data(), raw0.size());
+    const auto opGroups = scanOperatingGroupsWithSpans(raw0.data(), raw0.size());
 
     std::unordered_map<std::string, const InternalLineTiming*> lineBySchedId;
     for (const auto& lt : lineTimings) {
@@ -1686,7 +1172,7 @@ NimbyWriteBackResult NimbySaveTimetableWriter::writeTimetableToNewSave(
     }
 
     const auto lines0 = scanLineTimings(raw0.data(), raw0.size());
-    const auto groups0 = scanOperatingGroups(raw0.data(), raw0.size());
+    const auto groups0 = scanOperatingGroupsWithSpans(raw0.data(), raw0.size());
 
     std::unordered_map<std::string, const InternalLineTiming*> line0ById;
     for (const auto& lt : lines0) {
@@ -2033,7 +1519,7 @@ NimbyWriteBackResult NimbySaveTimetableWriter::writeTimetableToNewSave(
     }
 
     const auto lines2 = scanLineTimings(raw2.data(), raw2.size());
-    const auto groups2 = scanOperatingGroups(raw2.data(), raw2.size());
+    const auto groups2 = scanOperatingGroupsWithSpans(raw2.data(), raw2.size());
     if (lines2.size() != lines0.size() || groups2.size() != groups0.size()) {
         std::ostringstream msg;
         msg << "底层扫描计数漂移: lineTimings " << lines0.size() << "->" << lines2.size()

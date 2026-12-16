@@ -1,5 +1,7 @@
 #include "gui/RouteOverlay.h"
 
+#include "gui/GuiUtils.h"
+
 #include <QBrush>
 #include <QFont>
 #include <QFontMetricsF>
@@ -18,16 +20,6 @@
 namespace railweave::gui {
 
 namespace {
-
-QPointF unitNormal(const QPointF& a, const QPointF& b) {
-    const double dx = b.x() - a.x();
-    const double dy = b.y() - a.y();
-    const double len = std::hypot(dx, dy);
-    if (len < 1e-6) {
-        return QPointF(0.0, -1.0);
-    }
-    return QPointF(-dy / len, dx / len);
-}
 
 void configureNonInteractive(QGraphicsObject* item, qreal zValue) {
     item->setZValue(zValue);

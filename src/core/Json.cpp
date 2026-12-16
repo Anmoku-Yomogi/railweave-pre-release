@@ -529,13 +529,6 @@ const JsonArray& JsonValue::asArray() const {
     return emptyArray();
 }
 
-JsonArray& JsonValue::mutableArray() {
-    if (!isArray()) {
-        data_ = JsonArray{};
-    }
-    return std::get<JsonArray>(data_);
-}
-
 const JsonObject& JsonValue::asObject() const {
     if (const auto* o = std::get_if<JsonObject>(&data_)) {
         return *o;
