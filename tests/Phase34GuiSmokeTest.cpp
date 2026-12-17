@@ -4,6 +4,8 @@
 #include "core/Data.h"
 #include "gui/AppSettings.h"
 #include "gui/MainWindow.h"
+#include "gui/SettingsDialog.h"
+#include "gui/SignalBoxEditorDialog.h"
 #include "gui/NetworkScene.h"
 #include "gui/Panels.h"
 #include "gui/QtSessionBridge.h"
@@ -15,6 +17,8 @@
 #include "logic/TimetableService.h"
 
 #include <QApplication>
+#include <QCheckBox>
+#include <QSettings>
 #include <QComboBox>
 #include <QListWidget>
 #include <QPushButton>
@@ -34,6 +38,10 @@ using namespace railweave::logic;
 int main(int argc, char* argv[]) {
     qputenv("QT_QPA_PLATFORM", QByteArray("offscreen"));
     QApplication app(argc, argv);
+    QTemporaryDir settingsDir;
+    assert(settingsDir.isValid());
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
 
     MainWindow win;
     win.show();
@@ -89,6 +97,47 @@ int main(int argc, char* argv[]) {
     makeSec("sec_BC1", RailwayNetwork::kDefaultNetId, "st_B", "st_C", 0.0);
     makeSec("sec_BC2", "net_branch", "st_B", "st_C", 14.0);
     makeSec("sec_CD", RailwayNetwork::kDefaultNetId, "st_C", "st_D", 0.0);
+
+    {
+        auto& preferences = AppSettings::instance();
+        assert(!preferences.defaultAllowSignalBoxTurnback());
+        auto* bridge = win.bridge();
+        auto station = *bridge->document().railwayNetwork.getStation("st_C");
+        auto allowButton = [](SignalBoxEditorDialog& dialog) -> QPushButton* {
+            for (auto* button : dialog.findChildren<QPushButton*>()) {
+                if (button->text() == QStringLiteral("允许复线折返")) return button;
+            }
+            return nullptr;
+        };
+        SignalBoxEditorDialog ordinary(bridge, "st_C");
+        assert(ordinary.allowedTransitionCount() == 6 && allowButton(ordinary)->isEnabled());
+        station.kind = StationKind::SignalBox;
+        station.level = 0;
+        station.forbiddenTransitions = {{"sec_BC1", "sec_CD"}};
+        assert(bridge->execute(std::make_unique<ModifyStationCommand>(station), false).success);
+        SignalBoxEditorDialog blocked(bridge, "st_C");
+        assert(blocked.allowedTransitionCount() == 3 && !allowButton(blocked)->isEnabled());
+        blocked.toggleTransition("sec_BC1", "sec_BC2");
+        assert(blocked.currentForbiddenTransitions() == station.forbiddenTransitions);
+        SettingsDialog settings(&win, nullptr, &bridge->document().editorDefaults);
+        assert(!settings.selectedAllowSignalBoxTurnback());
+        settings.allowSignalBoxTurnbackCheck()->setChecked(true);
+        assert(QMetaObject::invokeMethod(&settings, "onSaveClicked", Qt::DirectConnection));
+        assert(settings.result() == QDialog::Accepted && preferences.defaultAllowSignalBoxTurnback());
+        SettingsDialog fromProject(&win, nullptr, &bridge->document().editorDefaults);
+        assert(!fromProject.selectedAllowSignalBoxTurnback());
+        win.scene()->updateProjectEditorDefaults(settings.selectedBranchSectionType(),
+            settings.selectedDefaultNewStationLevel(), settings.selectedAllowSignalBoxTurnback());
+        assert(bridge->document().railwayNetwork.allowSignalBoxTurnback());
+        SignalBoxEditorDialog enabled(bridge, "st_C");
+        assert(enabled.allowedTransitionCount() == 5 && allowButton(enabled)->isEnabled());
+        MainWindow fresh;
+        assert(fresh.bridge()->document().editorDefaults.allowSignalBoxTurnback);
+        assert(fresh.bridge()->document().railwayNetwork.allowSignalBoxTurnback());
+        assert(bridge->undo().success && !bridge->document().railwayNetwork.allowSignalBoxTurnback());
+        assert(bridge->undo().success && !bridge->document().railwayNetwork.getStation("st_C")->isSignalBox());
+        preferences.setDefaultAllowSignalBoxTurnback(false);
+    }
 
     const std::size_t layoutStationCountBefore =
         win.bridge()->activeLayout()->stationLayouts.size();

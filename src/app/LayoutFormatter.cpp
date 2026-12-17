@@ -924,7 +924,16 @@ std::unique_ptr<EditorCommand> LayoutFormatter::buildAutoLayoutLabelsCommand(
         const Point2D p1{itB->second.pos.x + nrm.x * scl.parallelOffset,
                          itB->second.pos.y + nrm.y * scl.parallelOffset};
 
-        if (scl.controlPoints.empty()) {
+        if (!scl.waypoints.empty()) {
+            Point2D prev = p0;
+            for (const auto& wp : scl.waypoints) {
+                const Point2D cur{wp.x + nrm.x * scl.parallelOffset,
+                                  wp.y + nrm.y * scl.parallelOffset};
+                segments.push_back({prev, cur, sec->startStationId, sec->endStationId});
+                prev = cur;
+            }
+            segments.push_back({prev, p1, sec->startStationId, sec->endStationId});
+        } else if (scl.controlPoints.empty()) {
             segments.push_back(Segment2D{p0, p1, sec->startStationId, sec->endStationId});
         } else if (scl.controlPoints.size() == 1) {
             const Point2D ctrl{(p0.x + p1.x) * 0.5 + scl.controlPoints[0].x,

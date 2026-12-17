@@ -39,7 +39,9 @@ bool MainWindow::confirmDiscardIfDirty() {
 
 void MainWindow::onNewProject() {
     if (!confirmDiscardIfDirty()) return;
-    bridge_->newProject();
+    app::ProjectSession fresh;
+    AppSettings::instance().initializeProjectDefaults(fresh.mutableDocumentUnchecked());
+    bridge_->session().loadDocument(std::move(fresh.mutableDocumentUnchecked()), false);
     secondaryDrawer_->setValidationResults({});
     propertyDrawer_->dismiss();
     view_->resetZoom100();

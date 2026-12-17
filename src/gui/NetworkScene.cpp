@@ -8,9 +8,50 @@
 #include <QGraphicsView>
 #include <QTimer>
 #include <algorithm>
+#include <deque>
 #include <unordered_set>
 
 namespace railweave::gui {
+
+class CrossingOverpassOverlayItem final : public QGraphicsItem {
+public:
+    explicit CrossingOverpassOverlayItem(NetworkScene& scene) : owner_(scene) {
+        setZValue(2.2);
+        setAcceptedMouseButtons(Qt::NoButton);
+        setFlag(ItemIsSelectable, false);
+        setAcceptHoverEvents(false);
+    }
+
+    void sync(const std::vector<CrossingOverpassPatch>& patches) {
+        QRectF bounds;
+        for (const auto& patch : patches) bounds |= patch.sceneBounds;
+        if (bounds != bounds_) prepareGeometryChange();
+        bounds_ = bounds;
+        patches_ = patches;
+        update();
+    }
+
+    QRectF boundingRect() const override { return bounds_; }
+    QPainterPath shape() const override { return {}; }
+    void paint(QPainter* painter, const QStyleOptionGraphicsItem* option, QWidget*) override {
+        for (bool casing : {true, false}) {
+            for (const auto& patch : patches_) {
+                if (auto* item = owner_.findSectionItem(patch.upperSectionId))
+                    item->paintPathSnippet(painter, option, patch.startFraction, patch.endFraction, casing);
+            }
+        }
+    }
+
+private:
+    NetworkScene& owner_;
+    QRectF bounds_;
+    std::vector<CrossingOverpassPatch> patches_;
+};
+
+int NetworkScene::crossingOverpassCount() const {
+    return static_cast<int>(ensureFilterCache().crossingOverpasses.size());
+}
+
 
 namespace {
 // 区间事件到达时模型已更新，保留旧端点以便换端、删除时同时刷新原车站。
@@ -20,7 +61,103 @@ void rememberEndpoints(SectionGraphicsItem* item, const core::Section& sec) {
     item->setData(kSectionEndpoints, QStringList{QtSessionBridge::toQString(sec.startStationId),
                                                  QtSessionBridge::toQString(sec.endStationId)});
 }
+
+// 反向搜索时交换进出区间，仍按列车实际运行方向校验联锁。
+void collectReach(const core::RailwayNetwork& net, const core::StationID& start,
+                  int maxHops, bool reverse, std::unordered_map<core::SectionID, int>& hops) {
+    struct State {
+        const core::Station* node;
+        const core::Section* section;
+        int depth;
+        int consecutive;
+    };
+    std::deque<State> queue;
+    using Cost = std::pair<int, int>;
+    std::unordered_map<const core::Station*, std::unordered_map<const core::Section*, Cost>> seen;
+    auto other = [](const core::Section& sec, const core::StationID& id) -> const core::StationID& {
+        return sec.startStationId == id ? sec.endStationId : sec.startStationId;
+    };
+    auto advance = [&](const core::StationID& from, const core::Section* sec, int depth, int run) {
+        const auto* next = net.getStation(other(*sec, from));
+        if (!next) return;
+        auto [it, inserted] = hops.emplace(sec->id, depth + 1);
+        if (!inserted) it->second = std::min(it->second, depth + 1);
+        // 每连续穿过六个信号场后，下一节点按普通跳数计费。
+        const bool freePass = next->isSignalBox() && run < 6;
+        const Cost cost = freePass ? Cost{depth, run + 1} : Cost{depth + 1, 0};
+        if (cost.first >= maxHops) return;
+        auto [best, fresh] = seen[next].emplace(sec, cost);
+        if (!fresh && best->second <= cost) return;
+        best->second = cost;
+        queue.push_back({next, sec, cost.first, cost.second});
+    };
+    for (const auto* sec : net.getConnectedSections(start)) {
+        if (reverse ? net.canSectionEnterStation(*sec, start)
+                    : net.canSectionLeaveStation(*sec, start)) {
+            advance(start, sec, 0, 0);
+        }
+    }
+    while (!queue.empty()) {
+        const auto [node, edge, depth, run] = queue.front();
+        queue.pop_front();
+        if (seen.at(node).at(edge) != Cost{depth, run}) continue;
+        const auto& id = node->id;
+        for (const auto* sec : net.getConnectedSections(id)) {
+            if (other(*sec, id) == other(*edge, id)) continue;
+            if (!net.isNodeTransitionAllowed(id, reverse ? sec->id : edge->id,
+                                             reverse ? edge->id : sec->id, false)) continue;
+            advance(id, sec, depth, run);
+        }
+    }
+}
 }  // namespace
+
+void NetworkScene::refreshStationReach() {
+    int limit = 0;
+    std::unordered_map<core::SectionID, int> hops;
+    if (bridge_ && !renderOptions_.highlightedLineId && !renderOptions_.highlightedNetId) {
+        const auto ids = selectedStationIds();
+        if (ids.size() == 1 && selectedSectionIds().empty()) {
+            const auto& net = bridge_->document().railwayNetwork;
+            if (const auto* station = net.getStation(ids.front())) {
+                limit = stationReachHighlightMaxHops(*station);
+                collectReach(net, station->id, limit, false, hops);
+                collectReach(net, station->id, limit, true, hops);
+            }
+        }
+    }
+    if (!limit && !stationReachMaxHops_) return;
+    const auto& meta = ensureFilterCache().sectionRenderMeta;
+    std::vector<std::pair<core::SectionID,int>> primaryHops;
+    for (const auto& [id, hop] : hops) {
+        auto it = meta.find(id);
+        if (it != meta.end() && it->second.isMergedSecondary)
+            primaryHops.emplace_back(it->second.mergedMateId, hop);
+    }
+    for (const auto& [id, hop] : primaryHops) {
+        auto [it, inserted] = hops.emplace(id, hop);
+        if (!inserted) it->second = std::min(it->second, hop);
+    }
+    // 仅进入或退出单选时需要给全图切换柔化状态。
+    if (!limit || !stationReachMaxHops_) {
+        for (auto* item : sectionItems_) {
+            if (!hops.count(item->sectionId())) item->setReachHighlight(0, limit != 0);
+        }
+    } else {
+        for (const auto& [id, _] : stationReachHops_) {
+            if (hops.count(id)) continue;
+            if (auto* item = findSectionItem(id)) item->setReachHighlight(0, true);
+        }
+    }
+    for (const auto& [id, hop] : hops) {
+        if (auto* item = findSectionItem(id)) {
+            item->setReachHighlight(1.0 - 0.65 * (hop - 1) / (limit - 1), false);
+        }
+    }
+    stationReachHops_ = std::move(hops);
+    stationReachMaxHops_ = limit;
+    if (crossingOverlay_) crossingOverlay_->update();
+}
 
 NetworkScene::NetworkScene(QtSessionBridge* bridge, QObject* parent)
     : QGraphicsScene(parent),
@@ -66,6 +203,7 @@ NetworkScene::~NetworkScene() {
     clearTransientPreviews();
     stationItems_.clear();
     sectionItems_.clear();
+    sectionCasingItems_.clear();
     cpHandles_.clear();
     clear();
 }
@@ -73,11 +211,12 @@ NetworkScene::~NetworkScene() {
 const RenderFilterCache& NetworkScene::ensureFilterCache() const {
     if (filterCacheDirty_) {
         if (bridge_) {
-            filterCache_ = buildRenderFilterCache(bridge_->document(), renderOptions_);
+            filterCache_ = buildRenderFilterCache(bridge_->document(), renderOptions_, bridge_->activeLayout());
         } else {
             filterCache_ = RenderFilterCache{};
         }
         filterCacheDirty_ = false;
+        if (crossingOverlay_) crossingOverlay_->sync(filterCache_.crossingOverpasses);
     }
     return filterCache_;
 }
@@ -120,6 +259,7 @@ void NetworkScene::setRenderOptions(const RenderOptions& opts) {
         }
     }
 
+    refreshStationReach();
     const bool badgesNeedRebuild =
         oldOpts.showLineNames != renderOptions_.showLineNames ||
         oldOpts.coloringMode != renderOptions_.coloringMode ||
@@ -226,12 +366,15 @@ void NetworkScene::selectEntities(const std::vector<core::StationID>& stationIds
         }
     }
     refreshControlPointHandles();
+    refreshStationReach();
     blocker.unblock();
     emit entitySelectionChanged();
 }
 
 void NetworkScene::rebuildFromActiveLayout() {
     ++fullRebuildCount_;
+    stationReachHops_.clear();
+    stationReachMaxHops_ = 0;
     lastSelectedStationIds_.clear();
     clearTransientPreviews();
     if (routeOverlay_) {
@@ -244,9 +387,14 @@ void NetworkScene::rebuildFromActiveLayout() {
     cpHandles_.clear();
 
     QSignalBlocker blocker(this);
-    clear();
+    transferOverlays_.clear();
     stationItems_.clear();
     sectionItems_.clear();
+    sectionCasingItems_.clear();
+    crossingOverlay_ = nullptr;
+    clear();
+    crossingOverlay_ = new CrossingOverpassOverlayItem(*this);
+    addItem(crossingOverlay_);
     lineBadgeItems_.clear();
 
     if (!bridge_) return;
@@ -268,13 +416,11 @@ void NetworkScene::rebuildFromActiveLayout() {
     for (const auto& [secId, scl] : layout->sectionLayouts) {
         const core::Section* sec = doc.railwayNetwork.getSection(secId);
         if (!sec) continue;
-        auto* item = new SectionGraphicsItem(secId, this);
+        auto* item = createSectionItem(secId);
         rememberEndpoints(item, *sec);
-        addItem(item);
         const QPointF p0 = stationCurrentPos(sec->startStationId);
         const QPointF p1 = stationCurrentPos(sec->endStationId);
         item->syncFromModel(doc, *layout, renderOptions_, filterCache, p0, p1);
-        sectionItems_.insert(QtSessionBridge::toQString(secId), item);
     }
 
     rebuildLineBadges();
@@ -290,7 +436,7 @@ void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events
     if (!bridge_) return;
     const core::LayoutID activeId = bridge_->activeLayoutId();
 
-    bool fullRebuild = false;
+    bool defaultsChanged = false;
     bool layoutModified = false;
     bool overlayDirty = false;
     bool filterCacheInvalid = false;
@@ -321,13 +467,12 @@ void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events
                 break;
             case core::DataChangedEvent::EntityType::Line:
             case core::DataChangedEvent::EntityType::SectionNet:
-                filterCacheInvalid = true;
-                fullRebuild = true;
-                break;
             case core::DataChangedEvent::EntityType::StationLevelConfig:
-                fullRebuild = true;
+                filterCacheInvalid = true;
+                layoutModified = true;
                 break;
             case core::DataChangedEvent::EntityType::ProjectDefaults: {
+                defaultsChanged = true;
                 const auto& ed = bridge_->document().editorDefaults;
                 setBranchSectionType(fromCoreBranchSectionType(ed.defaultBranchSectionType));
                 setDefaultNewStationLevel(ed.defaultNewStationLevel);
@@ -342,80 +487,44 @@ void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events
 
     if (filterCacheInvalid) {
         invalidateFilterCache();
-    }
-
-    if (layoutModified && !fullRebuild) {
-        bool canSyncInPlace = false;
-        const core::NetworkLayout* layout = bridge_->activeLayout();
-        if (layout) {
-            const auto& doc = bridge_->document();
-            int validStations = 0;
-            bool stationsMatch = true;
-            for (const auto& [sid, sl] : layout->stationLayouts) {
-                (void)sl;
-                if (!doc.railwayNetwork.getStation(sid)) continue;
-                ++validStations;
-                if (!stationItems_.contains(QtSessionBridge::toQString(sid))) {
-                    stationsMatch = false;
-                    break;
-                }
-            }
-            if (stationsMatch && validStations == stationItems_.size()) {
-                int validSections = 0;
-                bool sectionsMatch = true;
-                for (const auto& [secId, scl] : layout->sectionLayouts) {
-                    (void)scl;
-                    if (!doc.railwayNetwork.getSection(secId)) continue;
-                    ++validSections;
-                    if (!sectionItems_.contains(QtSessionBridge::toQString(secId))) {
-                        sectionsMatch = false;
-                        break;
-                    }
-                }
-                if (sectionsMatch && validSections == sectionItems_.size()) {
-                    canSyncInPlace = true;
-                }
+        if (!layoutModified) {
+            // 无公共端点的邻线也可能开始或解除避让。只同步路径变化的图元。
+            const auto previous = std::move(filterCache_.sectionRenderMeta);
+            const auto& current = ensureFilterCache().sectionRenderMeta;
+            for (const auto& [id, meta] : current) {
+                const auto old = previous.find(id);
+                if (old == previous.end() || old->second.avoidedVisualPoints != meta.avoidedVisualPoints)
+                    dirtySections.insert(id);
             }
         }
-
-        if (canSyncInPlace) {
-            const auto& doc = bridge_->document();
-            const RenderFilterCache& filterCache = ensureFilterCache();
-            for (auto it = stationItems_.begin(); it != stationItems_.end(); ++it) {
-                if (auto* item = it.value()) {
-                    item->syncFromModel(doc, *layout, renderOptions_, filterCache);
-                }
-            }
-            for (auto it = sectionItems_.begin(); it != sectionItems_.end(); ++it) {
-                if (auto* item = it.value()) {
-                    const core::Section* sec = doc.railwayNetwork.getSection(item->sectionId());
-                    if (!sec) {
-                        item->setVisible(false);
-                        continue;
-                    }
-                    const QPointF p0 = stationCurrentPos(sec->startStationId);
-                    const QPointF p1 = stationCurrentPos(sec->endStationId);
-                    rememberEndpoints(item, *sec);
-                    item->syncFromModel(doc, *layout, renderOptions_, filterCache, p0, p1);
-                }
-            }
-            refreshControlPointHandles();
-            rebuildLineBadges();
-            syncRouteOverlay();
-            updateDynamicSceneRect();
-            refreshAdaptiveLodNow();
-            update();
-            return;
-        }
-        fullRebuild = true;
     }
 
-    if (fullRebuild) {
-        // 尽量保留当前选中集合
-        const auto selSt = selectedStationIds();
-        const auto selSec = selectedSectionIds();
-        rebuildFromActiveLayout();
-        selectEntities(selSt, selSec);
+    if (layoutModified) {
+        // 布局增删与区间命令会一同到达。原位同步并保留未删除图元及选区。
+        const auto* layout = bridge_->activeLayout();
+        if (!layout) return;
+        // 先移除已消失的图元，再按布局顺序同步，避免复制整张图的 ID 集合。
+        for (auto* item : stationItems_) {
+            if (!layout->stationLayouts.count(item->stationId())) dirtyStations.insert(item->stationId());
+        }
+        for (auto* item : sectionItems_) {
+            if (!layout->sectionLayouts.count(item->sectionId())) dirtySections.insert(item->sectionId());
+        }
+        for (const auto& id : dirtySections) {
+            if (!layout->sectionLayouts.count(id)) syncSingleSection(id);
+        }
+        for (const auto& id : dirtyStations) {
+            if (!layout->stationLayouts.count(id)) syncSingleStation(id);
+        }
+        for (const auto& [id, _] : layout->stationLayouts) syncSingleStation(id);
+        for (const auto& [id, _] : layout->sectionLayouts) syncSingleSection(id);
+        refreshStationReach();
+        refreshControlPointHandles();
+        rebuildLineBadges();
+        syncRouteOverlay();
+        updateDynamicSceneRect();
+        refreshAdaptiveLodNow();
+        update();
         return;
     }
 
@@ -432,7 +541,10 @@ void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events
         }
     }
     for (const auto& sid : endpoints) {
-        if (!dirtyStations.count(sid)) syncSingleStation(sid);
+        if (!dirtyStations.count(sid)) {
+            syncSingleStation(sid);
+            syncConnectedSectionsForStation(sid);
+        }
     }
     for (const auto& sid : dirtyStations) {
         syncSingleStation(sid);
@@ -441,6 +553,7 @@ void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events
     for (const auto& secId : dirtySections) {
         syncSingleSection(secId);
     }
+    if (defaultsChanged || !dirtyStations.empty() || !dirtySections.empty()) refreshStationReach();
     if (!dirtyStations.empty() || !dirtySections.empty()) {
         rebuildLineBadges();
     }
@@ -531,6 +644,18 @@ void NetworkScene::syncSingleStation(const core::StationID& id) {
     ensureSceneCoversRect(QRectF(existing->pos(), QSizeF(1.0, 1.0)), 1500.0);
 }
 
+SectionGraphicsItem* NetworkScene::createSectionItem(const core::SectionID& id) {
+    const auto key = QtSessionBridge::toQString(id);
+    auto* item = new SectionGraphicsItem(id, this);
+    auto* casing = new SectionCasingGraphicsItem(*item);
+    item->setCasingItem(casing);
+    addItem(casing);
+    addItem(item);
+    sectionCasingItems_.insert(key, casing);
+    sectionItems_.insert(key, item);
+    return item;
+}
+
 void NetworkScene::syncSingleSection(const core::SectionID& id) {
     if (!bridge_) return;
     const core::NetworkLayout* layout = bridge_->activeLayout();
@@ -544,6 +669,8 @@ void NetworkScene::syncSingleSection(const core::SectionID& id) {
 
     if (!shouldExist) {
         if (existing) {
+            existing->setCasingItem(nullptr);
+            delete sectionCasingItems_.take(key);
             removeItem(existing);
             sectionItems_.remove(key);
             delete existing;
@@ -552,9 +679,8 @@ void NetworkScene::syncSingleSection(const core::SectionID& id) {
     }
 
     if (!existing) {
-        existing = new SectionGraphicsItem(id, this);
-        addItem(existing);
-        sectionItems_.insert(key, existing);
+        existing = createSectionItem(id);
+        existing->setReachHighlight(0, stationReachMaxHops_ != 0);
     }
     rememberEndpoints(existing, *sec);
     existing->syncFromModel(bridge_->document(), *layout, renderOptions_, ensureFilterCache(),
@@ -609,6 +735,7 @@ void NetworkScene::ensureSceneCoversRect(const QRectF& target, double margin) {
 }
 
 void NetworkScene::onSceneSelectionChanged() {
+    refreshStationReach();
     refreshControlPointHandles();
     const auto selSt = selectedStationIds();
     std::unordered_set<core::StationID> currentSelected(selSt.begin(), selSt.end());

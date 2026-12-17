@@ -66,7 +66,7 @@ public:
     const import::NimbySyncDiffPlan& currentSyncDiffPlan() const { return diffPlan_; }
     QTabWidget* tabWidget() const { return tabs_; }
     QDoubleSpinBox* scaleMultiplierSpin() const { return spnScaleMultiplier_; }
-    QDoubleSpinBox* minSpacingSpin() const { return spnMinSpacing_; }
+    QCheckBox* autoLayoutLabelsCheck() const { return chkAutoLayoutLabels_; }
     QCheckBox* autoInferLevelCheck() const { return chkAutoInferLevel_; }
     QCheckBox* importTrackSectionsCheck() const { return chkImportTrackSections_; }
     QCheckBox* includePlannedTracksCheck() const { return chkIncludePlannedTracks_; }
@@ -156,7 +156,7 @@ private:
     // 选项卡 1：车站与轨道拓扑
     QDoubleSpinBox* spnScaleMultiplier_ = nullptr;
     QDoubleSpinBox* spnTargetSpacing_ = nullptr;
-    QDoubleSpinBox* spnMinSpacing_ = nullptr;
+    QCheckBox* chkAutoLayoutLabels_ = nullptr;
     QCheckBox* chkAutoSplitAlias_ = nullptr;
     QCheckBox* chkAutoAlignExisting_ = nullptr;
     QCheckBox* chkSkipUnnamed_ = nullptr;

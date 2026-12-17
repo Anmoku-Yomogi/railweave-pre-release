@@ -1,4 +1,5 @@
 #include "app/Commands.h"
+#include "app/LayoutFormatter.h"
 #include "app/TrainCommands.h"
 
 #include <algorithm>
@@ -830,6 +831,25 @@ bool MoveStationLabelCommand::mergeWith(const EditorCommand* other) {
     return true;
 }
 
+AutoLayoutStationLabelsCommand::AutoLayoutStationLabelsCommand(
+    LayoutID layoutId, std::vector<StationID> targetStationIds)
+    : layoutId_(std::move(layoutId)), targetStationIds_(std::move(targetStationIds)) {}
+
+OperationResult<void> AutoLayoutStationLabelsCommand::execute(ProjectDocument& doc) {
+    if (!moves_) {
+        moves_ = LayoutFormatter::buildAutoLayoutLabelsCommand(doc, layoutId_, targetStationIds_);
+    }
+    if (!moves_) return OperationResult<void>::ok();
+    auto result = moves_->execute(doc);
+    events_ = moves_->events();
+    undoEvents_ = moves_->undoEvents();
+    return result;
+}
+
+OperationResult<void> AutoLayoutStationLabelsCommand::undo(ProjectDocument& doc) {
+    return moves_ ? moves_->undo(doc) : OperationResult<void>::ok();
+}
+
 BatchMoveStationLabelsCommand::BatchMoveStationLabelsCommand(
     LayoutID layoutId,
     std::vector<std::pair<StationID, Offset2D>> moves,
@@ -973,6 +993,7 @@ OperationResult<void> ModifyProjectEditorDefaultsCommand::execute(ProjectDocumen
     }
     oldDefaults_ = doc.editorDefaults;
     doc.editorDefaults = newDefaults_;
+    doc.railwayNetwork.setAllowSignalBoxTurnback(doc.editorDefaults.allowSignalBoxTurnback);
     events_ = {{DataChangedEvent::EntityType::ProjectDefaults,
                 DataChangedEvent::ChangeType::Modified, "editorDefaults"}};
     undoEvents_ = events_;
@@ -981,6 +1002,7 @@ OperationResult<void> ModifyProjectEditorDefaultsCommand::execute(ProjectDocumen
 
 OperationResult<void> ModifyProjectEditorDefaultsCommand::undo(ProjectDocument& doc) {
     doc.editorDefaults = oldDefaults_;
+    doc.railwayNetwork.setAllowSignalBoxTurnback(doc.editorDefaults.allowSignalBoxTurnback);
     return OperationResult<void>::ok();
 }
 

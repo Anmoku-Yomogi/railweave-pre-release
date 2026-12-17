@@ -178,7 +178,8 @@ void NetworkScene::syncEditorDefaultsFromDocument() {
 }
 
 void NetworkScene::updateProjectEditorDefaults(QuickSectionType branchType,
-                                               int defaultStationLevel) {
+                                               int defaultStationLevel,
+                                               std::optional<bool> allowSignalBoxTurnback) {
     const int clampedLvl =
         std::clamp(defaultStationLevel, core::StationLevelConfig::kMinLevel,
                    core::StationLevelConfig::kMaxLevel);
@@ -188,7 +189,11 @@ void NetworkScene::updateProjectEditorDefaults(QuickSectionType branchType,
     setDefaultNewStationLevel(clampedLvl);
     if (!bridge_) return;
 
-    core::ProjectEditorDefaults nextDefaults;
+    auto nextDefaults = bridge_->document().editorDefaults;
+    if (allowSignalBoxTurnback) {
+        nextDefaults.allowSignalBoxTurnback = *allowSignalBoxTurnback;
+        AppSettings::instance().setDefaultAllowSignalBoxTurnback(*allowSignalBoxTurnback);
+    }
     nextDefaults.defaultBranchSectionType = toCoreBranchSectionType(branchType);
     nextDefaults.defaultNewStationLevel = clampedLvl;
     if (bridge_->document().editorDefaults != nextDefaults) {
@@ -534,15 +539,26 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
                 }
                 const auto curSelSt = selectedStationIds();
                 if (!onCpHandle && curSelSt.size() >= 2) {
-                    if (auto* secItem = sectionItemAt(event->scenePos())) {
-                        const core::Section* sec =
-                            bridge_->document().railwayNetwork.getSection(secItem->sectionId());
-                        std::unordered_set<core::StationID> selSet(curSelSt.begin(), curSelSt.end());
-                        const bool touchesSelection =
-                            secItem->isSelected() ||
-                            (sec && (selSet.count(sec->startStationId) > 0 ||
-                                     selSet.count(sec->endStationId) > 0));
-                        if (touchesSelection) {
+                    std::unordered_set<core::StationID> selSet(curSelSt.begin(), curSelSt.end());
+                    SectionGraphicsItem* secItem = nullptr;
+                    const core::Section* sec = nullptr;
+                    for (auto* it : items(event->scenePos())) {
+                        if (it->type() != SectionGraphicsItem::Type) continue;
+                        auto* candItem = static_cast<SectionGraphicsItem*>(it);
+                        const core::Section* candSec =
+                            bridge_->document().railwayNetwork.getSection(candItem->sectionId());
+                        const bool touches =
+                            candItem->isSelected() ||
+                            (candSec && (selSet.count(candSec->startStationId) > 0 ||
+                                         selSet.count(candSec->endStationId) > 0));
+                        if (touches) {
+                            secItem = candItem;
+                            sec = candSec;
+                            break;
+                        }
+                    }
+                    if (secItem) {
+                        {
                             auto isLockedSt = [this](const core::StationID& sid) {
                                 if (!bridge_ || !bridge_->activeLayout()) return false;
                                 auto it = bridge_->activeLayout()->stationLayouts.find(sid);

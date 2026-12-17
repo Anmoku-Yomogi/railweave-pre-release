@@ -3,6 +3,7 @@
 #include "core/Data.h"
 
 #include <QPointF>
+#include <QRectF>
 #include <algorithm>
 #include <cmath>
 #include <optional>
@@ -11,6 +12,11 @@
 #include <vector>
 
 namespace railweave::gui {
+
+inline int stationReachHighlightMaxHops(const core::Station& station) {
+    if (station.isSignalBox()) return 2;
+    return station.level >= 10 ? 8 : 2 + std::max(0, station.level) / 2;
+}
 
 enum class StationVisualTier {
     T1_Hub = 1,
@@ -134,7 +140,34 @@ struct RenderOptions {
 };
 
 /// 预建渲染筛选与线路归属索引缓存（单次 O(L × |line|) 构建，供批量 syncFromModel 达到 O(1) 查找）。
+enum class TrackVisualKind { MergedDoubleTrack, SingleBidirectional, SingleOneWay };
+
+struct SectionRenderMeta {
+    TrackVisualKind visualKind = TrackVisualKind::SingleBidirectional;
+    bool isMergedSecondary = false;
+    core::SectionID mergedMateId;
+    double mergedCenterOffset = 0.0;
+    std::vector<core::LineID> visibleLineIds;
+    std::vector<QPointF> avoidedVisualPoints; // 已包含同站对偏移，按本区间起终点排序
+    double baseWidth() const { return visualKind == TrackVisualKind::MergedDoubleTrack ? 7.6 : 3.8; }
+    double renderWidth(double bands) const {
+        if (bands < 2) return baseWidth();
+        return bands * (visualKind == TrackVisualKind::MergedDoubleTrack
+            ? std::clamp(std::max(3.4, 7.8 / bands * 1.15), 2.6, 4.6)
+            : std::clamp(std::max(2.2, 3.8 / bands * 1.1), 1.8, 3.0));
+    }
+};
+
+struct CrossingOverpassPatch {
+    core::SectionID upperSectionId;
+    double startFraction = 0.0;
+    double endFraction = 0.0;
+    QRectF sceneBounds;
+};
+
 struct RenderFilterCache {
+    std::vector<CrossingOverpassPatch> crossingOverpasses;
+    std::unordered_map<core::SectionID, SectionRenderMeta> sectionRenderMeta;
     std::unordered_map<core::StationID, std::vector<core::LineID>> stationLines;
     std::unordered_map<core::SectionID, std::vector<core::LineID>> sectionLines;
     std::unordered_set<core::StationID> hiddenStations;
@@ -143,6 +176,7 @@ struct RenderFilterCache {
 };
 
 RenderFilterCache buildRenderFilterCache(const core::ProjectDocument& doc,
-                                         const RenderOptions& opts);
+                                         const RenderOptions& opts,
+                                         const core::NetworkLayout* layout = nullptr);
 
 }  // namespace railweave::gui

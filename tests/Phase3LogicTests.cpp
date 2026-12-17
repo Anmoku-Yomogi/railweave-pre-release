@@ -800,6 +800,35 @@ void testSignalBoxAndStationInterlockingRouting() {
     auto sbTbRes = PathFinder::findRoutes(net, sbTb);
     assert(!sbTbRes.success && sbTbRes.errorCode == "SIGNAL_BOX_TURNBACK_FORBIDDEN");
 
+    // 用只有一组平行线的闭环排除其他绕行方案，忽略方向时仍执行联锁。
+    RailwayNetwork loop;
+    addStationChecked(loop, "A", "起点", 2);
+    assert(loop.addStation(sb).success);
+    addSectionChecked(loop, "in", "A", "SB", SectionDirection::ForwardOnly, "default");
+    addSectionChecked(loop, "out", "A", "SB", SectionDirection::BackwardOnly, "default");
+    for (bool ignoreDirection : {false, true}) {
+        PathFinder::RouteRequest req;
+        req.origin = req.destination = "A";
+        req.constraints.ignoreDirection = ignoreDirection;
+        req.allowRoundTripLoop = true;
+        loop.setAllowSignalBoxTurnback(false);
+        assert(!PathFinder::findRoutes(loop, req).success);
+        req.vias = {{"SB", ViaKind::Turnback, std::nullopt}};
+        assert(PathFinder::findRoutes(loop, req).errorCode == "SIGNAL_BOX_TURNBACK_FORBIDDEN");
+        loop.setAllowSignalBoxTurnback(true);
+        const auto turned = PathFinder::findRoutes(loop, req);
+        assert(turned.success);
+        assert((turned.value.front().route.sectionIds == std::vector<SectionID>{"in", "out"}));
+        req.vias.clear();
+        assert(PathFinder::findRoutes(loop, req).success);
+    }
+    sb.forbiddenTransitions = {{"in", "out"}};
+    assert(loop.updateStation(sb).success);
+    sbTb.destination = "A";
+    assert(!PathFinder::findRoutes(loop, sbTb).success);
+    sbOrigin.destination = "A";
+    assert(PathFinder::findRoutes(loop, sbOrigin).errorCode == "SIGNAL_BOX_ENDPOINT_FORBIDDEN");
+
     // 2. 普通车站站内信号场：A - Hub(Station) - B + C，禁止 A->C，允许 A->B 及 B 折返
     RailwayNetwork hubNet;
     addStationChecked(hubNet, "A", "A");

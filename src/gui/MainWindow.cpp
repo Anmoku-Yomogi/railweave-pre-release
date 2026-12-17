@@ -121,6 +121,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         "QFrame#ViewCapsule QToolButton:checked { background: rgba(230, 0, 51, 24); color: #E60033; font-weight: 600; }"));
 
     bridge_ = new QtSessionBridge(this);
+    AppSettings::instance().initializeProjectDefaults(bridge_->session().mutableDocumentUnchecked());
     scene_ = new NetworkScene(bridge_, this);
     view_ = new NetworkView(scene_, bridge_, this);
     nimbySaveWatcher_ = new NimbySaveWatcher(this);
@@ -834,7 +835,8 @@ void MainWindow::onOpenSettings() {
     SettingsDialog dlg(this, lvlCfg, projDefs);
     if (dlg.exec() == QDialog::Accepted && scene_) {
         scene_->updateProjectEditorDefaults(dlg.selectedBranchSectionType(),
-                                            dlg.selectedDefaultNewStationLevel());
+                                            dlg.selectedDefaultNewStationLevel(),
+                                            dlg.selectedAllowSignalBoxTurnback());
     }
 }
 

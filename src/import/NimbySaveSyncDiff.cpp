@@ -146,6 +146,7 @@ void appendSectionSplitWithShadowLines(
     const Section& oldSec,
     const StationID& insertedStationId,
     bool createStation,
+    std::unordered_map<StationID, Station>& newStations,
     const std::string& insertedStationName,
     const std::string& insertedStationShortName,
     const Point2D& insertedStationPos,
@@ -161,6 +162,7 @@ void appendSectionSplitWithShadowLines(
         midStation.shortName = insertedStationShortName;
         midStation.level = std::clamp(insertedStationLevel, StationLevelConfig::kMinLevel,
                                       StationLevelConfig::kMaxLevel);
+        newStations.emplace(midStation.id, midStation);
         macro.addCommand(std::make_unique<CreateStationCommand>(
             std::move(midStation), activeLayoutId, insertedStationPos));
     }
@@ -868,6 +870,7 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
     bool updateBinding,
     bool autoWatchSave) {
     auto macro = std::make_unique<MacroCommand>("NIMBY 存档增量同步");
+    std::vector<StationID> addedIds;
 
     // 追踪执行本命令后的有效车站与区间集合（用于新区间创建与列车路径 SectionID 对齐）
     std::unordered_set<StationID> activeStationIds;
@@ -912,6 +915,7 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
         plannedStationById[ps.targetStationId] = &ps;
     }
 
+    std::unordered_map<StationID, Station> newStations;
     // 1. 新增勾选车站（不含将由拆分命令创建的新站）与信号场，不移动既有站坐标
     for (const auto& sItem : diffPlan.stationItems) {
         if (!sItem.selected) continue;
@@ -928,9 +932,11 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
             st.shortName = sItem.newShortName;
             st.level = std::clamp(sItem.newLevel, StationLevelConfig::kMinLevel,
                                   StationLevelConfig::kMaxLevel);
+            newStations.emplace(st.id, st);
             const Point2D pos = ps ? ps->finalPos : stationOpts.fallbackCenter;
             macro->addCommand(
                 std::make_unique<CreateStationCommand>(std::move(st), activeLayoutId, pos));
+            addedIds.push_back(sItem.stationId);
             activeStationIds.insert(sItem.stationId);
         }
     }
@@ -945,6 +951,7 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
             st.kind = StationKind::SignalBox;
             macro->addCommand(
                 std::make_unique<CreateStationCommand>(std::move(st), activeLayoutId, sb.finalPos));
+            addedIds.push_back(sb.signalBoxId);
             activeStationIds.insert(sb.signalBoxId);
         }
     }
@@ -989,10 +996,11 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
             (activeStationIds.count(prop.insertedStationId) == 0 &&
              createdBySplitStations.count(prop.insertedStationId) == 0);
         appendSectionSplitWithShadowLines(
-            doc, shadowLines, *oldSec, prop.insertedStationId, needCreateStation,
+            doc, shadowLines, *oldSec, prop.insertedStationId, needCreateStation, newStations,
             prop.insertedStationName, shortName, pos, targetLevel, leftSecId, rightSecId,
             activeLayoutId, *macro);
         if (needCreateStation) {
+            addedIds.push_back(prop.insertedStationId);
             createdBySplitStations.insert(prop.insertedStationId);
             activeStationIds.insert(prop.insertedStationId);
         }
@@ -1062,26 +1070,6 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
             return (netId == defaultNetId) ? defaultNetIsDouble : true;
         };
 
-        std::map<std::pair<StationID, StationID>, std::vector<SectionID>> dirSecs;
-        std::map<std::tuple<StationID, StationID, SectionNetID>, std::vector<SectionID>> dirSecsByNet;
-        auto recordDirSection = [&](const Section& sec) {
-            const SectionNetID secNetId =
-                sec.sectionNetId.empty() ? defaultNetId : sec.sectionNetId;
-            if (sec.direction == SectionDirection::Bidirectional ||
-                sec.direction == SectionDirection::ForwardOnly) {
-                dirSecs[{sec.startStationId, sec.endStationId}].push_back(sec.id);
-                dirSecsByNet[{sec.startStationId, sec.endStationId, secNetId}].push_back(sec.id);
-            }
-            if (sec.direction == SectionDirection::Bidirectional ||
-                sec.direction == SectionDirection::BackwardOnly) {
-                dirSecs[{sec.endStationId, sec.startStationId}].push_back(sec.id);
-                dirSecsByNet[{sec.endStationId, sec.startStationId, secNetId}].push_back(sec.id);
-            }
-        };
-        for (const auto& [_, sec] : actualSections) {
-            recordDirSection(sec);
-        }
-
         for (const auto& edge : diffPlan.stationPlan.plannedSections) {
             if (edge.alreadyConnected || edge.physicalTrackCount <= 0) continue;
             const SectionNetID edgeNetId = resolveEdgeNetId(edge);
@@ -1126,8 +1114,6 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
                 const double bwdOff = bundleCenter + doubleTrackOffsetForDirection(
                     SectionDirection::BackwardOnly, stationOpts.doubleTrackHandedness);
 
-                recordDirSection(fwd);
-                recordDirSection(bwd);
                 actualSections.emplace(fwdId, fwd);
                 actualSections.emplace(bwdId, bwd);
                 macro->addCommand(std::make_unique<CreateSectionCommand>(
@@ -1144,14 +1130,22 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
                 sec.direction = SectionDirection::Bidirectional;
                 sec.sectionNetId = edgeNetId;
 
-                recordDirSection(sec);
                 actualSections.emplace(secId, sec);
                 macro->addCommand(std::make_unique<CreateSectionCommand>(
                     std::move(sec), activeLayoutId, bundleCenter, "#E60033", wps));
             }
         }
 
-        // 为本次增量同步涉及的信号场同步写入按平行网细分的禁行进路表
+        // 包含拆分后区间。已有普通站即使改名或调级也不重写用户进路。
+        NimbyTransitionIndex transitions(defaultNetId);
+        for (const auto& [_, sec] : actualSections) transitions.record(sec);
+        for (const auto& [id, st] : newStations) {
+            auto it = plannedStationById.find(id);
+            if (it == plannedStationById.end()) continue;
+            const auto& ps = *it->second;
+            transitions.appendRules(*macro, st, ps.forbiddenLegPairs, ps.forbiddenNetLegTransitions);
+        }
+
         if (stationOpts.autoCreateSignalBoxes) {
             for (const auto& psb : diffPlan.stationPlan.plannedSignalBoxes) {
                 if (activeStationIds.count(psb.signalBoxId) == 0) continue;
@@ -1165,44 +1159,8 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
                     updatedSb.level = 0;
                     updatedSb.kind = StationKind::SignalBox;
                 }
-                bool addedAny = false;
-                auto appendForb = [&](const std::vector<SectionID>& inIds,
-                                      const std::vector<SectionID>& outIds) {
-                    for (const SectionID& inSecId : inIds) {
-                        for (const SectionID& outSecId : outIds) {
-                            if (inSecId == outSecId) continue;
-                            const SectionTransition tr{inSecId, outSecId};
-                            if (std::find(updatedSb.forbiddenTransitions.begin(),
-                                          updatedSb.forbiddenTransitions.end(),
-                                          tr) == updatedSb.forbiddenTransitions.end()) {
-                                updatedSb.forbiddenTransitions.push_back(tr);
-                                addedAny = true;
-                            }
-                        }
-                    }
-                };
-                if (!psb.forbiddenNetLegTransitions.empty()) {
-                    for (const auto& fnt : psb.forbiddenNetLegTransitions) {
-                        const SectionNetID fromNet =
-                            fnt.fromNetId.empty() ? defaultNetId : fnt.fromNetId;
-                        const SectionNetID toNet =
-                            fnt.toNetId.empty() ? defaultNetId : fnt.toNetId;
-                        auto inIt = dirSecsByNet.find({fnt.fromStationId, psb.signalBoxId, fromNet});
-                        auto outIt = dirSecsByNet.find({psb.signalBoxId, fnt.toStationId, toNet});
-                        if (inIt == dirSecsByNet.end() || outIt == dirSecsByNet.end()) continue;
-                        appendForb(inIt->second, outIt->second);
-                    }
-                } else {
-                    for (const auto& [fromLegId, toLegId] : psb.forbiddenLegPairs) {
-                        auto inIt = dirSecs.find({fromLegId, psb.signalBoxId});
-                        auto outIt = dirSecs.find({psb.signalBoxId, toLegId});
-                        if (inIt == dirSecs.end() || outIt == dirSecs.end()) continue;
-                        appendForb(inIt->second, outIt->second);
-                    }
-                }
-                if (addedAny) {
-                    macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updatedSb)));
-                }
+                transitions.appendRules(*macro, std::move(updatedSb), psb.forbiddenLegPairs,
+                                        psb.forbiddenNetLegTransitions);
             }
         }
     }
@@ -1335,6 +1293,10 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
         macro->addCommand(std::make_unique<ModifyNimbySyncBindingCommand>(std::move(binding)));
     }
 
+    if (stationOpts.autoLayoutLabels && !addedIds.empty()) {
+        macro->addCommand(std::make_unique<AutoLayoutStationLabelsCommand>(
+            activeLayoutId, std::move(addedIds)));
+    }
     return macro;
 }
 

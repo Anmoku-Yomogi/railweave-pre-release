@@ -292,11 +292,15 @@ public:
     /// 判断区间是否可合法驶离指定节点（节点为其物理方向起点之一）。
     bool canSectionLeaveStation(const Section& sec, const StationID& stationId) const;
 
+    bool allowSignalBoxTurnback() const { return allowSignalBoxTurnback_; }
+    void setAllowSignalBoxTurnback(bool allow) { allowSignalBoxTurnback_ = allow; }
+
     /// 统一节点进路判定（兼顾独立信号场与普通车站站内信号场黑名单及折返语义）。
     bool isNodeTransitionAllowed(const StationID& nodeId,
                                  const SectionID& inSecId,
                                  const SectionID& outSecId,
-                                 bool allowSameSectionTurnback = false) const;
+                                 bool allowSameSectionTurnback = false,
+                                 bool ignoreDirection = false) const;
 
     /// 从权威映射表全量重建运行时派生索引（如反序列化加载后调用）。
     void rebuildIndices();
@@ -314,6 +318,7 @@ private:
     std::unordered_map<SectionNetID, SectionNet> sectionNets_;
     std::unordered_map<LineID, Line> lines_;
     StationLevelConfig stationLevelConfig_;
+    bool allowSignalBoxTurnback_ = false;
 
     // 运行时派生缓存（不持久化）
     std::unordered_map<StationID, std::vector<SectionID>> stationAdjacency_;
@@ -542,9 +547,12 @@ struct ProjectEditorDefaults {
     DefaultBranchSectionType defaultBranchSectionType = DefaultBranchSectionType::Bidirectional;
     int defaultNewStationLevel = 0;  // 0..10
 
+    bool allowSignalBoxTurnback = false;
+
     bool operator==(const ProjectEditorDefaults& other) const {
         return defaultBranchSectionType == other.defaultBranchSectionType &&
-               defaultNewStationLevel == other.defaultNewStationLevel;
+               defaultNewStationLevel == other.defaultNewStationLevel &&
+               allowSignalBoxTurnback == other.allowSignalBoxTurnback;
     }
     bool operator!=(const ProjectEditorDefaults& other) const { return !(*this == other); }
 };

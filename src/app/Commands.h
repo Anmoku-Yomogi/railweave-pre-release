@@ -150,6 +150,20 @@ private:
     std::string customDesc_;
 };
 
+class AutoLayoutStationLabelsCommand : public EditorCommand {
+public:
+    AutoLayoutStationLabelsCommand(core::LayoutID layoutId,
+                                   std::vector<core::StationID> targetStationIds);
+    std::string description() const override { return "站名防重叠排版"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::LayoutID layoutId_;
+    std::vector<core::StationID> targetStationIds_;
+    std::unique_ptr<EditorCommand> moves_;
+};
+
 class SetStationVisibleCommand : public EditorCommand {
 public:
     SetStationVisibleCommand(core::LayoutID layoutId,

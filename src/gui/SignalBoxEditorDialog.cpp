@@ -89,6 +89,10 @@ SignalBoxEditorDialog::SignalBoxEditorDialog(QtSessionBridge* bridge,
                   .arg(stName)
             : QStringLiteral("车站站内信号场：%1 · 配置进站区间 → 出站区间的联锁允许进路")
                   .arg(stName));
+    if (turnbackDisabled_) {
+        titleBannerLabel_->setText(
+            QStringLiteral("[信] %1 · 当前设置已全局禁止信号场折返，可在设置中开启").arg(stName));
+    }
     root->addWidget(titleBannerLabel_);
 
     // 快捷预设与工具栏
@@ -105,6 +109,12 @@ SignalBoxEditorDialog::SignalBoxEditorDialog(QtSessionBridge* bridge,
             &SignalBoxEditorDialog::applyStraightPlusTurnbackPreset);
 
     auto* btnAllowTurnback = new QPushButton(QStringLiteral("允许复线折返"), this);
+    if (turnbackDisabled_) {
+        for (auto* button : {btnAllowTurnback, btnStdPlusTurn}) {
+            button->setEnabled(false);
+            button->setToolTip(QStringLiteral("请先在「设置 → 常规与排图」开启独立信号场折返"));
+        }
+    }
     connect(btnAllowTurnback, &QPushButton::clicked, this,
             [this]() { setDoubleTrackTurnbackAllowed(true); });
 
@@ -210,6 +220,7 @@ void SignalBoxEditorDialog::loadStationState() {
     const core::Station* st = bridge_->document().railwayNetwork.getStation(stationId_);
     if (!st) return;
     isSignalBox_ = st->isSignalBox();
+    turnbackDisabled_ = isSignalBox_ && !bridge_->document().railwayNetwork.allowSignalBoxTurnback();
     for (const auto& t : st->forbiddenTransitions) {
         if (!t.fromSectionId.empty() && !t.toSectionId.empty()) {
             forbiddenSet_.insert({t.fromSectionId, t.toSectionId});
@@ -351,6 +362,7 @@ void SignalBoxEditorDialog::setTransitionAllowed(const core::SectionID& inSec,
     const auto* pOut = findPort(outSec);
     if (!pIn || !pOut || !pIn->canEnter || !pOut->canLeave || inSec == outSec) return;
 
+    if (turnbackDisabled_ && pIn->neighborId == pOut->neighborId) return;
     pushUndoSnapshot();
     const std::pair<core::SectionID, core::SectionID> key{inSec, outSec};
     if (allowed) {
@@ -376,6 +388,7 @@ void SignalBoxEditorDialog::allowAllForEntry(const core::SectionID& inSec) {
     if (!pIn || !pIn->canEnter) return;
     pushUndoSnapshot();
     for (const auto& outP : ports_) {
+        if (turnbackDisabled_ && pIn->neighborId == outP.neighborId) continue;
         if (outP.canLeave && outP.sectionId != inSec) {
             forbiddenSet_.erase({inSec, outP.sectionId});
         }
@@ -388,6 +401,7 @@ void SignalBoxEditorDialog::clearAllForEntry(const core::SectionID& inSec) {
     if (!pIn || !pIn->canEnter) return;
     pushUndoSnapshot();
     for (const auto& outP : ports_) {
+        if (turnbackDisabled_ && pIn->neighborId == outP.neighborId) continue;
         if (outP.canLeave && outP.sectionId != inSec) {
             forbiddenSet_.insert({inSec, outP.sectionId});
         }
@@ -484,6 +498,7 @@ void SignalBoxEditorDialog::applyStayInLanePreset() {
 }
 
 void SignalBoxEditorDialog::applyStraightPlusTurnbackPreset() {
+    if (turnbackDisabled_) return;
     applyStayInLanePreset();
     for (const auto& inP : ports_) {
         if (!inP.canEnter) continue;
@@ -498,6 +513,7 @@ void SignalBoxEditorDialog::applyStraightPlusTurnbackPreset() {
 }
 
 void SignalBoxEditorDialog::setDoubleTrackTurnbackAllowed(bool allowed) {
+    if (allowed && turnbackDisabled_) return;
     pushUndoSnapshot();
     for (const auto& inP : ports_) {
         if (!inP.canEnter) continue;
@@ -670,6 +686,11 @@ std::optional<std::pair<core::SectionID, core::SectionID>> SignalBoxEditorDialog
 
 bool SignalBoxEditorDialog::computeIsAllowed(const core::SectionID& inSec,
                                              const core::SectionID& outSec) const {
+    if (turnbackDisabled_) {
+        const auto* in = findPort(inSec);
+        const auto* out = findPort(outSec);
+        if (in && out && in->neighborId == out->neighborId) return false;
+    }
     return forbiddenSet_.count({inSec, outSec}) == 0;
 }
 
@@ -682,7 +703,7 @@ QString SignalBoxEditorDialog::formatSectionShortLabel(const TrackPortInfo& p) c
 void SignalBoxEditorDialog::refreshUiState() {
     const int total = totalValidTransitionCount();
     const int allowed = allowedTransitionCount();
-    const int forbidden = static_cast<int>(forbiddenSet_.size());
+    const int forbidden = total - allowed;
 
     if (statsLabel_) {
         statsLabel_->setText(
@@ -698,7 +719,8 @@ void SignalBoxEditorDialog::refreshUiState() {
         summaryList_->clear();
         if (forbiddenSet_.empty()) {
             auto* item = new QListWidgetItem(
-                QStringLiteral("全部进路放行（无禁止记录）"), summaryList_);
+                turnbackDisabled_ ? QStringLiteral("无单独禁止记录，信号场折返已由全局设置禁止")
+                                  : QStringLiteral("全部进路放行（无禁止记录）"), summaryList_);
             item->setForeground(QColor("#059669"));
         } else {
             for (const auto& [inId, outId] : forbiddenSet_) {

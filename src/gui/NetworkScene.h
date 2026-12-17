@@ -21,6 +21,8 @@ class QTimer;
 
 namespace railweave::gui {
 
+class CrossingOverpassOverlayItem;
+
 class QtSessionBridge;
 class RouteOverlay;
 
@@ -67,6 +69,9 @@ public:
 
     const RenderOptions& renderOptions() const { return renderOptions_; }
     void setRenderOptions(const RenderOptions& opts);
+    const std::unordered_map<core::SectionID, int>& stationReachHighlightedSections() const {
+        return stationReachHops_;
+    }
     int fullRebuildCount() const { return fullRebuildCount_; }
 
     const core::SectionNetID& activeSectionNetId() const { return activeNetId_; }
@@ -79,7 +84,8 @@ public:
     void setDefaultNewStationLevel(int level);
 
     void syncEditorDefaultsFromDocument();
-    void updateProjectEditorDefaults(QuickSectionType branchType, int defaultStationLevel);
+    void updateProjectEditorDefaults(QuickSectionType branchType, int defaultStationLevel,
+                                     std::optional<bool> allowSignalBoxTurnback = std::nullopt);
 
     QuickSectionType quickSectionType() const { return quickSectionType_; }
     void setQuickSectionType(QuickSectionType type);
@@ -134,10 +140,13 @@ public:
     int visibleSnapGuideCount() const;
 
     void refreshAdaptiveLodNow();
+    int transferClusterCount() const { return static_cast<int>(transferOverlays_.size()); }
+    QPointF stationTransferVisualOffset(const core::StationID& id) const;
     void scheduleAdaptiveLodRefresh();
     double activeViewZoom() const;
 
     StationGraphicsItem* findStationItem(const core::StationID& id) const;
+    int crossingOverpassCount() const;
     SectionGraphicsItem* findSectionItem(const core::SectionID& id) const;
     const QHash<QString, LineBadgeGraphicsItem*>& lineBadgeItems() const { return lineBadgeItems_; }
     const std::vector<ControlPointHandleItem*>& cpHandles() const { return cpHandles_; }
@@ -306,6 +315,7 @@ private:
     QtSessionBridge* bridge_ = nullptr;
     EditorTool toolMode_ = EditorTool::Select;
     RenderOptions renderOptions_;
+    CrossingOverpassOverlayItem* crossingOverlay_ = nullptr;
     mutable RenderFilterCache filterCache_;
     mutable bool filterCacheDirty_ = true;
     core::SectionNetID activeNetId_ = core::RailwayNetwork::kDefaultNetId;
@@ -319,8 +329,12 @@ private:
     bool buildLineIncludeReverse_ = true;
     bool smartSnapDragEnabled_ = true;
 
+    void refreshTransfers(double zoom, bool adaptive, bool enabled);
+    std::vector<QGraphicsItem*> transferOverlays_;
     QHash<QString, StationGraphicsItem*> stationItems_;
+    SectionGraphicsItem* createSectionItem(const core::SectionID& id);
     QHash<QString, SectionGraphicsItem*> sectionItems_;
+    QHash<QString, SectionCasingGraphicsItem*> sectionCasingItems_;
     QHash<QString, LineBadgeGraphicsItem*> lineBadgeItems_;
     std::vector<ControlPointHandleItem*> cpHandles_;
     std::unique_ptr<RouteOverlay> routeOverlay_;
@@ -397,6 +411,9 @@ private:
     std::vector<core::StationID> clipboardStationIds_;
 
     QTimer* lodRefreshTimer_ = nullptr;
+    void refreshStationReach();
+    std::unordered_map<core::SectionID, int> stationReachHops_;
+    int stationReachMaxHops_ = 0;
     int fullRebuildCount_ = 0;
     std::unordered_set<core::StationID> lastSelectedStationIds_;
 };

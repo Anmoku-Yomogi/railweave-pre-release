@@ -92,6 +92,11 @@ public:
 
     int type() const override { return Type; }
     const core::StationID& stationId() const { return stationId_; }
+    void setTransferVisualOffset(const QPointF& sceneOffset, const QPointF& clusterOutwardDir = {});
+    QPointF transferVisualOffset() const { return transferVisualOffset_; }
+    QPointF clusterOutwardDir() const { return clusterOutwardDir_; }
+    double outerRadius(double zoom) const;
+    double pillSceneExtension(double zoom) const;
     double radius() const { return radius_; }
     bool isPillShape() const { return isPillShape_; }
     double pillHalfSpan() const { return pillSceneHalfSpan_; }
@@ -140,6 +145,8 @@ private:
     NetworkScene* scene_ = nullptr;
     StationLabelItem* labelItem_ = nullptr;
 
+    QPointF transferVisualOffset_;
+    QPointF clusterOutwardDir_;
     double radius_ = 6.5;
     bool isPillShape_ = false;
     bool hasStraightTracks_ = false;

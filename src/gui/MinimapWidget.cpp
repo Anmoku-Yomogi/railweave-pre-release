@@ -213,69 +213,36 @@ void MinimapWidget::rebuildCacheIfNeeded(const QSize& canvasSize) {
     const core::NetworkLayout* nl = bridge_->activeLayout();
     const auto& net = bridge_->document().railwayNetwork;
     const auto* netScene = view_ ? qobject_cast<NetworkScene*>(view_->scene()) : nullptr;
-    const auto* hiddenLines = netScene ? &netScene->renderOptions().hiddenLines : nullptr;
-    const auto* hiddenNets = netScene ? &netScene->renderOptions().hiddenNets : nullptr;
-
-    // 预构建被线路筛选隐藏的区间集合，避免区间循环内重复线性遍历 net.lines()
-    std::unordered_set<core::SectionID> hiddenSections;
-    if (hiddenLines && !hiddenLines->empty()) {
-        std::unordered_map<core::SectionID, std::pair<int, int>> secLineCounts;
-        for (const auto& [lineId, line] : net.lines()) {
-            const bool isVisible = (hiddenLines->count(lineId) == 0);
-            for (const auto& sid : line.sectionIds) {
-                auto& cnt = secLineCounts[sid];
-                ++cnt.first;
-                if (isVisible) ++cnt.second;
-            }
-        }
-        for (const auto& [sid, cnt] : secLineCounts) {
-            if (cnt.first > 0 && cnt.second == 0) {
-                hiddenSections.insert(sid);
-            }
-        }
-    }
-
-    // 预构建 区间 -> 首条可见线路颜色 映射，与主画布默认按线路着色保持一致
-    std::unordered_map<core::SectionID, QColor> secLineColor;
     const auto& doc = bridge_->document();
-    for (const auto& [lineId, line] : net.lines()) {
-        if (hiddenLines && hiddenLines->count(lineId) > 0) continue;
-        auto llIt = nl->lineLayouts.find(lineId);
-        if (llIt == nl->lineLayouts.end() || !llIt->second.visible) continue;
-        const QColor lc(QtSessionBridge::toQString(doc.getEffectiveLineColor(*nl, lineId)));
-        if (!lc.isValid()) continue;
-        for (const auto& sid : line.sectionIds) {
-            secLineColor.emplace(sid, lc);
-        }
-    }
-
-    // 现代简约纯彩色路网骨架（不绘制站点/信号场节点圆点，保留平滑贝塞尔曲线）
+    const auto cache = buildRenderFilterCache(doc, netScene ? netScene->renderOptions() : RenderOptions{}, nl);
     for (const auto& [secId, scl] : nl->sectionLayouts) {
         if (!scl.visible) continue;
         const core::Section* sec = net.getSection(secId);
         if (!sec) continue;
-        if (hiddenNets && hiddenNets->count(sec->sectionNetId) > 0) continue;
-        if (!hiddenSections.empty() && hiddenSections.count(secId) > 0) continue;
+        auto it = cache.sectionRenderMeta.find(secId);
+        if (it == cache.sectionRenderMeta.end() || it->second.isMergedSecondary) continue;
+        const auto& meta = it->second;
         auto itA = nl->stationLayouts.find(sec->startStationId);
         auto itB = nl->stationLayouts.find(sec->endStationId);
         if (itA == nl->stationLayouts.end() || itB == nl->stationLayouts.end()) continue;
         if (!itA->second.visible || !itB->second.visible) continue;
 
         QColor lineCol;
-        auto lcIt = secLineColor.find(secId);
-        if (lcIt != secLineColor.end()) {
-            lineCol = lcIt->second;
-        } else {
-            lineCol = QColor(QtSessionBridge::toQString(scl.color));
-            if (!lineCol.isValid()) {
-                lineCol = QColor("#E60033");
-            }
-        }
+        if (!meta.visibleLineIds.empty())
+            lineCol = QColor(QtSessionBridge::toQString(doc.getEffectiveLineColor(*nl, meta.visibleLineIds.front())));
+        if (!lineCol.isValid()) lineCol = QColor(QtSessionBridge::toQString(scl.color));
+        if (!lineCol.isValid()) lineCol = QColor("#E60033");
 
         const QPointF pA(itA->second.pos.x, itA->second.pos.y);
         const QPointF pB(itB->second.pos.x, itB->second.pos.y);
         QPainterPath path;
-        if (!scl.waypoints.empty()) {
+        if (!meta.avoidedVisualPoints.empty()) {
+            std::vector<QPointF> mapped;
+            mapped.reserve(meta.avoidedVisualPoints.size());
+            for (const auto& pt : meta.avoidedVisualPoints)
+                mapped.push_back(toCanvas(pt.x(), pt.y()));
+            path = buildSmoothPolylinePath(mapped, 16.0 * cachedMapping_.scale);
+        } else if (!scl.waypoints.empty()) {
             std::vector<QPointF> mappedPts;
             mappedPts.reserve(scl.waypoints.size() + 2);
             mappedPts.push_back(toCanvas(pA.x(), pA.y()));
@@ -302,7 +269,7 @@ void MinimapWidget::rebuildCacheIfNeeded(const QSize& canvasSize) {
             }
         }
 
-        p.setPen(QPen(lineCol, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setPen(QPen(lineCol, meta.baseWidth() / 3.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.setBrush(Qt::NoBrush);
         p.drawPath(path);
     }

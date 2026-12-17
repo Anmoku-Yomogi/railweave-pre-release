@@ -558,6 +558,42 @@ void testSignalBoxSplitAndTransitionSyncCommands() {
     }
 }
 
+void testWaypointLabelAvoidance() {
+    ProjectSession session;
+    const auto lid = session.activeLayoutId();
+    auto doc = session.document();
+    auto add = [&](StationID id, Point2D pos) {
+        CreateStationCommand cmd(Station{id, id, "", 5, ""}, lid, pos);
+        assert(cmd.execute(doc).success);
+    };
+    add("A", {-200, 200});
+    add("B", {200, 200});
+    add("C", {0, 0});
+    Section sec;
+    sec.id = sec.name = "AB";
+    sec.startStationId = "A";
+    sec.endStationId = "B";
+    sec.sectionNetId = RailwayNetwork::kDefaultNetId;
+    CreateSectionCommand track(sec, lid);
+    assert(track.execute(doc).success);
+    auto& layout = doc.networkLayouts.at(lid);
+    const auto& off = layout.stationLayouts.at("C").labelOffset;
+    const auto original = off;
+    auto straight = LayoutFormatter::buildAutoLayoutLabelsCommand(doc, lid, {"C"});
+    assert(straight && straight->execute(doc).success);
+    const double crossingY = off.y + 11.5;
+    assert(straight->undo(doc).success);
+    layout.sectionLayouts.at("AB").waypoints = {{-150, crossingY}, {150, crossingY}};
+    AutoLayoutStationLabelsCommand labels(lid, {"C"});
+    assert(labels.execute(doc).success);
+    assert(off.y > crossingY || off.y + 23.0 < crossingY);
+    const auto adjusted = off;
+    assert(labels.undo(doc).success);
+    assert(off.x == original.x && off.y == original.y);
+    assert(labels.execute(doc).success);
+    assert(off.x == adjusted.x && off.y == adjusted.y);
+}
+
 void testAutoLayoutLabelsCommand() {
     ProjectSession session;
     const LayoutID layId = session.activeLayoutId();
@@ -1208,6 +1244,7 @@ int main() {
     testParallelSectionAutoOffsetRebalance();
     testUtf8FilePathPersistence();
     testSignalBoxSplitAndTransitionSyncCommands();
+    testWaypointLabelAvoidance();
     testAutoLayoutLabelsCommand();
     testDoubleTrackHandedness();
     testLineReverseMaintenanceAndZeroDriftFormatting();
