@@ -74,6 +74,10 @@ QuickSectionType SettingsDialog::selectedBranchSectionType() const {
     return static_cast<QuickSectionType>(branchSectionTypeCombo_->currentData().toInt());
 }
 
+bool SettingsDialog::selectedAllowSignalBoxTurnback() const {
+    return allowSignalBoxTurnbackCheck_->isChecked();
+}
+
 int SettingsDialog::selectedDefaultNewStationLevel() const {
     if (!defaultNewStationLevelCombo_) {
         return AppSettings::instance().defaultNewStationLevel();
@@ -163,6 +167,11 @@ void SettingsDialog::buildUi() {
     form->addRow(QStringLiteral("默认网格间距:"), gridSizeSpin_);
     form->addRow(QStringLiteral("引出新车站默认区间类型:"), branchSectionTypeCombo_);
     form->addRow(QStringLiteral("新建车站默认等级:"), defaultNewStationLevelCombo_);
+    allowSignalBoxTurnbackCheck_ =
+        new QCheckBox(QStringLiteral("允许独立信号场折返（关闭时禁止原路折返）"), generalTab);
+    allowSignalBoxTurnbackCheck_->setToolTip(
+        QStringLiteral("同时保存至当前工程存档与新建工程默认偏好。普通车站不受影响。"));
+    form->addRow(QString(), allowSignalBoxTurnbackCheck_);
     form->addRow(QString(), promptContinuousBranchCheck_);
     form->addRow(QStringLiteral("复线默认方向:"), doubleTrackHandednessCombo_);
     form->addRow(QString(), smartSnapDragCheck_);
@@ -321,6 +330,8 @@ void SettingsDialog::loadFromSettings() {
     if (defaultNewStationLevelCombo_) {
         selectComboData(defaultNewStationLevelCombo_, activeStationLevel);
     }
+    allowSignalBoxTurnbackCheck_->setChecked(projectDefaults_
+        ? projectDefaults_->allowSignalBoxTurnback : s.defaultAllowSignalBoxTurnback());
     if (promptContinuousBranchCheck_) {
         promptContinuousBranchCheck_->setChecked(s.promptStationDialogOnContinuousBranch());
     }
@@ -394,6 +405,7 @@ void SettingsDialog::onResetAllDefaults() {
     if (defaultNewStationLevelCombo_) {
         selectComboData(defaultNewStationLevelCombo_, 0);
     }
+    allowSignalBoxTurnbackCheck_->setChecked(false);
     if (promptContinuousBranchCheck_) {
         promptContinuousBranchCheck_->setChecked(true);
     }
@@ -459,6 +471,7 @@ void SettingsDialog::onSaveClicked() {
     }
 
     AppSettings& s = AppSettings::instance();
+    s.setDefaultAllowSignalBoxTurnback(selectedAllowSignalBoxTurnback());
     s.setDefaultDwellSeconds(defaultDwellSpin_->value());
     s.setDefaultCrossMidnightStyle(
         static_cast<logic::CrossMidnightStyle>(crossMidnightCombo_->currentData().toInt()));

@@ -15,6 +15,20 @@
 namespace railweave::gui {
 
 class NetworkScene;
+class SectionGraphicsItem;
+
+class SectionCasingGraphicsItem final : public QGraphicsItem {
+public:
+    explicit SectionCasingGraphicsItem(const SectionGraphicsItem& section);
+    void sync();
+    QRectF boundingRect() const override { return bounds_; }
+    QPainterPath shape() const override { return {}; }
+    void paint(QPainter*, const QStyleOptionGraphicsItem*, QWidget*) override;
+
+private:
+    const SectionGraphicsItem& section_;
+    QRectF bounds_;
+};
 
 /// 物理区间图元：仅持有 SectionID，粗圆角轨迹 + 单向区间灰色方向箭头。
 class SectionGraphicsItem : public QGraphicsItem {
@@ -24,7 +38,14 @@ public:
     SectionGraphicsItem(core::SectionID sectionId, NetworkScene* scene);
 
     int type() const override { return Type; }
+    void setCasingItem(SectionCasingGraphicsItem* item);
+    void ensureAdaptiveBoundsForViewZoom();
+    void setReachHighlight(double intensity, bool softDim);
     const core::SectionID& sectionId() const { return sectionId_; }
+    bool isDimmed() const { return dimmed_; }
+    bool isSecondary() const { return secondary_; }
+    void paintPathSnippet(QPainter*, const QStyleOptionGraphicsItem*, double startFraction,
+                          double endFraction, bool casingPass) const;
     bool isMouseHovered() const { return mouseHovered_; }
 
     void syncFromModel(const core::ProjectDocument& doc,
@@ -48,12 +69,16 @@ protected:
     void hoverLeaveEvent(QGraphicsSceneHoverEvent* event) override;
 
 private:
-    struct ArrowMarker {
-        QPointF pos;
-        double angleDeg = 0.0;
+    friend class SectionCasingGraphicsItem;
+    SectionCasingGraphicsItem* casingItem_ = nullptr;
+    struct StrokeGeometry {
+        double zoom, baseWidth, width, offset;
+        bool adaptive;
+        QPainterPath path;
     };
-
-    void ensureAdaptiveBoundsForViewZoom();
+    void paintTrack(QPainter*, const StrokeGeometry&, Qt::PenCapStyle,
+                    double start = 0, double end = 1) const;
+    StrokeGeometry strokeGeometry(QPainter*, const QStyleOptionGraphicsItem*) const;
 
     core::SectionID sectionId_;
     NetworkScene* scene_ = nullptr;
@@ -66,19 +91,29 @@ private:
     QPointF startPos_;
     QPointF endPos_;
     double parallelOffset_ = 0.0;
-    bool hasControlPoints_ = false;
-    bool hasWaypoints_ = false;
     bool adaptiveLod_ = true;
-    LodDisplayConfig lodConfig_;
     QColor color_{"#E60033"};
     core::SectionDirection direction_ = core::SectionDirection::Bidirectional;
-    std::vector<ArrowMarker> arrows_;
-    std::vector<ArrowMarker> centerArrows_;
-    double lineWidth_ = 4.5;
+    std::vector<double> arrows_;
+    bool merged_ = false;
+    bool secondary_ = false;
+    double canonicalSign_ = 1;
+    std::vector<QColor> bandColors_;
+    std::vector<QPointF> centerPoints_;
+    QPainterPath offsetPath(double distance) const;
+    double lineWidth_ = 3.8;
     bool highlighted_ = false;
     bool dimmed_ = false;
+    double reachHighlightIntensity_ = 0.0;
+    bool reachHighlightSoftDim_ = false;
     bool mouseHovered_ = false;
 };
+
+/// 图元和避让缓存共用的未偏移路径。直线无需填充折线点。
+QPainterPath buildSectionCenterPath(QPointF start, QPointF end,
+                                    const std::vector<core::Offset2D>& controls,
+                                    const std::vector<core::Point2D>& waypoints,
+                                    bool reverse, std::vector<QPointF>& points);
 
 /// 按固定法向偏移多段中心折线，拐角按夹角斜接平滑（平行复线沿弯曲同步偏移）。
 std::vector<QPointF> buildOffsetPolyline(const std::vector<QPointF>& centerPts,

@@ -1,6 +1,6 @@
 # NetDia（原 RailWeave）核心架构与数据模型设计文档
 
-本文档基于 [ProjectPlan.md](file:///d:/CODE/Project/RailWeave/design/ProjectPlan.md) 的总体定位与设计原则，结合当前代码基线（主开发线 `beta-1.1.0-pre3` / 公开测试版 `beta-1.0.0`，`13/13` CTest 全量通过，纯 C++17 核心 + Qt6 GUI）与 [StagePlan.md](file:///d:/CODE/Project/RailWeave/design/StagePlan.md) 的后续演进规划，明确**核心架构分层**、**各核心实体的字段定义与作用**、**图形与业务映射边界**以及**分级校验与持久化规则**，同时标注 **`【Stage 8 演进规划】`** 预留扩展边界。
+本文档基于 [ProjectPlan.md](file:///d:/CODE/Project/RailWeave/design/ProjectPlan.md) 的总体定位与设计原则，结合当前代码基线（主开发线 `beta-1.1.0-pre4` / 公开测试版 `beta-1.0.0`，`13/13` CTest 全量通过，纯 C++17 核心 + Qt6 GUI）与 [StagePlan.md](file:///d:/CODE/Project/RailWeave/design/StagePlan.md) 的后续演进规划，明确**核心架构分层**、**各核心实体的字段定义与作用**、**图形与业务映射边界**以及**分级校验与持久化规则**，同时标注 **`【Stage 8 演进规划】`** 预留扩展边界。
 
 ---
 
@@ -165,7 +165,8 @@
   - `getSectionsInNet(SectionNetID)`：通过派生索引快速获取某逻辑集合下的所有区间
   - `validateSectionPlacementInNet(const Section& candidate, const SectionID* excludeSectionId)`：基于局部邻接 `getSectionsBetween` 执行 `O(deg)` 单复线物理方向放置规则校验（避免全网扫描）
   - `canSectionEnterStation(const Section& sec, const StationID& stationId)` / `canSectionLeaveStation(const Section& sec, const StationID& stationId)`：校验区间的物理单/双向通行端点匹配
-  - `isNodeTransitionAllowed(const StationID& nodeId, const SectionID& inSecId, const SectionID& outSecId, bool allowSameSectionTurnback)`：统一判定节点进路——校验入/出方向、拦截 `SignalBox` 同轨折返（普通 `Station` 同轨折返仅在显式 `allowSameSectionTurnback` 时放行，复线异轨反向折返默认放行）以及拦截命中 `forbiddenTransitions` 的禁止区间对，供 `PathFinder`、NIMBY 时刻表路径重建与 `ProjectValidator` 共用。
+  - `allowSignalBoxTurnback()` / `setAllowSignalBoxTurnback(bool)`：控制独立信号场（`StationKind::SignalBox`）是否允许折返，由工程级 `ProjectEditorDefaults::allowSignalBoxTurnback`（默认 `false`）同步驱动。
+  - `isNodeTransitionAllowed(const StationID& nodeId, const SectionID& inSecId, const SectionID& outSecId, bool allowSameSectionTurnback, bool ignoreDirection)`：统一判定节点进路——校验入/出方向（可选忽略单向约束）、拦截同轨折返（需显式 `allowSameSectionTurnback`）、在 `allowSignalBoxTurnback == false` 时默认禁止独立信号场的同轨及复线同邻站原路折返（普通 `Station` 不受影响，复线异轨反向折返默认放行）以及拦截命中 `forbiddenTransitions` 的禁止区间对，供 `PathFinder`、NIMBY 时刻表路径重建、选站可达高亮与 `ProjectValidator` 共用。
 
 ---
 
@@ -288,8 +289,8 @@
   2. **View Coordinates（视图坐标）**：用户缩放、平移仅改变 `QGraphicsView`（`NetworkView`）的变换矩阵，绝不修改布局数据。
   3. **Local Coordinates（局部坐标）**：图元内部绘制使用局部坐标；区间控制点采用相对于起讫站点的局部偏移。
 - **实际图形图元映射（[GraphicsItems.h](file:///d:/CODE/Project/RailWeave/src/gui/GraphicsItems.h) 与 [RouteOverlay.h](file:///d:/CODE/Project/RailWeave/src/gui/RouteOverlay.h)）**：
-  - `NetworkScene`（继承 `QGraphicsScene`）中的核心交互图元包括：**`StationGraphicsItem`**（含子图元 **`StationLabelItem`**，支持阻尼逆缩放自适应分级 LOD、横跨多条平行区间自动切换为垂直于通道方向的圆角长条矩形并在极小全览态回退圆点、站名 Halo 描边、字体/度量缓存、偏移超阈值辅助引导线 `showLabelLeaderLines` 与屏幕空间网格防碰撞剔除）、**`SectionGraphicsItem`**、**`ControlPointHandleItem`**（选中区间后显示的贝塞尔曲线控制点手柄或路径点 `Waypoint` 手柄）、**`LineBadgeGraphicsItem`**（按线路着色时的路旁线路名称标志牌，含视口裁剪与屏幕空间网格避让），以及纯视觉路径叠加层 **`RouteOverlay`**（绘制列车运行路径、方向箭头与站序徽标，不修改模型）。
-  - 渲染性能优化机制：`NetworkScene::setRenderOptions` 与无实体增删的 `Layout` 修改均采用 `RenderFilterCache` 就地增量同步（避免全图销毁重建）；`NetworkView` 采用 `SmartViewportUpdate` 局部重绘与滚轮缩放 16ms 合并防抖。
+  - `NetworkScene`（继承 `QGraphicsScene`）中的核心交互图元包括：**`StationGraphicsItem`**（含子图元 **`StationLabelItem`**，支持阻尼逆缩放自适应分级 LOD、横跨多条平行区间自动切换为垂直于通道方向的圆角长条矩形并在极小全览态回退圆点、近距普通车站（含跨多线圆角长条枢纽站锚定）纯视图层站外换乘无缝外切与浅灰白连体胶囊外框 `TransferClusterOverlayItem`（不篡改真实坐标）、站名 Halo 描边、字体/度量缓存、偏移超阈值辅助引导线 `showLabelLeaderLines` 与屏幕空间网格防碰撞剔除）、**`SectionGraphicsItem`**（通过 `RenderFilterCache::sectionRenderMeta` 自动将同网对向复线合为无中缝无箭头的单根大粗线、双向单线绘为细线、单向单线绘为细线并保留方向箭头，支持多条逻辑线路共线紧贴平行彩带、同站对多线网紧凑并排、跨不同站对长段重叠区间的纯视图层一致侧向自动平行避让与中途车站绕行 `avoidedVisualPoints`（大角度交叉不误推、不篡改原始路径点）及极细白边隔断描边，单选复线中任一单轨时临时显示方向箭头）、**`ControlPointHandleItem`**（选中区间后显示的贝塞尔曲线控制点手柄或路径点 `Waypoint` 手柄）、**`LineBadgeGraphicsItem`**（按线路着色时的路旁线路名称标志牌，含视口裁剪与屏幕空间网格避让），以及纯视觉路径叠加层 **`RouteOverlay`**（绘制列车运行路径、方向箭头与站序徽标，不修改模型）。
+  - 渲染性能优化机制：`NetworkScene::setRenderOptions` 与 `Layout` 修改均采用 `RenderFilterCache` 就地增量同步（避免全图销毁重建）；`NetworkView` 采用 `SmartViewportUpdate` 局部重绘与滚轮缩放 16ms 合并防抖。单选单个节点（且无主动线路/路网高亮）时，`NetworkScene` 按车站等级（`Lv.0–10` 对应 `2–8` 跳，独立信号场 `2` 跳且不耗普通站跳数）双向追踪合法方向与联锁可达区间，按跳数平滑衰减光晕高亮并温和柔化非可达区间。
   - 配合可折叠离屏缓存 **`MinimapWidget`**（现代纯彩色线缩略图，支持 `waypoints` 折线投影与点击/拖拽视口定位）与独立 **`SignalBoxEditorDialog`**（TM:PE 风格咽喉进路编辑器）。
   - 逻辑线路 `Line` **不存在单独的 `LineGraphicsItem` 图元**，而是通过视图参数 `RenderOptions`（`ColoringMode::ByLine` / `BySectionNet` / `Uniform` 及 `highlightedLineId`）动态为各物理区间 `SectionGraphicsItem` 着色与高亮。
   - 拖动车站、控制点或路径点时，图元向 `NetworkScene` 转发回调并生成 `MoveStationCommand` / `ModifySectionLayoutCommand`（平行复线编辑路径点时通过 `MacroCommand` 联动同步）修改 `NetworkLayout`，再通过变更事件局部同步图元。
@@ -320,7 +321,7 @@ ProjectDocument (src/core/Data.h)
 ├── networkLayouts       (多套独立线路图布局：layout_default, ...)
 ├── diagramConfigs       (多套独立运行图配置)
 ├── trainNumberRanges    (自定义列车车次号段集合：unordered_map<NumberRangeID, TrainNumberRange>)
-├── editorDefaults       (工程默认编辑配置：ProjectEditorDefaults，含默认引出区间类型与新建车站默认等级)
+├── editorDefaults       (工程默认编辑配置：ProjectEditorDefaults，含默认引出区间类型、新建车站默认等级与独立信号场折返开关 allowSignalBoxTurnback)
 └── nimbySyncBinding     (工程级 NIMBY 存档绑定与增量同步状态：NimbySyncBinding，含 boundSavePath / autoWatchSave / lastSaveRelease / lastSyncFingerprint / ignoredNimbyScheduleIds)
 ```
 
@@ -332,7 +333,7 @@ ProjectDocument (src/core/Data.h)
 所有对核心数据或布局数据的修改统一封装为纯 C++17 命令对象 `EditorCommand`（定义于 [Commands.h](file:///d:/CODE/Project/RailWeave/src/app/Commands.h) 与 [TrainCommands.h](file:///d:/CODE/Project/RailWeave/src/app/TrainCommands.h)），由纯 C++ 会话容器 **`app::ProjectSession`**（[ProjectSession.h](file:///d:/CODE/Project/RailWeave/src/app/ProjectSession.h)，**不使用 `QUndoStack`**）直接管理撤销/重做栈（`stack_` 与 `cursor_`）、保存点游标（`savedCursor_` 与 `isDirty()`）、稳定 ID 生成器（`generateId`）、命令合并与批量更新守卫：
 
 - **代表性命令与复合命令构造器（均已实现）**：
-  - 车站与布局：`CreateStationCommand`、`ModifyStationCommand`、`MoveStationCommand`、`MoveStationLabelCommand`、`BatchMoveStationLabelsCommand`、`SetStationVisibleCommand`、`ModifyStationLevelConfigCommand`、`ModifyProjectEditorDefaultsCommand`、`ModifyNimbySyncBindingCommand`、`CreateLayoutCommand`、`ModifyLayoutCommand`、`DeleteLayoutCommand`、`AddStationToLayoutCommand`、`RemoveStationFromLayoutCommand`、`AddSectionToLayoutCommand`、`RemoveSectionFromLayoutCommand`
+  - 车站与布局：`CreateStationCommand`、`ModifyStationCommand`、`MoveStationCommand`、`MoveStationLabelCommand`、`BatchMoveStationLabelsCommand`、`AutoLayoutStationLabelsCommand`、`SetStationVisibleCommand`、`ModifyStationLevelConfigCommand`、`ModifyProjectEditorDefaultsCommand`、`ModifyNimbySyncBindingCommand`、`CreateLayoutCommand`、`ModifyLayoutCommand`、`DeleteLayoutCommand`、`AddStationToLayoutCommand`、`RemoveStationFromLayoutCommand`、`AddSectionToLayoutCommand`、`RemoveSectionFromLayoutCommand`
   - 区间与逻辑线：`CreateSectionCommand`、`RebalanceParallelSectionsCommand`、`DeleteSectionRawCommand`、`ModifySectionCommand`、`ChangeSectionNetCommand`、`FlipSectionDirectionCommand`、`ModifySectionLayoutCommand`、`CreateSectionNetCommand`、`ModifySectionNetCommand`、`DeleteSectionNetCommand`、`CreateLineCommand`、`EditLineCommand`、`DeleteLineCommand`、`ModifyLineLayoutCommand`
   - 级联与拓扑宏命令构造器：`buildCascadeDeleteStationCommand`、`buildCascadeDeleteSectionCommand`、`buildCreateDoubleTrackCommand`、`buildSplitSectionWithStationCommand`、`buildSplitSectionsWithSignalBoxCommand`（支持勾选部分或全部平行区间插入信号场及无损迁移路径/时刻）、`buildPasteSelectionCommand`；上述删改区间命令与 `FlipSectionDirectionCommand` 同步自动清理/重映射节点 `forbiddenTransitions`。
   - 运行图配置与车次/种别/号段：`CreateDiagramConfigCommand`、`ModifyDiagramConfigCommand`、`DeleteDiagramConfigCommand`、`CreateTrainTypeCommand`、`ModifyTrainTypeCommand`、`DeleteTrainTypeCommand`、`ResetDefaultTrainTypesCommand`、`CreateTrainCommand`、`ModifyTrainCommand`、`ReplaceTrainCommand`、`DeleteTrainCommand`、`SetTrainTemplateOptionsCommand`、`SetTrainRouteCommand`、`ClearTrainRouteCommand`、`CreateTrainNumberRangeCommand`、`ModifyTrainNumberRangeCommand`、`DeleteTrainNumberRangeCommand`
@@ -416,7 +417,7 @@ struct OperationResult {
 3. **原子保存与二进制流 `.bak` 覆盖写入**：`writeAtomicFile` 写入时先创建父目录并写 `<目标>.tmp` 临时文件且 `flush` 校验完整；若启用备份且目标文件已存在，通过二进制流覆盖工具 **`copyFileOverwrite`**（先移除旧 `.bak` 再以 `std::ios::binary | std::ios::trunc` 拷贝）生成 `<目标>.bak`，随后以 `fs::rename` 原子替换目标文件（跨文件系统或占用场景下移除旧目标后重试 `rename`）。
 4. **加载时平行区间重叠兼容修复**：`ProjectParser::parseFromString` 反序列化完成后自动调用 `rebalanceOverlappingParallelSectionsOnLoad`，对各 `NetworkLayout` 中可见平行区间的 `parallelOffset` 做重叠检测并自动均匀重排，防止历史工程打开后多线视觉重合。
 5. **NIMBY 存档的单步 `MacroCommand` 事务导入**：
-   - NIMBY Rails 存档全量导入（`NimbySaveStationImporter::buildImportCommand` 在 `splitMultiTrackCorridors` 默认开启下，通过走廊级 2-Port 顶点不相交最大流、信号场/连续复复线短段延续、规范几何朝向居中对称排布、跨站物理连通束对齐与紧密四线共享中心折线，生成车站、信号场、可复用平行 `SectionNet` 如 `nimby_net_2`、复线区间/路径点、按束分网的 `forbiddenTransitions` 进路约束及含停站段物理追踪 `segmentCorridorNets` 的 `NimbyTrackCorridorIndex`；`NimbySaveTimetableImporter::appendImportCommands` 与 `NimbySaveSyncDiff` 结合物理轨道追踪逐跳提示与 `0x6` 主站台/显式途经 `TrackID` 执行精准走廊线网重映射与增量同步线网保留，追加列车种别、模板车次与全天派生班次）先在只读预览与重映射阶段生成候选数据，经用户确认后再打包为单个 **`app::MacroCommand`** 一次性事务写入 `ProjectDocument`，严禁解析过程中途篡改现有工程，并确保单步 `Undo/Redo` 完整回退。
+   - NIMBY Rails 存档全量导入（`NimbySaveStationImporter::buildImportCommand` 在 `splitMultiTrackCorridors` 默认开启下，通过走廊级 2-Port 顶点不相交最大流、信号场/连续复复线短段延续、规范几何朝向居中对称排布、跨站物理连通束对齐与紧密四线共享中心折线，生成车站、信号场、可复用平行 `SectionNet` 如 `nimby_net_2`、复线区间/路径点、按束分网的独立信号场及多向分岔普通车站（`≥3` 邻接方向）物理 `forbiddenTransitions` 进路约束及含停站段物理追踪 `segmentCorridorNets` 的 `NimbyTrackCorridorIndex`；`NimbySaveTimetableImporter::appendImportCommands` 与 `NimbySaveSyncDiff` 结合物理轨道追踪逐跳提示与 `0x6` 主站台/显式途经 `TrackID` 执行精准走廊线网重映射与增量同步线网/人工进路保留，追加列车种别、模板车次与全天派生班次）先在只读预览与重映射阶段生成候选数据，经用户确认后再打包为单个 **`app::MacroCommand`** 一次性事务写入 `ProjectDocument`，严禁解析过程中途篡改现有工程，并确保单步 `Undo/Redo` 完整回退。
 6. **自动恢复（Auto-Recovery）**：`QtSessionBridge` 启动 3 分钟周期定时器，在工程已绑定文件路径且 `isDirty()` 时调用 `ProjectWriter::saveRecoverySnapshot` 写出 `<项目名>.ndrecovery`（底层同样走 `writeAtomicFile`，已移除旧 `.rwrecovery` 兼容）；正常退出或手动保存后由 `removeRecoverySnapshot` 清理；启动打开文件发现残留恢复文件时提示用户恢复或丢弃。
 7. **演进扩展预留**：
    - **`【Stage 8 已落地（待最终验收与游戏实机联测）】`**：M1–M5 已完整落地 `NimbySyncBinding`/`NimbyTrainSourceMeta`/`NimbyStopBaseline`、`NimbyZstdCodec`（线程安全解压+压缩+指纹+1.19.10 版本白名单）、`NimbySaveSyncDiff`（四态差异增量同步）、`NimbySaveWatcher`（父目录监听+防抖）与 `NimbySaveImportDialog` 差异模式，以及 `NimbySaveTimetableWriter`（受限安全二进制写回+五项护栏+内存双复核）与 `NimbySaveExportDialog` 三区块导出向导（详见 [StagePlan.md](file:///d:/CODE/Project/RailWeave/design/StagePlan.md)）。

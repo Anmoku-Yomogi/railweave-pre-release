@@ -740,6 +740,7 @@ JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
     edObj["defaultNewStationLevel"] = JsonValue(static_cast<int64_t>(
         std::clamp(doc.editorDefaults.defaultNewStationLevel, StationLevelConfig::kMinLevel,
                    StationLevelConfig::kMaxLevel)));
+    edObj["allowSignalBoxTurnback"] = JsonValue(doc.editorDefaults.allowSignalBoxTurnback);
     root["editorDefaults"] = JsonValue(std::move(edObj));
 
     // 8. NimbySyncBinding
@@ -1293,12 +1294,18 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
                 result.document.editorDefaults.defaultBranchSectionType = parsed;
             }
         }
+        if (const auto* v = edObj->find("allowSignalBoxTurnback"); v && v->isBool()) {
+            result.document.editorDefaults.allowSignalBoxTurnback = v->asBool();
+        }
         if (const auto* v = edObj->find("defaultNewStationLevel"); v && v->isInt()) {
             result.document.editorDefaults.defaultNewStationLevel =
                 std::clamp(static_cast<int>(v->asInt()), StationLevelConfig::kMinLevel,
                            StationLevelConfig::kMaxLevel);
         }
     }
+
+    result.document.railwayNetwork.setAllowSignalBoxTurnback(
+        result.document.editorDefaults.allowSignalBoxTurnback);
 
     // 8. 解析 NimbySyncBinding（向后兼容旧版无此字段的存档）
     if (const auto* nbObj = root.find("nimbySyncBinding"); nbObj && nbObj->isObject()) {

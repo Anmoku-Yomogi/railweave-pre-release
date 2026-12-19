@@ -392,10 +392,17 @@ void testSignalBoxAndInterlocking() {
     assert(net.canSectionEnterStation(*net.getSection("s_ab_f"), "SB"));
     assert(!net.canSectionLeaveStation(*net.getSection("s_ab_f"), "SB"));
     assert(net.canSectionLeaveStation(*net.getSection("s_ab_b"), "SB"));
-    // SB 默认允许复线异轨折返（s_ab_f -> s_ab_b）
-    assert(net.isNodeTransitionAllowed("SB", "s_ab_f", "s_ab_b", false));
-    // SB 永远禁止同轨原地掉头
+    assert(!doc.editorDefaults.allowSignalBoxTurnback && !net.allowSignalBoxTurnback());
+    assert(!net.isNodeTransitionAllowed("SB", "s_ab_f", "s_ab_b", false));
     assert(!net.isNodeTransitionAllowed("SB", "s_sb_c", "s_sb_c", true));
+    assert(net.isNodeTransitionAllowed("A", "s_ab_b", "s_ab_f", false));
+    assert(net.isNodeTransitionAllowed("H", "s_h_b", "s_h_b", true));
+    doc.editorDefaults.allowSignalBoxTurnback = true;
+    doc.railwayNetwork.setAllowSignalBoxTurnback(true);
+    assert(net.isNodeTransitionAllowed("SB", "s_ab_f", "s_ab_b", false));
+    assert(!net.isNodeTransitionAllowed("SB", "s_sb_c", "s_sb_c", false));
+    assert(net.isNodeTransitionAllowed("SB", "s_sb_c", "s_sb_c", true));
+    assert(net.isNodeTransitionAllowed("A", "s_ab_b", "s_ab_f", false));
     // SB 禁止黑名单中的 s_ab_f -> s_sb_c，但放行 s_ab_f -> s_sb_h
     assert(!net.isNodeTransitionAllowed("SB", "s_ab_f", "s_sb_c", false));
     assert(net.isNodeTransitionAllowed("SB", "s_ab_f", "s_sb_h", false));
@@ -410,6 +417,16 @@ void testSignalBoxAndInterlocking() {
     assert(jsonRes.success);
     auto rtRes = ProjectParser::parseFromString(jsonRes.value);
     assert(rtRes.success);
+    assert(rtRes.value.document.editorDefaults.allowSignalBoxTurnback);
+    assert(rtRes.value.document.railwayNetwork.allowSignalBoxTurnback());
+    auto legacy = jsonRes.value;
+    const std::string preferenceKey = "allowSignalBoxTurnback";
+    legacy.replace(legacy.find(preferenceKey), preferenceKey.size(), "legacyPreference");
+    const auto fallback = ProjectParser::parseFromString(legacy);
+    assert(fallback.success && !fallback.value.document.editorDefaults.allowSignalBoxTurnback);
+    assert(!fallback.value.document.railwayNetwork.allowSignalBoxTurnback());
+    doc.editorDefaults.allowSignalBoxTurnback = false;
+    doc.railwayNetwork.setAllowSignalBoxTurnback(false);
     const Station* rtSb = rtRes.value.document.railwayNetwork.getStation("SB");
     const Station* rtHub = rtRes.value.document.railwayNetwork.getStation("H");
     assert(rtSb && rtSb->isSignalBox());

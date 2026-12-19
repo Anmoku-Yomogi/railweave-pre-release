@@ -91,6 +91,40 @@ void testUniformScalingSpacingAndIncrementalImport() {
     raw[3] = {"0x2000000040001", "春日原/Kasugabaru", "春日原", "Kasugabaru", false, 14502010.0,
               3900000.0, 130.2701, 33.0};
 
+    {
+        NimbyStationImportOptions defaults;
+        assert(defaults.minStationSpacingPx == 0.0 && defaults.autoLayoutLabels);
+        const auto dense = NimbySaveStationImporter::buildImportPlan(
+            session.document(), layId, raw, defaults);
+        const auto& a = dense.items[2];
+        const auto& b = dense.items[3];
+        const auto before = session.activeLayout()->stationLayouts.at("manual_hakata").labelOffset;
+        auto import = NimbySaveStationImporter::buildImportCommand(
+            session.document(), layId, dense, defaults);
+        assert(session.execute(std::move(import), false).success);
+        const auto& stations = session.activeLayout()->stationLayouts;
+        const auto& sa = stations.at(a.targetStationId);
+        const auto& sb = stations.at(b.targetStationId);
+        assert(std::abs(sb.pos.x - sa.pos.x - 1.0) < 1e-6 && sb.pos.y == sa.pos.y);
+        const double dx = sb.pos.x + sb.labelOffset.x - sa.pos.x - sa.labelOffset.x;
+        const double dy = sb.pos.y + sb.labelOffset.y - sa.pos.y - sa.labelOffset.y;
+        assert(dx >= 6 * 6.4 + 14 || -dx >= 10 * 6.4 + 14 || std::abs(dy) >= 37);
+        const auto old = stations.at("manual_hakata").labelOffset;
+        assert(old.x == before.x && old.y == before.y);
+        assert(session.undo().success);
+        assert(session.document().railwayNetwork.stations().size() == 2);
+        assert(session.activeLayout()->stationLayouts.size() == 2);
+        defaults.autoLayoutLabels = false;
+        auto plain = NimbySaveStationImporter::buildImportCommand(
+            session.document(), layId, dense, defaults);
+        assert(session.execute(std::move(plain), false).success);
+        for (const auto& id : {a.targetStationId, b.targetStationId}) {
+            const auto off = session.activeLayout()->stationLayouts.at(id).labelOffset;
+            assert(off.x == 10 && off.y == -28);
+        }
+        assert(session.undo().success);
+    }
+
     NimbyStationImportOptions opts;
     opts.autoSplitAlias = true;
     opts.autoAlignToExisting = true;
@@ -234,6 +268,27 @@ void testRealNimbySaveFileIfPresent() {
     }
     assert(foundKurume && foundTsutsuji);
     assert(kokuraLevel == 9 && kumamotoLevel == 7 && kurumeMainLevel == 7 && tsutsujiLevel == 1);
+
+    {
+        ProjectSession local;
+        const auto lid = local.activeLayoutId();
+        const NimbyStationImportOptions defaults;
+        const auto dense = NimbySaveStationImporter::buildImportPlan(
+            local.document(), lid, parsed.value, defaults);
+        auto cmd = NimbySaveStationImporter::buildImportCommand(local.document(), lid, dense, defaults);
+        assert(local.execute(std::move(cmd), false).success);
+        std::set<std::string> found;
+        for (const auto& item : dense.items) {
+            if (item.mainName != "小倉" && item.mainName != "東九急小倉" &&
+                item.mainName != "小倉(新)") continue;
+            const auto& sl = local.activeLayout()->stationLayouts.at(item.targetStationId);
+            assert(sl.pos.x == item.projectedPos.x && sl.pos.y == item.projectedPos.y);
+            assert(sl.labelOffset.x != 10 || sl.labelOffset.y != -28);
+            found.insert(item.mainName);
+        }
+        assert(found.size() == 3);
+        assert(local.undo().success && local.document().railwayNetwork.stations().empty());
+    }
 
     ProjectSession session;
     NimbyStationImportOptions opts;
@@ -567,6 +622,38 @@ void testRealNimbySaveFileIfPresent() {
             }
         }
         assert(anySbWithForbidden);
+        const auto& physicalNet = trackSession.document().railwayNetwork;
+        auto stationNamed = [&](const std::string& name) {
+            for (const auto& [id, st] : physicalNet.stations()) {
+                if (st.name == name) return id;
+            }
+            return StationID{};
+        };
+        const auto hub = stationNamed("愛野中前");
+        const auto trunk = stationNamed("愛野");
+        const auto branchA = stationNamed("唐比");
+        const auto branchB = stationNamed("愛野展望台前");
+        assert(!hub.empty() && !physicalNet.getStation(hub)->isSignalBox());
+        auto checkRoute = [&](const StationID& from, const StationID& to, bool allowed) {
+            int checked = 0;
+            for (const auto* in : physicalNet.getSectionsBetween(from, hub)) {
+                if (!physicalNet.canSectionEnterStation(*in, hub)) continue;
+                for (const auto* out : physicalNet.getSectionsBetween(hub, to)) {
+                    if (!physicalNet.canSectionLeaveStation(*out, hub)) continue;
+                    assert(physicalNet.isNodeTransitionAllowed(hub, in->id, out->id) == allowed);
+                    ++checked;
+                }
+            }
+            assert(checked > 0);
+        };
+        checkRoute(branchA, branchB, false);
+        checkRoute(branchB, branchA, false);
+        for (const auto& branch : {branchA, branchB}) {
+            checkRoute(trunk, branch, true);
+            checkRoute(branch, trunk, true);
+        }
+        std::cout << "[RealSave Interlocking] 愛野中前 rules="
+                  << physicalNet.getStation(hub)->forbiddenTransitions.size() << std::endl;
         assert(!ProjectValidator::hasBlockingErrors(
             ProjectValidator::validateAll(trackSession.document(), false)));
 
@@ -768,8 +855,13 @@ void testRealNimbySaveFileIfPresent() {
         assert(trackSession.document().railwayNetwork.lines().empty());  // 绝不乱建逻辑线路
         assert(trackSession.document().trains.size() ==
                static_cast<std::size_t>(outTpls + outRuns));
-        assert(!ProjectValidator::hasBlockingErrors(
-            ProjectValidator::validateAll(trackSession.document(), false)));
+        const auto validation = ProjectValidator::validateAll(trackSession.document(), false);
+        const auto forbidden = std::count_if(validation.begin(), validation.end(),
+            [](const auto& issue) { return issue.errorCode == "NODE_TRANSITION_FORBIDDEN"; });
+        std::cout << "[RealSave Validation] trains=" << trackSession.document().trains.size()
+                  << " NODE_TRANSITION_FORBIDDEN=" << forbidden << std::endl;
+        assert(forbidden == 0);
+        assert(!ProjectValidator::hasBlockingErrors(validation));
 
         // 统计并校验各 SectionNet 实际承载的模板车次段数、运行线数与派生班次分布
         struct NetTrainStats {
@@ -1089,6 +1181,54 @@ void testYJunctionSignalBoxAndInterlocking() {
         assert(net.getSectionsBetween(idShikabe, idKomami).size() == 1);
         assert(net.getSectionsBetween(idShikabe, idHonbetsu).size() == 1);
     }
+
+    // 3. 同一 Y 形分叉落在普通车站内，关闭野外信号场识别也必须生效。
+    parsed.stations.push_back({"0x2000000040001", "分岔站", "分岔站", "", false,
+                               14509600.0, 3900600.0, 130.342, 33.004, 2, 1, 0});
+    parsed.trackNodes[1].stationId = 0x2000000040001ULL;
+    const auto hub = NimbySaveStationImporter::makeStableStationId("0x2000000040001");
+    ProjectSession session;
+    const auto lid = session.activeLayoutId();
+    NimbyStationImportOptions opts;
+    opts.importTrackSections = true;
+    opts.autoCreateSignalBoxes = false;
+    auto plan = NimbySaveStationImporter::buildImportPlan(session.document(), lid, parsed, opts);
+    assert(plan.plannedForbiddenTransitionPairCount == 2);
+    auto check = [&] {
+        const auto& net = session.document().railwayNetwork;
+        const auto* st = net.getStation(hub);
+        assert(st && !st->isSignalBox() && st->forbiddenTransitions.size() == 2);
+        const auto trunk = net.getSectionsBetween(hub, idShikabe).at(0)->id;
+        const auto a = net.getSectionsBetween(hub, idHonbetsu).at(0)->id;
+        const auto b = net.getSectionsBetween(hub, idKomami).at(0)->id;
+        assert(!net.isNodeTransitionAllowed(hub, a, b));
+        assert(!net.isNodeTransitionAllowed(hub, b, a));
+        for (const auto& branch : {a, b}) {
+            assert(net.isNodeTransitionAllowed(hub, trunk, branch));
+            assert(net.isNodeTransitionAllowed(hub, branch, trunk));
+            assert(net.isNodeTransitionAllowed(hub, branch, branch, true));
+        }
+    };
+    auto cmd = NimbySaveStationImporter::buildImportCommand(session.document(), lid, plan, opts);
+    assert(session.execute(std::move(cmd), false).success);
+    check();
+    assert(session.undo().success && session.document().railwayNetwork.stations().empty());
+    NimbyTimetableImportOptions tt;
+    tt.importTimetables = false;
+    auto sync = [&] {
+        auto diff = NimbySaveSyncDiff::buildSyncDiffPlan(session.document(), lid, parsed, opts, tt, "Y");
+        auto changes = NimbySaveSyncDiff::buildIncrementalSyncCommand(
+            session.document(), lid, diff, opts, tt, "Y", true, true);
+        assert(session.execute(std::move(changes), false).success);
+    };
+    sync();
+    check();
+    Station edited = *session.document().railwayNetwork.getStation(hub);
+    edited.forbiddenTransitions.pop_back();
+    assert(session.execute(std::make_unique<ModifyStationCommand>(edited), false).success);
+    sync();
+    assert(session.document().railwayNetwork.getStation(hub)->forbiddenTransitions ==
+           edited.forbiddenTransitions);
 }
 
 void testNearbyIndependentStationNotAbsorbed() {
@@ -1950,6 +2090,9 @@ void testM2InsertIntermediateStationSplitsSectionAndMigratesLine() {
                       std::make_unique<CreateLineCommand>(userLine, layId, "#1188CC", 3.0), false)
                .success);
 
+    const Offset2D manual{77, -49};
+    assert(session.execute(std::make_unique<MoveStationLabelCommand>(
+        layId, idA, manual), false).success);
     // 新存档在 A—B 中间插入新站 C
     const auto parsedV2 = makeSyntheticM2Save(true, false, false, false, false);
     const auto diff = NimbySaveSyncDiff::buildSyncDiffPlan(
@@ -1965,6 +2108,11 @@ void testM2InsertIntermediateStationSplitsSectionAndMigratesLine() {
     auto cmd = NimbySaveSyncDiff::buildIncrementalSyncCommand(
         session.document(), layId, diff, stOpts, ttOpts);
     assert(session.execute(std::move(cmd), false).success);
+    const auto& labels = session.activeLayout()->stationLayouts;
+    const auto oldLabel = labels.at(idA).labelOffset;
+    const auto newLabel = labels.at(idC).labelOffset;
+    assert(oldLabel.x == manual.x && oldLabel.y == manual.y);
+    assert(newLabel.x != 10 || newLabel.y != -28);
 
     // 验证 A—B 无损拆分为 A—C—B
     assert(session.document().railwayNetwork.getStation(idC) != nullptr);

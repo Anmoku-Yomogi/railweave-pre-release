@@ -29,6 +29,42 @@ SectionGraphicsItem::SectionGraphicsItem(core::SectionID sectionId, NetworkScene
     setZValue(2.0);
 }
 
+SectionCasingGraphicsItem::SectionCasingGraphicsItem(const SectionGraphicsItem& section)
+    : section_(section) {
+    setZValue(1.5);
+    setAcceptedMouseButtons(Qt::NoButton);
+    setFlag(ItemIsSelectable, false);
+    setAcceptHoverEvents(false);
+}
+
+void SectionCasingGraphicsItem::sync() {
+    const auto bounds = section_.boundingRect();
+    if (bounds_ != bounds) {
+        prepareGeometryChange();
+        bounds_ = bounds;
+    }
+    setVisible(!section_.secondary_ && section_.isVisible() && !section_.dimmed_);
+    update();
+}
+
+void SectionCasingGraphicsItem::paint(QPainter* painter, const QStyleOptionGraphicsItem* option,
+                                      QWidget*) {
+    const auto stroke = section_.strokeGeometry(painter, option);
+    QPen pen(QColor(255, 255, 255, 238), stroke.width + 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    pen.setCosmetic(stroke.adaptive);
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing);
+    painter->setPen(pen);
+    painter->setBrush(Qt::NoBrush);
+    painter->drawPath(stroke.path);
+    painter->restore();
+}
+
+void SectionGraphicsItem::setCasingItem(SectionCasingGraphicsItem* item) {
+    casingItem_ = item;
+    if (item) item->sync();
+}
+
 void SectionGraphicsItem::syncFromModel(
     const core::ProjectDocument& doc,
     const core::NetworkLayout& layout,
@@ -46,14 +82,8 @@ void SectionGraphicsItem::syncFromModel(
     }
 
     const core::SectionLayout& scl = layIt->second;
-    const bool netHidden = options.hiddenNets.count(sec->sectionNetId) > 0;
-    const bool lineHidden = (filterCache.hiddenSections.count(sectionId_) > 0);
-    const auto stAIt = layout.stationLayouts.find(sec->startStationId);
-    const auto stBIt = layout.stationLayouts.find(sec->endStationId);
-    const bool endpointsVisible = (stAIt == layout.stationLayouts.end() || stAIt->second.visible) &&
-                                  (stBIt == layout.stationLayouts.end() || stBIt->second.visible);
-
-    if (!scl.visible || netHidden || lineHidden || !endpointsVisible) {
+    const auto metaIt = filterCache.sectionRenderMeta.find(sectionId_);
+    if (metaIt == filterCache.sectionRenderMeta.end()) {
         setVisible(false);
         return;
     }
@@ -63,57 +93,38 @@ void SectionGraphicsItem::syncFromModel(
 
     highlighted_ = false;
     dimmed_ = false;
-    lineWidth_ = 4.5;
+    prepareGeometryChange();
+    const auto& meta = metaIt->second;
+    merged_ = meta.visualKind == TrackVisualKind::MergedDoubleTrack;
+    secondary_ = meta.isMergedSecondary;
+    setZValue(secondary_ ? 2.01 : 2.0);
+    canonicalSign_ = sec->startStationId < sec->endStationId ? 1 : -1;
+    lineWidth_ = meta.baseWidth();
     color_ = QColor(QtSessionBridge::toQString(scl.color));
     if (!color_.isValid()) color_ = QColor("#E60033");
-
+    bandColors_.clear();
+    const auto& ids = meta.visibleLineIds;
+    if (options.highlightedLineId && doc.railwayNetwork.getLine(*options.highlightedLineId)) {
+        highlighted_ = std::binary_search(ids.begin(), ids.end(), *options.highlightedLineId);
+        dimmed_ = !highlighted_;
+    }
     if (options.coloringMode == RenderOptions::ColoringMode::BySectionNet) {
         color_ = deterministicNetColor(sec->sectionNetId);
     } else if (options.coloringMode == RenderOptions::ColoringMode::ByLine) {
-        auto tryApplyLineStyle = [&](const core::LineID& lineId) -> bool {
-            auto llIt = layout.lineLayouts.find(lineId);
-            if (llIt != layout.lineLayouts.end() && llIt->second.visible) {
-                const QColor c(QtSessionBridge::toQString(
-                    doc.getEffectiveLineColor(layout, lineId)));
-                if (c.isValid()) {
-                    color_ = c;
-                    lineWidth_ = std::max(4.4, llIt->second.width * 1.5);
-                    return true;
-                }
-            }
-            return false;
-        };
-
-        bool applied = false;
-        auto primIt = filterCache.primaryLineBySection.find(sectionId_);
-        if (primIt != filterCache.primaryLineBySection.end()) {
-            applied = tryApplyLineStyle(primIt->second);
+        QColor focus;
+        std::unordered_set<QRgb> seen;
+        for (const auto& id : ids) {
+            QColor c(QtSessionBridge::toQString(doc.getEffectiveLineColor(layout, id)));
+            if (!c.isValid()) continue;
+            if (highlighted_ && id == *options.highlightedLineId) focus = c;
+            if (seen.insert(c.rgb()).second) bandColors_.push_back(c);
         }
-        if (!applied) {
-            auto slIt = filterCache.sectionLines.find(sectionId_);
-            if (slIt != filterCache.sectionLines.end()) {
-                for (const auto& lineId : slIt->second) {
-                    if (options.hiddenLines.count(lineId) > 0) continue;
-                    if (tryApplyLineStyle(lineId)) {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if (options.highlightedLineId) {
-        if (doc.railwayNetwork.getLine(*options.highlightedLineId) != nullptr) {
-            auto slIt = filterCache.sectionLines.find(sectionId_);
-            const bool inLine =
-                slIt != filterCache.sectionLines.end() &&
-                std::find(slIt->second.begin(), slIt->second.end(),
-                          *options.highlightedLineId) != slIt->second.end();
-            if (inLine) {
-                highlighted_ = true;
-            } else {
-                dimmed_ = true;
-            }
+        const double k = bandColors_.size();
+        if (k > 0) color_ = bandColors_.front();
+        if (k >= 2) {
+            lineWidth_ = meta.renderWidth(k);
+            if (focus.isValid())
+                for (auto& c : bandColors_) c.setAlpha(c.rgb() == focus.rgb() ? 255 : 50);
         }
     }
     if (options.highlightedNetId) {
@@ -124,81 +135,47 @@ void SectionGraphicsItem::syncFromModel(
         }
     }
 
-    const QPointF nrm = unitNormal(startPos, endPos);
-    const QPointF offVec = nrm * scl.parallelOffset;
-    const QPointF p0 = startPos + offVec;
-    const QPointF p1 = endPos + offVec;
-
-    const auto& cps = overrideControlPoints ? *overrideControlPoints : scl.controlPoints;
-    const auto& wps = overrideWaypoints ? *overrideWaypoints : scl.waypoints;
+    const auto& geometry = secondary_ ? layout.sectionLayouts.at(meta.mergedMateId) : scl;
+    const bool reverse = secondary_ &&
+        doc.railwayNetwork.getSection(meta.mergedMateId)->startStationId != sec->startStationId;
+    const auto& cps = overrideControlPoints ? *overrideControlPoints : geometry.controlPoints;
+    const auto& wps = overrideWaypoints ? *overrideWaypoints : geometry.waypoints;
     adaptiveLod_ = options.adaptiveLod;
-    lodConfig_ = options.lodConfig;
-    lodConfig_.normalize();
     startPos_ = startPos;
     endPos_ = endPos;
-    parallelOffset_ = scl.parallelOffset;
-    hasWaypoints_ = !wps.empty();
-    hasControlPoints_ = !cps.empty() || hasWaypoints_;
+    parallelOffset_ = meta.mergedCenterOffset;
 
-    prepareGeometryChange();
-    if (hasWaypoints_) {
-        std::vector<QPointF> centerPts;
-        centerPts.reserve(wps.size() + 2);
-        centerPts.push_back(startPos);
-        for (const auto& wp : wps) {
-            centerPts.emplace_back(wp.x, wp.y);
-        }
-        centerPts.push_back(endPos);
-        centerPath_ = buildSmoothPolylinePath(centerPts, 18.0);
-        path_ = buildSmoothPolylinePath(buildOffsetPolyline(centerPts, scl.parallelOffset), 18.0);
+    auto atStation = [&](const core::StationID& id, QPointF p) {
+        const auto& pos = layout.stationLayouts.at(id).pos;
+        return std::hypot(p.x() - pos.x, p.y() - pos.y) < 1e-3;
+    };
+    if (!meta.avoidedVisualPoints.empty() && !overrideControlPoints && !overrideWaypoints &&
+        atStation(sec->startStationId, startPos) && atStation(sec->endStationId, endPos)) {
+        centerPoints_ = meta.avoidedVisualPoints;
+        parallelOffset_ = 0.0;
+        path_ = centerPath_ = buildSmoothPolylinePath(centerPoints_, 16.0);
     } else {
-        auto buildCurve = [&](const QPointF& a, const QPointF& b) {
-            QPainterPath out;
-            out.moveTo(a);
-            if (cps.empty()) {
-                out.lineTo(b);
-            } else if (cps.size() == 1) {
-                const QPointF mid((a.x() + b.x()) * 0.5, (a.y() + b.y()) * 0.5);
-                const QPointF ctrl(mid.x() + cps[0].x, mid.y() + cps[0].y);
-                out.quadTo(ctrl, b);
-            } else {
-                const QPointF c1(a.x() + cps[0].x, a.y() + cps[0].y);
-                const QPointF c2(b.x() + cps[1].x, b.y() + cps[1].y);
-                out.cubicTo(c1, c2, b);
-            }
-            return out;
-        };
-        path_ = buildCurve(p0, p1);
-        centerPath_ = buildCurve(startPos, endPos);
+        centerPath_ = buildSectionCenterPath(startPos, endPos, cps, wps, reverse, centerPoints_);
+        path_ = offsetPath(parallelOffset_);
     }
 
     arrows_.clear();
-    centerArrows_.clear();
-    if (direction_ != core::SectionDirection::Bidirectional && path_.length() > 24.0) {
-        std::vector<double> percents{0.5};
-        if (path_.length() > 260.0) {
-            percents = {0.28, 0.5, 0.72};
-        }
-        for (double t : percents) {
-            const double baseAngle = -path_.angleAtPercent(t);
-            const double angle = (direction_ == core::SectionDirection::ForwardOnly)
-                                     ? baseAngle
-                                     : (baseAngle + 180.0);
-            arrows_.push_back(ArrowMarker{path_.pointAtPercent(t), angle});
-            const double cBase = -centerPath_.angleAtPercent(t);
-            const double cAngle = (direction_ == core::SectionDirection::ForwardOnly)
-                                      ? cBase
-                                      : (cBase + 180.0);
-            centerArrows_.push_back(ArrowMarker{centerPath_.pointAtPercent(t), cAngle});
-        }
-    }
+    if (direction_ != core::SectionDirection::Bidirectional && path_.length() > 0)
+        arrows_ = path_.length() > 260 ? std::vector<double>{.28,.5,.72} : std::vector<double>{.5};
 
     QPainterPathStroker stroker;
-    stroker.setWidth(10.0);
+    stroker.setWidth(std::max(10.0, lineWidth_));
     hitShape_ = stroker.createStroke(path_);
     baseBounds_ = hitShape_.boundingRect().united(centerPath_.boundingRect());
     ensureAdaptiveBoundsForViewZoom();
+    if (casingItem_) casingItem_->sync();
     update();
+}
+
+QPainterPath SectionGraphicsItem::offsetPath(double distance) const {
+    if (distance == 0) return centerPath_;
+    if (centerPoints_.empty()) return centerPath_.translated(unitNormal(startPos_, endPos_) * distance);
+    return buildSmoothPolylinePath(buildOffsetPolyline(centerPoints_, distance), 18);
 }
 
 void SectionGraphicsItem::ensureAdaptiveBoundsForViewZoom() {
@@ -207,13 +184,14 @@ void SectionGraphicsItem::ensureAdaptiveBoundsForViewZoom() {
         const double z = std::max(0.015, scene_->activeViewZoom());
         if (isAdaptiveZoomActive(adaptiveLod_, z)) {
             const double screenPad =
-                14.0 + (std::abs(parallelOffset_) > 0.1 ? (std::abs(parallelOffset_) + 8.0) : 0.0);
+                14.0 + 2.25 * (std::abs(parallelOffset_) + lineWidth_ * .5);
             needed = screenPad / z;
         }
     }
     if (needed > adaptiveExtraPad_ * 1.02 || (needed < adaptiveExtraPad_ * 0.6 && adaptiveExtraPad_ > 0.0)) {
         prepareGeometryChange();
         adaptiveExtraPad_ = needed;
+        if (casingItem_) casingItem_->sync();
     }
 }
 
@@ -223,7 +201,92 @@ QRectF SectionGraphicsItem::boundingRect() const {
 }
 
 QPainterPath SectionGraphicsItem::shape() const {
-    return hitShape_;
+    if (!adaptiveLod_ || !scene_) return hitShape_;
+    const double z = std::max(.015, scene_->activeViewZoom());
+    if (!isAdaptiveZoomActive(adaptiveLod_, z)) return hitShape_;
+    const double width = computeDampedScreenSize(lineWidth_, z, 1.8, lineWidth_);
+    QPainterPathStroker stroker;
+    stroker.setWidth(std::max(10.0, width / z));
+    return stroker.createStroke(offsetPath(parallelOffset_ * width / (lineWidth_ * z)));
+}
+
+void SectionGraphicsItem::setReachHighlight(double intensity, bool softDim) {
+    if (reachHighlightIntensity_ == intensity && reachHighlightSoftDim_ == softDim) return;
+    reachHighlightIntensity_ = intensity;
+    reachHighlightSoftDim_ = softDim;
+    if (casingItem_) casingItem_->update();
+    update();
+}
+
+SectionGraphicsItem::StrokeGeometry SectionGraphicsItem::strokeGeometry(
+    QPainter* painter, const QStyleOptionGraphicsItem* option) const {
+    const double z = std::max(0.015, option
+                                         ? static_cast<double>(option->levelOfDetailFromTransform(
+                                               painter->worldTransform()))
+                                         : 1.0);
+    const bool useAdaptive = isAdaptiveZoomActive(adaptiveLod_, z);
+    const bool normal = !isSelected() && !mouseHovered_ && !highlighted_;
+    const bool reach = normal && reachHighlightIntensity_ > 0;
+    const double baseW = lineWidth_ + (highlighted_ ? 1.2 :
+        (reach && reachHighlightIntensity_ == 1.0 ? 0.8 : 0.0));
+    const double drawW =
+        useAdaptive ? computeDampedScreenSize(baseW, z, 1.8, std::max(baseW, 6.5)) : baseW;
+
+    const double scale = useAdaptive
+        ? computeDampedScreenSize(lineWidth_, z, 1.8, lineWidth_) / (lineWidth_ * z) : 1.0;
+    const double offset = parallelOffset_ * scale;
+    const QPainterPath active = scale == 1 || parallelOffset_ == 0 ? path_ : offsetPath(offset);
+    return {z, baseW, drawW, offset, useAdaptive, active};
+}
+
+void SectionGraphicsItem::paintPathSnippet(QPainter* painter, const QStyleOptionGraphicsItem* option,
+                                           double start, double end, bool casingPass) const {
+    if (secondary_ || !isVisible() || dimmed_) return;
+    const auto stroke = strokeGeometry(painter, option);
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing);
+    painter->setBrush(Qt::NoBrush);
+    if (casingPass) {
+        QPen pen(QColor(255, 255, 255, 245), stroke.width + 2.8, Qt::SolidLine,
+                 Qt::FlatCap, Qt::RoundJoin);
+        pen.setCosmetic(stroke.adaptive);
+        painter->setPen(pen);
+        painter->drawPath(stroke.path.trimmed(start, end));
+    } else {
+        paintTrack(painter, stroke, Qt::FlatCap, start, end);
+    }
+    painter->restore();
+}
+
+void SectionGraphicsItem::paintTrack(QPainter* painter, const StrokeGeometry& geometry,
+                                    Qt::PenCapStyle cap, double start, double end) const {
+    const auto& [z, baseW, drawW, offset, useAdaptive, active] = geometry;
+    const bool normal = !isSelected() && !mouseHovered_ && !highlighted_;
+    QColor drawColor = color_;
+    if (dimmed_ && !isSelected() && !mouseHovered_) {
+        drawColor.setAlpha(45);
+    } else if (normal && reachHighlightSoftDim_) {
+        drawColor.setAlpha(135);
+    }
+
+    auto stroke = [&](const QPainterPath& path, QColor c, double width) {
+        QPen pen(c, width, Qt::SolidLine, cap, Qt::RoundJoin);
+        pen.setCosmetic(useAdaptive);
+        painter->setPen(pen);
+        painter->setBrush(Qt::NoBrush);
+        painter->drawPath(cap == Qt::FlatCap ? path.trimmed(start, end) : path);
+    };
+    if (bandColors_.size() < 2) stroke(active, drawColor, drawW);
+    else {
+        const double k = bandColors_.size();
+        const double width = drawW / k;
+        for (size_t i = 0; i < bandColors_.size(); ++i) {
+            QColor c = bandColors_[i];
+            c.setAlpha(std::min(c.alpha(), drawColor.alpha()));
+            const double delta = canonicalSign_ * (i - (k - 1) * .5) * width;
+            stroke(offsetPath(offset + delta / (useAdaptive ? z : 1)), c, width);
+        }
+    }
 }
 
 void SectionGraphicsItem::paint(QPainter* painter,
@@ -232,43 +295,13 @@ void SectionGraphicsItem::paint(QPainter* painter,
     (void)widget;
     painter->setRenderHint(QPainter::Antialiasing, true);
 
-    const double z = std::max(0.015, option
-                                         ? static_cast<double>(option->levelOfDetailFromTransform(
-                                               painter->worldTransform()))
-                                         : 1.0);
-    const bool useAdaptive = isAdaptiveZoomActive(adaptiveLod_, z);
-    const double baseW = highlighted_ ? (lineWidth_ + 1.2) : lineWidth_;
-    const double drawW =
-        useAdaptive ? computeDampedScreenSize(baseW, z, 1.8, std::max(baseW, 6.5)) : baseW;
-
-    QColor drawColor = color_;
-    if (dimmed_ && !isSelected() && !mouseHovered_) {
-        drawColor.setAlpha(45);
-    }
-
-    const QPainterPath* activePath = &path_;
-    QPointF midOffsetShift(0.0, 0.0);
-    if (useAdaptive && std::abs(parallelOffset_) > 0.1) {
-        if (z < lodConfig_.overviewMaxZoom) {
-            // 极小俯瞰态：平行复线收敛为中心干线骨架，避免短区间交叉粘连
-            activePath = &centerPath_;
-        } else if (z < lodConfig_.midMaxZoom && !hasControlPoints_) {
-            // 中景态：平行间距与线宽同步阻尼缩放，并保证最小可见间隙
-            const double dScreen = std::max(
-                computeDampedScreenSize(std::abs(parallelOffset_), z, 2.0, std::abs(parallelOffset_)),
-                drawW * 0.65 + 0.8);
-            const double sign = (parallelOffset_ >= 0.0) ? 1.0 : -1.0;
-            midOffsetShift = unitNormal(startPos_, endPos_) * (sign * dScreen / z);
-            activePath = &centerPath_;
-        }
-    }
-
+    const auto geometry = strokeGeometry(painter, option);
+    const auto& [z, baseW, drawW, offset, useAdaptive, active] = geometry;
+    const bool normal = !isSelected() && !mouseHovered_ && !highlighted_;
+    const bool reach = normal && reachHighlightIntensity_ > 0;
+    if (secondary_ && !mouseHovered_ && !isSelected()) return;
     painter->save();
-    if (!midOffsetShift.isNull()) {
-        painter->translate(midOffsetShift);
-    }
-
-    if (isSelected() || mouseHovered_ || highlighted_) {
+    if (isSelected() || mouseHovered_ || highlighted_ || reach) {
         QColor halo;
         double haloExtra = 4.5;
         if (isSelected()) {
@@ -279,6 +312,10 @@ void SectionGraphicsItem::paint(QPainter* painter,
             halo = QColor("#38BDF8");
             halo.setAlpha(85);
             haloExtra = 3.4;
+        } else if (reach) {
+            halo = QColor("#06B6D4");
+            halo.setAlpha(qRound(125 * reachHighlightIntensity_));
+            haloExtra = 1.5 + 4.0 * reachHighlightIntensity_;
         } else {
             halo = QColor("#F59E0B");
             halo.setAlpha(90);
@@ -288,18 +325,14 @@ void SectionGraphicsItem::paint(QPainter* painter,
         if (useAdaptive) haloPen.setCosmetic(true);
         painter->setPen(haloPen);
         painter->setBrush(Qt::NoBrush);
-        painter->drawPath(*activePath);
+        painter->drawPath(active);
     }
 
-    QPen linePen(drawColor, drawW, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-    if (useAdaptive) linePen.setCosmetic(true);
-    painter->setPen(linePen);
-    painter->setBrush(Qt::NoBrush);
-    painter->drawPath(*activePath);
+    if (!secondary_) paintTrack(painter, geometry, Qt::RoundCap);
     painter->restore();
 
-    // 单向区间在中景及以上视图（或原比例预览）绘制灰色方向箭头
-    if (!arrows_.empty() && (!useAdaptive || z >= LodThresholds::kArrowMinZoom || isSelected())) {
+    // 合线仅在单轨交互时显示方向。
+    if (!arrows_.empty() && (!merged_ || isSelected() || (secondary_ && mouseHovered_))) {
         QPolygonF arrow;
         arrow << QPointF(5.2, 0.0) << QPointF(-3.6, -3.2) << QPointF(-1.7, 0.0)
               << QPointF(-3.6, 3.2);
@@ -309,24 +342,20 @@ void SectionGraphicsItem::paint(QPainter* painter,
         if (dimmed_ && !isSelected()) {
             arrowFill.setAlpha(80);
             arrowEdge.setAlpha(80);
+        } else if (normal && reachHighlightSoftDim_) {
+            arrowFill.setAlpha(135);
+            arrowEdge.setAlpha(135);
         }
 
-        const bool convergedCenter =
-            (activePath == &centerPath_ && midOffsetShift.isNull() && !centerArrows_.empty());
-        const auto& activeArrows = convergedCenter ? centerArrows_ : arrows_;
         const double arrowScale =
             useAdaptive ? std::clamp(drawW / std::max(1.0, baseW), 0.72, 1.05) / z : 1.0;
-        for (const auto& marker : activeArrows) {
+        for (double t : arrows_) {
             painter->save();
-            const QPointF arrowPos =
-                midOffsetShift.isNull()
-                    ? marker.pos
-                    : (marker.pos - unitNormal(startPos_, endPos_) * parallelOffset_ + midOffsetShift);
-            painter->translate(arrowPos);
+            painter->translate(active.pointAtPercent(t));
             if (useAdaptive) {
                 painter->scale(arrowScale, arrowScale);
             }
-            painter->rotate(marker.angleDeg);
+            painter->rotate(-active.angleAtPercent(t) + (direction_ == core::SectionDirection::BackwardOnly ? 180 : 0));
             painter->setPen(QPen(arrowEdge, 1.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             painter->setBrush(arrowFill);
             painter->drawPolygon(arrow);
@@ -336,8 +365,10 @@ void SectionGraphicsItem::paint(QPainter* painter,
 }
 
 QVariant SectionGraphicsItem::itemChange(GraphicsItemChange change, const QVariant& value) {
+    if (change == ItemVisibleHasChanged && casingItem_) casingItem_->sync();
     if (change == ItemSelectedHasChanged) {
         ensureAdaptiveBoundsForViewZoom();
+        if (casingItem_) casingItem_->update();
     }
     return QGraphicsItem::itemChange(change, value);
 }
@@ -347,6 +378,7 @@ void SectionGraphicsItem::hoverEnterEvent(QGraphicsSceneHoverEvent* event) {
     if (!mouseHovered_) {
         mouseHovered_ = true;
         ensureAdaptiveBoundsForViewZoom();
+        if (casingItem_) casingItem_->update();
         update();
     }
 }
@@ -356,8 +388,38 @@ void SectionGraphicsItem::hoverLeaveEvent(QGraphicsSceneHoverEvent* event) {
     if (mouseHovered_) {
         mouseHovered_ = false;
         ensureAdaptiveBoundsForViewZoom();
+        if (casingItem_) casingItem_->update();
         update();
     }
+}
+
+QPainterPath buildSectionCenterPath(QPointF start, QPointF end,
+                                    const std::vector<core::Offset2D>& controls,
+                                    const std::vector<core::Point2D>& waypoints,
+                                    bool reverse, std::vector<QPointF>& points) {
+    points.clear();
+    const auto a = reverse ? end : start;
+    const auto b = reverse ? start : end;
+    if (!waypoints.empty()) {
+        points.push_back(a);
+        for (const auto& wp : waypoints) points.emplace_back(wp.x, wp.y);
+        points.push_back(b);
+        if (reverse) std::reverse(points.begin(), points.end());
+        return buildSmoothPolylinePath(points, 18.0);
+    }
+    QPainterPath path(a);
+    if (controls.empty()) path.lineTo(b);
+    else if (controls.size() == 1)
+        path.quadTo((a + b) / 2 + QPointF(controls[0].x, controls[0].y), b);
+    else path.cubicTo(a + QPointF(controls[0].x, controls[0].y),
+                      b + QPointF(controls[1].x, controls[1].y), b);
+    if (reverse) path = path.toReversed();
+    if (!controls.empty()) {
+        const auto polygon = path.toFillPolygon();
+        points.assign(polygon.begin(), polygon.end());
+        if (points.size() > 2 && points.back() == start) points.pop_back();
+    }
+    return path;
 }
 
 std::vector<QPointF> buildOffsetPolyline(const std::vector<QPointF>& centerPts,

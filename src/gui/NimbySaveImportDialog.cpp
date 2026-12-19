@@ -163,7 +163,7 @@ void NimbySaveImportDialog::buildUi() {
     netLayout->setContentsMargins(8, 8, 8, 8);
     netLayout->setSpacing(8);
 
-    // 3a. 统一放大倍率、最小间距与规则参数卡片
+    // 3a. 缩放与导入规则
     auto* optsFrame = new QFrame(tabNet);
     optsFrame->setStyleSheet(QStringLiteral(
         "QFrame { background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 6px; }"));
@@ -190,14 +190,9 @@ void NimbySaveImportDialog::buildUi() {
     spnTargetSpacing_->setToolTip(
         QStringLiteral("新建空白工程或单锚点导入时，典型相邻站距自动缩放的目标画布距离"));
 
-    spnMinSpacing_ = new QDoubleSpinBox(optsFrame);
-    spnMinSpacing_->setRange(0.0, 200.0);
-    spnMinSpacing_->setSingleStep(6.0);
-    spnMinSpacing_->setDecimals(0);
-    spnMinSpacing_->setValue(42.0);
-    spnMinSpacing_->setSuffix(QStringLiteral(" px"));
-    spnMinSpacing_->setToolTip(
-        QStringLiteral("防止密集车站坐标重叠的最小画布间距（0 表示保持原始比例尺精确位置不推开）"));
+    chkAutoLayoutLabels_ = new QCheckBox(
+        QStringLiteral("导入后自动执行站名防重叠排版"), optsFrame);
+    chkAutoLayoutLabels_->setChecked(true);
 
     chkAutoSplitAlias_ = new QCheckBox(
         QStringLiteral("自动拆分主站名与副站名 (XXX/XXX 与 XXX - XXX)"), optsFrame);
@@ -249,10 +244,9 @@ void NimbySaveImportDialog::buildUi() {
 
     optsGrid->addWidget(new QLabel(QStringLiteral("整体放大倍率:"), optsFrame), 0, 0);
     optsGrid->addWidget(spnScaleMultiplier_, 0, 1);
-    optsGrid->addWidget(new QLabel(QStringLiteral("基准相邻站距:"), optsFrame), 0, 2);
+    optsGrid->addWidget(new QLabel(QStringLiteral("典型相邻站距:"), optsFrame), 0, 2);
     optsGrid->addWidget(spnTargetSpacing_, 0, 3);
-    optsGrid->addWidget(new QLabel(QStringLiteral("最小车站间隔:"), optsFrame), 0, 4);
-    optsGrid->addWidget(spnMinSpacing_, 0, 5);
+    optsGrid->addWidget(chkAutoLayoutLabels_, 0, 4, 1, 2);
     optsGrid->addWidget(chkAutoSplitAlias_, 1, 0, 1, 2);
     optsGrid->addWidget(chkAutoAlignExisting_, 1, 2, 1, 2);
     optsGrid->addWidget(chkSkipUnnamed_, 1, 4, 1, 2);
@@ -269,7 +263,7 @@ void NimbySaveImportDialog::buildUi() {
             &NimbySaveImportDialog::onOptionsChanged);
     connect(spnTargetSpacing_, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
             &NimbySaveImportDialog::onOptionsChanged);
-    connect(spnMinSpacing_, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+    connect(chkAutoLayoutLabels_, &QCheckBox::toggled, this,
             &NimbySaveImportDialog::onOptionsChanged);
     connect(chkAutoSplitAlias_, &QCheckBox::toggled, this,
             &NimbySaveImportDialog::onOptionsChanged);
@@ -726,7 +720,8 @@ import::NimbyStationImportOptions NimbySaveImportDialog::currentOptions() const 
     opts.autoAlignToExisting = chkAutoAlignExisting_->isChecked();
     opts.uniformScaleMultiplier = spnScaleMultiplier_->value();
     opts.targetMedianSpacingPx = spnTargetSpacing_->value();
-    opts.minStationSpacingPx = spnMinSpacing_->value();
+    opts.minStationSpacingPx = 0.0;
+    opts.autoLayoutLabels = chkAutoLayoutLabels_->isChecked();
     opts.fallbackCenter = core::Point2D{fallbackCenter_.x(), fallbackCenter_.y()};
     opts.defaultStationLevel = defaultStationLevel_;
     opts.autoInferLevelFromPlatforms = !chkAutoInferLevel_ || chkAutoInferLevel_->isChecked();

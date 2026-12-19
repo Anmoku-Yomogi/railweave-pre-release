@@ -19,6 +19,52 @@ namespace railweave::import {
 using namespace railweave::core;
 using namespace railweave::app;
 
+void NimbyTransitionIndex::record(const Section& sec) {
+    const auto& net = sec.sectionNetId.empty() ? defaultNet_ : sec.sectionNetId;
+    auto add = [&](const StationID& from, const StationID& to) {
+        byPair_[{from, to}].push_back(sec.id);
+        byNet_[{from, to, net}].push_back(sec.id);
+    };
+    if (sec.direction != SectionDirection::BackwardOnly) add(sec.startStationId, sec.endStationId);
+    if (sec.direction != SectionDirection::ForwardOnly) add(sec.endStationId, sec.startStationId);
+}
+
+void NimbyTransitionIndex::appendRules(
+    MacroCommand& macro, Station station,
+    const std::vector<std::pair<StationID, StationID>>& pairs,
+    const std::vector<NimbyForbiddenNetLegTransition>& fine) const {
+    auto& rules = station.forbiddenTransitions;
+    const auto before = rules.size();
+    auto append = [&](const auto& index, const auto& from, const auto& to) {
+        const auto in = index.find(from);
+        const auto out = index.find(to);
+        if (in == index.end() || out == index.end()) return;
+        for (const auto& a : in->second) {
+            for (const auto& b : out->second) {
+                const SectionTransition rule{a, b};
+                if (a != b && std::find(rules.begin(), rules.end(), rule) == rules.end()) {
+                    rules.push_back(rule);
+                }
+            }
+        }
+    };
+    if (!fine.empty()) {
+        for (const auto& tr : fine) {
+            const auto& a = tr.fromNetId.empty() ? defaultNet_ : tr.fromNetId;
+            const auto& b = tr.toNetId.empty() ? defaultNet_ : tr.toNetId;
+            append(byNet_, std::tie(tr.fromStationId, station.id, a),
+                   std::tie(station.id, tr.toStationId, b));
+        }
+    } else {
+        for (const auto& [a, b] : pairs) {
+            append(byPair_, std::make_pair(a, station.id), std::make_pair(station.id, b));
+        }
+    }
+    if (rules.size() != before) {
+        macro.addCommand(std::make_unique<ModifyStationCommand>(std::move(station)));
+    }
+}
+
 std::pair<std::string, std::string> NimbySaveStationImporter::splitStationNameAndAlias(
     const std::string& rawName) {
     return NimbyStationLayoutPlanner::splitStationNameAndAlias(rawName);
@@ -144,6 +190,8 @@ std::unique_ptr<MacroCommand> NimbySaveStationImporter::buildImportCommand(
     const int clampedLvl = std::clamp(
         options.defaultStationLevel, StationLevelConfig::kMinLevel, StationLevelConfig::kMaxLevel);
 
+    std::unordered_map<StationID, Station> newStations;
+    std::vector<StationID> addedIds;
     // 1. 先创建全部选中的增量新车站
     for (const auto& item : plan.items) {
         if (item.alreadyExists || !item.selectedForImport) {
@@ -160,6 +208,10 @@ std::unique_ptr<MacroCommand> NimbySaveStationImporter::buildImportCommand(
                 : clampedLvl;
         st.level = itemLvl;
         st.kind = StationKind::Station;
+        if (!item.forbiddenLegPairs.empty() || !item.forbiddenNetLegTransitions.empty()) {
+            newStations.emplace(st.id, st);
+        }
+        addedIds.push_back(st.id);
         macro->addCommand(std::make_unique<CreateStationCommand>(
             std::move(st), activeLayoutId, item.finalPos));
     }
@@ -173,12 +225,20 @@ std::unique_ptr<MacroCommand> NimbySaveStationImporter::buildImportCommand(
             sb.name = psb.name;
             sb.level = 0;
             sb.kind = StationKind::SignalBox;
+            addedIds.push_back(sb.id);
             macro->addCommand(std::make_unique<CreateStationCommand>(
                 std::move(sb), activeLayoutId, psb.finalPos));
         }
     }
 
+    auto appendLabelLayout = [&] {
+        if (!options.autoLayoutLabels || addedIds.empty()) return;
+        if (doc.railwayNetwork.stations().empty()) addedIds.clear();
+        macro->addCommand(std::make_unique<AutoLayoutStationLabelsCommand>(
+            activeLayoutId, std::move(addedIds)));
+    };
     if (!hasSectionsToCreate) {
+        appendLabelLayout();
         return macro;
     }
 
@@ -225,42 +285,9 @@ std::unique_ptr<MacroCommand> NimbySaveStationImporter::buildImportCommand(
         return (netId == defaultTargetNetId) ? defaultTargetNetIsDouble : true;
     };
 
-    // 3. 创建站间/信号场间物理区间，并记录粗粒度与按平行网细分的有向邻接区间表用于填充信号场联锁
-    std::map<std::pair<StationID, StationID>, std::vector<SectionID>> dirSecs;
-    std::map<std::tuple<StationID, StationID, SectionNetID>, std::vector<SectionID>> dirSecsByNet;
-    for (const auto& psb : plan.plannedSignalBoxes) {
-        if (!psb.alreadyExists) continue;
-        for (const Section* sec : net.getConnectedSections(psb.signalBoxId)) {
-            if (!sec) continue;
-            const StationID otherId =
-                (sec->startStationId == psb.signalBoxId) ? sec->endStationId : sec->startStationId;
-            const SectionNetID secNetId =
-                sec->sectionNetId.empty() ? defaultTargetNetId : sec->sectionNetId;
-            if (net.canSectionEnterStation(*sec, psb.signalBoxId)) {
-                dirSecs[{otherId, psb.signalBoxId}].push_back(sec->id);
-                dirSecsByNet[{otherId, psb.signalBoxId, secNetId}].push_back(sec->id);
-            }
-            if (net.canSectionLeaveStation(*sec, psb.signalBoxId)) {
-                dirSecs[{psb.signalBoxId, otherId}].push_back(sec->id);
-                dirSecsByNet[{psb.signalBoxId, otherId, secNetId}].push_back(sec->id);
-            }
-        }
-    }
-
-    auto recordCreatedSection = [&](const Section& sec) {
-        const SectionNetID secNetId =
-            sec.sectionNetId.empty() ? defaultTargetNetId : sec.sectionNetId;
-        if (sec.direction == SectionDirection::Bidirectional ||
-            sec.direction == SectionDirection::ForwardOnly) {
-            dirSecs[{sec.startStationId, sec.endStationId}].push_back(sec.id);
-            dirSecsByNet[{sec.startStationId, sec.endStationId, secNetId}].push_back(sec.id);
-        }
-        if (sec.direction == SectionDirection::Bidirectional ||
-            sec.direction == SectionDirection::BackwardOnly) {
-            dirSecs[{sec.endStationId, sec.startStationId}].push_back(sec.id);
-            dirSecsByNet[{sec.endStationId, sec.startStationId, secNetId}].push_back(sec.id);
-        }
-    };
+    // 3. 记录已建和新增的有向区间。
+    NimbyTransitionIndex transitions(defaultTargetNetId);
+    for (const auto& [_, sec] : net.sections()) transitions.record(sec);
 
     std::unordered_set<SectionID> usedSecIds;
     for (const auto& [secId, _] : net.sections()) {
@@ -310,7 +337,7 @@ std::unique_ptr<MacroCommand> NimbySaveStationImporter::buildImportCommand(
             sec.endStationId = edge.stationBId;
             sec.direction = SectionDirection::Bidirectional;
             sec.sectionNetId = edgeNetId;
-            recordCreatedSection(sec);
+            transitions.record(sec);
             macro->addCommand(std::make_unique<CreateSectionCommand>(
                 std::move(sec), activeLayoutId, bundleCenter, "#E60033", wps));
             continue;
@@ -324,7 +351,7 @@ std::unique_ptr<MacroCommand> NimbySaveStationImporter::buildImportCommand(
         fwd.endStationId = edge.stationBId;
         fwd.direction = SectionDirection::ForwardOnly;
         fwd.sectionNetId = edgeNetId;
-        recordCreatedSection(fwd);
+        transitions.record(fwd);
         macro->addCommand(std::make_unique<CreateSectionCommand>(
             std::move(fwd), activeLayoutId, bundleCenter + handedSign * offMag, "#E60033", wps));
 
@@ -335,12 +362,18 @@ std::unique_ptr<MacroCommand> NimbySaveStationImporter::buildImportCommand(
         bwd.endStationId = edge.stationBId;
         bwd.direction = SectionDirection::BackwardOnly;
         bwd.sectionNetId = edgeNetId;
-        recordCreatedSection(bwd);
+        transitions.record(bwd);
         macro->addCommand(std::make_unique<CreateSectionCommand>(
             std::move(bwd), activeLayoutId, bundleCenter - handedSign * offMag, "#E60033", wps));
     }
 
-    // 4. 为自动识别生成的信号场写入按平行复线网细分的非顺向进路禁止表（SectionTransition）
+    // 4. 只给新建普通站写入推导进路，保留已有站的人工配置。
+    for (const auto& item : plan.items) {
+        if (const auto it = newStations.find(item.targetStationId); it != newStations.end()) {
+            transitions.appendRules(*macro, it->second, item.forbiddenLegPairs,
+                                    item.forbiddenNetLegTransitions);
+        }
+    }
     for (const auto& psb : plan.plannedSignalBoxes) {
         if (psb.forbiddenNetLegTransitions.empty() && psb.forbiddenLegPairs.empty()) continue;
         Station updatedSb;
@@ -352,47 +385,11 @@ std::unique_ptr<MacroCommand> NimbySaveStationImporter::buildImportCommand(
             updatedSb.level = 0;
             updatedSb.kind = StationKind::SignalBox;
         }
-        bool addedAny = false;
-        auto appendForbiddenLists = [&](const std::vector<SectionID>& inIds,
-                                        const std::vector<SectionID>& outIds) {
-            for (const SectionID& inSecId : inIds) {
-                for (const SectionID& outSecId : outIds) {
-                    if (inSecId == outSecId) continue;
-                    const SectionTransition tr{inSecId, outSecId};
-                    if (std::find(updatedSb.forbiddenTransitions.begin(),
-                                  updatedSb.forbiddenTransitions.end(),
-                                  tr) == updatedSb.forbiddenTransitions.end()) {
-                        updatedSb.forbiddenTransitions.push_back(tr);
-                        addedAny = true;
-                    }
-                }
-            }
-        };
-
-        if (!psb.forbiddenNetLegTransitions.empty()) {
-            for (const auto& fnt : psb.forbiddenNetLegTransitions) {
-                const SectionNetID fromNet =
-                    fnt.fromNetId.empty() ? defaultTargetNetId : fnt.fromNetId;
-                const SectionNetID toNet =
-                    fnt.toNetId.empty() ? defaultTargetNetId : fnt.toNetId;
-                auto inIt = dirSecsByNet.find({fnt.fromStationId, psb.signalBoxId, fromNet});
-                auto outIt = dirSecsByNet.find({psb.signalBoxId, fnt.toStationId, toNet});
-                if (inIt == dirSecsByNet.end() || outIt == dirSecsByNet.end()) continue;
-                appendForbiddenLists(inIt->second, outIt->second);
-            }
-        } else {
-            for (const auto& [fromLegId, toLegId] : psb.forbiddenLegPairs) {
-                auto inIt = dirSecs.find({fromLegId, psb.signalBoxId});
-                auto outIt = dirSecs.find({psb.signalBoxId, toLegId});
-                if (inIt == dirSecs.end() || outIt == dirSecs.end()) continue;
-                appendForbiddenLists(inIt->second, outIt->second);
-            }
-        }
-        if (addedAny) {
-            macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updatedSb)));
-        }
+        transitions.appendRules(*macro, std::move(updatedSb), psb.forbiddenLegPairs,
+                                psb.forbiddenNetLegTransitions);
     }
 
+    appendLabelLayout();
     return macro;
 }
 

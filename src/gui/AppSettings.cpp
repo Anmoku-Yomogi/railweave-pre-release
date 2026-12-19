@@ -94,6 +94,22 @@ void AppSettings::setDefaultBranchSectionType(QuickSectionType type) {
     emit settingsChanged();
 }
 
+void AppSettings::initializeProjectDefaults(core::ProjectDocument& doc) const {
+    doc.editorDefaults.defaultBranchSectionType = toCoreBranchSectionType(defaultBranchSectionType_);
+    doc.editorDefaults.defaultNewStationLevel = defaultNewStationLevel_;
+    doc.editorDefaults.allowSignalBoxTurnback = defaultAllowSignalBoxTurnback_;
+    doc.railwayNetwork.setAllowSignalBoxTurnback(defaultAllowSignalBoxTurnback_);
+}
+
+void AppSettings::setDefaultAllowSignalBoxTurnback(bool allow) {
+    if (defaultAllowSignalBoxTurnback_ == allow) return;
+    defaultAllowSignalBoxTurnback_ = allow;
+    QSettings qs = makeAppQSettings();
+    qs.setValue(QStringLiteral("preferences/allowSignalBoxTurnback"), allow);
+    qs.sync();
+    emit settingsChanged();
+}
+
 void AppSettings::setDefaultNewStationLevel(int level) {
     const int clamped =
         std::clamp(level, core::StationLevelConfig::kMinLevel, core::StationLevelConfig::kMaxLevel);
@@ -227,6 +243,8 @@ void AppSettings::load() {
     defaultBranchSectionType_ = (brInt >= 0 && brInt <= 3)
                                     ? static_cast<QuickSectionType>(brInt)
                                     : QuickSectionType::Bidirectional;
+    defaultAllowSignalBoxTurnback_ =
+        qs.value(QStringLiteral("preferences/allowSignalBoxTurnback"), false).toBool();
     defaultNewStationLevel_ = std::clamp(
         qs.value(QStringLiteral("preferences/defaultNewStationLevel"), 0).toInt(),
         core::StationLevelConfig::kMinLevel, core::StationLevelConfig::kMaxLevel);
@@ -301,6 +319,7 @@ void AppSettings::save() {
     qs.setValue(QStringLiteral("preferences/defaultShowGrid"), defaultShowGrid_);
     qs.setValue(QStringLiteral("preferences/defaultSnapToGrid"), defaultSnapToGrid_);
     qs.setValue(QStringLiteral("preferences/defaultGridSize"), defaultGridSize_);
+    qs.setValue(QStringLiteral("preferences/allowSignalBoxTurnback"), defaultAllowSignalBoxTurnback_);
     qs.setValue(QStringLiteral("preferences/defaultBranchSectionType"),
                 static_cast<int>(defaultBranchSectionType_));
     qs.setValue(QStringLiteral("preferences/defaultNewStationLevel"), defaultNewStationLevel_);
@@ -339,6 +358,7 @@ void AppSettings::resetToDefaults() {
     defaultGridSize_ = 40.0;
     defaultBranchSectionType_ = QuickSectionType::Bidirectional;
     defaultNewStationLevel_ = 0;
+    defaultAllowSignalBoxTurnback_ = false;
     promptStationDialogOnContinuousBranch_ = true;
     defaultDoubleTrackHandedness_ = app::DoubleTrackHandedness::Left;
     defaultSmartSnapDrag_ = true;

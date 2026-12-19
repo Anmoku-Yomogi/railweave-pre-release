@@ -29,6 +29,8 @@ public:
     QCheckBox* promptContinuousBranchCheck() const { return promptContinuousBranchCheck_; }
     QuickSectionType selectedBranchSectionType() const;
     int selectedDefaultNewStationLevel() const;
+    bool selectedAllowSignalBoxTurnback() const;
+    QCheckBox* allowSignalBoxTurnbackCheck() const { return allowSignalBoxTurnbackCheck_; }
     QComboBox* doubleTrackHandednessCombo() const { return doubleTrackHandednessCombo_; }
     QCheckBox* smartSnapDragCheck() const { return smartSnapDragCheck_; }
     QComboBox* lodOverviewMinLevelCombo() const { return lodOverviewMinLevelCombo_; }
@@ -58,6 +60,7 @@ private:
     QDoubleSpinBox* gridSizeSpin_ = nullptr;
     QComboBox* branchSectionTypeCombo_ = nullptr;
     QComboBox* defaultNewStationLevelCombo_ = nullptr;
+    QCheckBox* allowSignalBoxTurnbackCheck_ = nullptr;
     QCheckBox* promptContinuousBranchCheck_ = nullptr;
     QComboBox* doubleTrackHandednessCombo_ = nullptr;
     QCheckBox* smartSnapDragCheck_ = nullptr;

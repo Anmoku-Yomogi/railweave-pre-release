@@ -6,7 +6,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <tuple>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -69,7 +71,7 @@ struct NimbyStationImportOptions {
     bool autoAlignToExisting = true;
     double uniformScaleMultiplier = 1.0;  ///< 在基准比例尺上的统一各向同性放大倍率
     double targetMedianSpacingPx = 120.0;
-    double minStationSpacingPx = 42.0;    ///< 最小车站像素间隔（<=0 关闭防重叠推开）
+    double minStationSpacingPx = 0.0;     ///< 仅显式指定正值时推开密集车站
     core::Point2D fallbackCenter{0.0, 0.0};
     int defaultStationLevel = 0;
     bool autoInferLevelFromPlatforms = true;  ///< 按 NIMBY 站台股道数 - 1 自动推算车站等级
@@ -82,6 +84,15 @@ struct NimbyStationImportOptions {
     app::DoubleTrackHandedness doubleTrackHandedness = app::DoubleTrackHandedness::Left;
     bool splitMultiTrackCorridors = true;     ///< 是否将真多复复线走廊拆分至多个平行复线 SectionNet
     int maxParallelCorridorPairs = 3;         ///< 单站对最多拆分的平行复线组数（默认 3 组 = 6 线）
+    bool autoLayoutLabels = true;
+};
+
+/// 按平行复线网细分的禁行进路项。
+struct NimbyForbiddenNetLegTransition {
+    core::StationID fromStationId;
+    core::SectionNetID fromNetId;
+    core::StationID toStationId;
+    core::SectionNetID toNetId;
 };
 
 /// 单个待评估车站的增量匹配与坐标落点计划。
@@ -100,6 +111,8 @@ struct NimbyPlannedStation {
     int platformCount = 0;
     int targetLevel = 0;
     bool selectedForImport = false;
+    std::vector<std::pair<core::StationID, core::StationID>> forbiddenLegPairs;
+    std::vector<NimbyForbiddenNetLegTransition> forbiddenNetLegTransitions;
 };
 
 /// 方案 A 轨道图 Voronoi 归约得到的站间区间建线计划。
@@ -146,14 +159,6 @@ struct NimbyTrackCorridorIndex {
     std::unordered_map<std::string, HopNets> segmentCorridorNets;
 };
 
-/// 信号场按平行复线网细分的禁行进路项。
-struct NimbyForbiddenNetLegTransition {
-    core::StationID fromStationId;
-    core::SectionNetID fromNetId;
-    core::StationID toStationId;
-    core::SectionNetID toNetId;
-};
-
 /// 方案 A 自动识别生成的野外分叉独立信号场与进路禁止表规划。
 struct NimbyPlannedSignalBox {
     core::StationID signalBoxId;
@@ -162,6 +167,22 @@ struct NimbyPlannedSignalBox {
     bool alreadyExists = false;
     std::vector<std::pair<core::StationID, core::StationID>> forbiddenLegPairs;  ///< (入站/信号场, 禁行出站/信号场)
     std::vector<NimbyForbiddenNetLegTransition> forbiddenNetLegTransitions;      ///< 细分至 (入站, 入网) -> (出站, 出网) 的禁行进路
+};
+
+/// 将物理邻站和路网映射到实际创建的有向区间，供首次导入和同步共用。
+class NimbyTransitionIndex {
+public:
+    explicit NimbyTransitionIndex(core::SectionNetID netId) : defaultNet_(std::move(netId)) {}
+    void record(const core::Section& sec);
+    void appendRules(app::MacroCommand& macro, core::Station station,
+                     const std::vector<std::pair<core::StationID, core::StationID>>& pairs,
+                     const std::vector<NimbyForbiddenNetLegTransition>& fine) const;
+
+private:
+    core::SectionNetID defaultNet_;
+    std::map<std::pair<core::StationID, core::StationID>, std::vector<core::SectionID>> byPair_;
+    std::map<std::tuple<core::StationID, core::StationID, core::SectionNetID>,
+             std::vector<core::SectionID>> byNet_;
 };
 
 /// 完整车站与轨道区间增量导入计划。

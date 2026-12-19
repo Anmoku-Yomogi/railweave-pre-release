@@ -319,23 +319,28 @@ bool RailwayNetwork::canSectionLeaveStation(const Section& sec, const StationID&
 bool RailwayNetwork::isNodeTransitionAllowed(const StationID& nodeId,
                                              const SectionID& inSecId,
                                              const SectionID& outSecId,
-                                             bool allowSameSectionTurnback) const {
+                                             bool allowSameSectionTurnback,
+                                             bool ignoreDirection) const {
     const Station* st = getStation(nodeId);
     const Section* inSec = getSection(inSecId);
     const Section* outSec = getSection(outSecId);
     if (!st || !inSec || !outSec) {
         return false;
     }
-    if (!canSectionEnterStation(*inSec, nodeId) || !canSectionLeaveStation(*outSec, nodeId)) {
+    if (!canSectionEnterStation(*inSec, nodeId) &&
+        !(ignoreDirection && canSectionLeaveStation(*inSec, nodeId))) {
         return false;
     }
-    if (inSecId == outSecId) {
-        if (st->isSignalBox()) {
-            return false;
-        }
-        if (!allowSameSectionTurnback) {
-            return false;
-        }
+    if (!canSectionLeaveStation(*outSec, nodeId) &&
+        !(ignoreDirection && canSectionEnterStation(*outSec, nodeId))) {
+        return false;
+    }
+    if (inSecId == outSecId && !allowSameSectionTurnback) return false;
+    if (st->isSignalBox() && !allowSignalBoxTurnback_) {
+        auto neighbor = [&](const Section& sec) -> const StationID& {
+            return sec.startStationId == nodeId ? sec.endStationId : sec.startStationId;
+        };
+        if (neighbor(*inSec) == neighbor(*outSec)) return false;
     }
     for (const auto& t : st->forbiddenTransitions) {
         if (t.fromSectionId == inSecId && t.toSectionId == outSecId) {

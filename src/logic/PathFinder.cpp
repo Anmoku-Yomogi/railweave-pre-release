@@ -72,33 +72,8 @@ bool isTransitionAllowedWithConstraints(const RailwayNetwork& net,
     if (ignoreNodeTransitions) {
         return true;
     }
-    if (!constraints.ignoreDirection) {
-        return net.isNodeTransitionAllowed(nodeId, inSecId, outSecId, allowSameSectionTurnback);
-    }
-    const Station* st = net.getStation(nodeId);
-    const Section* inSec = net.getSection(inSecId);
-    const Section* outSec = net.getSection(outSecId);
-    if (!st || !inSec || !outSec) {
-        return false;
-    }
-    const bool inTouches = (inSec->startStationId == nodeId || inSec->endStationId == nodeId) &&
-                           inSec->startStationId != inSec->endStationId;
-    const bool outTouches = (outSec->startStationId == nodeId || outSec->endStationId == nodeId) &&
-                            outSec->startStationId != outSec->endStationId;
-    if (!inTouches || !outTouches) {
-        return false;
-    }
-    if (inSecId == outSecId) {
-        if (st->isSignalBox() || !allowSameSectionTurnback) {
-            return false;
-        }
-    }
-    for (const auto& t : st->forbiddenTransitions) {
-        if (t.fromSectionId == inSecId && t.toSectionId == outSecId) {
-            return false;
-        }
-    }
-    return true;
+    return net.isNodeTransitionAllowed(nodeId, inSecId, outSecId, allowSameSectionTurnback,
+                                       constraints.ignoreDirection);
 }
 
 std::size_t preferredNetRank(const SectionNetID& netId,
@@ -1396,7 +1371,7 @@ OperationResult<std::vector<RouteCandidate>> PathFinder::findRoutes(
                 "STATION_NOT_FOUND",
                 "Via station does not exist: " + via.stationId);
         }
-        if (via.kind == ViaKind::Turnback && vst->isSignalBox()) {
+        if (via.kind == ViaKind::Turnback && vst->isSignalBox() && !net.allowSignalBoxTurnback()) {
             return OperationResult<std::vector<RouteCandidate>>::fail(
                 "SIGNAL_BOX_TURNBACK_FORBIDDEN",
                 "SignalBox cannot be designated as a Turnback waypoint: " + vst->name);
@@ -1530,7 +1505,7 @@ std::optional<std::size_t> PathFinder::findOptimalViaInsertIndex(
         }
         const auto p2 = bfsShortestEdgePath(
             net, newVia, v, currentReq.constraints, {}, {},
-            p1.sections.back(), !newViaIsSignalBox, false);
+            p1.sections.back(), !newViaIsSignalBox || net.allowSignalBoxTurnback(), false);
         if (p2.empty() || p2.sections.empty()) {
             continue;
         }

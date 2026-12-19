@@ -331,6 +331,7 @@ void ProjectSession::notifyEvents(const std::vector<DataChangedEvent>& events) {
 }
 
 void ProjectSession::notifyReset() {
+    doc_.railwayNetwork.setAllowSignalBoxTurnback(doc_.editorDefaults.allowSignalBoxTurnback);
     if (resetCallback_) {
         resetCallback_();
     }

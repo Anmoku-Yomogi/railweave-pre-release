@@ -7,6 +7,7 @@
 #include <QGraphicsView>
 #include <QPainter>
 #include <QPen>
+#include <QtMath>
 #include <QTimer>
 #include <algorithm>
 #include <array>
@@ -63,7 +64,208 @@ struct ScreenSpatialGrid {
     }
 };
 
+QPointF closestOnSpine(const QLineF& spine, QPointF p) {
+    const auto v = spine.p2() - spine.p1();
+    const double len2 = QPointF::dotProduct(v, v);
+    if (len2 == 0) return spine.p1();
+    return spine.pointAt(std::clamp(QPointF::dotProduct(p - spine.p1(), v) / len2, 0., 1.));
+}
+
+QLineF closestPair(const QLineF& a, const QLineF& b) {
+    if (a.isNull()) return {a.p1(), closestOnSpine(b, a.p1())};
+    if (b.isNull()) return {closestOnSpine(a, b.p1()), b.p1()};
+    QPointF cross;
+    if (a.intersects(b, &cross) == QLineF::BoundedIntersection) return {cross, cross};
+    // 不相交时，最近点对至少包含一个端点。
+    QLineF best(a.p1(), closestOnSpine(b, a.p1()));
+    for (const auto& candidate : {QLineF(a.p2(), closestOnSpine(b, a.p2())),
+                                  QLineF(closestOnSpine(a, b.p1()), b.p1()),
+                                  QLineF(closestOnSpine(a, b.p2()), b.p2())}) {
+        if (candidate.length() < best.length()) best = candidate;
+    }
+    return best;
+}
+
+struct TransferNode {
+    StationGraphicsItem* item;
+    QPointF origin, center;
+    double radius;
+    QPointF halfAxis;
+    bool anchored;
+    double maxAdjPillRadius = 0;
+
+    QLineF spine(QPointF at) const { return {at - halfAxis, at + halfAxis}; }
+    QLineF connection(const TransferNode& b) const {
+        return closestPair(spine(center), b.spine(b.center));
+    }
+    bool adjacent(const TransferNode& b) const {
+        return closestPair(spine(origin), b.spine(b.origin)).length() < (radius + b.radius) * 1.15;
+    }
+};
+
+class TransferClusterOverlayItem final : public QGraphicsItem {
+    struct Member { QLineF spine; double radius; };
+    std::vector<Member> members_;
+    std::vector<QLineF> edges_;
+    QRectF bounds_;
+    double maxRadius_ = 0;
+    double scale_;
+    bool adaptive_;
+public:
+    TransferClusterOverlayItem(const std::vector<TransferNode>& nodes, double z, bool adaptive)
+        : scale_(adaptive ? z : 1), adaptive_(adaptive) {
+        setAcceptedMouseButtons(Qt::NoButton);
+        setZValue(9.2);
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const auto& n = nodes[i];
+            members_.push_back({n.spine(n.center), n.radius});
+            maxRadius_ = std::max(maxRadius_, n.radius);
+            for (size_t j = 0; j < i; ++j)
+                if (n.adjacent(nodes[j])) edges_.push_back(n.connection(nodes[j]));
+        }
+        const double r = maxRadius_ + 4.4 / scale_;
+        for (const auto& m : members_)
+            bounds_ |= QRectF(m.spine.p1(), m.spine.p2()).normalized().adjusted(-r, -r, r, r);
+    }
+    QRectF boundingRect() const override { return bounds_; }
+    void paint(QPainter* p, const QStyleOptionGraphicsItem*, QWidget*) override {
+        p->setRenderHint(QPainter::Antialiasing);
+        auto layer = [&](QColor color, double pad) {
+            QPen pen(color, 2 * (maxRadius_ * scale_ + pad), Qt::SolidLine, Qt::RoundCap);
+            pen.setCosmetic(adaptive_);
+            p->setPen(pen);
+            for (auto& edge : edges_) p->drawLine(edge);
+            p->setBrush(color);
+            for (const auto& m : members_) {
+                const double r = m.radius + pad / scale_;
+                if (!m.spine.isNull()) {
+                    pen.setWidthF(2 * (m.radius * scale_ + pad));
+                    p->setPen(pen);
+                    p->drawLine(m.spine);
+                }
+                p->setPen(Qt::NoPen);
+                p->drawEllipse(m.spine.p1(), r, r);
+                if (!m.spine.isNull()) p->drawEllipse(m.spine.p2(), r, r);
+            }
+        };
+        layer(QColor(148,163,184,185), 4.4);
+        layer(QColor(248,250,252,242), 3.2);
+    }
+};
+
+void relaxTransfers(std::vector<TransferNode>& nodes) {
+    std::sort(nodes.begin(), nodes.end(), [](const auto& a, const auto& b) {
+        return a.item->stationId() < b.item->stationId();
+    });
+    for (auto& n : nodes) {
+        if (n.anchored) continue;
+        for (const auto& other : nodes)
+            if (other.anchored && n.adjacent(other))
+                n.maxAdjPillRadius = std::max(n.maxAdjPillRadius, other.radius);
+    }
+    for (int round = 0; round < 16; ++round) {
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            auto& a = nodes[i];
+            for (size_t j = i + 1; j < nodes.size(); ++j) {
+                auto& b = nodes[j];
+                if (a.anchored && b.anchored) continue;
+                const double target = a.radius + b.radius;
+                const auto pair = a.connection(b);
+                const double dist = pair.length();
+                if (dist >= target && !a.adjacent(b)) continue;
+                QPointF dir;
+                if (dist > 1e-8) {
+                    dir = (pair.p2() - pair.p1()) / dist;
+                } else if (a.anchored || b.anchored) {
+                    const auto axis = a.anchored ? a.halfAxis : b.halfAxis;
+                    const double len = std::hypot(axis.x(), axis.y());
+                    dir = len > 0 ? QPointF(-axis.y(), axis.x()) / len : QPointF(1, 0);
+                } else {
+                    const double angle = (i + j) * 2.399963;
+                    dir = QPointF(std::cos(angle), std::sin(angle));
+                }
+                const auto delta = dir * (target - dist);
+                if (a.anchored) b.center += delta;
+                else if (b.anchored) a.center -= delta;
+                else {
+                    const auto step = delta * (dist < target || nodes.size() == 2 ? .5 : .1);
+                    a.center -= step;
+                    b.center += step;
+                }
+            }
+        }
+        for (auto& n : nodes) {
+            const double shift = QLineF(n.origin, n.center).length();
+            const double limit = 1.5 * n.radius + n.maxAdjPillRadius;
+            if (shift > limit)
+                n.center = n.origin + (n.center - n.origin) * (limit / shift);
+        }
+    }
+    QPointF centroid;
+    for (auto& n : nodes) centroid += n.center;
+    centroid /= nodes.size();
+    for (auto& n : nodes) {
+        const auto dir = n.center - centroid;
+        n.item->setTransferVisualOffset(n.center - n.origin, dir / std::max(1e-8, std::hypot(dir.x(),dir.y())));
+    }
+}
 }  // namespace
+
+QPointF NetworkScene::stationTransferVisualOffset(const core::StationID& id) const {
+    const auto* item = findStationItem(id);
+    return item ? item->transferVisualOffset() : QPointF();
+}
+
+void NetworkScene::refreshTransfers(double z, bool adaptive, bool enabled) {
+    if (draggingStations_) return;
+    for (auto* overlay : transferOverlays_) delete overlay;
+    transferOverlays_.clear();
+    std::vector<TransferNode> nodes;
+    ScreenSpatialGrid grid(32);
+    const double scale = adaptive ? z : 1;
+    auto box = [scale](const TransferNode& n) {
+        const auto line = n.spine(n.origin);
+        const double r = n.radius * 1.15 * scale;
+        return QRectF(line.p1() * scale, line.p2() * scale).normalized().adjusted(-r, -r, r, r);
+    };
+    for (auto* item : stationItems_) {
+        if (!enabled || !item->isVisible() || item->isSignalBox()) {
+            item->setTransferVisualOffset({});
+            continue;
+        }
+        const double angle = qDegreesToRadians(item->pillAngleDeg());
+        const auto axis = QPointF(std::cos(angle), std::sin(angle)) * item->pillSceneExtension(z);
+        nodes.push_back({item, item->pos(), item->pos(), item->outerRadius(z), axis, item->isPillShape()});
+        grid.insertRect(nodes.size()-1, box(nodes.back()));
+    }
+    std::vector<std::uint32_t> stamps(nodes.size());
+    std::vector<bool> seen(nodes.size());
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (seen[i]) continue;
+        seen[i] = true;
+        std::vector<size_t> queue{i};
+        for (size_t k = 0; k < queue.size(); ++k) {
+            const auto idx = queue[k];
+            grid.queryRect(box(nodes[idx]), stamps, idx+1, [&](size_t j) {
+                if (!seen[j] && nodes[idx].adjacent(nodes[j])) {
+                    seen[j] = true;
+                    queue.push_back(j);
+                }
+                return true;
+            });
+        }
+        if (queue.size() < 2 || queue.size() > 8) {
+            for (auto j : queue) nodes[j].item->setTransferVisualOffset({});
+            continue;
+        }
+        std::vector<TransferNode> cluster;
+        for (auto j : queue) cluster.push_back(nodes[j]);
+        relaxTransfers(cluster);
+        auto* overlay = new TransferClusterOverlayItem(cluster, z, adaptive);
+        addItem(overlay);
+        transferOverlays_.push_back(overlay);
+    }
+}
 
 void NetworkScene::scheduleAdaptiveLodRefresh() {
     if (lodRefreshTimer_ && !lodRefreshTimer_->isActive()) {
@@ -163,7 +365,10 @@ void NetworkScene::rebuildLineBadges() {
         std::vector<core::Point2D> wps;
         if (auto sclIt = layout->sectionLayouts.find(anchorSec->id);
             sclIt != layout->sectionLayouts.end()) {
-            parallelOffset = sclIt->second.parallelOffset;
+            const auto& metadata = ensureFilterCache().sectionRenderMeta;
+            auto visual = metadata.find(anchorSec->id);
+            if (visual == metadata.end()) continue;
+            parallelOffset = visual->second.mergedCenterOffset;
             cps = sclIt->second.controlPoints;
             wps = sclIt->second.waypoints;
         }
@@ -232,6 +437,8 @@ void NetworkScene::refreshAdaptiveLodNow() {
     lodCfg.normalize();
 
     const bool geomAdaptive = isAdaptiveZoomActive(renderOptions_.adaptiveLod, zoom);
+    for (auto* section : sectionItems_) section->ensureAdaptiveBoundsForViewZoom();
+    refreshTransfers(zoom, geomAdaptive, !geomAdaptive || zoom >= lodCfg.overviewMaxZoom);
     const bool labelLodActive =
         renderOptions_.adaptiveLod &&
         ((zoom < lodCfg.nearMaxZoom - 1e-4) || (zoom < lodCfg.signalBoxMinZoom - 1e-4));
@@ -315,7 +522,7 @@ void NetworkScene::refreshAdaptiveLodNow() {
             const StationGraphicsItem* stItem = it.value();
             if (!stItem || !stItem->isVisible()) continue;
             if (!vpCullScene.isNull() && !vpCullScene.contains(stItem->pos())) continue;
-            const QPointF stScreen = stItem->pos() * zoom;
+            const QPointF stScreen = (stItem->pos() + stItem->transferVisualOffset()) * zoom;
             const qreal rDot =
                 (geomAdaptive ? stItem->dampedScreenRadius(zoom) : (8.0 * zoom)) + 7.0;
             const QRectF dotRect(stScreen.x() - rDot, stScreen.y() - rDot,
@@ -343,11 +550,13 @@ void NetworkScene::refreshAdaptiveLodNow() {
         std::vector<std::pair<QPointF, QPointF>> screenTrackSegs;
         if (bridge_ && bridge_->activeLayout()) {
             const auto& net = bridge_->document().railwayNetwork;
-            const auto& layout = *bridge_->activeLayout();
+            const auto& metadata = ensureFilterCache().sectionRenderMeta;
             screenTrackSegs.reserve(128);
             for (auto it = sectionItems_.cbegin(); it != sectionItems_.cend(); ++it) {
                 const SectionGraphicsItem* secItem = it.value();
                 if (!secItem || !secItem->isVisible()) continue;
+                auto visual = metadata.find(secItem->sectionId());
+                if (visual == metadata.end() || visual->second.isMergedSecondary) continue;
                 const core::Section* sec = net.getSection(secItem->sectionId());
                 if (!sec) continue;
                 const QPointF a = stationCurrentPos(sec->startStationId);
@@ -363,13 +572,10 @@ void NetworkScene::refreshAdaptiveLodNow() {
                 QPointF segB = b;
                 const double len = std::hypot(b.x() - a.x(), b.y() - a.y());
                 if (len > 1e-4) {
-                    if (auto sclIt = layout.sectionLayouts.find(sec->id);
-                        sclIt != layout.sectionLayouts.end()) {
-                        const double off = sclIt->second.parallelOffset;
-                        const QPointF nrm(-(b.y() - a.y()) / len, (b.x() - a.x()) / len);
-                        segA += nrm * off;
-                        segB += nrm * off;
-                    }
+                    const double off = visual->second.mergedCenterOffset;
+                    const QPointF nrm(-(b.y() - a.y()) / len, (b.x() - a.x()) / len);
+                    segA += nrm * off;
+                    segB += nrm * off;
                 }
                 const QPointF sA = segA * zoom;
                 const QPointF sB = segB * zoom;
@@ -606,9 +812,7 @@ void NetworkScene::refreshAdaptiveLodNow() {
         StationLabelItem* lbl = c.item->labelItem();
         const QPointF stScreen = c.item->pos() * zoom;
         const QPointF offScreen = lbl->pos() * zoom;
-        const QPointF push = computeAdaptiveLabelScreenPush(
-            lbl->pos(), zoom, c.item->dampedScreenRadius(zoom));
-        const QPointF topLeft = stScreen + offScreen + push;
+        const QPointF topLeft = stScreen + offScreen;
         const QRectF br = lbl->boundingRect();
         // 每侧留 2px（双向间距即至少 4px），既防压盖又不误伤静态 6px 防重叠排版
         const QRectF testRect(topLeft.x() + br.x() - 2.0, topLeft.y() + br.y() - 2.0,

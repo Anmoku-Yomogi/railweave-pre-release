@@ -2716,9 +2716,8 @@ void buildPlannedSectionEdgesAndInterlocking(
         indexPhysicalSegments(g, trackNodes, nimbyStationToIdx, *timetables, directHops, plan);
     }
 
-    // 阶段 5b：信号场按平行束精准推导 2-Port 进路禁止表（不跨复复线误禁/误通，且保证零死腿）
-    if (!pass2.rawSbList.empty()) {
-        // 索引跨越边界边 (u, v) -> netId，供信号场 BFS 精确识别入/出束
+    // 阶段 5b：按平行束推导独立信号场及普通分岔站的 2-Port 进路。
+    {
         auto packUndirNodes = [](int u, int v) -> uint64_t {
             const int lo = std::min(u, v);
             const int hi = std::max(u, v);
@@ -2727,7 +2726,7 @@ void buildPlannedSectionEdgesAndInterlocking(
         };
         std::unordered_map<uint64_t, SectionNetID> crossingEdgeNetMap;
         std::unordered_map<int, std::map<std::pair<int, SectionNetID>, std::vector<int>>>
-            sbNetBoundaryEntries;
+            nodeNetBoundaryEntries;
 
         for (std::size_t reIdx = 0; reIdx < g.rawEdges.size(); ++reIdx) {
             if (rawEdgeBundleNet[reIdx].empty()) continue;
@@ -2737,29 +2736,17 @@ void buildPlannedSectionEdgesAndInterlocking(
             if (ou < 0 || ov < 0 || ou == ov) continue;
             const SectionNetID& netId = rawEdgeBundleNet[reIdx];
             crossingEdgeNetMap[packUndirNodes(re.u, re.v)] = netId;
-            if (ou >= static_cast<int>(nStations)) {
-                sbNetBoundaryEntries[ou][{ov, netId}].push_back(re.u * 2 + re.pu);
-            }
-            if (ov >= static_cast<int>(nStations)) {
-                sbNetBoundaryEntries[ov][{ou, netId}].push_back(re.v * 2 + re.pv);
-            }
+            nodeNetBoundaryEntries[ou][{ov, netId}].push_back(re.u * 2 + re.pu);
+            nodeNetBoundaryEntries[ov][{ou, netId}].push_back(re.v * 2 + re.pv);
         }
 
-        plan.plannedSignalBoxes.reserve(pass2.rawSbList.size());
-        for (const RawSbMeta& rsb : pass2.rawSbList) {
-            const auto& ent = activeEntities[static_cast<std::size_t>(rsb.entityIdx)];
-            NimbyPlannedSignalBox psb;
-            psb.signalBoxId = ent.targetId;
-            psb.name = ent.displayName;
-            psb.finalPos = ent.finalPos;
-            psb.alreadyExists = (doc.railwayNetwork.getStation(ent.targetId) != nullptr);
-
-            // 收集该信号场的所有有效 (legOwner, netId) 端口
+        auto infer = [&](int owner, const auto& legs, auto& node) {
+            const bool ordinary = owner < static_cast<int>(nStations);
             std::vector<std::pair<int, SectionNetID>> netLegs;
-            std::unordered_set<int> validLegSet(rsb.legs.begin(), rsb.legs.end());
-            auto legNetIt = ownerLegNets.find(rsb.sbOwner);
+            std::unordered_set<int> validLegSet(legs.begin(), legs.end());
+            auto legNetIt = ownerLegNets.find(owner);
             if (legNetIt != ownerLegNets.end()) {
-                for (int leg : rsb.legs) {
+                for (int leg : legs) {
                     auto lnIt = legNetIt->second.find(leg);
                     if (lnIt != legNetIt->second.end()) {
                         std::vector<SectionNetID> nets = lnIt->second;
@@ -2777,11 +2764,13 @@ void buildPlannedSectionEdgesAndInterlocking(
             std::set<std::tuple<int, SectionNetID, int, SectionNetID>> allowedFine;
             std::unordered_set<uint64_t> allowedCoarse;
 
-            const auto sbEntIt = sbNetBoundaryEntries.find(rsb.sbOwner);
+            const auto entries = nodeNetBoundaryEntries.find(owner);
+            std::unordered_set<int> physicalLegs;
             for (const auto& [legA, netA] : netLegs) {
-                if (sbEntIt == sbNetBoundaryEntries.end()) continue;
-                auto startIt = sbEntIt->second.find({legA, netA});
-                if (startIt == sbEntIt->second.end()) continue;
+                if (entries == nodeNetBoundaryEntries.end()) continue;
+                auto startIt = entries->second.find({legA, netA});
+                if (startIt == entries->second.end() || startIt->second.empty()) continue;
+                physicalLegs.insert(legA);
 
                 std::unordered_set<int> visitedStates;
                 std::deque<int> bfsQ;
@@ -2802,7 +2791,7 @@ void buildPlannedSectionEdgesAndInterlocking(
                         const PortCsrEdge& e = g.portCsr[static_cast<std::size_t>(ei)];
                         const int v = e.toState / 2;
                         const int vCellOwner = pass2.cellOwner[static_cast<std::size_t>(v)];
-                        if (vCellOwner == rsb.sbOwner) {
+                        if (vCellOwner == owner) {
                             if (visitedStates.insert(e.toState).second) {
                                 bfsQ.push_back(e.toState);
                             }
@@ -2825,19 +2814,28 @@ void buildPlannedSectionEdgesAndInterlocking(
                 }
             }
 
+            // 普通站可能被切裂。无直通证据或任一端缺少物理入口时不推断禁行。
+            if (ordinary && allowedFine.empty()) return;
+            auto hasEntry = [&](int leg, const SectionNetID& net) {
+                if (entries == nodeNetBoundaryEntries.end()) return false;
+                auto it = entries->second.find({leg, net});
+                return it != entries->second.end() && !it->second.empty();
+            };
+
             // 输出粗粒度禁行站对（兼容既有诊断/测试）
-            for (int legA : rsb.legs) {
+            for (int legA : legs) {
                 const int ea = resolveEntityIdx(legA);
                 if (ea < 0) continue;
-                for (int legB : rsb.legs) {
+                for (int legB : legs) {
                     if (legA == legB) continue;
+                    if (ordinary && (!physicalLegs.count(legA) || !physicalLegs.count(legB))) continue;
                     const int eb = resolveEntityIdx(legB);
                     if (eb < 0 || ea == eb) continue;
                     const uint64_t pk =
                         (static_cast<uint64_t>(static_cast<uint32_t>(legA)) << 32) |
                         static_cast<uint64_t>(static_cast<uint32_t>(legB));
                     if (allowedCoarse.count(pk) == 0) {
-                        psb.forbiddenLegPairs.emplace_back(
+                        node.forbiddenLegPairs.emplace_back(
                             activeEntities[static_cast<std::size_t>(ea)].targetId,
                             activeEntities[static_cast<std::size_t>(eb)].targetId);
                     }
@@ -2852,8 +2850,9 @@ void buildPlannedSectionEdgesAndInterlocking(
                     if (legA == legB) continue;
                     const int eb = resolveEntityIdx(legB);
                     if (eb < 0 || ea == eb) continue;
+                    if (ordinary && (!hasEntry(legA, netA) || !hasEntry(legB, netB))) continue;
                     if (allowedFine.count(std::make_tuple(legA, netA, legB, netB)) == 0) {
-                        psb.forbiddenNetLegTransitions.push_back(NimbyForbiddenNetLegTransition{
+                        node.forbiddenNetLegTransitions.push_back(NimbyForbiddenNetLegTransition{
                             activeEntities[static_cast<std::size_t>(ea)].targetId,
                             netA,
                             activeEntities[static_cast<std::size_t>(eb)].targetId,
@@ -2863,10 +2862,38 @@ void buildPlannedSectionEdgesAndInterlocking(
                 }
             }
 
+            plan.plannedForbiddenTransitionPairCount += node.forbiddenLegPairs.size();
+        };
+
+        std::unordered_map<StationID, NimbyPlannedStation*> stationById;
+        for (auto& item : plan.items) {
+            if (item.selectedForImport || item.alreadyExists) {
+                stationById.emplace(item.targetStationId, &item);
+            }
+        }
+        for (int owner = 0; owner < static_cast<int>(nStations); ++owner) {
+            auto it = ownerLegNets.find(owner);
+            if (it == ownerLegNets.end() || it->second.size() < 3) continue;
+            auto station = stationById.find(activeEntities[static_cast<std::size_t>(owner)].targetId);
+            if (station == stationById.end()) continue;
+            std::vector<int> legs;
+            for (const auto& [leg, _] : it->second) legs.push_back(leg);
+            std::sort(legs.begin(), legs.end());
+            infer(owner, legs, *station->second);
+        }
+
+        plan.plannedSignalBoxes.reserve(pass2.rawSbList.size());
+        for (const RawSbMeta& rsb : pass2.rawSbList) {
+            const auto& ent = activeEntities[static_cast<std::size_t>(rsb.entityIdx)];
+            NimbyPlannedSignalBox psb;
+            psb.signalBoxId = ent.targetId;
+            psb.name = ent.displayName;
+            psb.finalPos = ent.finalPos;
+            psb.alreadyExists = (doc.railwayNetwork.getStation(ent.targetId) != nullptr);
+            infer(rsb.sbOwner, rsb.legs, psb);
             if (!psb.alreadyExists) {
                 ++plan.plannedSignalBoxCount;
             }
-            plan.plannedForbiddenTransitionPairCount += psb.forbiddenLegPairs.size();
             plan.plannedSignalBoxes.push_back(std::move(psb));
         }
     }
@@ -2944,6 +2971,10 @@ void NimbyTrackVoronoiBuilder::rebuildPlannedSections(
     plan.plannedSignalBoxes.clear();
     plan.plannedSignalBoxCount = 0;
     plan.plannedForbiddenTransitionPairCount = 0;
+    for (auto& item : plan.items) {
+        item.forbiddenLegPairs.clear();
+        item.forbiddenNetLegTransitions.clear();
+    }
     plan.plannedMultiTrackCorridorCount = 0;
     plan.corridorIndex = NimbyTrackCorridorIndex{};
 

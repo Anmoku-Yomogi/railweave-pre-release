@@ -186,6 +186,9 @@ QPointF StationLabelItem::labelPush() const {
     const bool adaptive = isEffectiveAdaptiveLod();
     const double r = adaptive ? parentStation_->dampedScreenRadius(currentZoom_) : parentStation_->radius();
     QPointF push = adaptive ? computeAdaptiveLabelScreenPush(pos(), currentZoom_, r) : QPointF();
+    push += parentStation_->transferVisualOffset() * (adaptive ? currentZoom_ : 1.0);
+    if (std::hypot(pos().x(), pos().y()) <= 36)
+        push += parentStation_->clusterOutwardDir() * 7;
     const double extension = parentStation_->pillExtension(currentZoom_);
     if (extension <= 0.0) return push;
 
@@ -209,7 +212,7 @@ StationLabelItem::LeaderLineGeom StationLabelItem::computeLeaderLine(const QPoin
     }
     const bool effAdaptive = isEffectiveAdaptiveLod();
     const QPointF anchorLocal =
-        effAdaptive ? QPointF(-pos().x() * currentZoom_, -pos().y() * currentZoom_) : -pos();
+        (parentStation_->transferVisualOffset() - pos()) * (effAdaptive ? currentZoom_ : 1.0);
     const QRectF box = textBounds_.translated(push);
     const QPointF nearest(std::clamp(anchorLocal.x(), box.left(), box.right()),
                           std::clamp(anchorLocal.y(), box.top(), box.bottom()));
@@ -583,6 +586,11 @@ double StationGraphicsItem::pillExtension(double zoom) const {
     return halfSpan - r * 0.45;
 }
 
+double StationGraphicsItem::pillSceneExtension(double zoom) const {
+    if (!isPillShape_) return 0.0;
+    return pillExtension(zoom) / (isAdaptiveZoomActive(adaptiveLod_, zoom) ? zoom : 1.0);
+}
+
 void StationGraphicsItem::ensureAdaptiveBoundsForViewZoom() {
     double needed = 0.0;
     if (adaptiveLod_ && scene_) {
@@ -628,12 +636,28 @@ void StationGraphicsItem::setPreviewPosDirect(const QPointF& p) {
     updatingFromModel_ = false;
 }
 
+double StationGraphicsItem::outerRadius(double zoom) const {
+    const bool adaptive = isAdaptiveZoomActive(adaptiveLod_, zoom);
+    const double border = visualTier_ == StationVisualTier::T1_Hub ? 1.05 : .9;
+    return adaptive ? (dampedScreenRadius(zoom) + border) / zoom : radius_ + border;
+}
+
+void StationGraphicsItem::setTransferVisualOffset(const QPointF& offset, const QPointF& dir) {
+    if (offset == transferVisualOffset_ && dir == clusterOutwardDir_) return;
+    prepareGeometryChange();
+    transferVisualOffset_ = offset;
+    clusterOutwardDir_ = dir;
+    ensureAdaptiveBoundsForViewZoom();
+    if (labelItem_) labelItem_->refreshStationGeometry();
+    update();
+}
+
 QRectF StationGraphicsItem::boundingRect() const {
     const double basePad = (isSignalBox_ || hasInterlockingRules_ || locked_ || keyObject_)
                                ? (radius_ + 13.0)
                                : (radius_ + 8.5);
     const double pad = std::max(basePad + pillExtension(1.0), adaptiveBoundPad_);
-    return QRectF(-pad, -pad, pad * 2.0, pad * 2.0);
+    return QRectF(-pad, -pad, pad * 2.0, pad * 2.0).translated(transferVisualOffset_);
 }
 
 QPainterPath StationGraphicsItem::shape() const {
@@ -647,8 +671,9 @@ QPainterPath StationGraphicsItem::shape() const {
         p.addRoundedRect(QRectF(-extension - r, -r, 2 * (extension + r), 2 * r), r, r);
         return QTransform().rotate(pillAngleDeg_).scale(scale, scale).map(p);
     }
-    const double hitR = std::max(radius_ + 5.0, 12.0);
-    p.addEllipse(QPointF(0.0, 0.0), hitR, hitR);
+    const double hitR = clusterOutwardDir_.isNull() ? std::max(radius_ + 5.0, 12.0)
+        : outerRadius(scene_ ? scene_->activeViewZoom() : 1.0);
+    p.addEllipse(transferVisualOffset_, hitR, hitR);
     return p;
 }
 
@@ -679,6 +704,7 @@ void StationGraphicsItem::paint(QPainter* painter,
     const double drawScale = useAdaptive ? (1.0 / z) : 1.0;
 
     painter->save();
+    painter->translate(transferVisualOffset_);
     if (useAdaptive) {
         painter->scale(drawScale, drawScale);
     }

@@ -96,6 +96,10 @@ public:
     int defaultNewStationLevel() const { return defaultNewStationLevel_; }
     void setDefaultNewStationLevel(int level);
 
+    bool defaultAllowSignalBoxTurnback() const { return defaultAllowSignalBoxTurnback_; }
+    void setDefaultAllowSignalBoxTurnback(bool allow);
+    void initializeProjectDefaults(core::ProjectDocument& doc) const;
+
     bool promptStationDialogOnContinuousBranch() const {
         return promptStationDialogOnContinuousBranch_;
     }
@@ -139,6 +143,7 @@ private:
     double defaultGridSize_ = 40.0;
     QuickSectionType defaultBranchSectionType_ = QuickSectionType::Bidirectional;
     int defaultNewStationLevel_ = 0;
+    bool defaultAllowSignalBoxTurnback_ = false;
     bool promptStationDialogOnContinuousBranch_ = true;
     app::DoubleTrackHandedness defaultDoubleTrackHandedness_ = app::DoubleTrackHandedness::Left;
     bool defaultSmartSnapDrag_ = true;

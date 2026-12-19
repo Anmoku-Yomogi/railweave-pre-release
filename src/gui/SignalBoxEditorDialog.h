@@ -90,6 +90,7 @@ private:
     QtSessionBridge* bridge_ = nullptr;
     core::StationID stationId_;
     bool isSignalBox_ = false;
+    bool turnbackDisabled_ = false;
     bool mirrorEnabled_ = true;
 
     std::vector<TrackPortInfo> ports_;
