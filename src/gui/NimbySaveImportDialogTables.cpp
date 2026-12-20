@@ -2,6 +2,14 @@
 
 #include "gui/QtSessionBridge.h"
 
+#include "gui/TrainNumberRangeDialog.h"
+#include <QComboBox>
+#include <QFormLayout>
+#include <QDialogButtonBox>
+#include <QSpinBox>
+#include <QSet>
+#include <QUuid>
+#include <QAction>
 #include <QBrush>
 #include <QCheckBox>
 #include <QColor>
@@ -11,19 +19,22 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPixmap>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QTableWidget>
+#include <algorithm>
+#include <map>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace railweave::gui {
 
-namespace {
-
-bool isDepotLikeStationName(const QString& text) {
+bool NimbySaveImportDialog::isDepotLikeStationName(const QString& text) {
     static const QStringList kDepotKeywords = {
         QStringLiteral("車両基地"),
         QStringLiteral("车辆基地"),
@@ -48,179 +59,181 @@ bool isDepotLikeStationName(const QString& text) {
     return false;
 }
 
-}  // namespace
+void NimbySaveImportDialog::rebuildStationTagFilterMenu() {
+    stationTagPathById_.clear();
+    selectedStationTagIds_.clear();
+    filterUntaggedStations_ = false;
+    anyStationHasTag_ = false;
+    if (!stationTagMenu_ || !btnStationTagFilter_) return;
 
-void NimbySaveImportDialog::refreshSplitProposalsUi() {
-    if (!splitProposalGroup_ || !splitProposalList_) return;
-    if (!syncDiffMode_ || diffPlan_.splitProposals.empty()) {
-        splitProposalGroup_->setVisible(false);
+    stationTagMenu_->clear();
+
+    std::unordered_map<uint64_t, const import::NimbyRawTag*> tagById;
+    tagById.reserve(parseResult_.tags.size());
+    for (const auto& t : parseResult_.tags) {
+        tagById.emplace(t.id, &t);
+    }
+
+    auto resolveTagPath = [&](uint64_t id) -> QString {
+        if (auto it = stationTagPathById_.find(id); it != stationTagPathById_.end()) {
+            return it.value();
+        }
+        QStringList parts;
+        std::unordered_set<uint64_t> visited;
+        uint64_t cur = id;
+        for (int depth = 0; depth < 16 && cur != 0; ++depth) {
+            if (!visited.insert(cur).second) break;
+            auto it = tagById.find(cur);
+            if (it == tagById.end()) {
+                parts.prepend(QStringLiteral("#0x%1").arg(cur, 0, 16));
+                break;
+            }
+            parts.prepend(QtSessionBridge::toQString(it->second->name));
+            cur = it->second->parentId;
+        }
+        const QString fullPath =
+            parts.isEmpty() ? QStringLiteral("#0x%1").arg(id, 0, 16)
+                            : parts.join(QStringLiteral(" / "));
+        stationTagPathById_.insert(id, fullPath);
+        return fullPath;
+    };
+
+    std::unordered_map<uint64_t, int> tagStationCounts;
+    int untaggedCount = 0;
+    for (const auto& st : parseResult_.stations) {
+        if (st.tagIds.empty()) {
+            ++untaggedCount;
+            continue;
+        }
+        anyStationHasTag_ = true;
+        for (uint64_t tid : st.tagIds) {
+            ++tagStationCounts[tid];
+        }
+    }
+
+    if (!anyStationHasTag_) {
+        btnStationTagFilter_->setEnabled(false);
+        btnStationTagFilter_->setText(QStringLiteral("无车站标签"));
+        btnStationTagFilter_->setToolTip(
+            QStringLiteral("当前存档未给车站挂载标签，可直接使用左侧站名筛选。"));
         return;
     }
 
-    const QSignalBlocker blocker(splitProposalList_);
-    splitProposalList_->clear();
-    for (std::size_t i = 0; i < diffPlan_.splitProposals.size(); ++i) {
-        const auto& prop = diffPlan_.splitProposals[i];
-        auto* item = new QListWidgetItem(QtSessionBridge::toQString(prop.summary),
-                                         splitProposalList_);
-        item->setData(Qt::UserRole, static_cast<qulonglong>(i));
-        item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
-        item->setCheckState(prop.selected ? Qt::Checked : Qt::Unchecked);
+    btnStationTagFilter_->setEnabled(true);
+    btnStationTagFilter_->setToolTip(
+        QStringLiteral("支持多选车站标签与无标签筛选；切换筛选不会清空已勾选的车站或时刻表。"));
+
+    auto* actSelectAll = stationTagMenu_->addAction(QStringLiteral("全选标签"));
+    actSelectAll->setObjectName(QStringLiteral("tagAction_selectAll"));
+    auto* actClear = stationTagMenu_->addAction(QStringLiteral("清空标签筛选（显示全部）"));
+    actClear->setObjectName(QStringLiteral("tagAction_clearAll"));
+    stationTagMenu_->addSeparator();
+
+    auto* actUntagged = stationTagMenu_->addAction(
+        QStringLiteral("无标签 (%1)").arg(untaggedCount));
+    actUntagged->setObjectName(QStringLiteral("tagAction_untagged"));
+    actUntagged->setCheckable(true);
+    actUntagged->setChecked(false);
+    actUntagged->setData(QVariant::fromValue<qulonglong>(0ULL));
+    connect(actUntagged, &QAction::toggled, this, [this](bool checked) {
+        filterUntaggedStations_ = checked;
+        updateStationTagFilterButtonText();
+        refreshTable();
+    });
+
+    std::vector<std::pair<QString, uint64_t>> sortedTags;
+    sortedTags.reserve(tagStationCounts.size());
+    for (const auto& [tid, _] : tagStationCounts) {
+        sortedTags.emplace_back(resolveTagPath(tid), tid);
     }
-    splitProposalGroup_->setVisible(true);
+    std::sort(sortedTags.begin(), sortedTags.end(),
+              [](const auto& a, const auto& b) {
+                  if (a.first != b.first) return a.first < b.first;
+                  return a.second < b.second;
+              });
+
+    QList<QAction*> checkableTagActions;
+    checkableTagActions.append(actUntagged);
+    for (const auto& [pathLabel, tid] : sortedTags) {
+        const int cnt = tagStationCounts[tid];
+        auto* act = stationTagMenu_->addAction(
+            QStringLiteral("%1 (%2)").arg(pathLabel).arg(cnt));
+        act->setObjectName(QStringLiteral("tagAction_%1").arg(tid));
+        act->setCheckable(true);
+        act->setChecked(false);
+        act->setData(QVariant::fromValue<qulonglong>(tid));
+        connect(act, &QAction::toggled, this, [this, tid](bool checked) {
+            if (checked) {
+                selectedStationTagIds_.insert(static_cast<quint64>(tid));
+            } else {
+                selectedStationTagIds_.remove(static_cast<quint64>(tid));
+            }
+            updateStationTagFilterButtonText();
+            refreshTable();
+        });
+        checkableTagActions.append(act);
+    }
+
+    connect(actSelectAll, &QAction::triggered, this, [this, checkableTagActions]() {
+        selectedStationTagIds_.clear();
+        filterUntaggedStations_ = true;
+        for (QAction* act : checkableTagActions) {
+            const QSignalBlocker b(act);
+            act->setChecked(true);
+            const quint64 tid = static_cast<quint64>(act->data().toULongLong());
+            if (tid != 0ULL) {
+                selectedStationTagIds_.insert(tid);
+            }
+        }
+        updateStationTagFilterButtonText();
+        refreshTable();
+    });
+    connect(actClear, &QAction::triggered, this, [this, checkableTagActions]() {
+        selectedStationTagIds_.clear();
+        filterUntaggedStations_ = false;
+        for (QAction* act : checkableTagActions) {
+            const QSignalBlocker b(act);
+            act->setChecked(false);
+        }
+        updateStationTagFilterButtonText();
+        refreshTable();
+    });
+
+    updateStationTagFilterButtonText();
+}
+
+void NimbySaveImportDialog::updateStationTagFilterButtonText() {
+    if (!btnStationTagFilter_) return;
+    if (!anyStationHasTag_) {
+        btnStationTagFilter_->setText(QStringLiteral("无车站标签"));
+        return;
+    }
+    const int activeCount =
+        selectedStationTagIds_.size() + (filterUntaggedStations_ ? 1 : 0);
+    if (activeCount == 0) {
+        btnStationTagFilter_->setText(QStringLiteral("按标签筛选（全部）"));
+    } else {
+        btnStationTagFilter_->setText(
+            QStringLiteral("按标签筛选（已选 %1 项）").arg(activeCount));
+    }
+}
+
+bool NimbySaveImportDialog::matchesStationTagFilter(
+    const std::vector<uint64_t>& tagIds) const {
+    if (!anyStationHasTag_) return true;
+    if (selectedStationTagIds_.isEmpty() && !filterUntaggedStations_) return true;
+    if (tagIds.empty()) return filterUntaggedStations_;
+    for (uint64_t tid : tagIds) {
+        if (selectedStationTagIds_.contains(static_cast<quint64>(tid))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void NimbySaveImportDialog::refreshTable() {
     if (!table_) return;
     const QString keyword = editSearch_ ? editSearch_->text().trimmed() : QString();
-
-    if (syncDiffMode_) {
-        const bool onlyDiff = chkOnlyDiff_ && chkOnlyDiff_->isChecked();
-        std::vector<std::size_t> visibleIndices;
-        visibleIndices.reserve(diffPlan_.stationItems.size());
-        for (std::size_t i = 0; i < diffPlan_.stationItems.size(); ++i) {
-            const auto& sItem = diffPlan_.stationItems[i];
-            if (onlyDiff && sItem.category == import::SyncDiffCategory::Unchanged) {
-                continue;
-            }
-            if (!keyword.isEmpty()) {
-                const QString newNm = QtSessionBridge::toQString(sItem.newName);
-                const QString oldNm = QtSessionBridge::toQString(sItem.oldName);
-                const QString newSn = QtSessionBridge::toQString(sItem.newShortName);
-                const QString oldSn = QtSessionBridge::toQString(sItem.oldShortName);
-                const QString nid = QtSessionBridge::toQString(sItem.nimbyId);
-                const QString sid = QtSessionBridge::toQString(sItem.stationId);
-                if (!newNm.contains(keyword, Qt::CaseInsensitive) &&
-                    !oldNm.contains(keyword, Qt::CaseInsensitive) &&
-                    !newSn.contains(keyword, Qt::CaseInsensitive) &&
-                    !oldSn.contains(keyword, Qt::CaseInsensitive) &&
-                    !nid.contains(keyword, Qt::CaseInsensitive) &&
-                    !sid.contains(keyword, Qt::CaseInsensitive)) {
-                    continue;
-                }
-            }
-            visibleIndices.push_back(i);
-        }
-
-        const QSignalBlocker blocker(table_);
-        table_->setUpdatesEnabled(false);
-        table_->setRowCount(static_cast<int>(visibleIndices.size()));
-
-        for (int row = 0; row < static_cast<int>(visibleIndices.size()); ++row) {
-            const std::size_t idx = visibleIndices[static_cast<std::size_t>(row)];
-            const auto& sItem = diffPlan_.stationItems[idx];
-            const import::NimbyPlannedStation* ps =
-                (sItem.stationPlanIndex < diffPlan_.stationPlan.items.size())
-                    ? &diffPlan_.stationPlan.items[sItem.stationPlanIndex]
-                    : nullptr;
-
-            auto* chkItem = new QTableWidgetItem();
-            chkItem->setData(Qt::UserRole, static_cast<qulonglong>(idx));
-            if (sItem.category == import::SyncDiffCategory::Unchanged) {
-                chkItem->setFlags(Qt::ItemIsSelectable);
-                chkItem->setCheckState(Qt::Unchecked);
-            } else {
-                chkItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable |
-                                  Qt::ItemIsUserCheckable);
-                chkItem->setCheckState(sItem.selected ? Qt::Checked : Qt::Unchecked);
-            }
-
-            QString statusText;
-            QColor statusColor("#64748B");
-            std::optional<QColor> rowBg;
-            switch (sItem.category) {
-                case import::SyncDiffCategory::Added:
-                    statusText = (ps && ps->isUnnamedPlaceholder)
-                                     ? QStringLiteral("新增（未命名占位）")
-                                     : QStringLiteral("新增");
-                    statusColor = QColor("#059669");
-                    rowBg = QColor("#F0FDF4");
-                    break;
-                case import::SyncDiffCategory::Modified:
-                    statusText = sItem.changeSummary.empty()
-                                     ? QStringLiteral("变更")
-                                     : QStringLiteral("变更（%1）")
-                                           .arg(QtSessionBridge::toQString(sItem.changeSummary));
-                    statusColor = QColor("#D97706");
-                    rowBg = QColor("#FFFBEB");
-                    break;
-                case import::SyncDiffCategory::Unchanged:
-                    statusText = QStringLiteral("未变化");
-                    statusColor = QColor("#64748B");
-                    break;
-                case import::SyncDiffCategory::RemovedInSave:
-                    statusText = QStringLiteral("游戏已删（默认保留）");
-                    statusColor = QColor("#B91C1C");
-                    rowBg = QColor("#FEF2F2");
-                    break;
-            }
-            auto* statusItem = new QTableWidgetItem(statusText);
-            statusItem->setForeground(statusColor);
-
-            const bool isRemoved = (sItem.category == import::SyncDiffCategory::RemovedInSave);
-            auto* mainItem = new QTableWidgetItem(
-                QtSessionBridge::toQString(isRemoved ? sItem.oldName : sItem.newName));
-            auto* shortItem = new QTableWidgetItem(
-                QtSessionBridge::toQString(isRemoved ? sItem.oldShortName : sItem.newShortName));
-
-            QString levelText;
-            if (isRemoved) {
-                levelText = QStringLiteral("Lv.%1").arg(sItem.oldLevel);
-            } else if (sItem.category == import::SyncDiffCategory::Modified &&
-                       sItem.oldLevel != sItem.newLevel) {
-                levelText = QStringLiteral("Lv.%1 -> Lv.%2").arg(sItem.oldLevel).arg(sItem.newLevel);
-            } else if (ps && (!chkAutoInferLevel_ || chkAutoInferLevel_->isChecked()) &&
-                       ps->platformCount > 0) {
-                levelText =
-                    QStringLiteral("Lv.%1 (%2轨)").arg(sItem.newLevel).arg(ps->platformCount);
-            } else {
-                levelText = QStringLiteral("Lv.%1").arg(sItem.newLevel);
-            }
-            auto* levelItem = new QTableWidgetItem(levelText);
-
-            QString coordText = QStringLiteral("-");
-            if (ps) {
-                coordText = QStringLiteral("(%1, %2)")
-                                .arg(ps->finalPos.x, 0, 'f', 1)
-                                .arg(ps->finalPos.y, 0, 'f', 1);
-            }
-            auto* coordItem = new QTableWidgetItem(coordText);
-            auto* rawItem = new QTableWidgetItem(
-                ps ? QtSessionBridge::toQString(ps->rawName)
-                   : QtSessionBridge::toQString(sItem.stationId));
-
-            if (sItem.category == import::SyncDiffCategory::Unchanged) {
-                const QColor dim("#94A3B8");
-                mainItem->setForeground(dim);
-                shortItem->setForeground(dim);
-                levelItem->setForeground(dim);
-                coordItem->setForeground(dim);
-                rawItem->setForeground(dim);
-            }
-            if (rowBg.has_value()) {
-                const QBrush bgBrush(*rowBg);
-                chkItem->setBackground(bgBrush);
-                statusItem->setBackground(bgBrush);
-                mainItem->setBackground(bgBrush);
-                shortItem->setBackground(bgBrush);
-                levelItem->setBackground(bgBrush);
-                coordItem->setBackground(bgBrush);
-                rawItem->setBackground(bgBrush);
-            }
-
-            table_->setItem(row, 0, chkItem);
-            table_->setItem(row, 1, statusItem);
-            table_->setItem(row, 2, mainItem);
-            table_->setItem(row, 3, shortItem);
-            table_->setItem(row, 4, levelItem);
-            table_->setItem(row, 5, coordItem);
-            table_->setItem(row, 6, rawItem);
-        }
-
-        table_->setUpdatesEnabled(true);
-        return;
-    }
-
     const bool onlyInc = chkOnlyIncremental_ && chkOnlyIncremental_->isChecked();
 
     std::vector<std::size_t> visibleIndices;
@@ -228,6 +241,7 @@ void NimbySaveImportDialog::refreshTable() {
     for (std::size_t i = 0; i < plan_.items.size(); ++i) {
         const auto& item = plan_.items[i];
         if (onlyInc && item.alreadyExists) continue;
+        if (!matchesStationTagFilter(item.tagIds)) continue;
         if (!keyword.isEmpty()) {
             const QString mainNm = QtSessionBridge::toQString(item.mainName);
             const QString shortNm = QtSessionBridge::toQString(item.shortName);
@@ -241,6 +255,20 @@ void NimbySaveImportDialog::refreshTable() {
             }
         }
         visibleIndices.push_back(i);
+    }
+
+    if (lblStationFilterMatch_) {
+        if (!anyStationHasTag_ && hasLoadedSave_) {
+            lblStationFilterMatch_->setText(
+                QStringLiteral("当前存档无车站标签，已保留按站名筛选 · 命中 %1 / %2 站")
+                    .arg(visibleIndices.size())
+                    .arg(plan_.items.size()));
+        } else {
+            lblStationFilterMatch_->setText(
+                QStringLiteral("筛选命中 %1 / %2 站")
+                    .arg(visibleIndices.size())
+                    .arg(plan_.items.size()));
+        }
     }
 
     const QSignalBlocker blocker(table_);
@@ -313,19 +341,12 @@ void NimbySaveImportDialog::refreshTable() {
 }
 
 void NimbySaveImportDialog::onTableItemChanged(QTableWidgetItem* item) {
+    onTableItemChangedImpl(item);
+}
+
+void NimbySaveImportDialog::onTableItemChangedImpl(QTableWidgetItem* item) {
     if (!item || item->column() != 0) return;
     const std::size_t idx = static_cast<std::size_t>(item->data(Qt::UserRole).toULongLong());
-
-    if (syncDiffMode_) {
-        if (idx >= diffPlan_.stationItems.size()) return;
-        auto& sItem = diffPlan_.stationItems[idx];
-        if (sItem.category == import::SyncDiffCategory::Unchanged) return;
-        const bool checked = (item->checkState() == Qt::Checked);
-        sItem.selected = checked;
-        diffStationOverrides_.insert(QtSessionBridge::toQString(sItem.stationId), checked);
-        updateSummaryLabels();
-        return;
-    }
 
     if (idx >= plan_.items.size()) return;
     auto& planned = plan_.items[idx];
@@ -355,187 +376,236 @@ void NimbySaveImportDialog::onTableItemChanged(QTableWidgetItem* item) {
     updateSummaryLabels();
 }
 
-void NimbySaveImportDialog::refreshTimetableTable() {
-    if (!ttTable_) return;
-    const QString keyword = editTtSearch_ ? editTtSearch_->text().trimmed() : QString();
+import::NimbyLegNumberingRule NimbySaveImportDialog::resolveCurrentNumberingRule(
+    const std::string& key) const {
+    auto it = numberingConfig_.ruleByLegKey.find(key);
+    return (it != numberingConfig_.ruleByLegKey.end()) ? it->second
+                                                       : import::NimbyLegNumberingRule{};
+}
 
-    if (syncDiffMode_) {
-        const bool onlyDiff = chkOnlyDiff_ && chkOnlyDiff_->isChecked();
-        std::vector<std::size_t> visibleIndices;
-        visibleIndices.reserve(diffPlan_.timetableItems.size());
-        for (std::size_t i = 0; i < diffPlan_.timetableItems.size(); ++i) {
-            const auto& tItem = diffPlan_.timetableItems[i];
-            if (onlyDiff && tItem.category == import::SyncDiffCategory::Unchanged) {
-                continue;
+void NimbySaveImportDialog::onAfterNumberingSyncChanged() {
+    rebuildTimetablesOnly();
+}
+
+void NimbySaveImportDialog::refreshNumbering() {
+    if (!bridge_ || !ttNumberingTable_) return;
+    using Mode = import::NimbyLegNumberingMode;
+    using Parity = app::TrainNumberParity;
+    const auto q = QtSessionBridge::toQString;
+    const auto& doc = bridge_->document();
+    currentNumberingPlan_ = import::buildTimetableNumberingPlan(
+        doc, ttPlan_, currentTimetableOptions(), numberingConfig_);
+    const auto& plan = currentNumberingPlan_;
+    auto* table = ttNumberingTable_;
+    QSignalBlocker block(table);
+    table->setUpdatesEnabled(false);
+    table->setRowCount(int(plan.legs.size()));
+    int row = 0;
+    for (const auto& line : ttPlan_.items) {
+        if (!line.selectedForImport || !line.routeValid) continue;
+        for (std::size_t i = 0; i < line.legs.size(); ++i) {
+            const auto& leg = line.legs[i];
+            const auto key = import::numberingKey(line, leg);
+            if (!plan.legs.count(key)) continue;
+            const auto& p = plan.legs.at(key);
+            const auto& rule = numberingConfig_.ruleByLegKey[key];
+            auto put = [&](int col, const QString& text) {
+                auto* cell = new QTableWidgetItem(text);
+                cell->setToolTip(text);
+                table->setItem(row, col, cell);
+                return cell;
+            };
+            auto* check = put(0, {});
+            check->setData(Qt::UserRole, q(key));
+            check->setCheckState(p.excluded ? Qt::Unchecked : Qt::Checked);
+            put(1, q(line.name + " " + line.code))->setData(Qt::UserRole, q(key));
+            auto dir = line.topologyKind == import::NimbyLineTopologyKind::Circular
+                ? QStringLiteral("环线 ") : QStringLiteral("第 %1 程 ").arg(i + 1);
+            dir += q(leg.originStationName + "→" + leg.destStationName);
+            if (!rule.directionGroupLabel.empty()) dir += " · " + q(rule.directionGroupLabel);
+            put(2, dir);
+            auto type = q(line.targetTrainTypeName);
+            if (p.effectiveTypeId && doc.trainTypes.count(*p.effectiveTypeId)) {
+                auto name = q(doc.trainTypes.at(*p.effectiveTypeId).name);
+                if (name != type) type += "（号段默认 " + name + "）";
             }
-            const import::NimbyPlannedTimetableLine* pl =
-                (tItem.timetablePlanIndex < diffPlan_.timetablePlan.items.size())
-                    ? &diffPlan_.timetablePlan.items[tItem.timetablePlanIndex]
-                    : nullptr;
-            if (!keyword.isEmpty()) {
-                const QString nm = QtSessionBridge::toQString(tItem.lineName);
-                const QString cd = QtSessionBridge::toQString(tItem.lineCode);
-                const QString ttNm =
-                    pl ? QtSessionBridge::toQString(pl->targetTrainTypeName) : QString();
-                if (!nm.contains(keyword, Qt::CaseInsensitive) &&
-                    !cd.contains(keyword, Qt::CaseInsensitive) &&
-                    !ttNm.contains(keyword, Qt::CaseInsensitive)) {
-                    continue;
-                }
+            put(3, type);
+            put(4, p.excluded ? QStringLiteral("已排除") :
+                p.dispatchCount ? QString::number(p.dispatchCount) : QStringLiteral("0（仅模板）"));
+            QString mode = "保留原始命名";
+            if (rule.mode == Mode::AutoSequential)
+                mode = QStringLiteral("自动连续：%1%2 步长 %3").arg(q(rule.autoPrefix))
+                    .arg(rule.autoStartNumber).arg(rule.autoStep);
+            else if (rule.mode != Mode::KeepOriginal)
+                mode = (rule.mode == Mode::UseExistingRange ? QStringLiteral("已有号段：")
+                        : QStringLiteral("新建号段：")) +
+                    q(p.range ? app::formatTrainNumberRangeDisplay(*p.range) : rule.rangeId);
+            put(5, mode);
+            QString parity = rule.parity == Parity::Odd ? "奇数" :
+                             rule.parity == Parity::Even ? "偶数" : "顺序";
+            if (!rule.directionGroupLabel.empty()) parity += " · " + q(rule.directionGroupLabel);
+            put(6, parity);
+            auto* capacity = put(7, p.range ? QString::number(p.remainingCapacity) : QStringLiteral("—"));
+            QStringList numbers;
+            for (const auto& n : p.orderedPreviewNumbers)
+                numbers << (n.empty() ? QStringLiteral("待定") : q(n));
+            auto* preview = put(8, numbers.size() > 4 ?
+                numbers.mid(0, 3).join(", ") + " … " + numbers.last() : numbers.join(", "));
+            preview->setToolTip(numbers.mid(0, 40).join(", "));
+            if (!p.issue.empty()) {
+                capacity->setText(q(p.issue));
+                capacity->setForeground(QColor(Qt::red));
+                capacity->setToolTip(q(p.issue));
+                preview->setToolTip(q(p.issue));
             }
-            visibleIndices.push_back(i);
+            ++row;
         }
+    }
+    table->setUpdatesEnabled(true);
+    numberingSummary_->setText(QStringLiteral("正式班次 %1 · 缺号 %2 · 重复 %3 · 未匹配 %4")
+        .arg(plan.totalDispatchCount).arg(plan.totalShortageCount)
+        .arg(plan.totalDuplicateCount).arg(plan.totalUnmatchedCount));
+}
 
-        const QSignalBlocker blocker(ttTable_);
-        ttTable_->setUpdatesEnabled(false);
-        ttTable_->setRowCount(static_cast<int>(visibleIndices.size()));
-
-        for (int row = 0; row < static_cast<int>(visibleIndices.size()); ++row) {
-            const std::size_t idx = visibleIndices[static_cast<std::size_t>(row)];
-            const auto& tItem = diffPlan_.timetableItems[idx];
-            const import::NimbyPlannedTimetableLine* pl =
-                (tItem.timetablePlanIndex < diffPlan_.timetablePlan.items.size())
-                    ? &diffPlan_.timetablePlan.items[tItem.timetablePlanIndex]
-                    : nullptr;
-
-            const bool canCheck =
-                (tItem.category == import::SyncDiffCategory::RemovedInSave) ||
-                (tItem.category != import::SyncDiffCategory::Unchanged && pl && pl->routeValid);
-
-            auto* chkItem = new QTableWidgetItem();
-            chkItem->setData(Qt::UserRole, static_cast<qulonglong>(idx));
-            if (!canCheck) {
-                chkItem->setFlags(Qt::ItemIsSelectable);
-                chkItem->setCheckState(Qt::Unchecked);
-            } else {
-                chkItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable |
-                                  Qt::ItemIsUserCheckable);
-                chkItem->setCheckState(tItem.selected ? Qt::Checked : Qt::Unchecked);
-            }
-
-            auto* nameItem = new QTableWidgetItem(QtSessionBridge::toQString(tItem.lineName));
-            nameItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-
-            auto* codeItem = new QTableWidgetItem(QtSessionBridge::toQString(tItem.lineCode));
-            codeItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-
-            auto* typeItem = new QTableWidgetItem(
-                pl ? QtSessionBridge::toQString(pl->targetTrainTypeName) : QStringLiteral("-"));
-            typeItem->setData(Qt::UserRole, static_cast<qulonglong>(idx));
-            typeItem->setFlags((pl && pl->routeValid)
-                                   ? (Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsEditable)
-                                   : Qt::ItemIsSelectable);
-            if (pl && !pl->targetTrainTypeColor.empty()) {
-                QPixmap swatch(12, 12);
-                swatch.fill(QColor(QtSessionBridge::toQString(pl->targetTrainTypeColor)));
-                typeItem->setIcon(QIcon(swatch));
-            }
-
-            QString topoText = QStringLiteral("-");
-            QString stopText = QStringLiteral("-");
-            QString countText = QStringLiteral("-");
-            if (pl) {
-                switch (pl->topologyKind) {
-                    case import::NimbyLineTopologyKind::OneWay:
-                        topoText = QStringLiteral("单程");
-                        break;
-                    case import::NimbyLineTopologyKind::RoundTripSplit:
-                        topoText = QStringLiteral("折返拆为%1程").arg(pl->legs.size());
-                        break;
-                    case import::NimbyLineTopologyKind::Circular:
-                        topoText = QStringLiteral("闭环单程");
-                        break;
-                    case import::NimbyLineTopologyKind::Incomplete:
-                        topoText = QStringLiteral("不可用");
-                        break;
-                }
-                stopText =
-                    QStringLiteral("%1 / %2 站").arg(pl->matchedStopCount).arg(pl->rawStopCount);
-                std::size_t legDispatches = 0;
-                for (const auto& lg : pl->legs) {
-                    legDispatches += lg.dispatchCount();
-                }
-                if (!pl->routeValid) {
-                    countText = QStringLiteral("-");
-                } else if (!pl->hasSimulatedTimings) {
-                    countText = QStringLiteral("%1 骨架模板").arg(pl->legs.size());
-                } else {
-                    countText = QStringLiteral("%1 模板 / %2 班次")
-                                    .arg(pl->legs.size())
-                                    .arg(chkExpandDispatches_->isChecked() ? legDispatches : 0);
-                }
-            } else if (tItem.category == import::SyncDiffCategory::RemovedInSave) {
-                countText = QStringLiteral("%1 模板 / %2 班次")
-                                .arg(tItem.matchedTemplateTrainIds.size())
-                                .arg(tItem.matchedDerivedTrainIds.size());
-            }
-
-            auto* topoItem = new QTableWidgetItem(topoText);
-            topoItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-            auto* stopItem = new QTableWidgetItem(stopText);
-            stopItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-            auto* countItem = new QTableWidgetItem(countText);
-            countItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-
-            QString statusText;
-            QColor statusColor("#64748B");
-            std::optional<QColor> rowBg;
-            switch (tItem.category) {
-                case import::SyncDiffCategory::Added:
-                    statusText = (pl && !pl->statusText.empty())
-                                     ? QStringLiteral("新增 · %1")
-                                           .arg(QtSessionBridge::toQString(pl->statusText))
-                                     : QStringLiteral("新增");
-                    statusColor = (pl && !pl->routeValid) ? QColor("#DC2626") : QColor("#059669");
-                    rowBg = QColor("#F0FDF4");
-                    break;
-                case import::SyncDiffCategory::Modified:
-                    statusText = tItem.changeSummary.empty()
-                                     ? QStringLiteral("变更")
-                                     : QStringLiteral("变更（%1）")
-                                           .arg(QtSessionBridge::toQString(tItem.changeSummary));
-                    statusColor = QColor("#D97706");
-                    rowBg = QColor("#FFFBEB");
-                    break;
-                case import::SyncDiffCategory::Unchanged:
-                    statusText = QStringLiteral("未变化");
-                    statusColor = QColor("#64748B");
-                    break;
-                case import::SyncDiffCategory::RemovedInSave:
-                    statusText = QStringLiteral("游戏已删（默认保留）");
-                    statusColor = QColor("#B91C1C");
-                    rowBg = QColor("#FEF2F2");
-                    break;
-            }
-            auto* statusItem = new QTableWidgetItem(statusText);
-            statusItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-            statusItem->setForeground(statusColor);
-
-            if (rowBg.has_value()) {
-                const QBrush bgBrush(*rowBg);
-                chkItem->setBackground(bgBrush);
-                nameItem->setBackground(bgBrush);
-                codeItem->setBackground(bgBrush);
-                typeItem->setBackground(bgBrush);
-                topoItem->setBackground(bgBrush);
-                stopItem->setBackground(bgBrush);
-                countItem->setBackground(bgBrush);
-                statusItem->setBackground(bgBrush);
-            }
-
-            ttTable_->setItem(row, 0, chkItem);
-            ttTable_->setItem(row, 1, nameItem);
-            ttTable_->setItem(row, 2, codeItem);
-            ttTable_->setItem(row, 3, typeItem);
-            ttTable_->setItem(row, 4, topoItem);
-            ttTable_->setItem(row, 5, stopItem);
-            ttTable_->setItem(row, 6, countItem);
-            ttTable_->setItem(row, 7, statusItem);
-        }
-
-        ttTable_->setUpdatesEnabled(true);
+void NimbySaveImportDialog::editNumbering(bool create, bool swap) {
+    using Mode = import::NimbyLegNumberingMode;
+    using Parity = app::TrainNumberParity;
+    const auto q = QtSessionBridge::toQString;
+    const auto str = QtSessionBridge::fromQString;
+    QSet<QString> keys;
+    for (const auto& idx : ttNumberingTable_->selectionModel()->selectedRows(1))
+        keys.insert(idx.data(Qt::UserRole).toString());
+    if (keys.isEmpty()) {
+        QMessageBox::information(this, "车次号段", "请先选择一个或多个行程。");
         return;
     }
+    auto& rules = numberingConfig_.ruleByLegKey;
+    if (swap) {
+        for (const auto& key : keys) {
+            auto rule = resolveCurrentNumberingRule(str(key));
+            if (rule.parity == Parity::Any) continue;
+            rule.parity = rule.parity == Parity::Odd ? Parity::Even : Parity::Odd;
+            rules[str(key)] = rule;
+        }
+        refreshNumbering();
+        return;
+    }
+
+    core::ProjectDocument ranges;
+    ranges.trainTypes = bridge_->document().trainTypes;
+    ranges.trainNumberRanges = bridge_->document().trainNumberRanges;
+    for (const auto& r : numberingConfig_.pendingNewRanges) ranges.trainNumberRanges.emplace(r.id, r);
+    import::NimbyLegNumberingRule rule;
+    if (keys.size() == 1) rule = resolveCurrentNumberingRule(str(*keys.begin()));
+    bool pair = false, sync = false;
+    if (!create) {
+        QDialog dlg(this);
+        dlg.setWindowTitle("批量设置分号");
+        QFormLayout form(&dlg);
+        QComboBox mode, range, parity;
+        mode.addItems({"使用已有号段", "新建号段", "自动连续编号", "保留原始命名"});
+        mode.setCurrentIndex(int(rule.mode));
+        range.addItem("新建号段…", QString());
+        for (const auto* r : app::sortedNumberRangesHierarchical(ranges))
+            range.addItem(q(app::formatTrainNumberRangeTreeLabel(ranges, *r)), q(r->id));
+        range.setCurrentIndex(std::max(0, range.findData(q(rule.rangeId))));
+        parity.addItems({"不限", "奇数", "偶数", "往返自动奇偶配对（两程均选，步长 1）"});
+        parity.setCurrentIndex(int(rule.parity));
+        QLineEdit direction(q(rule.directionGroupLabel)), prefix(q(rule.autoPrefix));
+        direction.setPlaceholderText("留空使用起终点");
+        QSpinBox start, step, pad;
+        start.setRange(0, 999999999);
+        start.setValue(rule.autoStartNumber);
+        step.setRange(1, 999999);
+        step.setValue(rule.autoStep);
+        pad.setRange(0, 10);
+        pad.setValue(rule.autoZeroPadWidth);
+        QCheckBox syncType("若号段绑定默认列车种别则同步更新线路目标种别");
+        form.addRow("分号方式", &mode);
+        form.addRow("号段", &range);
+        form.addRow("奇偶", &parity);
+        form.addRow("方向归组", &direction);
+        form.addRow("自动前缀", &prefix);
+        form.addRow("起点", &start);
+        form.addRow("步长", &step);
+        form.addRow("补零位宽", &pad);
+        form.addRow(&syncType);
+        auto updateFields = [&] {
+            const auto m = Mode(mode.currentIndex());
+            range.setEnabled(m == Mode::UseExistingRange || m == Mode::CreateNewRange);
+            syncType.setEnabled(range.isEnabled());
+            parity.setEnabled(m != Mode::KeepOriginal);
+            for (QWidget* field : std::vector<QWidget*>{&prefix, &start, &step, &pad})
+                field->setEnabled(m == Mode::AutoSequential);
+        };
+        connect(&mode, &QComboBox::currentIndexChanged, &dlg, [&](int index) {
+            range.setCurrentIndex(index == int(Mode::UseExistingRange) && range.count() > 1 ? 1 : 0);
+            updateFields();
+        });
+        updateFields();
+        QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        connect(&buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        connect(&buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        form.addRow(&buttons);
+        if (dlg.exec() != QDialog::Accepted) return;
+        rule.mode = Mode(mode.currentIndex());
+        rule.rangeId = str(range.currentData().toString());
+        if (range.isEnabled()) {
+            create = rule.rangeId.empty();
+            rule.mode = bridge_->document().trainNumberRanges.count(rule.rangeId)
+                ? Mode::UseExistingRange : Mode::CreateNewRange;
+        }
+        pair = parity.isEnabled() && parity.currentIndex() == 3;
+        rule.parity = pair || !parity.isEnabled() ? Parity::Any : Parity(parity.currentIndex());
+        rule.directionGroupLabel = str(direction.text().trimmed());
+        rule.autoPrefix = str(prefix.text().trimmed());
+        rule.autoStartNumber = start.value();
+        rule.autoStep = step.value();
+        rule.autoZeroPadWidth = pad.value();
+        sync = syncType.isEnabled() && syncType.isChecked();
+    }
+    if (create) {
+        core::TrainNumberRange initial, result;
+        initial.id = str(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        if (!TrainNumberRangeDialog::editRange(this, ranges, true, initial, result)) return;
+        auto check = app::CreateTrainNumberRangeCommand(result).execute(ranges);
+        if (!check.success) {
+            QMessageBox::warning(this, "号段无效", q(check.errorMessage));
+            return;
+        }
+        numberingConfig_.pendingNewRanges.push_back(result);
+        rule.mode = Mode::CreateNewRange;
+        rule.rangeId = result.id;
+    }
+    const auto type = ranges.getEffectiveNumberRangeTrainTypeId(rule.rangeId);
+    const bool canPair = pair && rule.mode != Mode::AutoSequential &&
+        ranges.trainNumberRanges.count(rule.rangeId) && ranges.trainNumberRanges.at(rule.rangeId).step == 1;
+    for (const auto& line : ttPlan_.items) {
+        const auto& legs = line.legs;
+        const bool paired = canPair && line.topologyKind == import::NimbyLineTopologyKind::RoundTripSplit &&
+            legs.size() == 2 && legs[0].originStationName == legs[1].destStationName &&
+            legs[1].originStationName == legs[0].destStationName &&
+            keys.contains(q(import::numberingKey(line, legs[0]))) &&
+            keys.contains(q(import::numberingKey(line, legs[1])));
+        for (std::size_t i = 0; i < legs.size(); ++i) {
+            const auto key = import::numberingKey(line, legs[i]);
+            if (!keys.contains(q(key))) continue;
+            auto& target = rules[key];
+            rule.excludeFromImport = target.excludeFromImport;
+            target = rule;
+            if (paired) target.parity = i == 0 ? Parity::Odd : Parity::Even;
+            if (sync && type && ranges.trainTypes.count(*type))
+                ttTrainTypeOverrides_.insert(q(line.scheduleId), q(ranges.trainTypes.at(*type).name));
+        }
+    }
+    if (sync) onAfterNumberingSyncChanged();
+    else refreshNumbering();
+}
+
+void NimbySaveImportDialog::refreshTimetableTable() {
+    refreshNumbering();
+    if (!ttTable_) return;
+    const QString keyword = editTtSearch_ ? editTtSearch_->text().trimmed() : QString();
 
     std::vector<std::size_t> visibleIndices;
     visibleIndices.reserve(ttPlan_.items.size());
@@ -652,34 +722,12 @@ void NimbySaveImportDialog::refreshTimetableTable() {
 }
 
 void NimbySaveImportDialog::onTtTableItemChanged(QTableWidgetItem* item) {
+    onTtTableItemChangedImpl(item);
+}
+
+void NimbySaveImportDialog::onTtTableItemChangedImpl(QTableWidgetItem* item) {
     if (!item) return;
     const std::size_t idx = static_cast<std::size_t>(item->data(Qt::UserRole).toULongLong());
-
-    if (syncDiffMode_) {
-        if (idx >= diffPlan_.timetableItems.size()) return;
-        auto& tItem = diffPlan_.timetableItems[idx];
-        const QString key = QtSessionBridge::toQString(tItem.scheduleId);
-        if (item->column() == 0) {
-            if (tItem.category == import::SyncDiffCategory::Unchanged) return;
-            const bool checked = (item->checkState() == Qt::Checked);
-            tItem.selected = checked;
-            diffTimetableOverrides_.insert(key, checked);
-            updateSummaryLabels();
-        } else if (item->column() == 3) {
-            if (tItem.timetablePlanIndex >= diffPlan_.timetablePlan.items.size()) return;
-            const QString newTypeName = item->text().trimmed();
-            if (newTypeName.isEmpty()) {
-                ttTrainTypeOverrides_.remove(key);
-                rebuildSyncDiffPlan();
-            } else {
-                ttTrainTypeOverrides_.insert(key, newTypeName);
-                diffPlan_.timetablePlan.items[tItem.timetablePlanIndex].targetTrainTypeName =
-                    QtSessionBridge::fromQString(newTypeName);
-                updateSummaryLabels();
-            }
-        }
-        return;
-    }
 
     if (idx >= ttPlan_.items.size()) return;
     auto& planned = ttPlan_.items[idx];
@@ -702,28 +750,11 @@ void NimbySaveImportDialog::onTtTableItemChanged(QTableWidgetItem* item) {
 }
 
 void NimbySaveImportDialog::onTtSelectAllVisible() {
+    onTtSelectAllVisibleImpl();
+}
+
+void NimbySaveImportDialog::onTtSelectAllVisibleImpl() {
     if (!ttTable_) return;
-    if (syncDiffMode_) {
-        for (int row = 0; row < ttTable_->rowCount(); ++row) {
-            auto* chk = ttTable_->item(row, 0);
-            if (!chk) continue;
-            const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
-            if (idx >= diffPlan_.timetableItems.size()) continue;
-            auto& tItem = diffPlan_.timetableItems[idx];
-            if (tItem.category == import::SyncDiffCategory::Unchanged ||
-                tItem.category == import::SyncDiffCategory::RemovedInSave) {
-                continue;
-            }
-            if (tItem.timetablePlanIndex >= diffPlan_.timetablePlan.items.size()) continue;
-            const auto& pl = diffPlan_.timetablePlan.items[tItem.timetablePlanIndex];
-            if (!pl.routeValid || !pl.hasSimulatedTimings) continue;
-            tItem.selected = true;
-            diffTimetableOverrides_.insert(QtSessionBridge::toQString(tItem.scheduleId), true);
-        }
-        refreshTimetableTable();
-        updateSummaryLabels();
-        return;
-    }
     for (int row = 0; row < ttTable_->rowCount(); ++row) {
         auto* chk = ttTable_->item(row, 0);
         if (!chk) continue;
@@ -738,22 +769,11 @@ void NimbySaveImportDialog::onTtSelectAllVisible() {
 }
 
 void NimbySaveImportDialog::onTtUnselectAllVisible() {
+    onTtUnselectAllVisibleImpl();
+}
+
+void NimbySaveImportDialog::onTtUnselectAllVisibleImpl() {
     if (!ttTable_) return;
-    if (syncDiffMode_) {
-        for (int row = 0; row < ttTable_->rowCount(); ++row) {
-            auto* chk = ttTable_->item(row, 0);
-            if (!chk) continue;
-            const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
-            if (idx >= diffPlan_.timetableItems.size()) continue;
-            auto& tItem = diffPlan_.timetableItems[idx];
-            if (tItem.category == import::SyncDiffCategory::Unchanged) continue;
-            tItem.selected = false;
-            diffTimetableOverrides_.insert(QtSessionBridge::toQString(tItem.scheduleId), false);
-        }
-        refreshTimetableTable();
-        updateSummaryLabels();
-        return;
-    }
     for (int row = 0; row < ttTable_->rowCount(); ++row) {
         auto* chk = ttTable_->item(row, 0);
         if (!chk) continue;
@@ -765,6 +785,10 @@ void NimbySaveImportDialog::onTtUnselectAllVisible() {
 }
 
 void NimbySaveImportDialog::onTtSelectScheduledOnly() {
+    onTtSelectScheduledOnlyImpl();
+}
+
+void NimbySaveImportDialog::onTtSelectScheduledOnlyImpl() {
     for (const auto& item : ttPlan_.items) {
         if (!item.routeValid) continue;
         ttSelectionOverrides_.insert(QtSessionBridge::toQString(item.scheduleId),
@@ -774,14 +798,19 @@ void NimbySaveImportDialog::onTtSelectScheduledOnly() {
 }
 
 void NimbySaveImportDialog::onTtBatchSetTrainType() {
+    onTtBatchSetTrainTypeImpl();
+}
+
+void NimbySaveImportDialog::onTtBatchSetTrainTypeImpl() {
     if (!bridge_ || !ttTable_) return;
+    const auto& sourceItems = ttPlan_.items;
     std::vector<std::size_t> targetIndices;
     for (int row = 0; row < ttTable_->rowCount(); ++row) {
         auto* chk = ttTable_->item(row, 0);
         if (!chk) continue;
         if (chk->checkState() == Qt::Checked || chk->isSelected()) {
             const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
-            if (idx < ttPlan_.items.size() && ttPlan_.items[idx].routeValid) {
+            if (idx < sourceItems.size() && sourceItems[idx].routeValid) {
                 targetIndices.push_back(idx);
             }
         }
@@ -801,7 +830,7 @@ void NimbySaveImportDialog::onTtBatchSetTrainType() {
     choices.removeDuplicates();
     choices.sort();
     const QString firstCur =
-        QtSessionBridge::toQString(ttPlan_.items[targetIndices.front()].targetTrainTypeName);
+        QtSessionBridge::toQString(sourceItems[targetIndices.front()].targetTrainTypeName);
     if (!firstCur.isEmpty() && !choices.contains(firstCur)) {
         choices.prepend(firstCur);
     }
@@ -817,31 +846,17 @@ void NimbySaveImportDialog::onTtBatchSetTrainType() {
     }
     const QString trimmed = chosen.trimmed();
     for (std::size_t idx : targetIndices) {
-        ttTrainTypeOverrides_.insert(QtSessionBridge::toQString(ttPlan_.items[idx].scheduleId),
+        ttTrainTypeOverrides_.insert(QtSessionBridge::toQString(sourceItems[idx].scheduleId),
                                      trimmed);
     }
     rebuildTimetablesOnly();
 }
 
 void NimbySaveImportDialog::onSelectAllVisibleNew() {
-    if (syncDiffMode_) {
-        for (int row = 0; row < table_->rowCount(); ++row) {
-            auto* chk = table_->item(row, 0);
-            if (!chk) continue;
-            const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
-            if (idx >= diffPlan_.stationItems.size()) continue;
-            auto& sItem = diffPlan_.stationItems[idx];
-            if (sItem.category == import::SyncDiffCategory::Unchanged ||
-                sItem.category == import::SyncDiffCategory::RemovedInSave) {
-                continue;
-            }
-            sItem.selected = true;
-            diffStationOverrides_.insert(QtSessionBridge::toQString(sItem.stationId), true);
-        }
-        refreshTable();
-        updateSummaryLabels();
-        return;
-    }
+    onSelectAllVisibleNewImpl();
+}
+
+void NimbySaveImportDialog::onSelectAllVisibleNewImpl() {
     for (int row = 0; row < table_->rowCount(); ++row) {
         auto* chk = table_->item(row, 0);
         if (!chk) continue;
@@ -853,21 +868,10 @@ void NimbySaveImportDialog::onSelectAllVisibleNew() {
 }
 
 void NimbySaveImportDialog::onUnselectAllVisibleNew() {
-    if (syncDiffMode_) {
-        for (int row = 0; row < table_->rowCount(); ++row) {
-            auto* chk = table_->item(row, 0);
-            if (!chk) continue;
-            const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
-            if (idx >= diffPlan_.stationItems.size()) continue;
-            auto& sItem = diffPlan_.stationItems[idx];
-            if (sItem.category == import::SyncDiffCategory::Unchanged) continue;
-            sItem.selected = false;
-            diffStationOverrides_.insert(QtSessionBridge::toQString(sItem.stationId), false);
-        }
-        refreshTable();
-        updateSummaryLabels();
-        return;
-    }
+    onUnselectAllVisibleNewImpl();
+}
+
+void NimbySaveImportDialog::onUnselectAllVisibleNewImpl() {
     for (int row = 0; row < table_->rowCount(); ++row) {
         auto* chk = table_->item(row, 0);
         if (!chk) continue;
@@ -879,6 +883,10 @@ void NimbySaveImportDialog::onUnselectAllVisibleNew() {
 }
 
 void NimbySaveImportDialog::onUnselectDepots() {
+    onUnselectDepotsImpl();
+}
+
+void NimbySaveImportDialog::onUnselectDepotsImpl() {
     for (auto& item : plan_.items) {
         if (item.alreadyExists) continue;
         const QString rawNm = QtSessionBridge::toQString(item.rawName);
@@ -891,69 +899,10 @@ void NimbySaveImportDialog::onUnselectDepots() {
 
 void NimbySaveImportDialog::updateSummaryLabels() {
     if (!hasLoadedSave_) {
-        lblSelectionFooter_->setText(QStringLiteral("尚未加载存档"));
-        btnImport_->setEnabled(false);
-        return;
-    }
-
-    if (syncDiffMode_) {
-        const QString relText = parseResult_.saveRelease.empty()
-                                    ? QStringLiteral("未知版本")
-                                    : QtSessionBridge::toQString(parseResult_.saveRelease);
-        lblSummary_->setText(
-            QStringLiteral(
-                "【差异同步模式】版本：%1 · 车站（+%2 新增 / %3 变更 / %4 已删） · 区间（+%5 新增 / %6 拆分建议） · 运行线（+%7 新增 / %8 变更 / %9 已删）")
-                .arg(relText)
-                .arg(diffPlan_.addedStationCount)
-                .arg(diffPlan_.modifiedStationCount)
-                .arg(diffPlan_.removedStationCount)
-                .arg(diffPlan_.addedSectionPairCount)
-                .arg(diffPlan_.splitProposalCount)
-                .arg(diffPlan_.addedLineCount)
-                .arg(diffPlan_.modifiedLineCount)
-                .arg(diffPlan_.removedLineCount));
-
-        std::size_t selStAdd = 0;
-        std::size_t selStMod = 0;
-        std::size_t selStDel = 0;
-        for (const auto& s : diffPlan_.stationItems) {
-            if (!s.selected) continue;
-            if (s.category == import::SyncDiffCategory::Added) ++selStAdd;
-            else if (s.category == import::SyncDiffCategory::Modified) ++selStMod;
-            else if (s.category == import::SyncDiffCategory::RemovedInSave) ++selStDel;
-        }
-        std::size_t selSplits = 0;
-        for (const auto& sp : diffPlan_.splitProposals) {
-            if (sp.selected) ++selSplits;
-        }
-        std::size_t selTtAdd = 0;
-        std::size_t selTtMod = 0;
-        std::size_t selTtDel = 0;
-        for (const auto& t : diffPlan_.timetableItems) {
-            if (!t.selected) continue;
-            if (t.category == import::SyncDiffCategory::Added) ++selTtAdd;
-            else if (t.category == import::SyncDiffCategory::Modified) ++selTtMod;
-            else if (t.category == import::SyncDiffCategory::RemovedInSave) ++selTtDel;
-        }
-
-        lblSelectionFooter_->setText(
-            QStringLiteral("将增量同步：车站 +%1 / 改%2 / 删%3 · 区间拆分 %4 / 新增 %5 对 · 运行线 +%6 / 改%7 / 删%8")
-                .arg(selStAdd)
-                .arg(selStMod)
-                .arg(selStDel)
-                .arg(selSplits)
-                .arg(diffPlan_.addedSectionPairCount)
-                .arg(selTtAdd)
-                .arg(selTtMod)
-                .arg(selTtDel));
-
-        const bool hasDiffWork =
-            (selStAdd + selStMod + selStDel + selSplits + selTtAdd + selTtMod + selTtDel > 0) ||
-            (diffPlan_.addedSectionPairCount > 0) ||
-            (diffPlan_.stationPlan.plannedSignalBoxCount > 0) ||
-            !loadedSavePath_.isEmpty();
-        btnImport_->setText(QStringLiteral("确认增量同步"));
-        btnImport_->setEnabled(hasDiffWork);
+        if (lblSelectionFooter_) lblSelectionFooter_->setText(QStringLiteral("尚未加载存档"));
+        if (lblNetScopeSummary_) lblNetScopeSummary_->setText(QStringLiteral("待导入范围：等待加载存档"));
+        if (lblTtScopeSummary_) lblTtScopeSummary_->setText(QStringLiteral("运行线与班次范围：等待加载存档"));
+        updateStepHeaderAndFooter();
         return;
     }
 
@@ -982,6 +931,37 @@ void NimbySaveImportDialog::updateSummaryLabels() {
             .arg(parseResult_.timetables.operatingGroups.size())
             .arg(alignText)
             .arg(pxPerKm, 0, 'f', 1));
+
+    const std::size_t plannedPairs =
+        chkImportTrackSections_->isChecked() ? plan_.plannedNewSectionPairCount : 0;
+    const std::size_t plannedSb =
+        chkImportTrackSections_->isChecked() ? plan_.plannedSignalBoxCount : 0;
+    if (lblNetScopeSummary_) {
+        lblNetScopeSummary_->setText(
+            QStringLiteral("将导入新车站 %1 / %2 座（既有 %3） · 计划区间 %4 对 · 信号场 %5 座")
+                .arg(plan_.selectedImportCount)
+                .arg(plan_.incrementalNewCount)
+                .arg(plan_.existingMatchedCount)
+                .arg(plannedPairs)
+                .arg(plannedSb));
+    }
+
+    const auto templates = std::count_if(
+        currentNumberingPlan_.legs.begin(), currentNumberingPlan_.legs.end(),
+        [](const auto& entry) { return !entry.second.excluded; });
+    if (lblTtScopeSummary_) {
+        if (!chkImportTimetables_->isChecked()) {
+            lblTtScopeSummary_->setText(QStringLiteral("时刻表导入已关闭"));
+        } else {
+            lblTtScopeSummary_->setText(
+                QStringLiteral("已选运行线 %1 / %2 条（可路由 %3） · 模板 %4 · 正式班次 %5")
+                    .arg(ttPlan_.selectedLineCount)
+                    .arg(parseResult_.timetables.lineTimetables.size())
+                    .arg(ttPlan_.routableLineCount)
+                    .arg(templates)
+                    .arg(currentNumberingPlan_.totalDispatchCount));
+        }
+    }
 
     const QString levelSummary =
         (chkAutoInferLevel_ && chkAutoInferLevel_->isChecked())
@@ -1012,11 +992,9 @@ void NimbySaveImportDialog::updateSummaryLabels() {
     if (!chkImportTimetables_ || !chkImportTimetables_->isChecked()) {
         ttSummary = QStringLiteral("时刻表未勾选");
     } else if (ttPlan_.selectedLineCount > 0) {
-        ttSummary = QStringLiteral("运行线 %1 条 → 新建种别 %2 / 模板 %3 / 班次 %4")
-                        .arg(ttPlan_.selectedLineCount)
-                        .arg(ttPlan_.plannedNewTrainTypeCount)
-                        .arg(ttPlan_.plannedTemplateTrainCount)
-                        .arg(ttPlan_.plannedDispatchedTrainCount);
+        ttSummary = QStringLiteral("勾选运行线 %1 条 → 模板 %2 / 班次 %3")
+                        .arg(ttPlan_.selectedLineCount).arg(templates)
+                        .arg(currentNumberingPlan_.totalDispatchCount);
     } else {
         ttSummary = QStringLiteral("时刻表 0 条选中");
     }
@@ -1026,14 +1004,10 @@ void NimbySaveImportDialog::updateSummaryLabels() {
             .arg(plan_.selectedImportCount)
             .arg(levelSummary, sectionSummary, ttSummary));
 
-    const bool hasTtWork = chkImportTimetables_ && chkImportTimetables_->isChecked() &&
-                           ttPlan_.selectedLineCount > 0 && ttPlan_.plannedTemplateTrainCount > 0;
-    const bool hasWork = (plan_.selectedImportCount > 0) ||
-                         (plan_.plannedSignalBoxCount > 0) ||
-                         (plan_.plannedNewSectionEntityCount > 0) ||
-                         hasTtWork;
-    btnImport_->setText(QStringLiteral("确认导入 NimbyRails 存档"));
-    btnImport_->setEnabled(hasWork);
+    if (currentStepIndex() == StepConfirm) {
+        refreshConfirmDiffPage();
+    }
+    updateStepHeaderAndFooter();
 }
 
 }  // namespace railweave::gui

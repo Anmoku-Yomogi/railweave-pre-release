@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/Data.h"
-#include "logic/AssistScheduler.h"
+#include "support/logic/AssistScheduler.h"
 #include "logic/ConflictChecker.h"
 
 #include <QDialog>

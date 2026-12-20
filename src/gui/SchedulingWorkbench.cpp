@@ -1,13 +1,14 @@
 #include "gui/SchedulingWorkbench.h"
 
 #include "gui/AppSettings.h"
-#include "gui/AssistDialogs.h"
 #include "gui/DiagramCanvasWidget.h"
+#include "gui/GlobalConflictPanel.h"
 #include "gui/GuiUtils.h"
 #include "gui/IconFactory.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/RoutePanel.h"
 #include "gui/StationSearchUtils.h"
+#include "gui/SupportExtension.h"
 #include "gui/TrainPanels.h"
 #include "gui/TrainPickerWidget.h"
 
@@ -482,9 +483,20 @@ void SchedulingWorkbench::buildUi() {
     numberRangeBtn_->setToolTip(QStringLiteral("管理自定义车次号段"));
     templateRow->addWidget(templateOnlyCheck_);
     templateRow->addWidget(syncWithBaseCheck_);
+    const bool showTemplateUi = isTemplateTrainManualUiEnabled();
+    templateOnlyCheck_->setVisible(showTemplateUi);
+    syncWithBaseCheck_->setVisible(showTemplateUi);
     templateRow->addStretch(1);
     templateRow->addWidget(duplicateTrainBtn_);
     templateRow->addWidget(numberRangeBtn_);
+    batchRenumberBtn_ = new QPushButton(QStringLiteral("批量重新分配号段..."), schedTab);
+    batchRenumberBtn_->setVisible(isSupportEditionEnabled());
+    templateRow->addWidget(batchRenumberBtn_);
+    connect(batchRenumberBtn_, &QPushButton::clicked, this, [this] {
+        if (auto* ext = activeSupportExtension(); ext && bridge_) {
+            ext->openBatchRenumberDialog(bridge_, this);
+        }
+    });
     schedLayout->addLayout(templateRow);
 
     // 可折叠自定义排图参数区（默认收起，保持排图区简洁）

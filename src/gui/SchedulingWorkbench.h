@@ -98,6 +98,7 @@ public:
     QCheckBox* showExternalLabelsCheck() const { return showExternalLabelsCheck_; }
     QCheckBox* parallelNetsCheckBox() const { return parallelNetsCheck_; }
     QPushButton* numberRangeBtn() const { return numberRangeBtn_; }
+    QPushButton* batchRenumberBtn() const { return batchRenumberBtn_; }
     RoutePanel* routePanel() const { return routePanel_; }
     TrainPickerWidget* axisTrainPicker() const { return axisTrainPicker_; }
     TrainPickerWidget* schedTrainPicker() const { return schedTrainPicker_; }
@@ -325,6 +326,7 @@ private:
     QCheckBox* templateOnlyCheck_ = nullptr;
     QCheckBox* syncWithBaseCheck_ = nullptr;
     QPushButton* numberRangeBtn_ = nullptr;
+    QPushButton* batchRenumberBtn_ = nullptr;
 
     QToolButton* paramToggleBtn_ = nullptr;
     QWidget* paramContentWidget_ = nullptr;

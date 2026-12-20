@@ -1,4 +1,4 @@
-#include "gui/NimbySaveWatcher.h"
+#include "support/gui/NimbySaveWatcher.h"
 
 #include "gui/QtSessionBridge.h"
 #include "import/NimbyZstdCodec.h"

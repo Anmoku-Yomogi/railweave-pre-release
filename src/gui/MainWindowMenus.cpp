@@ -10,6 +10,7 @@
 #include "gui/NetworkScene.h"
 #include "gui/NetworkView.h"
 #include "gui/QtSessionBridge.h"
+#include "gui/SupportExtension.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -230,6 +231,10 @@ void MainWindow::setupActionsMenusAndBars() {
     actExportNimbySave_ = fileMenu->addAction(
         QStringLiteral("导出时刻表至 NIMBY 存档副本..."), this,
         &MainWindow::onExportNimbySave);
+    const bool supportActive = isSupportEditionEnabled();
+    actBindNimbySave_->setVisible(supportActive);
+    actCheckNimbySync_->setVisible(supportActive);
+    actExportNimbySave_->setVisible(supportActive);
     fileMenu->addSeparator();
     QAction* actSave = fileMenu->addAction(
         IconFactory::make(IconId::FileSave), QStringLiteral("保存(&S)"), QKeySequence::Save,
@@ -337,8 +342,9 @@ void MainWindow::setupActionsMenusAndBars() {
                           &MainWindow::onCalibrateRunTimes);
     manageMenu->addAction(QStringLiteral("全网冲突检查面板"), this,
                           &MainWindow::onShowGlobalConflicts);
-    manageMenu->addAction(QStringLiteral("单线交会与待避分析..."), this,
-                          &MainWindow::onOpenMeetingAnalysis);
+    actMeetingAnalysis_ = manageMenu->addAction(QStringLiteral("单线交会与待避分析..."), this,
+                                                &MainWindow::onOpenMeetingAnalysis);
+    actMeetingAnalysis_->setVisible(supportActive);
 
     // 排版格式化二级菜单
     QMenu* fmtMenu = menuBar()->addMenu(QStringLiteral("排版(&L)"));

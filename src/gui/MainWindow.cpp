@@ -2,17 +2,17 @@
 
 #include "app/Commands.h"
 #include "gui/AppSettings.h"
-#include "gui/AssistDialogs.h"
 #include "gui/Dialogs.h"
 #include "gui/IconFactory.h"
 #include "gui/MinimapWidget.h"
 #include "gui/NetworkScene.h"
 #include "gui/NetworkView.h"
-#include "gui/NimbySaveWatcher.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/RoutePanel.h"
+#include "gui/RunTimeCalibrationDialog.h"
 #include "gui/SchedulingWorkbench.h"
 #include "gui/SignalBoxEditorDialog.h"
+#include "gui/SupportExtension.h"
 #include "gui/TimetableEditorDialog.h"
 #include "gui/TrainPanels.h"
 
@@ -124,14 +124,36 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     AppSettings::instance().initializeProjectDefaults(bridge_->session().mutableDocumentUnchecked());
     scene_ = new NetworkScene(bridge_, this);
     view_ = new NetworkView(scene_, bridge_, this);
-    nimbySaveWatcher_ = new NimbySaveWatcher(this);
 
     setupCentralWorkspace();
     setupActionsMenusAndBars();
     setupStatusBar();
 
-    connect(nimbySaveWatcher_, &NimbySaveWatcher::saveChangedOnDisk, this,
-            &MainWindow::onNimbySaveChangedOnDisk);
+    if (auto* ext = activeSupportExtension()) {
+        SupportNimbySyncHost host;
+        host.bridge = bridge_;
+        host.parentWindow = this;
+        host.syncBanner = nimbySyncBanner_;
+        host.syncBannerLabel = nimbySyncBannerLabel_;
+        host.defaultStationLevel = [this]() {
+            return scene_ ? scene_->defaultNewStationLevel() : 0;
+        };
+        host.fallbackCenter = [this]() {
+            return (view_ && view_->viewport())
+                       ? view_->mapToScene(view_->viewport()->rect().center())
+                       : QPointF(0.0, 0.0);
+        };
+        host.doubleTrackHandedness = []() {
+            return AppSettings::instance().defaultDoubleTrackHandedness();
+        };
+        host.fitViewIfEmptyBeforeSync = [this]() {
+            if (view_) view_->fitToContent();
+        };
+        host.showStatusMessage = [this](const QString& msg, int timeoutMs) {
+            if (statusBar()) statusBar()->showMessage(msg, timeoutMs);
+        };
+        nimbySyncController_ = ext->attachNimbySyncController(host, this);
+    }
 
     connect(bridge_, &QtSessionBridge::sessionStateChanged, this,
             &MainWindow::updateWindowTitleAndActions);
@@ -145,11 +167,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         }
         syncViewMenuFromRenderOptions();
         if (minimap_) minimap_->invalidateCache();
-        pendingParsedSave_.reset();
-        pendingNimbySavePath_.clear();
-        pendingNimbyFingerprint_.clear();
-        dismissedNimbyFingerprint_.clear();
-        if (nimbySyncBanner_) nimbySyncBanner_->hide();
+        if (nimbySyncController_) {
+            nimbySyncController_->resetPendingState();
+        } else if (nimbySyncBanner_) {
+            nimbySyncBanner_->hide();
+        }
         syncNimbySaveWatcherFromDocument();
     });
     connect(bridge_, &QtSessionBridge::activeLayoutChanged, this, [this]() {
@@ -249,8 +271,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 }
 
 MainWindow::~MainWindow() {
-    if (nimbySaveWatcher_) {
-        nimbySaveWatcher_->stopWatching();
+    if (nimbySyncController_) {
+        nimbySyncController_->stopWatching();
     }
     for (auto it = openTimetableDialogs_.begin(); it != openTimetableDialogs_.end(); ++it) {
         if (it.value()) {
@@ -861,15 +883,24 @@ void MainWindow::onShowGlobalConflicts() {
 }
 
 void MainWindow::onOpenMeetingAnalysis() {
-    MeetingTableDialog dlg(bridge_, this);
-    connect(&dlg, &MeetingTableDialog::jumpToConflictRequested, this,
+    if (auto* ext = activeSupportExtension()) {
+        ext->openMeetingAnalysisDialog(
+            bridge_, this,
             [this](const QString& trainId, const QString& sectionId, const QString& occId) {
                 setWorkspaceMode(WorkspaceMode::Scheduling);
                 if (schedulingWorkbench_) {
                     schedulingWorkbench_->jumpToConflict(trainId, sectionId, occId);
                 }
             });
-    dlg.exec();
+    }
+}
+
+QObject* MainWindow::nimbySaveWatcher() const {
+    return nimbySyncController_ ? nimbySyncController_->watcherObject() : nullptr;
+}
+
+std::shared_ptr<import::NimbySaveParseResult> MainWindow::pendingNimbyParsedSave() const {
+    return nimbySyncController_ ? nimbySyncController_->pendingParsedSave() : nullptr;
 }
 
 void MainWindow::applyAppSettings() {

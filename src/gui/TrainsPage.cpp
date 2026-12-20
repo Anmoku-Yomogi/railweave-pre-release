@@ -5,6 +5,7 @@
 #include "gui/GuiUtils.h"
 #include "gui/IconFactory.h"
 #include "gui/QtSessionBridge.h"
+#include "gui/SupportExtension.h"
 #include "gui/TimetableEditorDialog.h"
 #include "gui/TrainNumberRangeDialog.h"
 #include "logic/RouteService.h"
@@ -225,6 +226,19 @@ void TrainsPage::buildUi() {
     btnRow2->addWidget(revDupBtn_, 1);
     btnRow2->addWidget(rangeMgrBtn_, 1);
     root->addLayout(btnRow2);
+
+    auto* btnRow3 = new QHBoxLayout();
+    btnRow3->setSpacing(4);
+    batchRenumberBtn_ = new QPushButton(QStringLiteral("批量改号..."), this);
+    batchRenumberBtn_->setToolTip(QStringLiteral("按线路、种别和方向批量重新分配车次号段"));
+    batchRenumberBtn_->setVisible(isSupportEditionEnabled());
+    btnRow3->addWidget(batchRenumberBtn_, 1);
+    connect(batchRenumberBtn_, &QPushButton::clicked, this, [this] {
+        if (auto* ext = activeSupportExtension(); ext && bridge_) {
+            ext->openBatchRenumberDialog(bridge_, this);
+        }
+    });
+    root->addLayout(btnRow3);
 
     // 3. 列车树（支持父/基底列车与派生子车次折叠）
     tree_ = new QTreeWidget(this);
@@ -1192,21 +1206,26 @@ void TrainsPage::onEditTrain() {
 
     auto* formationEdit = new QLineEdit(QtSessionBridge::toQString(tr.formation), &dlg);
 
-    auto* templateOnlyCheck = new QCheckBox(
-        QStringLiteral("仅作基底模板，不绘制运行图"), &dlg);
-    templateOnlyCheck->setChecked(tr.isTemplateOnly);
-
+    const bool showTemplateUi = isTemplateTrainManualUiEnabled();
     const bool hasBase = tr.baseTrainId.has_value() && !tr.baseTrainId->empty() &&
                          doc.trains.count(*tr.baseTrainId) > 0;
-    auto* syncWithBaseCheck = new QCheckBox(
-        QStringLiteral("随基底停站更改同步"), &dlg);
-    syncWithBaseCheck->setChecked(hasBase && tr.syncWithBase);
-    syncWithBaseCheck->setEnabled(hasBase);
-    if (hasBase) {
-        const QString baseNum = QtSessionBridge::toQString(doc.trains.at(*tr.baseTrainId).trainNumber);
-        syncWithBaseCheck->setToolTip(QStringLiteral("基底车次: %1").arg(baseNum));
-    } else {
-        syncWithBaseCheck->setToolTip(QStringLiteral("仅关联基底车次的子车次可启用同步"));
+    QCheckBox* templateOnlyCheck = nullptr;
+    QCheckBox* syncWithBaseCheck = nullptr;
+    if (showTemplateUi) {
+        templateOnlyCheck = new QCheckBox(
+            QStringLiteral("仅作基底模板，不绘制运行图"), &dlg);
+        templateOnlyCheck->setChecked(tr.isTemplateOnly);
+
+        syncWithBaseCheck = new QCheckBox(
+            QStringLiteral("随基底停站更改同步"), &dlg);
+        syncWithBaseCheck->setChecked(hasBase && tr.syncWithBase);
+        syncWithBaseCheck->setEnabled(hasBase);
+        if (hasBase) {
+            const QString baseNum = QtSessionBridge::toQString(doc.trains.at(*tr.baseTrainId).trainNumber);
+            syncWithBaseCheck->setToolTip(QStringLiteral("基底车次: %1").arg(baseNum));
+        } else {
+            syncWithBaseCheck->setToolTip(QStringLiteral("仅关联基底车次的子车次可启用同步"));
+        }
     }
 
     form->addRow(QStringLiteral("车次号 *:"), numberEdit);
@@ -1214,8 +1233,10 @@ void TrainsPage::onEditTrain() {
     form->addRow(QStringLiteral("列车种别:"), typeCombo);
     form->addRow(QStringLiteral("方向标签:"), dirCombo);
     form->addRow(QStringLiteral("编组备注:"), formationEdit);
-    form->addRow(QString(), templateOnlyCheck);
-    if (hasBase) {
+    if (templateOnlyCheck) {
+        form->addRow(QString(), templateOnlyCheck);
+    }
+    if (syncWithBaseCheck && hasBase) {
         form->addRow(QString(), syncWithBaseCheck);
     }
 
@@ -1243,8 +1264,10 @@ void TrainsPage::onEditTrain() {
     const bool infoChanged = (newNum != tr.trainNumber || newName != tr.trainName ||
                               newType != tr.trainTypeId || newForm != tr.formation ||
                               newDir != tr.directionLabel);
-    const bool newTemplateOnly = templateOnlyCheck->isChecked();
-    const bool newSync = hasBase ? syncWithBaseCheck->isChecked() : tr.syncWithBase;
+    const bool newTemplateOnly =
+        templateOnlyCheck ? templateOnlyCheck->isChecked() : tr.isTemplateOnly;
+    const bool newSync =
+        (syncWithBaseCheck && hasBase) ? syncWithBaseCheck->isChecked() : tr.syncWithBase;
     const bool templateChanged =
         (newTemplateOnly != tr.isTemplateOnly || newSync != tr.syncWithBase);
 

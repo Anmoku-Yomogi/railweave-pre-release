@@ -1,6 +1,6 @@
-#include "gui/AssistFixDialog.h"
+#include "support/gui/AssistFixDialog.h"
 #include "app/TrainCommands.h"
-#include "gui/AssistDialogUtils.h"
+#include "support/gui/AssistDialogUtils.h"
 #include "gui/QtSessionBridge.h"
 #include "logic/TimeUtils.h"
 

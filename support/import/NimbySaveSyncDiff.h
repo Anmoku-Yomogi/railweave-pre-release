@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -48,6 +49,35 @@ struct NimbySplitSectionProposal {
     std::string summary;
 };
 
+enum class NimbyDispatchMatchState { Preserved, NewDispatch, Ambiguous };
+
+struct NimbyDispatchCandidateInfo {
+    core::TrainID trainId;
+    std::string trainNumber, trainName;
+    int legIndex = 0;
+    std::string operatingGroupId;
+    int operatingEntryIndex = -1, operatingStackedIndex = -1;
+    int64_t operatingOrderId = 0, baselineDepartureSec = 0;
+};
+
+struct NimbyDispatchMatchEntry {
+    int legIndex = 0;
+    std::size_t dispatchListIndex = 0;
+    std::string matchKey;
+    NimbyDispatchMatchState state = NimbyDispatchMatchState::NewDispatch;
+    core::TrainID matchedTrainId;
+    std::string preservedTrainNumber, assignedTrainNumber;
+    int64_t newDepartureSec = 0;
+    std::vector<NimbyDispatchCandidateInfo> candidateExistingTrains;
+    std::string matchReason = "新增班次";
+};
+
+struct NimbySyncNumberingOptions {
+    // 空 ID 表示已明确选择作为新增班次。
+    std::unordered_map<std::string, core::TrainID> ambiguousResolutions;
+    NimbyNumberingConfigSet numberingConfig;
+};
+
 /// 单条运行线时刻表的差异比对项。
 struct NimbyTimetableDiffItem {
     std::string scheduleId;
@@ -59,6 +89,9 @@ struct NimbyTimetableDiffItem {
     std::string changeSummary;
     std::vector<core::TrainID> matchedTemplateTrainIds;
     std::vector<core::TrainID> matchedDerivedTrainIds;
+    std::vector<NimbyDispatchMatchEntry> dispatchMatches;
+    std::vector<core::TrainID> removedTrainIds;
+    std::size_t preservedCount = 0, newDispatchCount = 0, ambiguousCount = 0, removedDispatchCount = 0;
     std::size_t timetablePlanIndex = static_cast<std::size_t>(-1);
 };
 
@@ -73,6 +106,10 @@ struct NimbySyncDiffPlan {
     std::vector<NimbyStationDiffItem> stationItems;
     std::vector<NimbySplitSectionProposal> splitProposals;
     std::vector<NimbyTimetableDiffItem> timetableItems;
+
+    NimbySyncNumberingOptions numberingOptions;
+    NimbyNumberingAssignmentPlan numberingPlan;
+    std::unordered_map<std::string, NimbyLegNumberingRule> inferredRules;
 
     std::size_t addedStationCount = 0;
     std::size_t modifiedStationCount = 0;
@@ -100,7 +137,12 @@ public:
         const NimbySaveParseResult& parsedSave,
         const NimbyStationImportOptions& stationOpts = {},
         const NimbyTimetableImportOptions& timetableOpts = {},
-        const std::string& savePath = {});
+        const std::string& savePath = {},
+        const NimbySyncNumberingOptions& numbering = {});
+
+    /// 勾选、人工绑定或号段规则变化后，仅重算班次和号码。
+    static void refreshDispatchPlan(const core::ProjectDocument& doc, NimbySyncDiffPlan& plan,
+                                    const NimbyTimetableImportOptions& options = {});
 
     /// 根据用户勾选后的差异计划构建单步可撤销原子 MacroCommand。
     static std::unique_ptr<app::MacroCommand> buildIncrementalSyncCommand(
@@ -111,7 +153,9 @@ public:
         const NimbyTimetableImportOptions& timetableOpts = {},
         const std::string& savePath = {},
         bool updateBinding = true,
-        bool autoWatchSave = false);
+        bool autoWatchSave = false,
+        const std::optional<NimbySyncNumberingOptions>& numbering = {},
+        std::vector<std::string>* issues = nullptr);
 };
 
 }  // namespace railweave::import

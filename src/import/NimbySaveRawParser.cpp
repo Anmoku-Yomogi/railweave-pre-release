@@ -36,13 +36,117 @@ std::string toLowerAscii(const std::string& s) {
     return out;
 }
 
-/// 解析车站记录名称之后的站台轨道端点节点列表：
+bool hasDisallowedTagControlChar(const std::string& text) {
+    for (unsigned char c : text) {
+        if (c < 0x20U || c == 0x7FU) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 解析单个标签体：`[id*2: uvarint][id*2: uvarint][parent*2: uvarint][namelen: uvarint][utf8 name]`
+bool tryParseTagBodyAt(const uint8_t* raw,
+                       std::size_t size,
+                       std::size_t q,
+                       NimbyRawTag& tagOut,
+                       std::size_t& nextOffOut) {
+    uint64_t id1 = 0;
+    uint64_t id2 = 0;
+    uint64_t par = 0;
+    std::size_t p = q;
+    if (!tryReadUvarint(raw, size, p, id1, p) || id1 == 0ULL || (id1 & 1ULL) != 0ULL) {
+        return false;
+    }
+    if (!tryReadUvarint(raw, size, p, id2, p) || id2 != id1) {
+        return false;
+    }
+    if (!tryReadUvarint(raw, size, p, par, p) || (par & 1ULL) != 0ULL) {
+        return false;
+    }
+    const uint64_t id = id1 >> 1;
+    if (id == 0ULL || id >= 0x80000ULL) {
+        return false;
+    }
+    std::string name;
+    if (!tryReadUtf8Name(raw, size, p, 1, 64, name, p) || hasDisallowedTagControlChar(name)) {
+        return false;
+    }
+    tagOut.id = id;
+    tagOut.parentId = par >> 1;
+    tagOut.name = std::move(name);
+    nextOffOut = p;
+    return true;
+}
+
+/// 解析 NIMBY Rails 存档全局标签层级树（先匹配前缀标记定位集群，再补扫窗口内无标记组首标签）。
+void parseTagsFromPayload(const uint8_t* raw,
+                          std::size_t size,
+                          std::vector<NimbyRawTag>& outTags) {
+    outTags.clear();
+    if (!raw || size < 16) return;
+
+    static constexpr uint8_t kMark[5] = {0xFF, 0xFF, 0xFF, 0xFF, 0x0F};
+    std::unordered_map<uint64_t, NimbyRawTag> tagMap;
+    std::size_t minPos = size;
+    std::size_t maxPos = 0;
+    bool hasMarker = false;
+
+    std::size_t searchPos = 0;
+    while (searchPos + 8 < size) {
+        const uint8_t* found = std::search(raw + searchPos, raw + size, kMark, kMark + 5);
+        if (found == raw + size) {
+            break;
+        }
+        const std::size_t p = static_cast<std::size_t>(found - raw);
+        searchPos = p + 1;
+        const std::size_t q = p + 5;
+        if (q + 3 >= size || raw[q] != 0x01U || raw[q + 2] != 0x00U) {
+            continue;
+        }
+        NimbyRawTag tag;
+        std::size_t nextOff = 0;
+        if (tryParseTagBodyAt(raw, size, q + 3, tag, nextOff)) {
+            tagMap.emplace(tag.id, std::move(tag));
+            minPos = std::min(minPos, p);
+            maxPos = std::max(maxPos, p);
+            hasMarker = true;
+        }
+    }
+
+    if (hasMarker) {
+        const std::size_t lo = (minPos > 500) ? (minPos - 500) : 0;
+        const std::size_t hi = std::min(size, maxPos + 500);
+        std::size_t j = lo;
+        while (j < hi) {
+            NimbyRawTag tag;
+            std::size_t nextOff = 0;
+            if (tryParseTagBodyAt(raw, size, j, tag, nextOff) && tagMap.count(tag.id) == 0) {
+                tagMap.emplace(tag.id, std::move(tag));
+                j = nextOff;
+                continue;
+            }
+            ++j;
+        }
+    }
+
+    outTags.reserve(tagMap.size());
+    for (auto& [_, tag] : tagMap) {
+        outTags.push_back(std::move(tag));
+    }
+    std::sort(outTags.begin(), outTags.end(),
+              [](const NimbyRawTag& a, const NimbyRawTag& b) { return a.id < b.id; });
+}
+
+/// 解析车站记录名称之后的标签引用与站台轨道端点节点列表：
 /// `[flag: 0x00/0x01][b1: 1B][tag_cnt: uvarint][tag_cnt 个 uvarint][node_cnt: uvarint][node_cnt 个 TrackID]`
 bool tryParseStationPlatformTrackNodes(const uint8_t* raw,
                                          std::size_t size,
                                          std::size_t afterNameOffset,
-                                         int& trackNodeCountOut) {
+                                         int& trackNodeCountOut,
+                                         std::vector<uint64_t>& tagIdsOut) {
     trackNodeCountOut = 0;
+    tagIdsOut.clear();
     if (afterNameOffset + 2 > size) {
         return false;
     }
@@ -56,10 +160,18 @@ bool tryParseStationPlatformTrackNodes(const uint8_t* raw,
     if (!tryReadUvarint(raw, size, cursor, tagCount, cursor) || tagCount > 64) {
         return false;
     }
+    std::vector<uint64_t> parsedTags;
+    parsedTags.reserve(static_cast<std::size_t>(tagCount));
     for (uint64_t t = 0; t < tagCount; ++t) {
         uint64_t tagVal = 0;
         if (!tryReadUvarint(raw, size, cursor, tagVal, cursor)) {
             return false;
+        }
+        if ((tagVal & 1ULL) == 0ULL && tagVal > 0ULL) {
+            const uint64_t tid = tagVal >> 1;
+            if (std::find(parsedTags.begin(), parsedTags.end(), tid) == parsedTags.end()) {
+                parsedTags.push_back(tid);
+            }
         }
     }
 
@@ -82,6 +194,7 @@ bool tryParseStationPlatformTrackNodes(const uint8_t* raw,
     }
 
     trackNodeCountOut = static_cast<int>(nodeCount);
+    tagIdsOut = std::move(parsedTags);
     return true;
 }
 
@@ -569,8 +682,10 @@ bool parseVerifiedRegistryStations(const uint8_t* raw,
 
         const std::size_t afterNameOff = hasName ? nameEnd : (coordOff + 17);
         int trackNodeCount = 0;
-        if (tryParseStationPlatformTrackNodes(raw, size, afterNameOff, trackNodeCount)) {
+        std::vector<uint64_t> parsedTagIds;
+        if (tryParseStationPlatformTrackNodes(raw, size, afterNameOff, trackNodeCount, parsedTagIds)) {
             applyPlatformLevelMetrics(st, trackNodeCount);
+            st.tagIds = std::move(parsedTagIds);
         }
 
         entry.valid = true;
@@ -643,15 +758,19 @@ std::vector<NimbyRawStation> parseHeuristicStations(const uint8_t* raw, std::siz
         if (tryReadUtf8Name(raw, size, i + 16, 1, 200, parsedName, nextOff)) {
             st.rawName = parsedName;
             int trackNodeCount = 0;
-            if (tryParseStationPlatformTrackNodes(raw, size, nextOff, trackNodeCount)) {
+            std::vector<uint64_t> parsedTagIds;
+            if (tryParseStationPlatformTrackNodes(raw, size, nextOff, trackNodeCount, parsedTagIds)) {
                 applyPlatformLevelMetrics(st, trackNodeCount);
+                st.tagIds = std::move(parsedTagIds);
             }
         } else {
             st.rawName = "车站 " + st.nimbyId;
             if (raw[i + 16] == 0x00) {
                 int trackNodeCount = 0;
-                if (tryParseStationPlatformTrackNodes(raw, size, i + 17, trackNodeCount)) {
+                std::vector<uint64_t> parsedTagIds;
+                if (tryParseStationPlatformTrackNodes(raw, size, i + 17, trackNodeCount, parsedTagIds)) {
                     applyPlatformLevelMetrics(st, trackNodeCount);
+                    st.tagIds = std::move(parsedTagIds);
                 }
             }
         }
@@ -707,6 +826,7 @@ OperationResult<NimbySaveParseResult> NimbySaveRawParser::parseDecompressedPaylo
                   return a.nimbyId < b.nimbyId;
               });
 
+    parseTagsFromPayload(raw, size, res.tags);
     parseTrackNodesFromPayload(raw, size, res.trackNodes, res.builtTrackNodeCount,
                                res.plannedTrackNodeCount);
     NimbySaveTimetableImporter::parseTimetablePayload(raw, size, res.timetables);

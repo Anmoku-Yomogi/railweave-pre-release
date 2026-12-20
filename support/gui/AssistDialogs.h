@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gui/AssistFixDialog.h"
+#include "support/gui/AssistFixDialog.h"
 #include "gui/GlobalConflictPanel.h"
-#include "gui/MeetingTableDialog.h"
+#include "support/gui/MeetingTableDialog.h"
 #include "gui/RunTimeCalibrationDialog.h"

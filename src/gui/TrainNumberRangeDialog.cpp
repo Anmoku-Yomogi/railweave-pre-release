@@ -3,6 +3,7 @@
 #include "app/TrainCommands.h"
 #include "gui/GuiUtils.h"
 #include "gui/QtSessionBridge.h"
+#include "gui/SupportExtension.h"
 
 #include <QAbstractItemView>
 #include <QComboBox>
@@ -103,6 +104,17 @@ void TrainNumberRangeDialog::buildUi() {
     root->addWidget(tree_, 1);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
+    const bool insideBatchRenumber =
+        parentWidget() && parentWidget()->property("isBatchRenumberDialog").toBool();
+    if (isSupportEditionEnabled() && !insideBatchRenumber) {
+        auto* batch = buttons->addButton(QStringLiteral("批量重新分配号段..."),
+                                         QDialogButtonBox::ActionRole);
+        connect(batch, &QPushButton::clicked, this, [this] {
+            if (auto* ext = activeSupportExtension(); ext && bridge_) {
+                ext->openBatchRenumberDialog(bridge_, this, selectedRangeId());
+            }
+        });
+    }
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     root->addWidget(buttons);
 }
@@ -220,9 +232,27 @@ bool TrainNumberRangeDialog::openRangeEditorDialog(bool isNew,
     if (!bridge_) {
         return false;
     }
-    const auto& doc = bridge_->document();
+    core::TrainNumberRange result;
+    if (!editRange(this, bridge_->document(), isNew, initial, result)) return false;
+    std::unique_ptr<app::EditorCommand> cmd;
+    if (isNew) {
+        cmd = std::make_unique<app::CreateTrainNumberRangeCommand>(std::move(result));
+    } else {
+        cmd = std::make_unique<app::ModifyTrainNumberRangeCommand>(std::move(result));
+    }
+    const auto res = bridge_->execute(std::move(cmd), false);
+    if (!res.success) {
+        QMessageBox::warning(this, QStringLiteral("保存号段失败"),
+                             QtSessionBridge::toQString(res.errorMessage));
+        return false;
+    }
+    return true;
+}
 
-    QDialog dlg(this);
+bool TrainNumberRangeDialog::editRange(QWidget* owner, const core::ProjectDocument& doc,
+                                       bool isNew, const core::TrainNumberRange& initial,
+                                       core::TrainNumberRange& result) {
+    QDialog dlg(owner);
     dlg.setWindowTitle(isNew ? QStringLiteral("新建车次号段") : QStringLiteral("编辑车次号段"));
     dlg.setMinimumWidth(420);
     auto* form = new QFormLayout(&dlg);
@@ -252,7 +282,7 @@ bool TrainNumberRangeDialog::openRangeEditorDialog(bool isNew,
     labelEdit->setPlaceholderText(QStringLiteral("例如 快速列车 / 快速 / 特快"));
 
     auto* prefixEdit = new QLineEdit(QtSessionBridge::toQString(initial.prefix), &dlg);
-    prefixEdit->setPlaceholderText(QStringLiteral("仅限英文字母，如 G / D / K"));
+    prefixEdit->setPlaceholderText(QStringLiteral("留空使用纯数字，或填写英文字母"));
 
     auto* startSpin = new QSpinBox(&dlg);
     startSpin->setRange(0, 999999);
@@ -362,7 +392,7 @@ bool TrainNumberRangeDialog::openRangeEditorDialog(bool isNew,
     form->addRow(QStringLiteral("所属父号段:"), parentCombo);
     form->addRow(QString(), parentHintLabel);
     form->addRow(QStringLiteral("号段用途/名称:"), labelEdit);
-    form->addRow(QStringLiteral("字母前缀 *:"), prefixEdit);
+    form->addRow(QStringLiteral("字母前缀:"), prefixEdit);
     form->addRow(QStringLiteral("起始编号:"), startSpin);
     form->addRow(QStringLiteral("结束编号:"), endSpin);
     form->addRow(QStringLiteral("递增步长:"), stepSpin);
@@ -374,15 +404,10 @@ bool TrainNumberRangeDialog::openRangeEditorDialog(bool isNew,
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, &dlg, [&]() {
         const QString prefix = prefixEdit->text().trimmed();
-        const bool hasParent = !parentCombo->currentData().toString().isEmpty();
-        static const QRegularExpression alphaRe(QStringLiteral("^[A-Za-z]+$"));
         static const QRegularExpression alphaOrEmptyRe(QStringLiteral("^[A-Za-z]*$"));
-        const bool prefixOk =
-            hasParent ? alphaOrEmptyRe.match(prefix).hasMatch()
-                      : (!prefix.isEmpty() && alphaRe.match(prefix).hasMatch());
-        if (!prefixOk) {
+        if (!alphaOrEmptyRe.match(prefix).hasMatch()) {
             QMessageBox::warning(&dlg, QStringLiteral("校验失败"),
-                                 QStringLiteral("前缀不能为空，且只能包含英文字母（如 G、D、C）。"));
+                                 QStringLiteral("前缀可留空或仅包含英文字母（如 G、D、C）。"));
             return;
         }
         if (startSpin->value() > endSpin->value()) {
@@ -403,7 +428,7 @@ bool TrainNumberRangeDialog::openRangeEditorDialog(bool isNew,
         return false;
     }
 
-    core::TrainNumberRange result;
+    result = {};
     result.id = initial.id;
     const QString parentQ = parentCombo->currentData().toString();
     if (!parentQ.isEmpty()) {
@@ -420,18 +445,6 @@ bool TrainNumberRangeDialog::openRangeEditorDialog(bool isNew,
         result.defaultTrainTypeId = QtSessionBridge::fromQString(ttQ);
     }
 
-    std::unique_ptr<app::EditorCommand> cmd;
-    if (isNew) {
-        cmd = std::make_unique<app::CreateTrainNumberRangeCommand>(std::move(result));
-    } else {
-        cmd = std::make_unique<app::ModifyTrainNumberRangeCommand>(std::move(result));
-    }
-    const auto res = bridge_->execute(std::move(cmd), false);
-    if (!res.success) {
-        QMessageBox::warning(this, QStringLiteral("保存号段失败"),
-                             QtSessionBridge::toQString(res.errorMessage));
-        return false;
-    }
     return true;
 }
 

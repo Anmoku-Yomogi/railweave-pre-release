@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <tuple>
+#include <numeric>
+#include <limits>
 #include <unordered_set>
 
 namespace railweave::import {
@@ -433,6 +435,177 @@ NimbyTimetableImportPlan NimbySaveTimetableImporter::buildTimetablePlan(
     return plan;
 }
 
+namespace {
+// Validate against a lightweight document so cancelled edits never reach the project.
+ProjectDocument rangeDocument(const ProjectDocument& doc) {
+    ProjectDocument ranges;
+    ranges.trainNumberRanges = doc.trainNumberRanges;
+    ranges.trainTypes = doc.trainTypes;
+    return ranges;
+}
+
+std::vector<std::size_t> dispatchOrder(const NimbyPlannedRouteLeg& leg) {
+    std::vector<std::size_t> order(leg.dispatchCount());
+    std::iota(order.begin(), order.end(), 0);
+    auto key = [&](std::size_t i) {
+        const auto& d = leg.plannedDispatches[i];
+        return std::tie(d.offsetSec, d.operatingGroupId, d.operatingEntryIndex,
+                        d.operatingStackedIndex, d.operatingOrderId, d.dispatchIndex);
+    };
+    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return key(a) < key(b); });
+    return order;
+}
+}  // namespace
+
+NimbyNumberingAssignmentPlan buildTimetableNumberingPlan(
+    const ProjectDocument& doc, const NimbyTimetableImportPlan& timetable,
+    const NimbyTimetableImportOptions& options, const NimbyNumberingConfigSet& config) {
+    NimbyNumberingAssignmentPlan plan;
+    if (!options.importTimetables) return plan;
+    auto ranges = rangeDocument(doc);
+    auto pending = config.pendingNewRanges;
+    while (!pending.empty()) {
+        auto it = std::find_if(pending.begin(), pending.end(), [&](const auto& r) {
+            return !r.parentRangeId || r.parentRangeId->empty() ||
+                   ranges.trainNumberRanges.count(*r.parentRangeId);
+        });
+        if (it == pending.end()) {
+            plan.issues.push_back("新号段缺少父号段或存在循环继承");
+            break;
+        }
+        auto result = CreateTrainNumberRangeCommand(*it).execute(ranges);
+        if (!result.success) plan.issues.push_back(result.errorMessage);
+        else plan.pendingNewRanges.push_back(*it);
+        pending.erase(it);
+    }
+
+    auto pool = NimbyTrainIdAllocator::fromDocument(doc);
+    for (const auto& line : timetable.items) {
+        if (!line.selectedForImport || !line.routeValid) continue;
+        for (std::size_t i = 0; i < line.legs.size(); ++i) {
+            const auto& leg = line.legs[i];
+            const auto key = numberingKey(line, leg);
+            auto [it, inserted] = plan.legs.try_emplace(key);
+            if (!inserted) {
+                plan.issues.push_back("重复行程 " + key);
+                continue;
+            }
+            auto& p = it->second;
+            NimbyLegNumberingRule rule;
+            if (auto r = config.ruleByLegKey.find(key); r != config.ruleByLegKey.end())
+                rule = r->second;
+            p.directionLabel = rule.directionGroupLabel.empty()
+                ? leg.originStationName + "→" + leg.destStationName : rule.directionGroupLabel;
+            p.excluded = rule.excludeFromImport;
+            if (p.excluded || !options.expandScheduledDispatches ||
+                !line.hasSimulatedTimings || !leg.hasDispatches()) continue;
+
+            p.dispatchCount = leg.dispatchCount();
+            plan.totalDispatchCount += p.dispatchCount;
+            p.assignedNumbersByDispatchIdx.resize(p.dispatchCount);
+            if (rule.mode == NimbyLegNumberingMode::KeepOriginal) {
+                auto base = line.code.empty() ? deriveShortDiaName(
+                    line.targetTrainTypeName.empty() ? line.name : line.targetTrainTypeName, {}) : line.code;
+                if (line.legs.size() > 1) base += "L" + std::to_string(i + 1);
+                for (std::size_t j = 0; j < p.dispatchCount; ++j)
+                    p.orderedPreviewNumbers.push_back(pool.allocUniqueTrainNumber(base, int(j + 1)));
+            } else {
+                TrainNumberRange range;
+                if (rule.mode == NimbyLegNumberingMode::AutoSequential) {
+                    range.prefix = rule.autoPrefix;
+                    range.startNumber = rule.autoStartNumber;
+                    range.endNumber = std::numeric_limits<int>::max();
+                    range.step = rule.autoStep;
+                    range.zeroPadWidth = rule.autoZeroPadWidth;
+                    if (range.startNumber < 0 || range.step <= 0) p.issue = "自动编号参数无效";
+                } else {
+                    auto r = ranges.trainNumberRanges.find(rule.rangeId);
+                    if (r == ranges.trainNumberRanges.end() ||
+                        (doc.trainNumberRanges.count(rule.rangeId) != 0) !=
+                            (rule.mode == NimbyLegNumberingMode::UseExistingRange)) {
+                        p.issue = "未找到号段 " + rule.rangeId;
+                    } else {
+                        range = r->second;
+                        p.range = range;
+                        p.effectiveTypeId = ranges.getEffectiveNumberRangeTrainTypeId(rule.rangeId);
+                    }
+                }
+                if (!p.issue.empty()) {
+                    p.unmatchedDispatchCount = p.dispatchCount;
+                    plan.totalUnmatchedCount += p.dispatchCount;
+                } else {
+                    auto allocation = scanTrainNumbers(range, pool.usedTrainNumbers,
+                                                       p.dispatchCount, rule.parity);
+                    p.orderedPreviewNumbers = std::move(allocation.numbers);
+                    pool.usedTrainNumbers.insert(p.orderedPreviewNumbers.begin(), p.orderedPreviewNumbers.end());
+                    p.remainingCapacity = allocation.remainingCapacity;
+                    p.shortageCount = allocation.shortageCount;
+                    plan.totalShortageCount += p.shortageCount;
+                    if (p.shortageCount) p.issue = "不足（缺 " + std::to_string(p.shortageCount) + "）";
+                }
+            }
+            if (!p.issue.empty()) plan.issues.push_back(line.name + " " + p.directionLabel + " " + p.issue);
+            auto order = dispatchOrder(leg);
+            for (std::size_t j = 0; j < p.orderedPreviewNumbers.size(); ++j)
+                p.assignedNumbersByDispatchIdx[order[j]] = p.orderedPreviewNumbers[j];
+        }
+    }
+    return plan;
+}
+
+NimbyNumberingValidation validateNumberingPlanBeforeCommit(
+    const ProjectDocument& doc, const NimbyNumberingAssignmentPlan& plan) {
+    NimbyNumberingValidation result;
+    result.reasons = plan.issues;
+    auto ranges = rangeDocument(doc);
+    for (const auto& r : plan.pendingNewRanges) {
+        auto check = CreateTrainNumberRangeCommand(r).execute(ranges);
+        if (!check.success) result.reasons.push_back(check.errorMessage);
+    }
+    auto used = NimbyTrainIdAllocator::fromDocument(doc).usedTrainNumbers;
+    std::unordered_map<std::string, std::string> owners;
+    for (const auto& [key, p] : plan.legs) {
+        if (p.excluded) continue;
+        auto fail = [&](const std::string& reason) {
+            result.reasons.push_back(key + " " + reason);
+            result.affectedLegKeys.push_back(key);
+        };
+        if (p.range) {
+            const auto& a = *p.range;
+            auto it = ranges.trainNumberRanges.find(a.id);
+            if (it == ranges.trainNumberRanges.end()) fail("号段已删除");
+            else {
+                const auto& b = it->second;
+                if (std::tie(a.prefix,a.startNumber,a.endNumber,a.step,a.zeroPadWidth) !=
+                    std::tie(b.prefix,b.startNumber,b.endNumber,b.step,b.zeroPadWidth) ||
+                    ranges.getEffectiveNumberRangeTrainTypeId(a.id) != p.effectiveTypeId)
+                    fail("号段已变更");
+            }
+        }
+        if (p.shortageCount || p.unmatchedDispatchCount ||
+            p.assignedNumbersByDispatchIdx.size() != p.dispatchCount ||
+            p.orderedPreviewNumbers.size() != p.dispatchCount) fail("班次分号不完整");
+        for (const auto& n : p.assignedNumbersByDispatchIdx) {
+            if (n.empty()) {
+                if (!p.shortageCount && !p.unmatchedDispatchCount) fail("缺少车次号");
+                continue;
+            }
+            if (used.count(n)) {
+                result.occupiedNumbers.push_back(n);
+                fail("车次号已被占用 " + n);
+            }
+            auto [owner, inserted] = owners.emplace(n, key);
+            if (!inserted) {
+                fail("重复车次号 " + n);
+                result.affectedLegKeys.push_back(owner->second);
+            }
+        }
+    }
+    result.ok = result.reasons.empty() && !plan.totalShortageCount &&
+                !plan.totalUnmatchedCount && !plan.totalDuplicateCount;
+    return result;
+}
+
 void NimbySaveTimetableImporter::appendImportCommands(
     const ProjectDocument& doc,
     const NimbyTimetableImportPlan& plan,
@@ -440,7 +613,8 @@ void NimbySaveTimetableImporter::appendImportCommands(
     MacroCommand& macro,
     int* outTrainTypesCreated,
     int* outTemplatesCreated,
-    int* outDispatchedCreated) {
+    int* outDispatchedCreated,
+    const NimbyNumberingAssignmentPlan* numberingPlan) {
     if (outTrainTypesCreated) *outTrainTypesCreated = 0;
     if (outTemplatesCreated) *outTemplatesCreated = 0;
     if (outDispatchedCreated) *outDispatchedCreated = 0;
@@ -448,6 +622,29 @@ void NimbySaveTimetableImporter::appendImportCommands(
     if (!options.importTimetables || plan.selectedLineCount == 0) {
         return;
     }
+
+    if (numberingPlan) {
+        if (!validateNumberingPlanBeforeCommit(doc, *numberingPlan).ok) return;
+        for (const auto& line : plan.items) {
+            if (!line.selectedForImport || !line.routeValid) continue;
+            for (const auto& leg : line.legs) {
+                auto it = numberingPlan->legs.find(numberingKey(line, leg));
+                if (it == numberingPlan->legs.end()) return;
+                if (it->second.excluded) continue;
+                const auto count = options.expandScheduledDispatches && line.hasSimulatedTimings
+                    ? leg.dispatchCount() : 0;
+                if (it->second.dispatchCount != count) return;
+            }
+        }
+        for (const auto& range : numberingPlan->pendingNewRanges)
+            macro.addCommand(std::make_unique<CreateTrainNumberRangeCommand>(range));
+    }
+    auto included = [&](const auto& line) {
+        return line.selectedForImport && line.routeValid &&
+            std::any_of(line.legs.begin(), line.legs.end(), [&](const auto& leg) {
+                return !numberingPlan || !numberingPlan->legs.at(numberingKey(line, leg)).excluded;
+            });
+    };
 
     // 1. 构建既有的 TrainType / Train ID / 车次号去重池
     std::unordered_map<std::string, TrainTypeID> typeNameToId;
@@ -468,7 +665,7 @@ void NimbySaveTimetableImporter::appendImportCommands(
 
     // 2. 创建需要的列车种别（优先复用同名既有关联种别）
     for (const auto& item : plan.items) {
-        if (!item.selectedForImport || !item.routeValid || item.legs.empty()) continue;
+        if (!included(item)) continue;
         const std::string tName =
             item.targetTrainTypeName.empty() ? item.name : item.targetTrainTypeName;
         if (tName.empty() || typeNameToId.count(tName) > 0) continue;
@@ -493,7 +690,7 @@ void NimbySaveTimetableImporter::appendImportCommands(
 
     // 3. 为每条运行线与各拓扑拆分趟次生成模板列车及全天派生班次
     for (const auto& item : plan.items) {
-        if (!item.selectedForImport || !item.routeValid || item.legs.empty()) continue;
+        if (!included(item)) continue;
         const std::string tName =
             item.targetTrainTypeName.empty() ? item.name : item.targetTrainTypeName;
         TrainTypeID typeId;
@@ -504,7 +701,8 @@ void NimbySaveTimetableImporter::appendImportCommands(
         }
 
         appendPlannedLineTrainCommands(
-            item, typeId, options, trainAlloc, macro, &createdTemplates, &createdDispatched);
+            item, typeId, options, trainAlloc, macro, &createdTemplates, &createdDispatched,
+            {}, numberingPlan);
     }
 
     if (outTrainTypesCreated) *outTrainTypesCreated = createdTypes;

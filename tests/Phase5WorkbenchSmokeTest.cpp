@@ -2,12 +2,15 @@
 #include "app/ProjectSession.h"
 #include "app/TrainCommands.h"
 #include "core/Data.h"
+#include "gui/BatchGenerateTrainsDialog.h"
 #include "gui/DiagramCanvasWidget.h"
+#include "gui/GlobalConflictPanel.h"
 #include "gui/MainWindow.h"
 #include "gui/NetworkScene.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/SchedulingWorkbench.h"
 #include "gui/StationSearchUtils.h"
+#include "gui/SupportExtension.h"
 #include "gui/TrainPanels.h"
 #include "gui/TrainPickerWidget.h"
 #include "logic/DiagramService.h"
@@ -1352,8 +1355,39 @@ int main(int argc, char* argv[]) {
     QApplication::processEvents();
 
     // 模板车次被勾选为仅作模板，且不出现在运行图中，并在排图列表中显示车站等级
+    wb->showEditorPage(0);
+    QApplication::processEvents();
     wb->selectTrainForScheduling("tr_fwd");
     assert(wb->templateOnlyCheck() != nullptr && wb->templateOnlyCheck()->isChecked());
+#ifdef NETDIA_SUPPORT_ENABLED
+    assert(isSupportEditionEnabled());
+    assert(isTemplateTrainManualUiEnabled());
+    assert(!wb->templateOnlyCheck()->isHidden() && wb->templateOnlyCheck()->isVisible());
+    assert(wb->syncWithBaseCheck() != nullptr && !wb->syncWithBaseCheck()->isHidden());
+    assert(wb->batchRenumberBtn() != nullptr && !wb->batchRenumberBtn()->isHidden());
+#else
+    assert(!isSupportEditionEnabled());
+    assert(!isTemplateTrainManualUiEnabled());
+    assert(wb->templateOnlyCheck()->isHidden() && !wb->templateOnlyCheck()->isVisible());
+    assert(wb->syncWithBaseCheck() != nullptr && wb->syncWithBaseCheck()->isHidden());
+    assert(wb->batchRenumberBtn() != nullptr && wb->batchRenumberBtn()->isHidden());
+    if (auto* conflictPanel = wb->globalConflictPanel()) {
+        auto* assistBtn = conflictPanel->findChild<QPushButton*>(QStringLiteral("assistFixBtn"));
+        assert(assistBtn != nullptr && assistBtn->isHidden());
+    }
+    if (auto* tp = win.secondaryDrawer()->trainsPage()) {
+        assert(tp->batchRenumberButton() != nullptr && tp->batchRenumberButton()->isHidden());
+    }
+    {
+        BatchGenerateTrainsDialog batchDlg(win.bridge(), "tr_fwd", &win);
+        batchDlg.show();
+        QApplication::processEvents();
+        assert(batchDlg.suggestSlotButton() != nullptr && batchDlg.suggestSlotButton()->isHidden());
+        assert(batchDlg.markBaseTemplateCheckBox() != nullptr);
+        assert(batchDlg.markBaseTemplateCheckBox()->isHidden());
+        assert(!batchDlg.markBaseTemplateCheckBox()->isChecked());
+    }
+#endif
     assert(wb->planTable() != nullptr && wb->planTable()->rowCount() >= 1);
     assert(wb->planTable()->item(0, 1) != nullptr &&
            wb->planTable()->item(0, 1)->text().contains(QStringLiteral("L5")));

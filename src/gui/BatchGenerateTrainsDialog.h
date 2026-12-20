@@ -28,6 +28,8 @@ public:
                                        QWidget* parent = nullptr);
 
     const std::vector<core::TrainID>& generatedTrainIds() const { return generatedTrainIds_; }
+    QPushButton* suggestSlotButton() const { return suggestSlotBtn_; }
+    QCheckBox* markBaseTemplateCheckBox() const { return markBaseTemplateCheck_; }
 
 private slots:
     void onBaseTrainChanged();

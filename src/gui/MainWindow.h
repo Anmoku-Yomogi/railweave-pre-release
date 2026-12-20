@@ -39,9 +39,9 @@ class MinimapWidget;
 enum class EditorTool;
 class NetworkScene;
 class NetworkView;
-class NimbySaveWatcher;
 class QtSessionBridge;
 class SchedulingWorkbench;
+class SupportNimbySyncController;
 class TimetableEditorDialog;
 
 enum class WorkspaceMode {
@@ -100,12 +100,11 @@ public:
     QAction* bindNimbySaveAction() const { return actBindNimbySave_; }
     QAction* checkNimbySyncAction() const { return actCheckNimbySync_; }
     QAction* exportNimbySaveAction() const { return actExportNimbySave_; }
+    QAction* meetingAnalysisAction() const { return actMeetingAnalysis_; }
     QWidget* nimbySyncBanner() const { return nimbySyncBanner_; }
     QLabel* nimbySyncBannerLabel() const { return nimbySyncBannerLabel_; }
-    NimbySaveWatcher* nimbySaveWatcher() const { return nimbySaveWatcher_; }
-    std::shared_ptr<import::NimbySaveParseResult> pendingNimbyParsedSave() const {
-        return pendingParsedSave_;
-    }
+    QObject* nimbySaveWatcher() const;
+    std::shared_ptr<import::NimbySaveParseResult> pendingNimbyParsedSave() const;
     QToolButton* panToolSlotButton() const { return btnSlotPan_; }
     QToolButton* selectToolSlotButton() const { return btnSlotSelect_; }
 
@@ -124,9 +123,6 @@ private slots:
     void onExportNimbySave();
     void onReviewNimbySyncDiff();
     void onDismissNimbySyncBanner();
-    void onNimbySaveChangedOnDisk(const QString& savePath,
-                                  const QString& fingerprint,
-                                  std::shared_ptr<railweave::import::NimbySaveParseResult> parsed);
     void onCalibrateRunTimes();
     void onShowGlobalConflicts();
     void onOpenMeetingAnalysis();
@@ -163,8 +159,6 @@ private:
     void openTimetableEditorForTrain(const core::TrainID& trainId,
                                      const core::OccurrenceID& focusOccId = {});
     void syncNimbySaveWatcherFromDocument();
-    void openNimbySyncDiffDialog(const QString& savePath,
-                                 std::shared_ptr<import::NimbySaveParseResult> preParsed);
 
     QtSessionBridge* bridge_ = nullptr;
     NetworkScene* scene_ = nullptr;
@@ -173,11 +167,7 @@ private:
     QLabel* nimbySyncBannerLabel_ = nullptr;
     QPushButton* btnNimbySyncReview_ = nullptr;
     QPushButton* btnNimbySyncDismiss_ = nullptr;
-    NimbySaveWatcher* nimbySaveWatcher_ = nullptr;
-    std::shared_ptr<import::NimbySaveParseResult> pendingParsedSave_;
-    QString pendingNimbySavePath_;
-    QString pendingNimbyFingerprint_;
-    QString dismissedNimbyFingerprint_;
+    SupportNimbySyncController* nimbySyncController_ = nullptr;
     QStackedWidget* workspaceStack_ = nullptr;
     QWidget* networkWorkspace_ = nullptr;
     SchedulingWorkbench* schedulingWorkbench_ = nullptr;
@@ -269,6 +259,7 @@ private:
     QAction* actBindNimbySave_ = nullptr;
     QAction* actCheckNimbySync_ = nullptr;
     QAction* actExportNimbySave_ = nullptr;
+    QAction* actMeetingAnalysis_ = nullptr;
     QAction* actSettings_ = nullptr;
     QMenu* viewMenu_ = nullptr;
     QMenu* lineFilterMenu_ = nullptr;

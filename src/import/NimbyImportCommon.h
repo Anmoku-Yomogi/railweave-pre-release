@@ -50,7 +50,8 @@ void buildPlannedLineTrains(const NimbyPlannedTimetableLine& item,
                             std::vector<core::Train>& outRuns,
                             const std::vector<core::TrainID>& reuseTplIds = {},
                             const std::vector<core::TrainID>& reuseRunIds = {},
-                            const std::function<void(core::TrainRoute&)>& routeTransform = {});
+                            const std::function<void(core::TrainRoute&)>& routeTransform = {},
+    const NimbyNumberingAssignmentPlan* numberingPlan = nullptr);
 
 /// 为单条 NIMBY 运行线构建基底模板与派生班次并直接追加 CreateTrainCommand 到 MacroCommand。
 void appendPlannedLineTrainCommands(
@@ -61,6 +62,7 @@ void appendPlannedLineTrainCommands(
     app::MacroCommand& macro,
     int* outTemplatesCreated = nullptr,
     int* outDispatchedCreated = nullptr,
-    const std::function<void(core::TrainRoute&)>& routeTransform = {});
+    const std::function<void(core::TrainRoute&)>& routeTransform = {},
+    const NimbyNumberingAssignmentPlan* numberingPlan = nullptr);
 
 }  // namespace railweave::import

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/Commands.h"
+#include "app/TrainCommands.h"
 #include "core/Data.h"
 
 #include <cstddef>
@@ -164,6 +165,60 @@ struct NimbyTimetableImportPlan {
     std::size_t plannedDispatchedTrainCount = 0;
 };
 
+enum class NimbyLegNumberingMode { UseExistingRange, CreateNewRange, AutoSequential, KeepOriginal };
+
+struct NimbyLegNumberingRule {
+    NimbyLegNumberingMode mode = NimbyLegNumberingMode::KeepOriginal;
+    core::NumberRangeID rangeId;
+    app::TrainNumberParity parity = app::TrainNumberParity::Any;
+    std::string directionGroupLabel;
+    std::string autoPrefix;
+    int autoStartNumber = 1;
+    int autoStep = 1;
+    int autoZeroPadWidth = 0;
+    bool excludeFromImport = false;
+};
+
+struct NimbyNumberingConfigSet {
+    std::unordered_map<std::string, NimbyLegNumberingRule> ruleByLegKey;
+    std::vector<core::TrainNumberRange> pendingNewRanges;
+};
+
+struct NimbyLegNumberingPreview {
+    bool excluded = false;
+    std::string directionLabel;
+    std::size_t dispatchCount = 0, shortageCount = 0, unmatchedDispatchCount = 0;
+    std::size_t remainingCapacity = 0;
+    std::optional<core::TrainNumberRange> range;
+    std::optional<core::TrainTypeID> effectiveTypeId;
+    std::vector<std::string> assignedNumbersByDispatchIdx, orderedPreviewNumbers;
+    std::string issue;
+};
+
+struct NimbyNumberingAssignmentPlan {
+    std::unordered_map<std::string, NimbyLegNumberingPreview> legs;
+    std::vector<core::TrainNumberRange> pendingNewRanges;
+    std::size_t totalDispatchCount = 0, totalShortageCount = 0;
+    std::size_t totalDuplicateCount = 0, totalUnmatchedCount = 0;
+    std::vector<std::string> issues;
+};
+
+struct NimbyNumberingValidation {
+    bool ok = true;
+    std::vector<std::string> occupiedNumbers, affectedLegKeys, reasons;
+};
+
+inline std::string numberingKey(const NimbyPlannedTimetableLine& line,
+                                const NimbyPlannedRouteLeg& leg) {
+    return line.scheduleId + "#" + std::to_string(leg.legIndex);
+}
+
+NimbyNumberingAssignmentPlan buildTimetableNumberingPlan(
+    const core::ProjectDocument&, const NimbyTimetableImportPlan&,
+    const NimbyTimetableImportOptions&, const NimbyNumberingConfigSet&);
+NimbyNumberingValidation validateNumberingPlanBeforeCommit(
+    const core::ProjectDocument&, const NimbyNumberingAssignmentPlan&);
+
 /// 纯 C++17 NIMBY Rails 二进制时刻表直读与路网重映射导入器（零 Qt 依赖）。
 class NimbySaveTimetableImporter {
 public:
@@ -189,7 +244,8 @@ public:
                                      app::MacroCommand& macro,
                                      int* outTrainTypesCreated = nullptr,
                                      int* outTemplatesCreated = nullptr,
-                                     int* outDispatchedCreated = nullptr);
+                                     int* outDispatchedCreated = nullptr,
+                                     const NimbyNumberingAssignmentPlan* numberingPlan = nullptr);
 };
 
 }  // namespace railweave::import

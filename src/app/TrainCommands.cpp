@@ -1,4 +1,5 @@
 #include "app/TrainCommands.h"
+#include <charconv>
 
 #include <algorithm>
 #include <functional>
@@ -1342,6 +1343,161 @@ std::string formatTrainNumberInRange(const TrainNumberRange& range, int num) {
                  numStr;
     }
     return range.prefix + numStr;
+}
+
+OperationResult<void> RenumberTrainCommand::execute(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) return OperationResult<void>::fail("TRAIN_NOT_FOUND", trainId_);
+    if (newTrainNumber_.empty())
+        return OperationResult<void>::fail("EMPTY_TRAIN_NUMBER", "车次号不能为空");
+    previousTrainNumber_ = it->second.trainNumber;
+    it->second.trainNumber = newTrainNumber_;
+    events_ = {{DataChangedEvent::EntityType::Train, DataChangedEvent::ChangeType::Modified, trainId_}};
+    undoEvents_ = events_;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> RenumberTrainCommand::undo(ProjectDocument& doc) {
+    auto it = doc.trains.find(trainId_);
+    if (it == doc.trains.end()) return OperationResult<void>::fail("TRAIN_NOT_FOUND", trainId_);
+    it->second.trainNumber = previousTrainNumber_;
+    return OperationResult<void>::ok();
+}
+
+BatchRenumberPlan buildBatchRenumberPlan(const ProjectDocument& doc,
+    const BatchRenumberFilter& filter, const BatchRenumberOptions& options) {
+    BatchRenumberPlan plan;
+    const auto* line = filter.lineId ? doc.railwayNetwork.getLine(*filter.lineId) : nullptr;
+    if (filter.lineId && !line) {
+        plan.issues.push_back("筛选线路已不存在");
+        return plan;
+    }
+    std::unordered_set<StationID> stations;
+    if (line) stations.insert(line->stationIds.begin(), line->stationIds.end());
+    auto matches = [&](const Train& tr) {
+        if (filter.trainTypeId && tr.trainTypeId != *filter.trainTypeId) return false;
+        if (!filter.directionLabel.empty() && tr.directionLabel != filter.directionLabel) return false;
+        if (!filter.nimbyScheduleId.empty() &&
+            (!tr.nimbySource || tr.nimbySource->scheduleId != filter.nimbyScheduleId)) return false;
+        if (!line) return true;
+        for (const auto& id : tr.route.sectionIds) if (line->containsSection(id)) return true;
+        for (const auto& occ : tr.route.occurrences) if (stations.count(occ.stationId)) return true;
+        return false;
+    };
+    // 从未参与的车次直接建立预留池，兼容旧工程里多人共用同一号码。
+    std::unordered_set<std::string> reserved;
+    for (const auto& [id, tr] : doc.trains) {
+        if (tr.isTemplateOnly) continue;
+        const bool inScope = matches(tr);
+        const bool excluded = filter.excludedTrainIds.count(id);
+        if (!inScope || excluded) reserved.insert(tr.trainNumber);
+        if (!inScope) continue;
+        auto& row = plan.items.emplace_back();
+        row.trainId = id;
+        row.trainName = tr.trainName;
+        if (auto it = doc.trainTypes.find(tr.trainTypeId); it != doc.trainTypes.end())
+            row.trainTypeName = it->second.name;
+        row.directionLabel = tr.directionLabel;
+        if (!tr.schedule.records.empty()) row.firstDeparture = tr.schedule.records.front().departureTime;
+        row.oldTrainNumber = tr.trainNumber;
+        row.excluded = excluded;
+        if (excluded) {
+            row.newTrainNumber = tr.trainNumber;
+            ++plan.excludedCount;
+        } else ++plan.eligibleCount;
+    }
+    auto time = [&](const BatchRenumberItem& row) {
+        return row.firstDeparture ? row.firstDeparture->seconds : doc.trains.at(row.trainId).baseTimeOffsetSeconds;
+    };
+    std::sort(plan.items.begin(), plan.items.end(), [&](const auto& a, const auto& b) {
+        return time(a) == time(b) ? a.trainId < b.trainId : time(a) < time(b);
+    });
+    auto range = doc.trainNumberRanges.find(options.numberRangeId);
+    if (range == doc.trainNumberRanges.end() || options.stepOverride.value_or(1) <= 0) {
+        plan.issues.push_back("请选择有效号段和步长");
+        return plan;
+    }
+    const auto allocation = scanTrainNumbers(range->second, reserved, plan.eligibleCount,
+                                             options.parity, options.stepOverride);
+    plan.remainingCapacity = allocation.remainingCapacity;
+    plan.shortageCount = allocation.shortageCount;
+    if (plan.shortageCount) plan.issues.push_back("号段容量不足，缺 " + std::to_string(plan.shortageCount) + " 个号码");
+    std::size_t index = 0;
+    for (auto& row : plan.items) {
+        if (row.excluded) continue;
+        if (index == allocation.numbers.size()) {
+            row.issue = "缺号";
+            continue;
+        }
+        row.newTrainNumber = allocation.numbers[index++];
+        row.changed = row.oldTrainNumber != row.newTrainNumber;
+        if (row.changed) ++plan.changedCount;
+    }
+    return plan;
+}
+
+OperationResult<std::unique_ptr<MacroCommand>> buildBatchRenumberCommand(
+    const ProjectDocument& doc, const BatchRenumberPlan& plan) {
+    using Result = OperationResult<std::unique_ptr<MacroCommand>>;
+    if (plan.hasBlockingIssues())
+        return Result::fail("INVALID_PLAN", plan.issues.empty() ? "号段容量不足" : plan.issues.front());
+    std::unordered_set<TrainID> seen, participating;
+    std::unordered_set<std::string> numbers;
+    auto macro = std::make_unique<MacroCommand>("批量重新分配号段");
+    for (const auto& row : plan.items) {
+        auto it = doc.trains.find(row.trainId);
+        if (!seen.insert(row.trainId).second || it == doc.trains.end() || it->second.isTemplateOnly ||
+            it->second.trainNumber != row.oldTrainNumber || !row.issue.empty() ||
+            row.changed != (row.oldTrainNumber != row.newTrainNumber) || (row.excluded && row.changed))
+            return Result::fail("STALE_PLAN", "改号预览已失效，请重新预览");
+        if (row.excluded) continue;
+        participating.insert(row.trainId);
+        if (row.newTrainNumber.empty() || !numbers.insert(row.newTrainNumber).second)
+            return Result::fail("INVALID_NUMBER", "车次号为空或重复 " + row.newTrainNumber);
+        if (row.changed)
+            macro->addCommand(std::make_unique<RenumberTrainCommand>(row.trainId, row.newTrainNumber));
+    }
+    for (const auto& [id, tr] : doc.trains)
+        if (!tr.isTemplateOnly && !participating.count(id) && numbers.count(tr.trainNumber))
+            return Result::fail("NUMBER_OCCUPIED", "车次号已占用 " + tr.trainNumber);
+    return Result::ok(std::move(macro));
+}
+
+TrainNumberAllocation scanTrainNumbers(
+    const TrainNumberRange& range, const std::unordered_set<std::string>& reserved,
+    std::size_t count, TrainNumberParity parity, std::optional<int> stepOverride) {
+    TrainNumberAllocation result;
+    result.shortageCount = count;
+    int64_t first = range.startNumber;
+    int64_t stride = std::max(1, stepOverride.value_or(range.step));
+    if (parity != TrainNumberParity::Any) {
+        if ((first % 2 == 1) != (parity == TrainNumberParity::Odd)) {
+            if (stride % 2 == 0) return result;
+            first += stride;
+        }
+        if (stride % 2) stride *= 2;
+    }
+    if (first > range.endNumber) return result;
+
+    // Count the progression analytically, including only canonical padded reservations.
+    result.remainingCapacity = 1 + (range.endNumber - first) / stride;
+    for (const auto& text : reserved) {
+        if (text.compare(0, range.prefix.size(), range.prefix) != 0) continue;
+        int n;
+        const auto end = text.data() + text.size();
+        auto parsed = std::from_chars(text.data() + range.prefix.size(), end, n);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && n >= first &&
+            n <= range.endNumber && (n - first) % stride == 0 &&
+            formatTrainNumberInRange(range, n) == text) --result.remainingCapacity;
+    }
+    for (int64_t n = first; n <= range.endNumber && result.shortageCount; n += stride) {
+        auto number = formatTrainNumberInRange(range, static_cast<int>(n));
+        if (reserved.count(number)) continue;
+        result.numbers.push_back(std::move(number));
+        --result.remainingCapacity;
+        --result.shortageCount;
+    }
+    return result;
 }
 
 std::string formatTrainNumberRangeDisplay(const TrainNumberRange& range) {

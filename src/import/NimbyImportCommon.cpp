@@ -154,7 +154,8 @@ void buildPlannedLineTrains(const NimbyPlannedTimetableLine& item,
                             std::vector<Train>& outRuns,
                             const std::vector<TrainID>& reuseTplIds,
                             const std::vector<TrainID>& reuseRunIds,
-                            const std::function<void(TrainRoute&)>& routeTransform) {
+                            const std::function<void(TrainRoute&)>& routeTransform,
+                            const NimbyNumberingAssignmentPlan* numberingPlan) {
     const std::string tName =
         item.targetTrainTypeName.empty() ? item.name : item.targetTrainTypeName;
     const std::string baseCode =
@@ -163,9 +164,11 @@ void buildPlannedLineTrains(const NimbyPlannedTimetableLine& item,
 
     for (std::size_t li = 0; li < item.legs.size(); ++li) {
         const auto& leg = item.legs[li];
+        const auto* preview = numberingPlan ? &numberingPlan->legs.at(numberingKey(item, leg)) : nullptr;
+        if (preview && preview->excluded) continue;
         const std::string legSuffix =
             (item.legs.size() > 1) ? (" (" + std::to_string(li + 1) + ")") : std::string();
-        const std::string dirText = leg.originStationName + "→" + leg.destStationName;
+        const std::string dirText = preview ? preview->directionLabel : leg.originStationName + "→" + leg.destStationName;
 
         TrainRoute legRoute = leg.route;
         if (routeTransform) {
@@ -174,7 +177,7 @@ void buildPlannedLineTrains(const NimbyPlannedTimetableLine& item,
         const auto legBaselines = buildLegStopBaselines(leg);
 
         Train tpl;
-        tpl.id = (li < reuseTplIds.size()) ? reuseTplIds[li]
+        tpl.id = (li < reuseTplIds.size() && !reuseTplIds[li].empty()) ? reuseTplIds[li]
                                            : allocator.allocTrainId("nimby_tpl_");
         tpl.trainNumber = baseCode + legSuffix + "-TPL";
         tpl.trainName = item.name + legSuffix;
@@ -216,10 +219,11 @@ void buildPlannedLineTrains(const NimbyPlannedTimetableLine& item,
                 const auto& dp = leg.plannedDispatches[di];
                 const int64_t offsetSec = dp.offsetSec;
                 Train run;
-                run.id = (runReuseCursor < reuseRunIds.size())
-                             ? reuseRunIds[runReuseCursor++]
-                             : allocator.allocTrainId("nimby_tr_");
-                run.trainNumber = allocator.allocUniqueTrainNumber(
+                if (runReuseCursor < reuseRunIds.size()) run.id = reuseRunIds[runReuseCursor];
+                ++runReuseCursor;
+                if (run.id.empty()) run.id = allocator.allocTrainId("nimby_tr_");
+                run.trainNumber = preview ? preview->assignedNumbersByDispatchIdx.at(di)
+                                          : allocator.allocUniqueTrainNumber(
                     baseCode + (item.legs.size() > 1 ? ("L" + std::to_string(li + 1)) : ""),
                     static_cast<int>(di + 1));
                 run.trainName = item.name + legSuffix;
@@ -280,11 +284,12 @@ void appendPlannedLineTrainCommands(const NimbyPlannedTimetableLine& item,
                                     MacroCommand& macro,
                                     int* outTemplatesCreated,
                                     int* outDispatchedCreated,
-                                    const std::function<void(TrainRoute&)>& routeTransform) {
+                                    const std::function<void(TrainRoute&)>& routeTransform,
+                            const NimbyNumberingAssignmentPlan* numberingPlan) {
     std::vector<Train> newTpls;
     std::vector<Train> newRuns;
     buildPlannedLineTrains(item, typeId, options, allocator, newTpls, newRuns, {}, {},
-                           routeTransform);
+                           routeTransform, numberingPlan);
     for (auto& tpl : newTpls) {
         macro.addCommand(std::make_unique<CreateTrainCommand>(std::move(tpl)));
         if (outTemplatesCreated) ++(*outTemplatesCreated);

@@ -10,6 +10,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <unordered_set>
 #include <vector>
 
 namespace railweave::app {
@@ -368,6 +369,67 @@ private:
 
 std::vector<core::TrainType> defaultTrainTypePresets();
 std::vector<core::TrainNumberRange> defaultTrainNumberRanges();
+
+enum class TrainNumberParity { Any, Odd, Even };
+
+class RenumberTrainCommand : public EditorCommand {
+public:
+    RenumberTrainCommand(core::TrainID id, std::string number)
+        : trainId_(std::move(id)), newTrainNumber_(std::move(number)) {}
+    std::string description() const override { return "修改车次号 " + newTrainNumber_; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+private:
+    core::TrainID trainId_;
+    std::string newTrainNumber_, previousTrainNumber_;
+};
+
+struct BatchRenumberFilter {
+    std::optional<core::LineID> lineId;
+    std::string nimbyScheduleId;
+    std::optional<core::TrainTypeID> trainTypeId;
+    std::string directionLabel;
+    std::unordered_set<core::TrainID> excludedTrainIds;
+};
+
+struct BatchRenumberOptions {
+    core::NumberRangeID numberRangeId;
+    TrainNumberParity parity = TrainNumberParity::Any;
+    std::optional<int> stepOverride;
+};
+
+struct BatchRenumberItem {
+    core::TrainID trainId;
+    std::string trainName, trainTypeName, directionLabel;
+    std::optional<core::ServiceTime> firstDeparture;
+    std::string oldTrainNumber, newTrainNumber;
+    bool excluded = false, changed = false;
+    std::string issue;
+};
+
+struct BatchRenumberPlan {
+    std::vector<BatchRenumberItem> items;
+    std::size_t eligibleCount = 0, excludedCount = 0, changedCount = 0;
+    std::size_t shortageCount = 0, remainingCapacity = 0;
+    std::vector<std::string> issues;
+    bool hasBlockingIssues() const { return shortageCount || !issues.empty(); }
+};
+
+BatchRenumberPlan buildBatchRenumberPlan(const core::ProjectDocument& doc,
+    const BatchRenumberFilter& filter, const BatchRenumberOptions& options);
+core::OperationResult<std::unique_ptr<MacroCommand>> buildBatchRenumberCommand(
+    const core::ProjectDocument& doc, const BatchRenumberPlan& plan);
+
+struct TrainNumberAllocation {
+    std::vector<std::string> numbers;
+    std::size_t shortageCount = 0;
+    std::size_t remainingCapacity = 0;
+};
+
+TrainNumberAllocation scanTrainNumbers(
+    const core::TrainNumberRange& range, const std::unordered_set<std::string>& reserved,
+    std::size_t count, TrainNumberParity parity = TrainNumberParity::Any,
+    std::optional<int> stepOverride = {});
 
 std::string formatTrainNumberInRange(const core::TrainNumberRange& range, int num);
 std::string formatTrainNumberRangeDisplay(const core::TrainNumberRange& range);

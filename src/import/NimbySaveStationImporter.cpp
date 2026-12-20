@@ -118,8 +118,14 @@ NimbyImportPlan NimbySaveStationImporter::buildImportPlan(
     const LayoutID& activeLayoutId,
     const std::vector<NimbyRawStation>& rawStations,
     const NimbyStationImportOptions& options) {
-    return NimbyStationLayoutPlanner::buildStationImportPlan(
+    NimbyImportPlan plan = NimbyStationLayoutPlanner::buildStationImportPlan(
         doc, activeLayoutId, rawStations, options);
+    for (auto& item : plan.items) {
+        if (item.rawIndex < rawStations.size()) {
+            item.tagIds = rawStations[item.rawIndex].tagIds;
+        }
+    }
+    return plan;
 }
 
 NimbyImportPlan NimbySaveStationImporter::buildImportPlan(

@@ -2,7 +2,7 @@
 #include "app/TrainCommands.h"
 #include "core/Data.h"
 #include "gui/AppSettings.h"
-#include "gui/AssistDialogs.h"
+#include "support/gui/AssistDialogs.h"
 #include "gui/DiagramCanvasWidget.h"
 #include "gui/MainWindow.h"
 #include "gui/QtSessionBridge.h"

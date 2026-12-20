@@ -1,6 +1,6 @@
 # NetDia（原 RailWeave）核心架构与数据模型设计文档
 
-本文档基于 [ProjectPlan.md](file:///d:/CODE/Project/RailWeave/design/ProjectPlan.md) 的总体定位与设计原则，结合当前代码基线（主开发线 `beta-1.1.0-pre4` / 公开测试版 `beta-1.0.0`，`13/13` CTest 全量通过，纯 C++17 核心 + Qt6 GUI）与 [StagePlan.md](file:///d:/CODE/Project/RailWeave/design/StagePlan.md) 的后续演进规划，明确**核心架构分层**、**各核心实体的字段定义与作用**、**图形与业务映射边界**以及**分级校验与持久化规则**，同时标注 **`【Stage 8 演进规划】`** 预留扩展边界。
+本文记录 `beta-1.1.0-pre5`（`develop`，`5a676627`，2026-12-20）的分层、数据模型、运行图绘制与持久化边界。公开测试版为 `beta-1.0.0`。版本差异见[开发记录](../version/version.md)。当前 `ScheduleRecord::platform` 仍是展示用文本，尚无独立的站台或股道资源模型。
 
 ---
 
@@ -63,6 +63,11 @@
    - `Section.sectionNetId` 是区间归属的唯一权威（不在 `SectionNet` 中持久化第二份成员列表）。
    - `QGraphicsItem` 仅持有对应实体的 ID 并反映 `NetworkLayout` / `ProjectDocument`，绝不将 `QGraphicsItem::pos()` 作为唯一数据源。
 5. **独立编辑上下文**：线路图编辑器（`NetworkScene` / `NetworkView`）与排图运行图工作台（`SchedulingWorkbench` / `DiagramCanvasWidget`）各自拥有独立的交互与坐标计算逻辑，仅共用 `QtSessionBridge`、`ProjectSession`、`EditorCommand` 与核心数据模型。
+6. **Free / Support 双版本物理隔离（`src/` 与 `support/`）**：
+   - `src/` 仅承载 Free 核心与极简公共扩展接口，严禁反向 `#include "support/..."`；删掉 `support/` 目录或关闭 `NETDIA_ENABLE_SUPPORT` 仍可独立编译完整 Free 版。
+   - `support/` 内部同样遵守 `support/logic/`、`support/import/` 零 Qt 依赖红线，仅 `support/gui/` 依赖 Qt6 Widgets，并通过统一扩展注册点接入主程序。
+   - 双版本 `.ndproj` 保持 100% 格式互通（Free 版对 Support 扩展字段做到无损透传保存，不丢数据、不报错）。
+   - 模板车次（`Train::isTemplateOnly`）底层数据结构与导入创建能力保留在 `src/` 以支撑 NIMBY 单向导入，Free 版界面隐藏面向用户的手动模板车次入口（仅保留批量排图）。
 
 ---
 
@@ -309,7 +314,7 @@
 - **运行时派生数据结构（非持久化运行时数据）**：
   - `DiagramService` 生成的 `DiagramAxis`、`DiagramDisplayData`、`DiagramStationRow`（含 `isSignalBox`）、`DiagramTrainRun`、`DiagramTrainSegment`、`AxisTimetableSpan`、`AxisTimetableColumn`、`TrainSchedulePlan`、`StationStopRule` 均为运行时派生结构，按需重建而不写入 `.ndproj` 文件。
   - **信号场行与不完全车次轴外起终点标注（已实现）**：`DiagramRenderOptions::showSignalBoxes` 控制是否展示信号场 `[信]` 灰底行；当车次仅部分区间落在当前纵轴上时，`AxisTimetableSpan` 自动派生首末外线驶入/驶离标记，供 `SchedulingWorkbench` 外延行/邻格徽标与 `DiagramCanvasWidget` 斜标绘制。
-  - **多复复线平行线网对称展示与交互切换（已实现）**：`populateAxisMetadata` 仅将同 `SectionNet` 的对向区间写入 `axis.oppositeSectionIds`（同时保留逻辑线路显式 `reverseSectionIds` 绑定），同走廊其余平行 `SectionNet` 区间由 `DiagramRenderOptions::includeOtherParallelNets` 正反对称控制（倒置纵轴后仍严格对称），并由运行图工作台顶栏「含平行线网」复选框驱动；`DiagramStationRow` 携带每跳 `nextHopSectionId`/`nextHopSectionNetId`/`nextHopSectionNetName`/`nextHopHasParallelNets` 供 `DiagramCanvasWidget` 绘制可点击线网徽标，并支持经由 `DiagramService::switchAxisHopSectionNet`/`switchAxisAllParallelHopsToNet` 逐段或整轴切换线网，左侧排图停站表同步提供所属线网列与逐段可撤销切轨下拉。
+  - **多复复线平行线网对称展示与交互切换（已实现）**：`populateAxisMetadata` 仅将同 `SectionNet` 的对向区间写入 `axis.oppositeSectionIds`（同时保留逻辑线路显式 `reverseSectionIds` 绑定），同走廊其余平行 `SectionNet` 区间由 `DiagramRenderOptions::includeOtherParallelNets` 正反对称控制（倒置纵轴后仍严格对称），并由运行图工作台「显示」菜单中的「含平行线网」选项驱动；`DiagramStationRow` 携带每跳 `nextHopSectionId`/`nextHopSectionNetId`/`nextHopSectionNetName`/`nextHopHasParallelNets` 供 `DiagramCanvasWidget` 绘制可点击线网徽标，并支持经由 `DiagramService::switchAxisHopSectionNet`/`switchAxisAllParallelHopsToNet` 逐段或整轴切换线网，左侧排图停站表同步提供所属线网列与逐段可撤销切轨下拉。
 
 #### 排图工作台的视图与编辑状态
 
@@ -318,10 +323,24 @@
 - 运行图区、顶部时间轴和站名列的普通滚轮均上下滚动，到达边界时保持原位。Ctrl + 滚轮以指针为中心缩放时间，Alt + 滚轮调整站距，Shift + 滚轮水平移动。底栏高度、纵向滚动范围及冲突模式不改变这些操作。
 - 「车次时段」只用于初始定位。首次按车次建轴、主动聚焦和冲突跳转都保留至少全天及本轴跨日列车所需的时间范围，通过水平缩放和滚动定位本车。缩小即可查看前后班次，手动选定「全天」或「运营日」时仍按对应边界显示。
 - 主动聚焦时保存进入前的轴、时段、缩放、滚动、筛选及面板布局。点「退出聚焦」或按 Esc 恢复视图，编辑对象和时刻表修改保留。左右工作区中的侧栏与底栏各有独立收起按钮。
-- `DiagramCanvasWidget` 将车次号放到图上、下沿的标注区，用引线连接对应运行线，优先安排选中和悬停车次。跨线发到标注默认只显示选中和悬停车次。通过站隐藏空心点，保留节点命中。仅主动聚焦时弱化其他车次。
+- 车次号支持自动、仅选中及悬停、隐藏三种模式。跨线发到文字默认只显示选中和悬停车次。通过站隐藏圆点，停车节点默认仅交互时显示，可切换为仅选中、全部或始终隐藏。常规视图只有主动聚焦时才弱化其他车次。
 - 线路时刻表双击停车格按 `trainId` 和 `occurrenceId` 原位编辑，到发两项用斜线分隔。Enter 通过 `ModifyScheduleCommand` 提交，Esc 先取消编辑。双击车次表头打开详情。随基底同步的派生班次需从基底修改或先解除同步。
 - 打开「全网冲突」后，画布按 `GlobalConflictPanel` 筛选后的记录绘制。区间冲突匹配车次、出发经停 ID 和下一点的 `incomingSectionId`，站台冲突标记对应站的重叠时段。单击红线通过 `conflictKey` 选中详情并提供智能消解入口。切页或收起时恢复正常绘制和拖动。
 - `TimetableEditorDialog` 的「仅看停车站」保留原始站序和 `occurrenceId`，复制、粘贴只处理可见行，区间插值和顺延仍按完整路径计算。中间通过站允许留空，由运行图按前后时刻插值，时刻表完整度与校验遵守同一规则。
+
+#### 运行线、车号与命中检测
+
+1. `DiagramCanvasWidget::State::paintTo` 按当前时间窗、站序、缩放与平移投影运行线。常规视图依次处理普通、悬停、选中车次。全网冲突使用独立绘制路径，按筛选结果生成红色区段和点击范围。
+2. `planNumberFans` 根据实际标注端点排序。同侧、同纵坐标且横向跨度在 18 个逻辑像素内的一组端点优先向左右分层展开。可达上下沿的车次放入标注带，每侧默认两行、可设一至四行，短视口自动减行。两端都在图内的车次可就近标注。
+3. `LabelObstacleIndex` 同时记录文字框和引线。候选位置须避开已占用区域，按引线长度、折点、交叉和重叠成本比较，提前跳过不可能更优的候选。选中和悬停车次优先。极密区域仍可能因空间不足省略部分车号。
+4. 屏幕绘制时重建运行线、车号和冲突的命中数据。运行线先按扩展后的线段包围盒排除无关区域，再计算指针到线段的距离，默认容差为 7 个逻辑像素。线段两端都在屏幕外时，仍需保留穿过视口的部分。导出 PNG 不改写屏幕命中数据。
+
+#### 密集运行图的普通线缓存
+
+- **适用范围**　当 `data.trainRuns` 至少有 32 项、车次颜色均不透明且未开启聚焦、全网冲突或全部停车节点时，屏幕绘制可复用 `LineLayer`。导出和不满足条件的视图直接绘制。缓存不含选中车次，悬停与选中高亮重新叠画。车次号、分钟标注和调时预览按当前帧处理。
+- **失效条件**　更换显示数据或调用 `setTimeRange` 时清空缓存。复用前核对绘图区、时间起止、选中车次、横纵缩放和设备像素比。图层四周预留 104 个逻辑像素，单轴偏移不超过 100 且映射为整数物理像素时可平移复用。超过 16 × 1024 × 1024 个物理像素或图像分配失败时直接绘制。
+- **线程边界**　界面线程先投影并剔除视口及预留区外的线段，再用 Qt 线程池分担最多 8 个互不重叠的水平像素带。各任务只读投影结果并写入自己的像素行，不操作控件。线程池忙时由当前线程绘制，合成前等待全部任务完成。
+- **回归检查**　`Phase5WorkbenchSmokeTest` 覆盖密集引线、平移复用、切换时域、替换车次数据、跨屏长线与导出隔离。图层、标注排布和命中数据均不写入 `.ndproj`，也不参与撤销栈。
 
 ### 4. `ProjectDocument`（工程文件顶层结构）
 ```text
@@ -433,6 +452,6 @@ struct OperationResult {
    - **相邻停站间的路径还原**。导入时，`NimbyTrackCorridorIndex` 按有序站对、两端站台轨道 ID 和有序路径点建立临时索引。`segmentCorridorNets` 保存逐区间的平行线网提示，`segmentStationPaths` 保存物理轨道经过的车站、信号场序列（含两端）。仅采纳端点吻合、归属完整且合并连续重复后没有回环的多区间序列。两个索引均不写入工程文件。
    - `NimbyRouteRemapper` 优先沿该站序逐段检查区间方向、进站区间与站内进路，以上一段实际到达的区间约束下一段出站。没有可靠站序或无法合法通行时，沿用原有直连、搜索及可选方向回退规则。路径缓存区分站台和路径点顺序，避免相同站对的不同经由相互覆盖。
 6. **自动恢复（Auto-Recovery）**：`QtSessionBridge` 启动 3 分钟周期定时器，在工程已绑定文件路径且 `isDirty()` 时调用 `ProjectWriter::saveRecoverySnapshot` 写出 `<项目名>.ndrecovery`（底层同样走 `writeAtomicFile`，已移除旧 `.rwrecovery` 兼容）；正常退出或手动保存后由 `removeRecoverySnapshot` 清理；启动打开文件发现残留恢复文件时提示用户恢复或丢弃。
-7. **演进扩展预留**：
-   - **`【Stage 8 已落地（待最终验收与游戏实机联测）】`**：M1–M5 已完整落地 `NimbySyncBinding`/`NimbyTrainSourceMeta`/`NimbyStopBaseline`、`NimbyZstdCodec`（线程安全解压+压缩+指纹+1.19.10 版本白名单）、`NimbySaveSyncDiff`（四态差异增量同步）、`NimbySaveWatcher`（父目录监听+防抖）与 `NimbySaveImportDialog` 差异模式，以及 `NimbySaveTimetableWriter`（受限安全二进制写回+五项护栏+内存双复核）与 `NimbySaveExportDialog` 三区块导出向导（详见 [StagePlan.md](file:///d:/CODE/Project/RailWeave/design/StagePlan.md)）。
+7. **存档同步与扩展边界**
+   - **NIMBY 同步与受限写回**　`NimbySaveWatcher` 监听存档目录，`NimbySaveSyncDiff` 负责差异预览与同步。写回由 `NimbySaveTimetableWriter` 输出新副本，限已验证的 `1.19.10` 格式。停站时长仅支持模板级调整，单趟偏离时提供副线路引导，区间行驶时分由游戏重新计算。自动化测试已覆盖写回和复读，游戏内实机联测仍待确认。
    - **大工程分片存储预留**：当前使用单一 JSON 文件存储整个 `ProjectDocument`；未来如工程规模扩展至数百车站、上千列车，可在 `migrateJsonIfNeeded` 迁移框架下扩展主文件引用相对路径子文件。

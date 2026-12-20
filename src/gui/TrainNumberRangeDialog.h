@@ -19,6 +19,8 @@ class TrainNumberRangeDialog : public QDialog {
 public:
     explicit TrainNumberRangeDialog(QtSessionBridge* bridge, QWidget* parent = nullptr);
 
+    static bool editRange(QWidget* owner, const core::ProjectDocument& doc, bool isNew,
+                          const core::TrainNumberRange& initial, core::TrainNumberRange& result);
     QTreeWidget* rangeTree() const { return tree_; }
 
 public slots:

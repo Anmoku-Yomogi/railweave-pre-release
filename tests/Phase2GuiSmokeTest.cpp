@@ -9,20 +9,28 @@
 #include "gui/MinimapWidget.h"
 #include "gui/NetworkScene.h"
 #include "gui/NetworkView.h"
-#include "gui/NimbySaveExportDialog.h"
 #include "gui/NimbySaveImportDialog.h"
-#include "gui/NimbySaveWatcher.h"
+#include "gui/SupportExtension.h"
 #include "import/NimbyZstdCodec.h"
 #include "gui/Panels.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/SignalBoxEditorDialog.h"
 #include "gui/TrainPanels.h"
+#ifdef NETDIA_SUPPORT_ENABLED
+#include "support/gui/BatchRenumberTrainsDialog.h"
+#include "support/gui/NimbySaveExportDialog.h"
+#include "support/gui/NimbySaveSyncDialog.h"
+#include "support/gui/NimbySaveWatcher.h"
+#endif
 
 #include <QApplication>
 #include <QCheckBox>
 #include <QDoubleSpinBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QTimer>
+#include "gui/TrainNumberRangeDialog.h"
+#include <QMessageBox>
 #include <QDir>
 #include <QDropEvent>
 #include <QElapsedTimer>
@@ -36,6 +44,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMenuBar>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -58,12 +67,517 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <functional>
 #include <iostream>
 
 namespace fs = std::filesystem;
 using namespace railweave::core;
 using namespace railweave::app;
 using namespace railweave::gui;
+
+static void testNimbyImportWizardStage13(const fs::path& tempDir) {
+    using namespace railweave::core;
+    using namespace railweave::app;
+    using namespace railweave::import;
+
+#ifdef NETDIA_SUPPORT_ENABLED
+    auto collectTreeText = [](QTreeWidget* tree) {
+        QStringList all;
+        std::function<void(QTreeWidgetItem*)> walk = [&](QTreeWidgetItem* item) {
+            if (!item) return;
+            all << (item->text(0) + QStringLiteral(" | ") + item->text(1) + QStringLiteral(" | ") +
+                    item->text(2));
+            for (int i = 0; i < item->childCount(); ++i) {
+                walk(item->child(i));
+            }
+        };
+        for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+            walk(tree->topLevelItem(i));
+        }
+        return all.join(QStringLiteral("\n"));
+    };
+#endif
+
+    // 1. 解析失败：不存在文件 & 损坏非 Zstd 文件均保留路径、显示具体错误原因且停留在步骤 1
+    {
+        QtSessionBridge bridge;
+        NimbySaveImportDialog dlg(&bridge, 2, QPointF(0, 0));
+        dlg.show();
+        QApplication::processEvents();
+        assert(dlg.currentStepIndex() == 0);
+
+        const QString missingPath =
+            QString::fromStdString((tempDir / "not_exists_stage13.nimbyrails5").string());
+        QString err1;
+        assert(!dlg.loadSaveFile(missingPath, &err1));
+        assert(!err1.isEmpty());
+        assert(dlg.currentStepIndex() == 0);
+        assert(dlg.pathEdit()->text() == missingPath);
+        assert(dlg.loadErrorLabel()->isVisible());
+        assert(!dlg.loadErrorLabel()->text().isEmpty());
+
+        const fs::path corruptPath = tempDir / "corrupt_stage13.nimbyrails5";
+        {
+            std::ofstream ofs(corruptPath, std::ios::binary);
+            ofs << "NOT_A_VALID_ZSTD_NIMBY_SAVE_CONTENT_1234567890";
+        }
+        const QString corruptQ = QString::fromStdString(corruptPath.string());
+        QString err2;
+        assert(!dlg.loadSaveFile(corruptQ, &err2));
+        assert(!err2.isEmpty());
+        assert(dlg.currentStepIndex() == 0);
+        assert(dlg.pathEdit()->text() == corruptQ);
+        assert(dlg.loadErrorLabel()->text().contains(QStringLiteral("Zstd")) ||
+               dlg.loadErrorLabel()->text().contains(QStringLiteral("读取 NIMBY 存档失败")));
+    }
+
+#ifdef NETDIA_SUPPORT_ENABLED
+    // 2. 前置禁用说明、高级设置折叠、标签筛选与跨页不清空勾选 + 同步模式批量按钮
+    {
+        QtSessionBridge bridge;
+        const auto lid = bridge.activeLayoutId();
+        auto makeTrackNode = [](uint64_t tid, double mx, double my, uint64_t a, uint64_t b,
+                                uint64_t stId) {
+            constexpr double kPi = 3.14159265358979323846;
+            NimbyRawTrackNode n;
+            n.trackId = tid;
+            n.stateCode = 0;
+            n.mercatorX = mx;
+            n.mercatorY = my;
+            n.lon = (mx / 6378137.0) * (180.0 / kPi);
+            n.lat = (2.0 * std::atan(std::exp(my / 6378137.0)) - kPi * 0.5) * (180.0 / kPi);
+            n.connA = a;
+            n.connB = b;
+            n.stationId = stId;
+            return n;
+        };
+
+        auto taggedSave = std::make_shared<NimbySaveParseResult>();
+        taggedSave->saveRelease = "1.19.10";
+        taggedSave->verifiedRegistry = true;
+        taggedSave->tags = {
+            {0x10ULL, 0ULL, "本线会社"},
+            {0x20ULL, 0x10ULL, "北支社"},
+            {0x30ULL, 0ULL, "车辆基地"},
+        };
+        taggedSave->stations = {
+            {"0x2000000010001", "甲站", "甲站", "", false, 14500000.0, 3900000.0, 130.25, 33.0,
+             4, 2, 1, {0x20ULL}},
+            {"0x2000000020001", "乙基地", "乙基地", "", false, 14504000.0, 3900000.0, 130.29, 33.0,
+             4, 2, 1, {0x30ULL}},
+            {"0x2000000030001", "丙站", "丙站", "", false, 14508000.0, 3900000.0, 130.33, 33.0,
+             4, 2, 1, {}},
+        };
+        const uint64_t sidA = 0x2000000010001ULL;
+        const uint64_t sidB = 0x2000000020001ULL;
+        const uint64_t sidC = 0x2000000030001ULL;
+        taggedSave->trackNodes = {
+            makeTrackNode(0x1000000010001ULL, 14500000.0, 3900000.0, 0, 0x1000000020001ULL, sidA),
+            makeTrackNode(0x1000000020001ULL, 14502000.0, 3900000.0, 0x1000000010001ULL, 0x1000000030001ULL, 0),
+            makeTrackNode(0x1000000030001ULL, 14504000.0, 3900000.0, 0x1000000020001ULL, 0x1000000040001ULL, sidB),
+            makeTrackNode(0x1000000040001ULL, 14506000.0, 3900000.0, 0x1000000030001ULL, 0x1000000050001ULL, 0),
+            makeTrackNode(0x1000000050001ULL, 14508000.0, 3900000.0, 0x1000000040001ULL, 0, sidC),
+        };
+        taggedSave->builtTrackNodeCount = taggedSave->trackNodes.size();
+
+        {
+            auto& l1 = taggedSave->timetables.lineTimetables.emplace_back();
+            l1.name = "普通一号线";
+            l1.lineId = "line_1";
+            l1.scheduleId = "sched_1";
+            l1.code = "L1";
+            l1.cycleSeconds = 600;
+            l1.stops = {{"0x2000000010001", 0, 30}, {"0x2000000020001", 300, 330},
+                        {"0x2000000030001", 600, 600}};
+            auto& l2 = taggedSave->timetables.lineTimetables.emplace_back();
+            l2.name = "快速二号线";
+            l2.lineId = "line_2";
+            l2.scheduleId = "sched_2";
+            l2.code = "R2";
+            l2.cycleSeconds = 480;
+            l2.stops = {{"0x2000000010001", 0, 30}, {"0x2000000030001", 480, 480}};
+
+            auto& grp = taggedSave->timetables.operatingGroups.emplace_back();
+            grp.scheduleId = "grp_1";
+            grp.distributions.resize(10);
+            grp.distributions[0] = NimbyRawOffsetDistribution{0, 900, 0, {}};
+            auto& ent1 = grp.entries.emplace_back();
+            ent1.lineId = "line_1";
+            ent1.timeSeconds = 21600;
+            ent1.daysMask = 0x7F;
+            ent1.repeatCount = 2;
+            auto& ent2 = grp.entries.emplace_back();
+            ent2.lineId = "line_2";
+            ent2.timeSeconds = 25200;
+            ent2.daysMask = 0x7F;
+            ent2.repeatCount = 1;
+            taggedSave->timetables.assignments.push_back({"grp_1", 1, {"line_1", "line_2"}});
+        }
+
+        NimbySaveSyncDialog dlg(&bridge, 2, QPointF(0, 0));
+        dlg.show();
+        QApplication::processEvents();
+        assert(dlg.currentStepIndex() == 0);
+
+        assert(dlg.openInSyncDiffMode({}, taggedSave));
+        QApplication::processEvents();
+        assert(dlg.currentStepIndex() == 1);
+        assert(!dlg.netAdvancedPanel()->isVisible());
+
+        // 前置禁用原因提示（当前位于步骤 2 Tab 1，真实检验 isVisible）
+        dlg.importTrackSectionsCheck()->setChecked(false);
+        QApplication::processEvents();
+        assert(dlg.trackDisabledHintLabel()->isVisible());
+        assert(!dlg.includePlannedTracksCheck()->isEnabled());
+        dlg.importTrackSectionsCheck()->setChecked(true);
+        QApplication::processEvents();
+        assert(!dlg.trackDisabledHintLabel()->isVisible());
+        assert(dlg.includePlannedTracksCheck()->isEnabled());
+
+        // 先在 Tab 2 取消勾选第 1 条运行线（测试后续切换 Tab 1 标签筛选绝不清空 Tab 2 勾选）
+        dlg.tabWidget()->setCurrentIndex(1);
+        QApplication::processEvents();
+        assert(!dlg.timetableAdvancedPanel()->isVisible());
+        assert(dlg.timetablePreviewTable()->rowCount() == 2);
+        dlg.timetablePreviewTable()->item(0, 0)->setCheckState(Qt::Unchecked);
+        QApplication::processEvents();
+        assert(dlg.timetablePreviewTable()->item(0, 0)->checkState() == Qt::Unchecked);
+
+        // 切回 Tab 1 测试多选标签与无标签筛选
+        dlg.tabWidget()->setCurrentIndex(0);
+        QApplication::processEvents();
+        assert(dlg.stationTagFilterButton()->isEnabled());
+        assert(dlg.previewTable()->rowCount() == 3);
+        QMenu* tagMenu = dlg.stationTagFilterMenu();
+        assert(tagMenu != nullptr);
+        QAction* actSub = tagMenu->findChild<QAction*>(QStringLiteral("tagAction_32"));
+        QAction* actUntagged = tagMenu->findChild<QAction*>(QStringLiteral("tagAction_untagged"));
+        QAction* actClear = tagMenu->findChild<QAction*>(QStringLiteral("tagAction_clearAll"));
+        assert(actSub && actSub->text().contains(QStringLiteral("本线会社 / 北支社")));
+        assert(actUntagged && actClear);
+
+        actSub->setChecked(true);
+        QApplication::processEvents();
+        assert(dlg.previewTable()->rowCount() == 1);
+        assert(dlg.stationFilterMatchLabel()->text().contains(QStringLiteral("1 / 3")));
+
+        actUntagged->setChecked(true);
+        QApplication::processEvents();
+        assert(dlg.previewTable()->rowCount() == 2);
+        assert(dlg.stationFilterMatchLabel()->text().contains(QStringLiteral("2 / 3")));
+
+        actClear->trigger();
+        QApplication::processEvents();
+        assert(dlg.previewTable()->rowCount() == 3);
+
+        // 确认 Tab 2 已有勾选状态完全保留
+        dlg.tabWidget()->setCurrentIndex(1);
+        QApplication::processEvents();
+        assert(dlg.timetablePreviewTable()->item(0, 0)->checkState() == Qt::Unchecked);
+
+        // 测试同步模式下「仅选有排班」按钮正常作用（两条均有排班时自动重新全选）
+        for (auto* btn : dlg.findChildren<QPushButton*>()) {
+            if (btn->text() == QStringLiteral("仅选有排班")) {
+                btn->click();
+                break;
+            }
+        }
+        QApplication::processEvents();
+        assert(dlg.currentSyncDiffPlan().timetableItems.size() == 2);
+        for (const auto& ti : dlg.currentSyncDiffPlan().timetableItems) {
+            assert(ti.selected);
+        }
+
+        // 测试前置禁用说明（关闭展开班次 / 关闭时刻表）
+        dlg.expandDispatchesCheck()->setChecked(false);
+        QApplication::processEvents();
+        assert(dlg.timetableDisabledHintLabel()->isVisible());
+        assert(!dlg.operatingDayCombo()->isEnabled());
+        dlg.importTimetablesCheck()->setChecked(false);
+        QApplication::processEvents();
+        assert(dlg.timetableDisabledHintLabel()->isVisible());
+        assert(!dlg.timetablePreviewTable()->isEnabled());
+        dlg.importTimetablesCheck()->setChecked(true);
+        dlg.expandDispatchesCheck()->setChecked(true);
+        QApplication::processEvents();
+
+        // 中途取消不修改工程
+        dlg.reject();
+        assert(bridge.document().railwayNetwork.stations().empty());
+        assert(bridge.document().trains.empty());
+
+        // 3. 无标签存档回退提示 + 名称筛选保留
+        auto untaggedSave = std::make_shared<NimbySaveParseResult>(*taggedSave);
+        for (auto& st : untaggedSave->stations) st.tagIds.clear();
+        NimbySaveSyncDialog dlgUntagged(&bridge, 2, QPointF(0, 0));
+        assert(dlgUntagged.openInSyncDiffMode({}, untaggedSave));
+        assert(!dlgUntagged.stationTagFilterButton()->isEnabled());
+        assert(dlgUntagged.stationFilterMatchLabel()->text().contains(
+            QStringLiteral("当前存档无车站标签")));
+        for (auto* le : dlgUntagged.findChildren<QLineEdit*>()) {
+            if (le->placeholderText().contains(QStringLiteral("按站名"))) {
+                le->setText(QStringLiteral("丙站"));
+                break;
+            }
+        }
+        QApplication::processEvents();
+        assert(dlgUntagged.previewTable()->rowCount() == 1);
+
+        // 4. 首次同步写入 + 无差异空状态 + 中间插站拆分 & 改名属性变更 + 返回保选择 + 单步撤销
+        auto v1Save = std::make_shared<NimbySaveParseResult>();
+        v1Save->saveRelease = "1.19.10";
+        v1Save->verifiedRegistry = true;
+        v1Save->stations = {
+            {"0x2000000010001", "甲站", "甲站", "", false, 14500000.0, 3900000.0, 130.25, 33.0,
+             4, 2, 1, {}},
+            {"0x2000000030001", "丙站", "丙站", "", false, 14508000.0, 3900000.0, 130.33, 33.0,
+             4, 2, 1, {}},
+        };
+        v1Save->trackNodes = {
+            makeTrackNode(0x1000000010001ULL, 14500000.0, 3900000.0, 0, 0x1000000020001ULL, sidA),
+            makeTrackNode(0x1000000020001ULL, 14504000.0, 3900000.0, 0x1000000010001ULL, 0x1000000030001ULL, 0),
+            makeTrackNode(0x1000000030001ULL, 14508000.0, 3900000.0, 0x1000000020001ULL, 0, sidC),
+        };
+        v1Save->builtTrackNodeCount = 3;
+
+        NimbySaveSyncDialog v1Dlg(&bridge, 2, QPointF(0, 0));
+        assert(v1Dlg.openInSyncDiffMode({}, v1Save));
+        v1Dlg.goToStep(NimbySaveImportDialog::StepConfirm);
+        assert(v1Dlg.currentStepIndex() == 2);
+        assert(v1Dlg.diffConfirmTree()->topLevelItemCount() == 4);
+        assert(v1Dlg.acceptImportNow());
+        assert(v1Dlg.currentStepIndex() == 3);
+        assert(v1Dlg.resultSummaryLabel()->text().contains(QStringLiteral("车站")));
+        assert(bridge.document().railwayNetwork.stations().size() == 2);
+        assert(bridge.document().railwayNetwork.sections().size() == 1);
+
+        // 为已有 A—C 区间建一条逻辑 Line，验证区间拆分确认页展示受影响线路名
+        const SectionID secACId = bridge.document().railwayNetwork.sections().begin()->first;
+        const StationID stAId = NimbySaveStationImporter::makeStableStationId("0x2000000010001");
+        const StationID stCId = NimbySaveStationImporter::makeStableStationId("0x2000000030001");
+        Line logicLine;
+        logicLine.id = "line_ac";
+        logicLine.name = "测试本线";
+        logicLine.stationIds = {stAId, stCId};
+        logicLine.sectionIds = {secACId};
+        assert(bridge.execute(
+                   std::make_unique<CreateLineCommand>(logicLine, lid, "#0066CC"), false)
+                   .success);
+
+        // 无差异同步检查：同一存档再次同步 -> 无变更、执行返回 false 且不修改工程
+        {
+            NimbySaveSyncDialog noDiffDlg(&bridge, 2, QPointF(0, 0));
+            assert(noDiffDlg.openInSyncDiffMode({}, v1Save));
+            noDiffDlg.goToStep(NimbySaveImportDialog::StepConfirm);
+            assert(noDiffDlg.currentSyncDiffPlan().totalChangesCount() == 0);
+            assert(!noDiffDlg.acceptImportNow());
+            assert(bridge.document().railwayNetwork.stations().size() == 2);
+        }
+
+        // V2 存档：甲站改名 "新甲站"，并在 A—C 之间插入中间站 "乙中继站"
+        auto v2Save = std::make_shared<NimbySaveParseResult>();
+        v2Save->saveRelease = "1.19.10";
+        v2Save->verifiedRegistry = true;
+        v2Save->stations = {
+            {"0x2000000010001", "新甲站", "新甲站", "", false, 14500000.0, 3900000.0, 130.25, 33.0,
+             4, 2, 1, {}},
+            {"0x2000000020001", "乙中继站", "乙中继站", "", false, 14504000.0, 3900000.0, 130.29, 33.0,
+             4, 2, 1, {}},
+            {"0x2000000030001", "丙站", "丙站", "", false, 14508000.0, 3900000.0, 130.33, 33.0,
+             4, 2, 1, {}},
+        };
+        v2Save->trackNodes = taggedSave->trackNodes;
+        v2Save->builtTrackNodeCount = v2Save->trackNodes.size();
+
+        const std::size_t stBeforeSync = bridge.document().railwayNetwork.stations().size();
+        NimbySaveSyncDialog v2Dlg(&bridge, 2, QPointF(0, 0));
+        assert(v2Dlg.openInSyncDiffMode({}, v2Save));
+        assert(v2Dlg.currentSyncDiffPlan().splitProposalCount == 1);
+        assert(v2Dlg.currentSyncDiffPlan().modifiedStationCount == 1);
+
+        // 进入步骤 3 核对「新增/变更/跳过/需要确认」及区间拆分/改名前后值
+        v2Dlg.goToStep(NimbySaveImportDialog::StepConfirm);
+        assert(v2Dlg.currentStepIndex() == 2);
+        auto* confirmTree = v2Dlg.findChild<QTreeWidget*>(QStringLiteral("confirmDiffTree"));
+        assert(confirmTree && confirmTree == v2Dlg.diffConfirmTree());
+        assert(confirmTree->topLevelItemCount() == 4);
+        const QString treeText = collectTreeText(confirmTree);
+        assert(treeText.contains(QStringLiteral("甲站 → 新甲站")));
+        assert(treeText.contains(QStringLiteral("拆分为")));
+        assert(treeText.contains(QStringLiteral("测试本线")));
+
+        // 返回步骤 2 确认选择完整保留
+        v2Dlg.goToStep(NimbySaveImportDialog::StepSelect);
+        assert(v2Dlg.currentStepIndex() == 1);
+        assert(v2Dlg.currentSyncDiffPlan().splitProposals.front().selected);
+
+        // 回到步骤 3 并执行同步 -> 进入步骤 4 展示结果 -> 单步 undo 完整还原
+        v2Dlg.goToStep(NimbySaveImportDialog::StepConfirm);
+        assert(v2Dlg.acceptImportNow());
+        assert(v2Dlg.currentStepIndex() == 3);
+        assert(v2Dlg.resultSummaryLabel()->text().contains(QStringLiteral("区间拆分迁移 1")));
+        assert(bridge.document().railwayNetwork.stations().size() == 3);
+        assert(bridge.document().railwayNetwork.getStation(stAId)->name == "新甲站");
+        assert(bridge.document().railwayNetwork.getLine("line_ac")->stationIds.size() == 3);
+
+        assert(bridge.undo().success);
+        assert(bridge.document().railwayNetwork.stations().size() == stBeforeSync);
+        assert(bridge.document().railwayNetwork.getStation(stAId)->name == "甲站");
+        assert(bridge.document().railwayNetwork.getLine("line_ac")->stationIds.size() == 2);
+    }
+#endif
+
+    // 5. 若实测九州/四国样本存在，额外冒烟验证真实标签筛选行为与首次分号预览（Free 与 Support 双模式均验证）
+    const QString kyushuSave = QStringLiteral(
+        "src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5");
+    if (QFileInfo::exists(kyushuSave)) {
+        railweave::import::setNimbyZstdSearchHint("src/import/nimbySavesParser/src/libzstd.dll");
+        QtSessionBridge bridge;
+        NimbySaveImportDialog dlg(&bridge, 2, QPointF(0, 0));
+        dlg.show();
+        QApplication::processEvents();
+        QString err;
+        assert(dlg.loadSaveFile(kyushuSave, &err));
+        assert(dlg.currentStepIndex() == 1);
+        assert(!dlg.isSyncDiffMode());
+        assert(!dlg.netAdvancedPanel()->isVisible());
+        assert(dlg.stationTagFilterButton()->isEnabled());
+        assert(dlg.previewTable()->rowCount() == 1562);
+        QAction* actDepot = nullptr;
+        for (QAction* act : dlg.stationTagFilterMenu()->actions()) {
+            if (act && act->isCheckable() &&
+                act->objectName().startsWith(QStringLiteral("tagAction_")) &&
+                act->text().contains(QStringLiteral("基地"))) {
+                actDepot = act;
+                break;
+            }
+        }
+        assert(actDepot != nullptr);
+        actDepot->setChecked(true);
+        QApplication::processEvents();
+        const int depotRows = dlg.previewTable()->rowCount();
+        assert(depotRows > 0 && depotRows < 1562);
+
+        // 首次导入分号预览表与确认页验证
+        assert(dlg.numberingPreviewTable() != nullptr);
+        assert(dlg.numberingPreviewTable()->rowCount() > 0);
+        dlg.goToStep(NimbySaveImportDialog::StepConfirm);
+        QApplication::processEvents();
+        assert(dlg.currentStepIndex() == 2);
+        assert(dlg.diffConfirmTree()->topLevelItemCount() == 4);
+#ifndef NETDIA_SUPPORT_ENABLED
+        assert(dlg.bindAndWatchCheckBox() != nullptr);
+        assert(!dlg.bindAndWatchCheckBox()->isVisible());
+#endif
+    }
+}
+
+#ifdef NETDIA_SUPPORT_ENABLED
+static void testBatchAndSyncNumberingDialogs() {
+    using namespace railweave::import;
+    QtSessionBridge bridge;
+    const auto layout = bridge.activeLayoutId();
+    for (const auto& id : {"nimby_a", "nimby_b"}) {
+        Station station;
+        station.id = station.name = id;
+        assert(bridge.execute(std::make_unique<CreateStationCommand>(
+            station, layout, Point2D{station.id == "nimby_a" ? 0.0 : 200.0, 0.0}), false).success);
+    }
+    Section section;
+    section.id = "ab";
+    section.startStationId = "nimby_a";
+    section.endStationId = "nimby_b";
+    section.sectionNetId = RailwayNetwork::kDefaultNetId;
+    section.direction = SectionDirection::Bidirectional;
+    assert(bridge.execute(std::make_unique<CreateSectionCommand>(section, layout, 0.0), false).success);
+    auto save = std::make_shared<NimbySaveParseResult>();
+    auto& line = save->timetables.lineTimetables.emplace_back();
+    line.name = "测试运行线";
+    line.lineId = "line";
+    line.scheduleId = "source";
+    line.code = "EX";
+    line.cycleSeconds = 660;
+    line.stops = {{"0xa", 0, 60}, {"0xb", 660, 660}};
+    auto& group = save->timetables.operatingGroups.emplace_back();
+    group.scheduleId = "group";
+    auto& entry = group.entries.emplace_back();
+    entry.lineId = line.lineId;
+    entry.timeSeconds = 21600;
+    entry.repeatCount = 2;
+    save->timetables.assignments.push_back({"group", 1, {"line"}});
+    NimbySaveSyncDialog initial(&bridge, 2, QPointF());
+    assert(initial.openInSyncDiffMode({}, save));
+    assert(initial.numberingPreviewTable()->rowCount() == 1);
+    assert(initial.currentNumberingPlan().totalDispatchCount == 2);
+    assert(initial.acceptImportNow());
+
+    auto& doc = bridge.session().mutableDocumentUnchecked();
+    TrainNumberRange range;
+    range.id = "smoke";
+    range.prefix = "ZZ";
+    range.endNumber = 9;
+    doc.trainNumberRanges.emplace(range.id, range);
+    TrainID first, second;
+    for (const auto& [id, tr] : doc.trains) {
+        if (tr.isTemplateOnly) continue;
+        if (tr.baseTimeOffsetSeconds == 21600) first = id;
+        else second = id;
+    }
+    assert(!first.empty() && !second.empty());
+    const auto oldFirst = doc.trains.at(first).trainNumber;
+    const auto oldSecond = doc.trains.at(second).trainNumber;
+    Train outside;
+    outside.id = "outside";
+    outside.trainNumber = "ZZ1";
+    doc.trains.emplace(outside.id, outside);
+    BatchRenumberTrainsDialog batch(&bridge, nullptr, range.id);
+    batch.show();
+    QApplication::processEvents();
+    auto* rows = batch.findChild<QTableWidget*>();
+    auto* sources = batch.findChild<QComboBox*>("batchLine");
+    assert(rows && rows->rowCount() == 3 && sources);
+    sources->setCurrentIndex(sources->findData(QStringLiteral("source")));
+    assert(rows->rowCount() == 2 && rows->item(0, 2)->text() == "ZZ2");
+    rows->item(0, 0)->setCheckState(Qt::Unchecked);
+    assert(rows->item(0, 2)->text() == QtSessionBridge::toQString(oldFirst));
+    assert(rows->item(1, 2)->text() == "ZZ2");
+    auto* buttons = batch.findChild<QDialogButtonBox*>();
+    QTimer::singleShot(0, &batch, [] {
+        auto* info = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        assert(info && info->icon() == QMessageBox::Information);
+        info->accept();
+    });
+    for (auto* button : buttons->buttons())
+        if (buttons->buttonRole(button) == QDialogButtonBox::AcceptRole) button->click();
+    assert(batch.result() == QDialog::Accepted);
+    assert(doc.trains.at(first).trainNumber == oldFirst && doc.trains.at(second).trainNumber == "ZZ2");
+    assert(bridge.undo().success && doc.trains.at(second).trainNumber == oldSecond);
+
+    auto duplicate = doc.trains.at(first);
+    duplicate.id = "tied";
+    duplicate.trainNumber = "ZZ9";
+    duplicate.schedule.id = "sched_tied";
+    doc.trains.emplace(duplicate.id, duplicate);
+    NimbySaveSyncDialog sync(&bridge, 2, QPointF());
+    assert(sync.openInSyncDiffMode({}, save));
+    sync.tabWidget()->setCurrentIndex(1);
+    sync.show();
+    QApplication::processEvents();
+    assert(sync.timetablePreviewTable()->columnCount() == 8);
+    auto* ties = sync.findChild<QTableWidget*>("syncAmbiguities");
+    assert(ties && ties->isVisible() && ties->rowCount() == 1);
+    assert(sync.numberingPreviewTable()->item(0, 4)->text() == "1 / 0 / 1");
+    auto* choice = qobject_cast<QComboBox*>(ties->cellWidget(0, 2));
+    assert(choice && choice->count() == 4);
+    choice->setCurrentIndex(choice->findData(QStringLiteral("tied")));
+    assert(sync.currentNumberingPlan().issues.empty());
+    assert(sync.numberingPreviewTable()->item(0, 4)->text() == "2 / 0 / 0");
+    assert(sync.acceptImportNow());
+    assert(!doc.trains.count(first) && doc.trains.at("tied").trainNumber == "ZZ9");
+    assert(bridge.undo().success && doc.trains.count(first));
+}
+#endif
 
 static void testParallelStationShapes() {
     QtSessionBridge bridge;
@@ -1082,6 +1596,9 @@ int main(int argc, char* argv[]) {
     testCrossingOverpassCasing();
     testSignalBoxSeamlessJunction();
     testCrossSectionParallelAvoidance();
+#ifdef NETDIA_SUPPORT_ENABLED
+    testBatchAndSyncNumberingDialogs();
+#endif
     testParallelStationShapes();
     testStationReachHighlight();
     testTrackRendering();
@@ -1151,6 +1668,8 @@ int main(int argc, char* argv[]) {
 
     // 6. 保存并在新 MainWindow 中重新打开，校验图元恢复一致
     const fs::path tempDir = fs::temp_directory_path() / "railweave_phase2_gui_smoke";
+    testNimbyImportWizardStage13(tempDir);
+
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
     const QString projPath = QtSessionBridge::toQString((tempDir / "gui_smoke.ndproj").string());
@@ -3132,6 +3651,18 @@ int main(int argc, char* argv[]) {
         assert(wUi.importNimbyStationsAction()->text() ==
                QStringLiteral("导入NimbyRails存档..."));
         {
+            const auto oldRanges = bu->document().trainNumberRanges.size();
+            const auto oldTrains = bu->document().trains.size();
+            auto acceptNumeric = [] {
+                auto* modal = QApplication::activeModalWidget();
+                assert(modal);
+                modal->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+            };
+            TrainNumberRange numeric, edited;
+            numeric.id = "gui-numeric";
+            QTimer::singleShot(0, acceptNumeric);
+            assert(TrainNumberRangeDialog::editRange(&wUi, bu->document(), true, numeric, edited));
+            assert(edited.prefix.empty() && !edited.parentRangeId);
             NimbySaveImportDialog nimbyDlg(bu, su->defaultNewStationLevel(), QPointF(0.0, 0.0),
                                            &wUi);
             assert(nimbyDlg.windowTitle() == QStringLiteral("导入NimbyRails存档"));
@@ -3208,6 +3739,27 @@ int main(int argc, char* argv[]) {
                 nimbyDlg.includePlannedTracksCheck()->setChecked(false);
                 QApplication::processEvents();
                 assert(nimbyDlg.currentPlan().plannedNewSectionPairCount == builtPairs);
+                auto* table = nimbyDlg.numberingPreviewTable();
+                assert(table && table->columnCount() == 9 && table->rowCount() > 0);
+                int row = 0;
+                while (row < table->rowCount() && table->item(row, 8)->text().isEmpty()) ++row;
+                assert(row < table->rowCount());
+                const auto key = QtSessionBridge::fromQString(table->item(row, 0)->data(Qt::UserRole).toString());
+                const auto& numbers = nimbyDlg.currentNumberingPlan().legs.at(key).orderedPreviewNumbers;
+                assert(!numbers.empty() && table->item(row, 8)->text().startsWith(
+                    QtSessionBridge::toQString(numbers.front())));
+                table->selectRow(row);
+                for (auto* button : nimbyDlg.findChildren<QPushButton*>()) {
+                    if (button->text() != QStringLiteral("就地新建号段...")) continue;
+                    QTimer::singleShot(0, acceptNumeric);
+                    button->click();
+                    break;
+                }
+                assert(nimbyDlg.currentNumberingPlan().pendingNewRanges.size() == 1);
+                assert(table->item(row, 8)->text().startsWith("1"));
+                nimbyDlg.reject();
+                assert(bu->document().trainNumberRanges.size() == oldRanges);
+                assert(bu->document().trains.size() == oldTrains);
             }
         }
 
@@ -3361,21 +3913,33 @@ int main(int argc, char* argv[]) {
         }
     }
 
+#ifdef NETDIA_SUPPORT_ENABLED
     // 19. Stage 8 M3: 后台目录监听、顶部非侵入横幅与增量差异同步 UI 完整闭环
     {
+        assert(isSupportEditionEnabled());
+        assert(isTemplateTrainManualUiEnabled());
+
         MainWindow wSync;
         wSync.resize(1360, 860);
         wSync.show();
         QApplication::processEvents();
 
+        auto* watcher = qobject_cast<NimbySaveWatcher*>(wSync.nimbySaveWatcher());
         assert(wSync.nimbySyncBanner() != nullptr);
         assert(!wSync.nimbySyncBanner()->isVisible());
         assert(wSync.nimbySyncBannerLabel() != nullptr);
-        assert(wSync.nimbySaveWatcher() != nullptr);
-        assert(!wSync.nimbySaveWatcher()->isWatching());
+        assert(watcher != nullptr);
+        assert(!watcher->isWatching());
         assert(wSync.bindNimbySaveAction() != nullptr);
+        assert(wSync.bindNimbySaveAction()->isVisible());
         assert(wSync.checkNimbySyncAction() != nullptr);
+        assert(wSync.checkNimbySyncAction()->isVisible());
+        assert(wSync.exportNimbySaveAction() != nullptr);
+        assert(wSync.exportNimbySaveAction()->isVisible());
+        assert(wSync.meetingAnalysisAction() != nullptr);
+        assert(wSync.meetingAnalysisAction()->isVisible());
         assert(wSync.importNimbyStationsAction() != nullptr);
+        assert(wSync.importNimbyStationsAction()->isVisible());
         assert(wSync.importNimbyStationsAction()->text() ==
                QStringLiteral("导入NimbyRails存档..."));
 
@@ -3397,8 +3961,8 @@ int main(int argc, char* argv[]) {
                        .success);
             QApplication::processEvents();
 
-            assert(wSync.nimbySaveWatcher()->isWatching());
-            wSync.nimbySaveWatcher()->setDebounceMs(100);
+            assert(watcher->isWatching());
+            watcher->setDebounceMs(100);
 
             // 模拟游戏写盘：先写 .tmp 再 rename 替换为目标 .nimbyrails5
             QFile::remove(tmpSaveQ);
@@ -3429,8 +3993,8 @@ int main(int argc, char* argv[]) {
             assert(wSync.nimbySyncBanner()->isVisible());
 
             // 以差异同步模式打开对话框（复用后台预解析结果）
-            NimbySaveImportDialog diffDlg(wSync.bridge(), wSync.scene()->defaultNewStationLevel(),
-                                          QPointF(0.0, 0.0), &wSync);
+            NimbySaveSyncDialog diffDlg(wSync.bridge(), wSync.scene()->defaultNewStationLevel(),
+                                        QPointF(0.0, 0.0), &wSync);
             QString diffErr;
             assert(diffDlg.openInSyncDiffMode(targetSaveQ, wSync.pendingNimbyParsedSave(), &diffErr));
             assert(diffDlg.isSyncDiffMode());
@@ -3463,7 +4027,7 @@ int main(int argc, char* argv[]) {
             assert(wSync.bridge()->document().nimbySyncBinding.lastSyncFingerprint ==
                    "old_fp_placeholder");
 
-            wSync.nimbySaveWatcher()->stopWatching();
+            watcher->stopWatching();
             fs::remove_all(watchDir);
         }
     }
@@ -3684,6 +4248,26 @@ int main(int argc, char* argv[]) {
             fs::remove_all(exportDir);
         }
     }
+#else
+    // Free 模式专项验证：扩展未注册、Support 菜单入口与监听服务隐藏、Free 单向导入入口保留
+    {
+        assert(!isSupportEditionEnabled());
+        assert(!isTemplateTrainManualUiEnabled());
+        MainWindow wFree;
+        wFree.resize(1360, 860);
+        wFree.show();
+        QApplication::processEvents();
+
+        assert(wFree.importNimbyStationsAction() != nullptr);
+        assert(wFree.importNimbyStationsAction()->isVisible());
+        assert(wFree.bindNimbySaveAction() != nullptr && !wFree.bindNimbySaveAction()->isVisible());
+        assert(wFree.checkNimbySyncAction() != nullptr && !wFree.checkNimbySyncAction()->isVisible());
+        assert(wFree.exportNimbySaveAction() != nullptr && !wFree.exportNimbySaveAction()->isVisible());
+        assert(wFree.meetingAnalysisAction() != nullptr && !wFree.meetingAnalysisAction()->isVisible());
+        assert(wFree.nimbySaveWatcher() == nullptr);
+        assert(wFree.nimbySyncBanner() != nullptr && !wFree.nimbySyncBanner()->isVisible());
+    }
+#endif
 
     // L1 性能优化 波次 1 回归与零整图重建验证：线路隐藏/恢复、高亮切换、清空高亮、列表点击选站均不触发 rebuildFromActiveLayout()
     {
@@ -4032,6 +4616,8 @@ int main(int argc, char* argv[]) {
         assert(visibleBadgeCount > 0);
         assert(avgRefreshMs < 100.0);
     }
+
+    testNimbyImportWizardStage13(tempDir);
 
     fs::remove_all(tempDir);
     std::cout << "Phase 2 GUI smoke test passed!\n";

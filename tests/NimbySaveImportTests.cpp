@@ -5,7 +5,9 @@
 #include "core/Validation.h"
 #include "import/NimbyRouteRemapper.h"
 #include "import/NimbySaveStationImporter.h"
-#include "import/NimbySaveSyncDiff.h"
+#ifdef NETDIA_SUPPORT_ENABLED
+#include "support/import/NimbySaveSyncDiff.h"
+#endif
 #include "import/NimbyZstdCodec.h"
 
 #include <algorithm>
@@ -1236,6 +1238,7 @@ void testYJunctionSignalBoxAndInterlocking() {
     assert(session.execute(std::move(cmd), false).success);
     check();
     assert(session.undo().success && session.document().railwayNetwork.stations().empty());
+#ifdef NETDIA_SUPPORT_ENABLED
     NimbyTimetableImportOptions tt;
     tt.importTimetables = false;
     auto sync = [&] {
@@ -1252,6 +1255,7 @@ void testYJunctionSignalBoxAndInterlocking() {
     sync();
     assert(session.document().railwayNetwork.getStation(hub)->forbiddenTransitions ==
            edited.forbiddenTransitions);
+#endif
 }
 
 void testNearbyIndependentStationNotAbsorbed() {
@@ -1554,6 +1558,68 @@ void testStaggeredShinkansenFlyingJunctionMergesToDoubleTrack() {
     assert(plan.plannedNewSectionEntityCount == 6);
 }
 
+void testNumberingPlan() {
+    ProjectDocument doc;
+    TrainNumberRange r;
+    r.id = "test";
+    r.prefix = "T";
+    r.startNumber = 1001;
+    r.endNumber = 1019;
+    doc.trainNumberRanges[r.id] = r;
+    doc.trains["template"].isTemplateOnly = true;
+    doc.trains["template"].trainNumber = "T1001";
+    doc.trains["run"].trainNumber = "T1007";
+    doc.trains["run"].isTemplateOnly = false;
+    NimbyTimetableImportPlan tt;
+    NimbyPlannedTimetableLine line;
+    line.selectedForImport = line.routeValid = line.hasSimulatedTimings = true;
+    line.scheduleId = "A";
+    line.legs.resize(1);
+    line.legs[0].plannedDispatches = {{90000,"g",2}, {28800,"g"}, {21600,"g"},
+                                     {84600,"g"}, {25200,"g"}, {90000,"g",1}};
+    tt.items.push_back(line);
+    line.scheduleId = "B";
+    line.legs[0].plannedDispatches.resize(2);
+    tt.items.push_back(line);
+    tt.selectedLineCount = 2;
+    NimbyNumberingConfigSet config;
+    auto& rule = config.ruleByLegKey["A#0"];
+    rule.mode = NimbyLegNumberingMode::UseExistingRange;
+    rule.rangeId = r.id;
+    rule.parity = TrainNumberParity::Odd;
+    config.ruleByLegKey["B#0"] = rule;
+    auto build = [&] { return buildTimetableNumberingPlan(doc, tt, {}, config); };
+    auto plan = build();
+    const auto& a = plan.legs.at("A#0");
+    assert((a.orderedPreviewNumbers == std::vector<std::string>{
+        "T1001","T1003","T1005","T1009","T1011","T1013"}));
+    assert((a.assignedNumbersByDispatchIdx == std::vector<std::string>{
+        "T1013","T1005","T1001","T1009","T1003","T1011"}));
+    assert(a.remainingCapacity == 3);
+    assert(plan.legs.at("B#0").remainingCapacity == 1);
+    assert(plan.legs.at("B#0").orderedPreviewNumbers.front() == "T1015");
+    assert(validateNumberingPlanBeforeCommit(doc, plan).ok);
+    doc.trains["other"] = doc.trains["run"];
+    doc.trains["other"].trainNumber = "T1003";
+    auto conflict = validateNumberingPlanBeforeCommit(doc, plan);
+    assert(!conflict.ok && conflict.occupiedNumbers.at(0) == "T1003");
+    assert(conflict.affectedLegKeys.at(0) == "A#0");
+    doc.trains.erase("other");
+    doc.trainNumberRanges[r.id].endNumber = 1015;
+    assert(!validateNumberingPlanBeforeCommit(doc, plan).ok);
+    auto shortPlan = build();
+    assert(shortPlan.totalShortageCount == 1);
+    assert(shortPlan.legs.at("B#0").remainingCapacity == 0);
+    assert(!validateNumberingPlanBeforeCommit(doc, shortPlan).ok);
+    config.ruleByLegKey["B#0"].excludeFromImport = true;
+    assert(validateNumberingPlanBeforeCommit(doc, build()).ok);
+    assert(scanTrainNumbers(r, {}, 2, TrainNumberParity::Even, 2).shortageCount == 2);
+    rule.mode = NimbyLegNumberingMode::AutoSequential;
+    rule.autoPrefix = "X";
+    rule.autoZeroPadWidth = 3;
+    assert(build().legs.at("A#0").orderedPreviewNumbers.at(1) == "X003");
+}
+
 void testSyntheticTimetableTurnbackSplitAndDispatchExpansion() {
     ProjectSession session;
     const LayoutID layId = session.activeLayoutId();
@@ -1713,6 +1779,57 @@ void testSyntheticTimetableTurnbackSplitAndDispatchExpansion() {
     assert(session.undo().success);
     assert(session.document().trains.empty());
     assert(session.document().trainTypes.size() == initTypes);
+
+    {
+        const auto before = session.document().trainNumberRanges.size();
+        TrainNumberRange parent;
+        parent.id = "numeric-parent";
+        parent.defaultTrainTypeId = session.document().trainTypes.begin()->first;
+        TrainNumberRange child;
+        child.id = "numeric-child";
+        child.parentRangeId = parent.id;
+        child.endNumber = 8;
+        NimbyNumberingConfigSet config;
+        config.pendingNewRanges = {child, parent};
+        auto shuffled = plan;
+        auto& line = shuffled.items.front();
+        std::reverse(line.legs[0].plannedDispatches.begin(), line.legs[0].plannedDispatches.end());
+        for (const auto& leg : line.legs) {
+            auto& rule = config.ruleByLegKey[numberingKey(line, leg)];
+            rule.mode = NimbyLegNumberingMode::CreateNewRange;
+            rule.rangeId = child.id;
+            rule.directionGroupLabel = "组";
+        }
+        auto preview = buildTimetableNumberingPlan(session.document(), shuffled, opts, config);
+        assert(preview.totalDispatchCount == 8 && preview.issues.empty());
+        assert(preview.legs.at(numberingKey(line, line.legs[0])).effectiveTypeId == parent.defaultTrainTypeId);
+        assert(preview.legs.at(numberingKey(line, line.legs[1])).remainingCapacity == 0);
+        auto macro = std::make_unique<MacroCommand>("numbered import");
+        NimbySaveTimetableImporter::appendImportCommands(session.document(), shuffled, opts,
+            *macro, nullptr, nullptr, nullptr, &preview);
+        assert(session.execute(std::move(macro), false).success);
+        assert(session.document().trainNumberRanges.size() == before + 2);
+        int checked = 0;
+        for (const auto& [id, train] : session.document().trains) {
+            if (train.isTemplateOnly) continue;
+            assert(train.nimbySource);
+            const auto& src = *train.nimbySource;
+            assert(src.scheduleId == line.scheduleId && src.lineId == line.lineId);
+            const auto& leg = line.legs.at(src.legIndex);
+            const auto& p = preview.legs.at(numberingKey(line, leg));
+            auto it = std::find_if(leg.plannedDispatches.begin(), leg.plannedDispatches.end(),
+                [&](const auto& d) { return d.dispatchIndex == src.dispatchIndex; });
+            assert(it != leg.plannedDispatches.end() && it->operatingGroupId == src.operatingGroupId);
+            assert(train.trainNumber == p.assignedNumbersByDispatchIdx.at(it - leg.plannedDispatches.begin()));
+            assert(train.trainName == line.name + " (" + std::to_string(src.legIndex + 1) + ")");
+            assert(train.directionLabel == "组");
+            ++checked;
+        }
+        assert(checked == 8);
+        assert(session.undo().success);
+        assert(session.document().trains.empty());
+        assert(session.document().trainNumberRanges.size() == before);
+    }
 
     // 验证手动勾选全 0 线时仅导为空时刻骨架模板（首站 00:00，其余停站到发留空，且零阻塞校验错误）
     std::unordered_map<std::string, bool> manualZeroSel{
@@ -1917,6 +2034,222 @@ void performInitialM2FullImport(ProjectSession& session,
         ProjectValidator::validateAll(session.document(), false)));
 }
 
+#ifdef NETDIA_SUPPORT_ENABLED
+void testSyncPreservesNumbersAndResolvesTies() {
+    ProjectSession session;
+    const auto layout = session.activeLayoutId();
+    NimbyStationImportOptions stations;
+    stations.importTrackSections = true;
+    stations.autoCreateSignalBoxes = false;
+    auto save = makeSyntheticM2Save(false, false, true, false, true);
+    auto& group = save.timetables.operatingGroups.front();
+    save.timetables.assignments.front().trainCount = 1;
+    group.entries.clear();
+    auto add = [&](int64_t time, int64_t order) {
+        NimbyRawOperatingEntry entry;
+        entry.lineId = save.timetables.lineTimetables.front().lineId;
+        entry.timeSeconds = time;
+        entry.orderId = order;
+        group.entries.push_back(entry);
+    };
+    add(21600, 1);
+    add(25200, 2);
+    add(28800, 3);
+    add(90000, 4);
+    performInitialM2FullImport(session, save, stations, {});
+    auto& doc = session.mutableDocumentUnchecked();
+    TrainNumberRange range;
+    range.id = "test-sync";
+    range.prefix = "T";
+    range.startNumber = 1001;
+    range.endNumber = 1011;
+    doc.trainNumberRanges.clear();
+    doc.trainNumberRanges.emplace(range.id, range);
+    std::map<int64_t, std::string> numbers{
+        {21600, "T1001"}, {25200, "T1003"}, {28800, "T1005"}, {90000, "T1011"}};
+    std::map<int64_t, TrainID> ids;
+    for (auto& [id, train] : doc.trains) {
+        if (train.isTemplateOnly) continue;
+        ids[train.baseTimeOffsetSeconds] = id;
+        train.formation = "手工备注";
+        train.trainNumber = numbers.at(train.baseTimeOffsetSeconds);
+    }
+    assert(ids.size() == 4);
+    add(23400, 5);
+    group.entries[3].timeSeconds += 120;
+    auto build = [&] { return NimbySaveSyncDiff::buildSyncDiffPlan(doc, layout, save, stations); };
+    auto command = [&](const NimbySyncDiffPlan& plan) {
+        return NimbySaveSyncDiff::buildIncrementalSyncCommand(doc, layout, plan, stations);
+    };
+    auto plan = build();
+    assert(plan.modifiedLineCount == 1 && plan.numberingPlan.issues.empty());
+    const auto& diff = plan.timetableItems.front();
+    assert(diff.preservedCount == 4 && diff.newDispatchCount == 1 && diff.removedDispatchCount == 0);
+    assert(diff.dispatchMatches.at(1).newDepartureSec == 23400);
+    assert(diff.dispatchMatches.at(1).assignedTrainNumber == "T1007");
+    assert(session.execute(command(plan), false).success);
+    assert(doc.trains.size() == 6);
+    for (const auto& [time, id] : ids) {
+        const auto& tr = doc.trains.at(id);
+        assert(tr.trainNumber == numbers.at(time) && tr.formation == "手工备注");
+        assert(tr.baseTimeOffsetSeconds == (time == 90000 ? 90120 : time));
+        assert(tr.nimbySource->importedFirstDeparture == ServiceTime(tr.baseTimeOffsetSeconds));
+    }
+    assert(doc.trains.at(ids.at(90000)).nimbySource->dispatchIndex == 4);
+    assert(std::count_if(doc.trains.begin(), doc.trains.end(), [](const auto& pair) {
+        return pair.second.baseTimeOffsetSeconds == 23400 && pair.second.trainNumber == "T1007";
+    }) == 1);
+    auto repeat = build();
+    assert(repeat.modifiedLineCount == 0 && repeat.addedLineCount == 0);
+    auto again = command(repeat);
+    assert(again && again->execute(doc).success);
+    assert(doc.trains.size() == 6 && doc.trains.at(ids.at(25200)).trainNumber == "T1003");
+    assert(again->undo(doc).success);
+    assert(session.undo().success && doc.trains.size() == 5);
+    for (const auto& [time, id] : ids) {
+        assert(doc.trains.at(id).trainNumber == numbers.at(time));
+        assert(doc.trains.at(id).baseTimeOffsetSeconds == time);
+    }
+
+    doc.trainNumberRanges.at(range.id).endNumber = 1005;
+    auto shortPlan = build();
+    assert(shortPlan.numberingPlan.totalShortageCount == 1 && !command(shortPlan));
+    doc.trainNumberRanges.at(range.id).endNumber = 1011;
+    auto duplicate = doc.trains.at(ids.at(21600));
+    duplicate.id = "duplicate";
+    duplicate.schedule.id = "duplicate_schedule";
+    duplicate.trainNumber = "T1009";
+    doc.trains.emplace(duplicate.id, duplicate);
+    auto tied = build();
+    auto& item = tied.timetableItems.front();
+    assert(item.ambiguousCount == 1 && !command(tied));
+    const auto key = item.dispatchMatches.at(0).matchKey;
+    assert(item.dispatchMatches.at(0).candidateExistingTrains.size() == 2);
+    auto& choices = tied.numberingOptions.ambiguousResolutions;
+    choices[key] = duplicate.id;
+    NimbySaveSyncDiff::refreshDispatchPlan(doc, tied);
+    assert(item.ambiguousCount == 0 && item.dispatchMatches.at(0).assignedTrainNumber == "T1009");
+    assert(session.execute(command(tied), false).success);
+    assert(!doc.trains.count(ids.at(21600)) && doc.trains.at(duplicate.id).trainNumber == "T1009");
+    assert(session.undo().success);
+    choices[key] = "";
+    NimbySaveSyncDiff::refreshDispatchPlan(doc, tied);
+    assert(item.newDispatchCount == 2 && item.removedDispatchCount == 2);
+    assert(session.execute(command(tied), false).success);
+    assert(!doc.trains.count(ids.at(21600)) && !doc.trains.count(duplicate.id));
+    assert(session.undo().success);
+
+    auto& dispatches = tied.timetablePlan.items.front().legs.front().plannedDispatches;
+    dispatches.push_back(dispatches.front());
+    choices[key] = duplicate.id;
+    NimbySaveSyncDiff::refreshDispatchPlan(doc, tied);
+    choices[item.dispatchMatches.back().matchKey] = duplicate.id;
+    NimbySaveSyncDiff::refreshDispatchPlan(doc, tied);
+    assert(item.ambiguousCount == 0 && !tied.numberingPlan.issues.empty() && !command(tied));
+    item.selected = false;
+    assert(command(tied));
+
+    // 无来源元数据时，通过基底定位行程，仅复用基线一致的班次。
+    doc.trains.erase(duplicate.id);
+    doc.trains.at(ids.at(25200)).nimbySource.reset();
+    doc.trains.at(ids.at(28800)).nimbySource.reset();
+    doc.trains.at(ids.at(28800)).baseTimeOffsetSeconds = 31000;
+    auto legacy = build();
+    const auto& legacyItem = legacy.timetableItems.front();
+    assert(legacyItem.dispatchMatches.at(2).matchedTrainId == ids.at(25200));
+    assert(legacyItem.dispatchMatches.at(3).state == NimbyDispatchMatchState::NewDispatch);
+    assert(legacyItem.removedTrainIds == std::vector<TrainID>{ids.at(28800)});
+}
+
+void testSyncUniqueNeighbourBoundary() {
+    ProjectSession session;
+    NimbyStationImportOptions st;
+    st.importTrackSections = true;
+    st.autoCreateSignalBoxes = false;
+    auto save = makeSyntheticM2Save(false, false, true, false, true);
+    save.timetables.assignments.front().trainCount = 1;
+    performInitialM2FullImport(session, save, st, {});
+    const auto& doc = session.document();
+    auto& entry = save.timetables.operatingGroups.front().entries.front();
+    entry.timeSeconds += 329; // 660 秒间隔，严格小于一半才保留
+    auto nearPlan = NimbySaveSyncDiff::buildSyncDiffPlan(doc, session.activeLayoutId(), save, st);
+    assert(nearPlan.timetableItems.front().preservedCount == 2);
+    assert(nearPlan.timetableItems.front().dispatchMatches.front().matchReason == "排班指令+近邻时刻唯一匹配");
+    ++entry.timeSeconds;
+    auto boundary = NimbySaveSyncDiff::buildSyncDiffPlan(doc, session.activeLayoutId(), save, st);
+    assert(boundary.timetableItems.front().ambiguousCount == 2);
+    for (const auto& e : boundary.timetableItems.front().dispatchMatches)
+        assert(e.candidateExistingTrains.size() == 2);
+}
+#endif
+
+void testBatchRenumberOnlyChangesNumber() {
+    ProjectSession session;
+    NimbyStationImportOptions st;
+    st.importTrackSections = true;
+    st.autoCreateSignalBoxes = false;
+    performInitialM2FullImport(session, makeSyntheticM2Save(false, false, false, false, false), st, {});
+    auto& doc = session.mutableDocumentUnchecked();
+    auto firstIt = std::find_if(doc.trains.begin(), doc.trains.end(), [](const auto& pair) {
+        return !pair.second.isTemplateOnly && pair.second.baseTimeOffsetSeconds == 21600;
+    });
+    assert(firstIt != doc.trains.end());
+    const auto& first = *firstIt;
+    Line line;
+    line.id = line.name = "batch";
+    for (const auto& occ : first.second.route.occurrences) line.stationIds.push_back(occ.stationId);
+    line.sectionIds = first.second.route.sectionIds;
+    assert(doc.railwayNetwork.addLine(line).success);
+    BatchRenumberFilter filter;
+    filter.lineId = line.id;
+    filter.trainTypeId = first.second.trainTypeId;
+    filter.directionLabel = first.second.directionLabel;
+    filter.nimbyScheduleId = first.second.nimbySource->scheduleId;
+    filter.excludedTrainIds.insert(first.first);
+    doc.trainNumberRanges.clear();
+    TrainNumberRange range;
+    range.id = "target";
+    range.prefix = "X";
+    range.startNumber = 1;
+    range.endNumber = 11;
+    doc.trainNumberRanges.emplace(range.id, range);
+    for (auto& [id, tr] : doc.trains) {
+        if (tr.isTemplateOnly) tr.trainNumber = "X1";
+        else if (id == first.first) tr.trainNumber = "X3";
+        else if (tr.trainTypeId != first.second.trainTypeId) tr.trainNumber = "X5";
+    }
+    BatchRenumberOptions opts;
+    opts.numberRangeId = range.id;
+    opts.parity = TrainNumberParity::Odd;
+    auto plan = buildBatchRenumberPlan(doc, filter, opts);
+    assert(!plan.hasBlockingIssues() && plan.eligibleCount == 3 && plan.excludedCount == 1);
+    assert(plan.changedCount == 3 && plan.remainingCapacity == 1);
+    assert(plan.items.at(0).excluded && plan.items.at(0).newTrainNumber == "X3");
+    assert(plan.items.at(1).newTrainNumber == "X1" && plan.items.at(2).newTrainNumber == "X7");
+    assert(plan.items.at(3).newTrainNumber == "X9");
+    auto invalid = plan;
+    invalid.items.at(1).newTrainNumber = "X3";
+    assert(!buildBatchRenumberCommand(doc, invalid).success);
+    invalid.items.at(1).newTrainNumber = "X7";
+    assert(!buildBatchRenumberCommand(doc, invalid).success);
+    opts.stepOverride = 4;
+    auto shortage = buildBatchRenumberPlan(doc, filter, opts);
+    assert(shortage.shortageCount == 1 && !buildBatchRenumberCommand(doc, shortage).success);
+    auto serialize = [](const ProjectDocument& project) {
+        auto result = railweave::persistence::ProjectWriter::serializeToString(project);
+        assert(result.success);
+        return result.value;
+    };
+    const auto before = serialize(doc);
+    auto expected = doc;
+    for (const auto& row : plan.items) expected.trains.at(row.trainId).trainNumber = row.newTrainNumber;
+    auto cmd = buildBatchRenumberCommand(doc, plan);
+    assert(cmd.success && session.execute(std::move(cmd.value), false).success);
+    assert(serialize(doc) == serialize(expected));
+    for (const auto& [id, tr] : doc.trains) assert(tr.nimbySource == expected.trains.at(id).nimbySource);
+    assert(session.undo().success && serialize(doc) == before);
+}
+
 void testM2FullImportPopulatesNimbySourceAndBaselines() {
     ProjectSession session;
     NimbyStationImportOptions stOpts;
@@ -1974,6 +2307,7 @@ void testM2FullImportPopulatesNimbySourceAndBaselines() {
     assert(line1DispatchIndices.size() == 4);
 }
 
+#ifdef NETDIA_SUPPORT_ENABLED
 void testM2SecondSyncProducesZeroDuplicates() {
     ProjectSession session;
     NimbyStationImportOptions stOpts;
@@ -2392,6 +2726,7 @@ void testM2SingleStepUndoRestoresFullState() {
     assert(!ProjectValidator::hasBlockingErrors(
         ProjectValidator::validateAll(session.document(), false)));
 }
+#endif
 
 void testM2ZstdCodecRoundTripHeaderAndFingerprint() {
     // 1. Zstd 压缩/解压往返一致（常规载荷 + 空载荷）
@@ -3084,6 +3419,7 @@ void testMultiTrackTimetableCorridorRemapping() {
         assertLineAllOnNet("0x6000000500001", "nimby_net_2");
     }
 
+#ifdef NETDIA_SUPPORT_ENABLED
     // 2. 经由 NimbySaveSyncDiff 增量同步（含预览/实际 SectionID 偏移重映射）后，快车仍稳定保留在 nimby_net_2
     {
         auto makeTrack = [](uint64_t tid, double mx, double my, uint64_t cA, uint64_t cB,
@@ -3223,6 +3559,7 @@ void testMultiTrackTimetableCorridorRemapping() {
         assert(!ProjectValidator::hasBlockingErrors(
             ProjectValidator::validateAll(session.document(), false)));
     }
+#endif
 }
 
 void testPhysicalApproachDeterminesAllowedExit() {
@@ -3267,9 +3604,89 @@ void testPhysicalApproachDeterminesAllowedExit() {
     assert(route({30}) == detour);
 }
 
+void testStationTagParsingAndReadOnlySave() {
+#ifdef RAILWEAVE_NIMBY_TEST_SAVE
+    const fs::path kyushuPath = fs::u8path(RAILWEAVE_NIMBY_TEST_SAVE);
+    std::string hint;
+#ifdef RAILWEAVE_NIMBY_ZSTD_HINT
+    hint = RAILWEAVE_NIMBY_ZSTD_HINT;
+#endif
+    if (fs::exists(kyushuPath)) {
+        std::string fpBefore, fpAfter, fpErr;
+        assert(computeSaveFileFingerprint(RAILWEAVE_NIMBY_TEST_SAVE, fpBefore, fpErr));
+        const auto parsed = NimbySaveStationImporter::parseSaveFile(RAILWEAVE_NIMBY_TEST_SAVE, hint);
+        assert(parsed.success);
+        assert(computeSaveFileFingerprint(RAILWEAVE_NIMBY_TEST_SAVE, fpAfter, fpErr));
+        assert(fpBefore == fpAfter);
+
+        assert(!parsed.value.tags.empty());
+        std::unordered_map<uint64_t, const NimbyRawTag*> tagById;
+        bool hasHierarchy = false;
+        bool hasKyushuRoot = false;
+        bool hasDepotTag = false;
+        for (const auto& tag : parsed.value.tags) {
+            assert(tag.id > 0 && !tag.name.empty());
+            tagById.emplace(tag.id, &tag);
+            if (tag.parentId != 0) hasHierarchy = true;
+            if (tag.id == 0x2711ULL && tag.name.find("九州") != std::string::npos) {
+                hasKyushuRoot = true;
+            }
+            if (tag.id == 0x2713ULL && tag.name.find("基地") != std::string::npos) {
+                hasDepotTag = true;
+            }
+        }
+        assert(hasHierarchy);
+        assert(hasKyushuRoot);
+        assert(hasDepotTag);
+
+        assert(parsed.value.stations.size() == 1562);
+        std::size_t missingTagRefs = 0;
+        for (const auto& st : parsed.value.stations) {
+            assert(!st.tagIds.empty());
+            for (uint64_t tid : st.tagIds) {
+                if (tagById.count(tid) == 0) {
+                    ++missingTagRefs;
+                }
+            }
+        }
+        assert(missingTagRefs == 0);
+
+        ProjectSession session;
+        const auto plan = NimbySaveStationImporter::buildImportPlan(
+            session.document(), session.activeLayoutId(), parsed.value.stations);
+        assert(plan.items.size() == parsed.value.stations.size());
+        for (const auto& item : plan.items) {
+            assert(item.tagIds == parsed.value.stations[item.rawIndex].tagIds);
+        }
+        std::cout << "[Tags Kyushu] tags=" << parsed.value.tags.size()
+                  << " stations=" << parsed.value.stations.size()
+                  << " missingRefs=" << missingTagRefs << "\n";
+    }
+
+    const fs::path shikokuPath = kyushuPath.parent_path() / fs::u8path("JR四国.nimbyrails5");
+    if (fs::exists(shikokuPath)) {
+        const std::string shikokuUtf8 = shikokuPath.u8string();
+        std::string fpBefore, fpAfter, fpErr;
+        assert(computeSaveFileFingerprint(shikokuUtf8, fpBefore, fpErr));
+        const auto parsed = NimbySaveStationImporter::parseSaveFile(shikokuUtf8, hint);
+        assert(parsed.success);
+        assert(computeSaveFileFingerprint(shikokuUtf8, fpAfter, fpErr));
+        assert(fpBefore == fpAfter);
+        assert(!parsed.value.stations.empty());
+        for (const auto& st : parsed.value.stations) {
+            assert(st.tagIds.empty());
+        }
+        std::cout << "[Tags Shikoku] tags=" << parsed.value.tags.size()
+                  << " stations=" << parsed.value.stations.size()
+                  << " allStationTagsEmpty=true\n";
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
+    testNumberingPlan();
     testNameAliasSplitting();
     testUniformScalingSpacingAndIncrementalImport();
     testSyntheticPlanATrackGraphAndWaypoints();
@@ -3283,14 +3700,22 @@ int main() {
     testLongExpressPassingTrackEdgeAbsorbed();
     testStaggeredShinkansenFlyingJunctionMergesToDoubleTrack();
     testSyntheticTimetableTurnbackSplitAndDispatchExpansion();
+#ifdef NETDIA_SUPPORT_ENABLED
+    testSyncPreservesNumbersAndResolvesTies();
+    testSyncUniqueNeighbourBoundary();
+#endif
+    testBatchRenumberOnlyChangesNumber();
     testM2FullImportPopulatesNimbySourceAndBaselines();
+#ifdef NETDIA_SUPPORT_ENABLED
     testM2SecondSyncProducesZeroDuplicates();
     testM2StationAttributeUpdatePreservesCanvasCoordinates();
     testM2InsertIntermediateStationSplitsSectionAndMigratesLine();
     testM2PartialTimetableReplacementPreservesManualEntities();
     testM2RemovedInSaveDefaultPreserved();
     testM2SingleStepUndoRestoresFullState();
+#endif
     testM2ZstdCodecRoundTripHeaderAndFingerprint();
+    testStationTagParsingAndReadOnlySave();
     testRealNimbySaveFileIfPresent();
     std::cout << "All NIMBY save station & section import tests passed!\n";
     return 0;

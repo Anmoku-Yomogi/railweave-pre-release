@@ -5,11 +5,9 @@
 #include "gui/GuiUtils.h"
 #include "gui/NetworkScene.h"
 #include "gui/NetworkView.h"
-#include "gui/NimbySaveExportDialog.h"
 #include "gui/NimbySaveImportDialog.h"
-#include "gui/NimbySaveWatcher.h"
 #include "gui/QtSessionBridge.h"
-#include "import/NimbySaveSyncDiff.h"
+#include "gui/SupportExtension.h"
 
 #include <QDialog>
 #include <QFileDialog>
@@ -200,172 +198,41 @@ void MainWindow::onImportNimbyStations() {
 }
 
 void MainWindow::syncNimbySaveWatcherFromDocument() {
-    if (!bridge_ || !nimbySaveWatcher_) return;
-    const auto& binding = bridge_->document().nimbySyncBinding;
-    const QString boundPath = QtSessionBridge::toQString(binding.boundSavePath);
-    const QString knownFp = QtSessionBridge::toQString(binding.lastSyncFingerprint);
-    nimbySaveWatcher_->setTarget(boundPath, knownFp, binding.autoWatchSave);
-
-    if (!binding.autoWatchSave || boundPath.isEmpty() ||
-        (!knownFp.isEmpty() && knownFp == pendingNimbyFingerprint_)) {
-        if (nimbySyncBanner_) nimbySyncBanner_->hide();
-        pendingParsedSave_.reset();
-        pendingNimbySavePath_.clear();
-        pendingNimbyFingerprint_.clear();
-    }
-}
-
-void MainWindow::onNimbySaveChangedOnDisk(
-    const QString& savePath,
-    const QString& fingerprint,
-    std::shared_ptr<railweave::import::NimbySaveParseResult> parsed) {
-    if (!bridge_ || !scene_ || !parsed) return;
-    if (!dismissedNimbyFingerprint_.isEmpty() && fingerprint == dismissedNimbyFingerprint_) {
-        return;
-    }
-
-    import::NimbyStationImportOptions stOpts;
-    stOpts.defaultStationLevel = scene_->defaultNewStationLevel();
-    stOpts.doubleTrackHandedness = AppSettings::instance().defaultDoubleTrackHandedness();
-    import::NimbyTimetableImportOptions ttOpts;
-
-    const auto plan = import::NimbySaveSyncDiff::buildSyncDiffPlan(
-        bridge_->document(), bridge_->activeLayoutId(), *parsed, stOpts, ttOpts,
-        QtSessionBridge::fromQString(savePath));
-    if (plan.totalChangesCount() == 0) {
-        if (nimbySyncBanner_) nimbySyncBanner_->hide();
-        pendingParsedSave_.reset();
-        pendingNimbySavePath_.clear();
-        pendingNimbyFingerprint_.clear();
-        return;
-    }
-
-    pendingParsedSave_ = std::move(parsed);
-    pendingNimbySavePath_ = savePath;
-    pendingNimbyFingerprint_ = fingerprint;
-
-    const std::size_t addedSt = plan.addedStationCount;
-    const std::size_t addedSec = plan.addedSectionPairCount + plan.splitProposalCount;
-    const std::size_t addedLines = plan.addedLineCount;
-    const std::size_t changedCnt = plan.modifiedStationCount + plan.modifiedLineCount +
-                                   plan.removedStationCount + plan.removedLineCount;
-
-    if (nimbySyncBannerLabel_) {
-        nimbySyncBannerLabel_->setText(
-            QStringLiteral("检测到 NIMBY 存档已更新（+%1 站 / +%2 区间 / +%3 新运行线 / %4 条变更）")
-                .arg(addedSt)
-                .arg(addedSec)
-                .arg(addedLines)
-                .arg(changedCnt));
-    }
-    if (nimbySyncBanner_) {
-        nimbySyncBanner_->show();
-    }
-}
-
-void MainWindow::openNimbySyncDiffDialog(
-    const QString& savePath,
-    std::shared_ptr<import::NimbySaveParseResult> preParsed) {
-    if (!bridge_ || !scene_ || !view_ || savePath.isEmpty()) return;
-    const bool wasEmpty = bridge_->document().railwayNetwork.stations().empty();
-    const QPointF center = view_->viewport()
-                               ? view_->mapToScene(view_->viewport()->rect().center())
-                               : QPointF(0.0, 0.0);
-    NimbySaveImportDialog dlg(bridge_, scene_->defaultNewStationLevel(), center, this,
-                              AppSettings::instance().defaultDoubleTrackHandedness());
-    QString err;
-    if (!dlg.openInSyncDiffMode(savePath, std::move(preParsed), &err)) {
-        QMessageBox::warning(
-            this, QStringLiteral("检查 NIMBY 存档差异失败"),
-            err.isEmpty() ? QStringLiteral("无法读取指定的 .nimbyrails5 存档文件。") : err);
-        return;
-    }
-    if (dlg.exec() == QDialog::Accepted) {
-        if (wasEmpty) {
-            view_->fitToContent();
-        }
-        if (nimbySyncBanner_) nimbySyncBanner_->hide();
-        pendingParsedSave_.reset();
-        pendingNimbySavePath_.clear();
-        pendingNimbyFingerprint_.clear();
-        dismissedNimbyFingerprint_.clear();
-        if (nimbySaveWatcher_) {
-            nimbySaveWatcher_->updateKnownFingerprint(
-                QtSessionBridge::toQString(bridge_->document().nimbySyncBinding.lastSyncFingerprint));
-        }
-        statusBar()->showMessage(QStringLiteral("已完成 NIMBY 存档增量差异同步"), 5000);
+    if (nimbySyncController_) {
+        nimbySyncController_->syncFromDocument();
+    } else if (nimbySyncBanner_) {
+        nimbySyncBanner_->hide();
     }
 }
 
 void MainWindow::onBindNimbySave() {
-    if (!bridge_) return;
-    const QString currentPath =
-        QtSessionBridge::toQString(bridge_->document().nimbySyncBinding.boundSavePath);
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("选择要绑定并监听的 NIMBY Rails 存档"), currentPath,
-        GuiFileFilters::kNimbySave());
-    if (path.isEmpty()) return;
-
-    core::NimbySyncBinding binding = bridge_->document().nimbySyncBinding;
-    binding.boundSavePath = QtSessionBridge::fromQString(path);
-    binding.autoWatchSave = true;
-    const auto res = bridge_->execute(
-        std::make_unique<app::ModifyNimbySyncBindingCommand>(std::move(binding)), false);
-    if (!res.success) {
-        QMessageBox::warning(this, QStringLiteral("绑定 NIMBY 存档失败"),
-                             QtSessionBridge::toQString(res.errorMessage));
-        return;
-    }
-    dismissedNimbyFingerprint_.clear();
-    statusBar()->showMessage(
-        QStringLiteral("已绑定并开启后台监听：%1").arg(QFileInfo(path).fileName()), 5000);
-    if (nimbySaveWatcher_) {
-        nimbySaveWatcher_->triggerCheckNow();
+    if (nimbySyncController_) {
+        nimbySyncController_->onBindNimbySave();
     }
 }
 
 void MainWindow::onCheckNimbySyncDiff() {
-    if (!bridge_) return;
-    QString boundPath =
-        QtSessionBridge::toQString(bridge_->document().nimbySyncBinding.boundSavePath);
-    if (boundPath.isEmpty()) {
-        const auto reply = QMessageBox::question(
-            this, QStringLiteral("尚未绑定 NIMBY 存档"),
-            QStringLiteral("当前工程尚未绑定 .nimbyrails5 存档，是否立即选择存档以检查差异并同步？"));
-        if (reply != QMessageBox::Yes) return;
-        boundPath = QFileDialog::getOpenFileName(
-            this, QStringLiteral("选择 NIMBY Rails 存档"), QString(),
-            GuiFileFilters::kNimbySave());
-        if (boundPath.isEmpty()) return;
+    if (nimbySyncController_) {
+        nimbySyncController_->onCheckNimbySyncDiff();
     }
-    std::shared_ptr<import::NimbySaveParseResult> cached;
-    if (pendingParsedSave_ &&
-        QFileInfo(pendingNimbySavePath_).absoluteFilePath() ==
-            QFileInfo(boundPath).absoluteFilePath()) {
-        cached = pendingParsedSave_;
-    }
-    openNimbySyncDiffDialog(boundPath, std::move(cached));
 }
 
 void MainWindow::onExportNimbySave() {
-    if (!bridge_) return;
-    NimbySaveExportDialog dlg(bridge_, this);
-    dlg.exec();
+    if (auto* ext = activeSupportExtension(); ext && bridge_) {
+        ext->openNimbyExportDialog(bridge_, this);
+    }
 }
 
 void MainWindow::onReviewNimbySyncDiff() {
-    const QString targetPath =
-        !pendingNimbySavePath_.isEmpty()
-            ? pendingNimbySavePath_
-            : QtSessionBridge::toQString(bridge_->document().nimbySyncBinding.boundSavePath);
-    if (targetPath.isEmpty()) return;
-    openNimbySyncDiffDialog(targetPath, pendingParsedSave_);
+    if (nimbySyncController_) {
+        nimbySyncController_->onReviewNimbySyncDiff();
+    }
 }
 
 void MainWindow::onDismissNimbySyncBanner() {
-    dismissedNimbyFingerprint_ = pendingNimbyFingerprint_;
-    pendingParsedSave_.reset();
-    if (nimbySyncBanner_) {
+    if (nimbySyncController_) {
+        nimbySyncController_->onDismissNimbySyncBanner();
+    } else if (nimbySyncBanner_) {
         nimbySyncBanner_->hide();
     }
 }

@@ -3,8 +3,8 @@
 #include "app/TrainCommands.h"
 #include "gui/GuiUtils.h"
 #include "gui/QtSessionBridge.h"
+#include "gui/SupportExtension.h"
 #include "gui/TrainNumberRangeDialog.h"
-#include "logic/AssistScheduler.h"
 #include "logic/TimeUtils.h"
 #include "logic/TimetableService.h"
 
@@ -85,6 +85,7 @@ void BatchGenerateTrainsDialog::buildUi() {
     startTimeEdit_->setPlaceholderText(QStringLiteral("例如 08:00 或 08:00:00"));
     suggestSlotBtn_ = new QPushButton(QStringLiteral("查找空闲..."), this);
     suggestSlotBtn_->setToolTip(QStringLiteral("扫描全天冲突最少的建议起始发车时刻"));
+    suggestSlotBtn_->setVisible(isSupportEditionEnabled());
     auto* startRow = new QHBoxLayout();
     startRow->setSpacing(4);
     startRow->addWidget(startTimeEdit_, 1);
@@ -163,11 +164,17 @@ void BatchGenerateTrainsDialog::buildUi() {
 
     root->addWidget(modeGroupBox);
 
-    auto* optGroup = new QGroupBox(QStringLiteral("模板与联动选项"), this);
+    const bool showTemplateUi = isTemplateTrainManualUiEnabled();
+    auto* optGroup = new QGroupBox(
+        showTemplateUi ? QStringLiteral("模板与联动选项") : QStringLiteral("联动选项"), this);
     auto* optLayout = new QVBoxLayout(optGroup);
     optLayout->setSpacing(4);
     markBaseTemplateCheck_ = new QCheckBox(
         QStringLiteral("仅作基底模板 (不在运行图绘制)"), optGroup);
+    markBaseTemplateCheck_->setVisible(showTemplateUi);
+    if (!showTemplateUi) {
+        markBaseTemplateCheck_->setChecked(false);
+    }
     syncChildrenCheck_ = new QCheckBox(
         QStringLiteral("随基底停站变动同步"), optGroup);
     syncChildrenCheck_->setChecked(true);
@@ -315,7 +322,8 @@ void BatchGenerateTrainsDialog::onBaseTrainChanged() {
         splitTrainNumberPrefix(QtSessionBridge::toQString(baseTrain.trainNumber), prefix, num, width);
         customPrefixEdit_->setText(prefix);
         customStartSeqSpin_->setValue(num + 1);
-        markBaseTemplateCheck_->setChecked(baseTrain.isTemplateOnly);
+        markBaseTemplateCheck_->setChecked(isTemplateTrainManualUiEnabled() &&
+                                           baseTrain.isTemplateOnly);
 
         if (!timeManuallyEdited_) {
             if (const auto anchor = findTrainDepartureAnchor(baseTrain)) {
@@ -341,7 +349,8 @@ void BatchGenerateTrainsDialog::onManageRanges() {
 }
 
 void BatchGenerateTrainsDialog::onSuggestConflictFreeSlot() {
-    if (!bridge_ || !baseTrainCombo_) {
+    auto* ext = activeSupportExtension();
+    if (!bridge_ || !baseTrainCombo_ || !ext) {
         return;
     }
     const core::TrainID baseId =
@@ -367,7 +376,7 @@ void BatchGenerateTrainsDialog::onSuggestConflictFreeSlot() {
         scanEnd = eRes.value;
     }
 
-    const auto timeSlots = logic::AssistScheduler::findConflictFreeSlots(
+    const auto timeSlots = ext->findConflictFreeSlots(
         doc, baseIt->second.route, baseIt->second.trainTypeId, scanStart, scanEnd, 300);
     if (timeSlots.empty()) {
         QMessageBox::information(this, QStringLiteral("无冲突发车时间窗"),
@@ -617,6 +626,8 @@ void BatchGenerateTrainsDialog::onAcceptClicked() {
     const std::string customPrefix =
         QtSessionBridge::fromQString(customPrefixEdit_->text().trimmed());
 
+    const bool markBaseTemplate =
+        isTemplateTrainManualUiEnabled() && markBaseTemplateCheck_->isChecked();
     auto cmdRes = app::buildBatchGenerateByTimeRangeCommand(
         bridge_->document(),
         baseId,
@@ -629,7 +640,7 @@ void BatchGenerateTrainsDialog::onAcceptClicked() {
         customPrefix,
         customStartSeqSpin_->value(),
         seqStepSpin_->value(),
-        markBaseTemplateCheck_->isChecked(),
+        markBaseTemplate,
         syncChildrenCheck_->isChecked());
     if (!cmdRes.success) {
         QMessageBox::warning(this, QStringLiteral("批量生成失败"),

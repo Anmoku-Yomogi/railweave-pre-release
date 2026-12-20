@@ -1,6 +1,6 @@
 #pragma once
 
-#include "import/NimbySaveTimetableWriter.h"
+#include "support/import/NimbySaveTimetableWriter.h"
 
 #include <QDialog>
 #include <QString>

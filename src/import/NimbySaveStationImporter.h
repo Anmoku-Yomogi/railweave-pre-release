@@ -16,7 +16,14 @@
 
 namespace railweave::import {
 
-/// 直接从 NIMBY Rails 二进制存档中解析出的原始车站记录（含身份、名称、坐标与站台轨数）。
+/// NIMBY Rails 全局标签定义（支持父子层级）。
+struct NimbyRawTag {
+    uint64_t id = 0;
+    uint64_t parentId = 0;
+    std::string name;
+};
+
+/// 直接从 NIMBY Rails 二进制存档中解析出的原始车站记录（含身份、名称、坐标、站台轨数与标签）。
 struct NimbyRawStation {
     std::string nimbyId;  ///< NIMBY 原始 16 进制对象 ID（如 "0x2000004fc0001"）
     std::string rawName;
@@ -30,6 +37,7 @@ struct NimbyRawStation {
     int platformTrackNodeCount = 0;  ///< NIMBY 站台轨道端点节点数（每条站台轨占 2 个节点）
     int platformCount = 0;           ///< 推算站台股道数 = platformTrackNodeCount / 2
     int suggestedLevel = -1;         ///< 推算 NetDia 车站等级 = clamp(platformCount - 1, 0, 10)；-1 表示不可用
+    std::vector<uint64_t> tagIds;    ///< 车站挂载的 NIMBY 标签 ID 列表（去重保序）
 };
 
 /// 直接从 NIMBY Rails 二进制存档中解析出的原始物理轨道节点（含主链邻接、所属站台与道岔挂接）。
@@ -58,6 +66,7 @@ struct NimbySaveParseResult {
     std::size_t fileSizeBytes = 0;
     std::size_t decompressedSizeBytes = 0;
     std::vector<NimbyRawStation> stations;
+    std::vector<NimbyRawTag> tags;
     std::vector<NimbyRawTrackNode> trackNodes;
     std::size_t builtTrackNodeCount = 0;
     std::size_t plannedTrackNodeCount = 0;
@@ -111,6 +120,7 @@ struct NimbyPlannedStation {
     int platformCount = 0;
     int targetLevel = 0;
     bool selectedForImport = false;
+    std::vector<uint64_t> tagIds;
     std::vector<std::pair<core::StationID, core::StationID>> forbiddenLegPairs;
     std::vector<NimbyForbiddenNetLegTransition> forbiddenNetLegTransitions;
 };

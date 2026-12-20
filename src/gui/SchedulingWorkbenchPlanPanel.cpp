@@ -7,6 +7,7 @@
 #include "gui/QtSessionBridge.h"
 #include "gui/RoutePanel.h"
 #include "gui/StationSearchUtils.h"
+#include "gui/SupportExtension.h"
 #include "gui/TrainPanels.h"
 #include "gui/TrainPickerWidget.h"
 #include "logic/TimetableService.h"
@@ -345,6 +346,9 @@ void SchedulingWorkbench::syncTemplateControlsFromCurrentTrain() {
     if (!templateOnlyCheck_ || !syncWithBaseCheck_) {
         return;
     }
+    const bool showTemplateUi = isTemplateTrainManualUiEnabled();
+    templateOnlyCheck_->setVisible(showTemplateUi);
+    syncWithBaseCheck_->setVisible(showTemplateUi);
     QSignalBlocker b1(templateOnlyCheck_);
     QSignalBlocker b2(syncWithBaseCheck_);
 

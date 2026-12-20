@@ -34,6 +34,7 @@ public:
     QCheckBox* groupByTypeCheck() const { return groupByTypeCheck_; }
     QCheckBox* foldDerivedCheck() const { return foldDerivedCheck_; }
     QToolButton* filterMenuButton() const { return filterMenuBtn_; }
+    QPushButton* batchRenumberButton() const { return batchRenumberBtn_; }
     const TrainFilterCriteria& filterCriteria() const { return filterCriteria_; }
     void setFilterCriteria(const TrainFilterCriteria& criteria);
 
@@ -98,6 +99,7 @@ private:
     QPushButton* batchGenBtn_ = nullptr;
     QPushButton* revDupBtn_ = nullptr;
     QPushButton* rangeMgrBtn_ = nullptr;
+    QPushButton* batchRenumberBtn_ = nullptr;
     QPushButton* deleteBtn_ = nullptr;
 };
 

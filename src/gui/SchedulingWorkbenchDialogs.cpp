@@ -2,8 +2,8 @@
 
 #include "app/Commands.h"
 #include "app/TrainCommands.h"
-#include "gui/AssistDialogs.h"
 #include "gui/DiagramCanvasWidget.h"
+#include "gui/GlobalConflictPanel.h"
 #include "gui/GuiUtils.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/RoutePanel.h"

@@ -1,4 +1,4 @@
-#include "logic/AssistScheduler.h"
+#include "support/logic/AssistScheduler.h"
 #include "logic/DiagramService.h"
 #include "logic/TimeUtils.h"
 #include "logic/TimetableService.h"

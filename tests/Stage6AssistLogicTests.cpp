@@ -1,7 +1,7 @@
 #include "core/Data.h"
-#include "logic/AssistScheduler.h"
+#include "support/logic/AssistScheduler.h"
 #include "logic/ConflictChecker.h"
-#include "logic/MeetingAnalyzer.h"
+#include "support/logic/MeetingAnalyzer.h"
 #include "logic/RunTimeCalibrator.h"
 
 #include <cassert>

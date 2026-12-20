@@ -1,4 +1,4 @@
-#include "logic/MeetingAnalyzer.h"
+#include "support/logic/MeetingAnalyzer.h"
 #include "logic/ConflictChecker.h"
 #include "logic/TimeUtils.h"
 

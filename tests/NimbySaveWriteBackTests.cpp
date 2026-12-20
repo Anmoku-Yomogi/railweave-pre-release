@@ -2,9 +2,9 @@
 #include "app/TrainCommands.h"
 #include "core/Data.h"
 #include "import/NimbySaveStationImporter.h"
-#include "import/NimbySaveTimetableWriter.h"
+#include "support/import/NimbySaveTimetableWriter.h"
 #include "import/NimbyZstdCodec.h"
-#include "logic/AssistScheduler.h"
+#include "support/logic/AssistScheduler.h"
 #include "logic/ConflictChecker.h"
 
 #include <cassert>

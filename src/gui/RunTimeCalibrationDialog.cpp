@@ -1,6 +1,5 @@
 #include "gui/RunTimeCalibrationDialog.h"
 #include "app/Commands.h"
-#include "gui/AssistDialogUtils.h"
 #include "gui/QtSessionBridge.h"
 
 #include <QAbstractItemView>
@@ -23,6 +22,36 @@
 #include <unordered_set>
 
 namespace railweave::gui {
+
+namespace {
+
+QString formatSecondsText(int64_t sec) {
+    return QStringLiteral("%1 (%2s)")
+        .arg(QtSessionBridge::formatDuration(core::Duration{sec}))
+        .arg(sec);
+}
+
+QString stationDisplayLabel(const core::ProjectDocument& doc, const core::StationID& sid) {
+    if (const core::Station* st = doc.railwayNetwork.getStation(sid)) {
+        if (!st->name.empty()) {
+            return QtSessionBridge::toQString(st->name);
+        }
+    }
+    return QtSessionBridge::toQString(sid);
+}
+
+QString sectionDisplayLabel(const core::ProjectDocument& doc, const core::SectionID& secId) {
+    if (const core::Section* sec = doc.railwayNetwork.getSection(secId)) {
+        const QString sName = sec->name.empty() ? QtSessionBridge::toQString(secId)
+                                                : QtSessionBridge::toQString(sec->name);
+        const QString stA = stationDisplayLabel(doc, sec->startStationId);
+        const QString stB = stationDisplayLabel(doc, sec->endStationId);
+        return QStringLiteral("%1 (%2 - %3)").arg(sName, stA, stB);
+    }
+    return QtSessionBridge::toQString(secId);
+}
+
+}  // namespace
 
 // ============================================================================
 // RunTimeCalibrationDialog

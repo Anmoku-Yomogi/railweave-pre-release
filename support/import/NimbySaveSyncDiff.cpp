@@ -1,4 +1,4 @@
-#include "import/NimbySaveSyncDiff.h"
+#include "support/import/NimbySaveSyncDiff.h"
 
 #include "app/TrainCommands.h"
 #include "import/NimbyImportCommon.h"
@@ -346,7 +346,316 @@ void appendSectionSplitWithShadowLines(
     macro.addCommand(std::make_unique<DeleteSectionRawCommand>(oldSec.id));
 }
 
+using Match = NimbyDispatchMatchEntry;
+using Candidate = NimbyDispatchCandidateInfo;
+using State = NimbyDispatchMatchState;
+using SourceKey = std::tuple<int, std::string, int, int, int64_t>;
+
+template<class Source>
+SourceKey sourceKey(int leg, const Source& source) {
+    return {leg, source.operatingGroupId, source.operatingEntryIndex,
+            source.operatingStackedIndex, source.operatingOrderId};
+}
+
+void preserve(Match& entry, const Candidate& old, const char* reason) {
+    entry.state = State::Preserved;
+    entry.matchedTrainId = old.trainId;
+    entry.assignedTrainNumber = entry.preservedTrainNumber = old.trainNumber;
+    entry.matchReason = reason;
+}
+
+struct DispatchGroup {
+    std::vector<Match*> incoming;
+    std::vector<const Candidate*> existing;
+
+    // 先计算整个二分图的度，再同时确认双向唯一的边，避免遍历顺序影响结果。
+    void pairUnique(int64_t tolerance, const char* reason, bool finalPass = false) {
+        std::vector<std::vector<std::size_t>> edges(incoming.size());
+        std::vector<int> degree(existing.size());
+        for (std::size_t i = 0; i < incoming.size(); ++i) {
+            for (std::size_t j = 0; j < existing.size(); ++j) {
+                if (std::llabs(incoming[i]->newDepartureSec - existing[j]->baselineDepartureSec) < tolerance) {
+                    edges[i].push_back(j);
+                    ++degree[j];
+                }
+            }
+        }
+        DispatchGroup left;
+        std::vector<bool> used(existing.size());
+        for (std::size_t i = 0; i < incoming.size(); ++i) {
+            auto& e = *incoming[i];
+            const auto& candidates = edges[i];
+            if (candidates.size() == 1 && degree[candidates.front()] == 1) {
+                used[candidates.front()] = true;
+                preserve(e, *existing[candidates.front()], reason);
+            } else if (finalPass && !candidates.empty()) {
+                e.state = State::Ambiguous;
+                e.matchReason = "基线时刻存在竞争";
+                for (auto j : candidates) e.candidateExistingTrains.push_back(*existing[j]);
+            } else left.incoming.push_back(&e);
+        }
+        for (std::size_t j = 0; j < existing.size(); ++j)
+            if (!used[j]) left.existing.push_back(existing[j]);
+        *this = std::move(left);
+    }
+
+    void matchSource() {
+        if (existing.empty() || incoming.empty()) return;
+        if (existing.size() == 1 && incoming.size() == 1) {
+            preserve(*incoming.front(), *existing.front(), "排班指令精确匹配");
+            return;
+        }
+        pairUnique(2, "排班指令+基线时刻精确匹配");
+        if (existing.empty() || incoming.empty()) return;
+        auto minGap = [](std::vector<int64_t> times) {
+            std::sort(times.begin(), times.end());
+            int64_t gap = std::numeric_limits<int64_t>::max();
+            for (std::size_t i = 1; i < times.size(); ++i)
+                gap = std::min(gap, times[i] - times[i - 1]);
+            return gap;
+        };
+        std::vector<int64_t> oldTimes, newTimes;
+        for (auto* o : existing) oldTimes.push_back(o->baselineDepartureSec);
+        for (auto* n : incoming) newTimes.push_back(n->newDepartureSec);
+        const auto tolerance = std::min<int64_t>(600, std::min(minGap(oldTimes), minGap(newTimes)) / 2);
+        if (tolerance > 0) pairUnique(tolerance, "排班指令+近邻时刻唯一匹配");
+        if (existing.empty()) return;
+        for (auto* e : incoming) {
+            e->state = State::Ambiguous;
+            e->matchReason = "排班指令内无法唯一配对";
+            for (auto* old : existing) e->candidateExistingTrains.push_back(*old);
+        }
+    }
+};
+
+int templateLeg(const Train& tr, std::size_t index) {
+    return tr.nimbySource ? tr.nimbySource->legIndex : static_cast<int>(index);
+}
+
+int runLeg(const ProjectDocument& doc, const std::vector<TrainID>& templates, const Train& tr) {
+    if (tr.nimbySource && !tr.nimbySource->scheduleId.empty()) return tr.nimbySource->legIndex;
+    if (tr.baseTrainId) {
+        auto it = std::find(templates.begin(), templates.end(), *tr.baseTrainId);
+        if (it != templates.end()) return templateLeg(doc.trains.at(*it), it - templates.begin());
+    }
+    return 0;
+}
+
+void matchLine(const ProjectDocument& doc, const NimbyPlannedTimetableLine& line,
+               NimbyTimetableDiffItem& item, const NimbyTimetableImportOptions& options,
+               const NimbySyncNumberingOptions& choices, std::vector<std::string>& issues) {
+    std::map<SourceKey, DispatchGroup> groups;
+    std::vector<Candidate> old;
+    old.reserve(item.matchedDerivedTrainIds.size());
+    for (const auto& id : item.matchedDerivedTrainIds) {
+        auto it = doc.trains.find(id);
+        if (it == doc.trains.end()) {
+            issues.push_back("既有车次已不存在 " + id);
+            continue;
+        }
+        const Train& tr = it->second;
+        const auto& src = tr.nimbySource;
+        if (src && !src->lineId.empty() && !line.lineId.empty() && src->lineId != line.lineId)
+            continue;
+        auto& c = old.emplace_back();
+        c.trainId = id;
+        c.trainName = tr.trainName;
+        c.trainNumber = tr.trainNumber;
+        c.legIndex = runLeg(doc, item.matchedTemplateTrainIds, tr);
+        c.baselineDepartureSec = tr.baseTimeOffsetSeconds;
+        if (src) {
+            if (src->importedFirstDeparture) c.baselineDepartureSec = src->importedFirstDeparture->seconds;
+            c.operatingGroupId = src->operatingGroupId;
+            c.operatingEntryIndex = src->operatingEntryIndex;
+            c.operatingStackedIndex = src->operatingStackedIndex;
+            c.operatingOrderId = src->operatingOrderId;
+            if (!c.operatingGroupId.empty() && c.operatingEntryIndex >= 0)
+                groups[sourceKey(c.legIndex, c)].existing.push_back(&c);
+        }
+    }
+    if (options.expandScheduledDispatches && line.hasSimulatedTimings) {
+        std::size_t count = 0;
+        for (const auto& leg : line.legs) count += leg.dispatchCount();
+        item.dispatchMatches.reserve(count);
+        for (const auto& leg : line.legs) {
+            for (std::size_t i = 0; i < leg.dispatchCount(); ++i) {
+                const auto& dp = leg.plannedDispatches[i];
+                auto& e = item.dispatchMatches.emplace_back();
+                e.legIndex = leg.legIndex;
+                e.dispatchListIndex = i;
+                e.newDepartureSec = dp.offsetSec;
+                e.matchKey = numberingKey(line, leg) + "#" + std::to_string(i);
+                if (!dp.operatingGroupId.empty() && dp.operatingEntryIndex >= 0)
+                    groups[sourceKey(e.legIndex, dp)].incoming.push_back(&e);
+            }
+        }
+    }
+    for (auto& [_, group] : groups) group.matchSource();
+
+    // 指令内有争议的旧车次不能被第二级时刻匹配抢走。
+    std::unordered_set<TrainID> claimed;
+    std::map<int, DispatchGroup> fallback;
+    for (auto& e : item.dispatchMatches) {
+        if (e.state == State::NewDispatch) fallback[e.legIndex].incoming.push_back(&e);
+        if (e.state == State::Preserved) claimed.insert(e.matchedTrainId);
+        for (const auto& c : e.candidateExistingTrains) claimed.insert(c.trainId);
+    }
+    for (const auto& c : old)
+        if (!claimed.count(c.trainId)) fallback[c.legIndex].existing.push_back(&c);
+    for (auto& [_, group] : fallback) group.pairUnique(2, "基线时刻唯一匹配", true);
+
+    claimed.clear();
+    for (auto& e : item.dispatchMatches) {
+        if (e.state == State::Ambiguous) {
+            auto choice = choices.ambiguousResolutions.find(e.matchKey);
+            if (choice != choices.ambiguousResolutions.end()) {
+                if (choice->second.empty()) {
+                    e.state = State::NewDispatch;
+                    e.matchReason = "人工确认新增";
+                } else {
+                    for (const auto& c : e.candidateExistingTrains)
+                        if (c.trainId == choice->second) preserve(e, c, "人工确认保留");
+                }
+            }
+        }
+        if (e.state == State::Preserved) {
+            if (!claimed.insert(e.matchedTrainId).second)
+                issues.push_back(line.name + " " + e.matchKey + " 重复选择旧车次 " + e.preservedTrainNumber);
+            ++item.preservedCount;
+        } else if (e.state == State::Ambiguous) {
+            issues.push_back(line.name + " " + e.matchKey + " 多义匹配待确认");
+            ++item.ambiguousCount;
+        } else ++item.newDispatchCount;
+    }
+    for (const auto& e : item.dispatchMatches)
+        if (e.state == State::Ambiguous)
+            for (const auto& c : e.candidateExistingTrains) claimed.insert(c.trainId);
+    for (const auto& id : item.matchedDerivedTrainIds)
+        if (!claimed.count(id)) item.removedTrainIds.push_back(id);
+    item.removedDispatchCount = item.removedTrainIds.size();
+}
+
+NimbyLegNumberingRule inferRule(const ProjectDocument& doc, const std::vector<Match*>& matches) {
+    NimbyLegNumberingRule rule;
+    struct Votes { std::size_t count = 0; bool odd = false, even = false; };
+    std::map<NumberRangeID, Votes> votes;
+    std::size_t total = 0;
+    for (auto* e : matches) {
+        if (e->state != State::Preserved) continue;
+        ++total;
+        const auto& n = e->preservedTrainNumber;
+        if (auto id = doc.findMostSpecificNumberRange(n)) {
+            auto& v = votes[*id];
+            ++v.count;
+            if ((trimAscii(n).back() - '0') % 2) v.odd = true;
+            else v.even = true;
+        }
+    }
+    for (const auto& [id, v] : votes) {
+        if (v.count <= total / 2) continue;
+        rule.mode = NimbyLegNumberingMode::UseExistingRange;
+        rule.rangeId = id;
+        if (!v.even) rule.parity = TrainNumberParity::Odd;
+        if (!v.odd) rule.parity = TrainNumberParity::Even;
+    }
+    return rule;
+}
+
+// 只将新增班次交给首次导入的分号器，按原下标回填，确保预览和提交使用同一份结果。
+NimbyNumberingAssignmentPlan planDispatches(
+    const ProjectDocument& doc, const NimbyTimetableImportPlan& timetable,
+    std::vector<NimbyTimetableDiffItem>& items, const NimbyTimetableImportOptions& options,
+    const NimbySyncNumberingOptions& choices,
+    std::unordered_map<std::string, NimbyLegNumberingRule>& inferred) {
+    std::unordered_set<TrainID> removed;
+    std::vector<std::string> issues;
+    NimbyTimetableImportPlan additions;
+    auto config = choices.numberingConfig;
+    inferred.clear();
+    std::unordered_map<std::string, std::vector<Match*>> byLeg;
+    std::unordered_set<NumberRangeID> needed;
+    std::unordered_set<std::string> schedules;
+    for (auto& item : items) {
+        item.dispatchMatches.clear();
+        item.removedTrainIds.clear();
+        item.preservedCount = item.newDispatchCount = item.ambiguousCount = item.removedDispatchCount = 0;
+        if (!item.selected || item.category == SyncDiffCategory::Unchanged) continue;
+        if (item.category == SyncDiffCategory::RemovedInSave) {
+            item.removedTrainIds = item.matchedDerivedTrainIds;
+            item.removedDispatchCount = item.removedTrainIds.size();
+        } else {
+            if (item.timetablePlanIndex >= timetable.items.size() || !options.importTimetables) {
+                issues.push_back(item.lineName + " 无可用时刻表");
+                continue;
+            }
+            const auto& line = timetable.items[item.timetablePlanIndex];
+            if (!line.routeValid || line.legs.empty() || !schedules.insert(line.scheduleId).second) {
+                issues.push_back(item.lineName + " 运行线不可用或重复");
+                continue;
+            }
+            matchLine(doc, line, item, options, choices, issues);
+            auto& subset = additions.items.emplace_back(line);
+            subset.selectedForImport = true;
+            for (auto& e : item.dispatchMatches)
+                byLeg[line.scheduleId + "#" + std::to_string(e.legIndex)].push_back(&e);
+            for (auto& leg : subset.legs) {
+                const auto key = numberingKey(line, leg);
+                auto& entries = byLeg[key];
+                std::vector<NimbyPlannedDispatch> fresh;
+                for (auto* e : entries)
+                    if (e->state == State::NewDispatch)
+                        fresh.push_back(leg.plannedDispatches[e->dispatchListIndex]);
+                leg.plannedDispatches = std::move(fresh);
+                if (!config.ruleByLegKey.count(key))
+                    config.ruleByLegKey[key] = inferred[key] = inferRule(doc, entries);
+                auto& rule = config.ruleByLegKey.at(key);
+                rule.excludeFromImport = false; // 增量同步按整条运行线勾选
+                if (leg.hasDispatches() && rule.mode == NimbyLegNumberingMode::CreateNewRange)
+                    needed.insert(rule.rangeId);
+            }
+        }
+        removed.insert(item.removedTrainIds.begin(), item.removedTrainIds.end());
+    }
+    // 只创建本轮实际使用的新号段及其父级。
+    config.pendingNewRanges.clear();
+    const auto& pending = choices.numberingConfig.pendingNewRanges;
+    std::vector<NumberRangeID> parents(needed.begin(), needed.end());
+    for (std::size_t i = 0; i < parents.size(); ++i) {
+        for (const auto& range : pending) {
+            if (range.id == parents[i] && range.parentRangeId && needed.insert(*range.parentRangeId).second)
+                parents.push_back(*range.parentRangeId);
+        }
+    }
+    for (const auto& range : pending)
+        if (needed.count(range.id)) config.pendingNewRanges.push_back(range);
+    ProjectDocument pool;
+    pool.trainNumberRanges = doc.trainNumberRanges;
+    pool.trainTypes = doc.trainTypes;
+    for (const auto& [id, tr] : doc.trains)
+        if (!tr.isTemplateOnly && !removed.count(id)) pool.trains[id].trainNumber = tr.trainNumber;
+    auto plan = buildTimetableNumberingPlan(pool, additions, options, config);
+    plan.issues.insert(plan.issues.end(), issues.begin(), issues.end());
+    for (auto& [key, p] : plan.legs) {
+        auto& entries = byLeg.at(key);
+        auto fresh = std::move(p.assignedNumbersByDispatchIdx);
+        p.assignedNumbersByDispatchIdx.resize(entries.size());
+        std::size_t cursor = 0;
+        for (auto* e : entries) {
+            if (e->state == State::NewDispatch && cursor < fresh.size())
+                e->assignedTrainNumber = fresh[cursor++];
+            p.assignedNumbersByDispatchIdx.at(e->dispatchListIndex) = e->assignedTrainNumber;
+        }
+    }
+    return plan;
+}
+
 }  // namespace
+
+void NimbySaveSyncDiff::refreshDispatchPlan(const ProjectDocument& doc, NimbySyncDiffPlan& plan,
+                                            const NimbyTimetableImportOptions& options) {
+    plan.numberingPlan = planDispatches(doc, plan.timetablePlan, plan.timetableItems, options,
+                                        plan.numberingOptions, plan.inferredRules);
+}
 
 NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
     const ProjectDocument& doc,
@@ -354,7 +663,8 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
     const NimbySaveParseResult& parsedSave,
     const NimbyStationImportOptions& stationOpts,
     const NimbyTimetableImportOptions& timetableOpts,
-    const std::string& savePath) {
+    const std::string& savePath,
+    const NimbySyncNumberingOptions& numbering) {
     NimbySyncDiffPlan plan;
     plan.savePath = savePath;
     plan.saveRelease = parsedSave.saveRelease;
@@ -589,7 +899,8 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
     std::vector<TrainID> legacyTemplates;
 
     for (const auto& [tid, tr] : doc.trains) {
-        if (tr.baseTrainId.has_value() && !tr.baseTrainId->empty()) {
+        if (!tr.isTemplateOnly && (!tr.nimbySource || tr.nimbySource->scheduleId.empty()) &&
+            tr.baseTrainId && !tr.baseTrainId->empty()) {
             childrenByBaseTrainId[*tr.baseTrainId].push_back(tid);
         }
         if (tr.nimbySource.has_value() && !tr.nimbySource->scheduleId.empty()) {
@@ -601,6 +912,13 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
             }
         } else if (tr.isTemplateOnly && tid.rfind("nimby_tpl_", 0) == 0) {
             legacyTemplates.push_back(tid);
+        }
+    }
+    for (const auto& [sid, templates] : existingTplsBySched) {
+        for (const auto& id : templates) {
+            const auto& children = childrenByBaseTrainId[id];
+            auto& runs = existingRunsBySched[sid];
+            runs.insert(runs.end(), children.begin(), children.end());
         }
     }
     std::sort(legacyTemplates.begin(), legacyTemplates.end());
@@ -680,7 +998,8 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
         }
 
         matchedExistingSchedIds.insert(item.scheduleId);
-        std::sort(matchedTpls.begin(), matchedTpls.end());
+        // 历史模板按锚点认领顺序保留，带溯源的模板按行程号定位。
+        if (existingTplsBySched.count(item.scheduleId)) std::sort(matchedTpls.begin(), matchedTpls.end());
         std::sort(matchedRuns.begin(), matchedRuns.end());
         tDiff.matchedTemplateTrainIds = matchedTpls;
         tDiff.matchedDerivedTrainIds = matchedRuns;
@@ -717,16 +1036,7 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
             for (const auto& rid : matchedRuns) {
                 const auto trIt = doc.trains.find(rid);
                 if (trIt == doc.trains.end()) continue;
-                int legIdx = 0;
-                if (trIt->second.nimbySource) {
-                    legIdx = trIt->second.nimbySource->legIndex;
-                } else if (trIt->second.baseTrainId) {
-                    auto bIt = std::find(matchedTpls.begin(), matchedTpls.end(),
-                                         *trIt->second.baseTrainId);
-                    if (bIt != matchedTpls.end()) {
-                        legIdx = static_cast<int>(bIt - matchedTpls.begin());
-                    }
-                }
+                const int legIdx = runLeg(doc, matchedTpls, trIt->second);
                 const int64_t depSec =
                     (trIt->second.nimbySource && trIt->second.nimbySource->importedFirstDeparture)
                         ? trIt->second.nimbySource->importedFirstDeparture->seconds
@@ -793,6 +1103,25 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
         }
 
         std::vector<std::string> reasons;
+        // 发车时刻集合相同也可能换了排班来源，识别同刻换指令和互换时刻。
+        if (!dispatchCountChanged && !timingChanged && timetableOpts.expandScheduledDispatches &&
+            item.hasSimulatedTimings) {
+            std::map<SourceKey, std::vector<int64_t>> before, after;
+            for (const auto& id : matchedRuns) {
+                const auto& tr = doc.trains.at(id);
+                if (!tr.nimbySource) continue;
+                const auto& src = *tr.nimbySource;
+                if (src.lineId != item.lineId) timingChanged = true;
+                before[sourceKey(src.legIndex, src)].push_back(src.importedFirstDeparture
+                    ? src.importedFirstDeparture->seconds : tr.baseTimeOffsetSeconds);
+            }
+            for (const auto& leg : item.legs)
+                for (const auto& dp : leg.plannedDispatches)
+                    after[sourceKey(leg.legIndex, dp)].push_back(dp.offsetSec);
+            for (auto& [_, times] : before) std::sort(times.begin(), times.end());
+            for (auto& [_, times] : after) std::sort(times.begin(), times.end());
+            if (before != after) timingChanged = true;
+        }
         if (stopsChanged) reasons.push_back("停站变化");
         if (timingChanged) reasons.push_back("时刻变化");
         if (dispatchCountChanged) {
@@ -813,6 +1142,11 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
             tDiff.selected = false;
         }
         plan.timetableItems.push_back(std::move(tDiff));
+    }
+
+    if (!timetableOpts.importTimetables) {
+        plan.numberingOptions = numbering;
+        return plan;
     }
 
     // 存档中已消失的旧 NIMBY 运行线（默认不勾选删除）
@@ -857,6 +1191,8 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
         ++plan.removedLineCount;
     }
 
+    plan.numberingOptions = numbering;
+    refreshDispatchPlan(doc, plan, timetableOpts);
     return plan;
 }
 
@@ -868,7 +1204,15 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
     const NimbyTimetableImportOptions& timetableOpts,
     const std::string& savePath,
     bool updateBinding,
-    bool autoWatchSave) {
+    bool autoWatchSave,
+    const std::optional<NimbySyncNumberingOptions>& numbering,
+    std::vector<std::string>* issues) {
+    auto items = diffPlan.timetableItems;
+    std::unordered_map<std::string, NimbyLegNumberingRule> inferred;
+    const auto allocation = planDispatches(doc, diffPlan.timetablePlan, items, timetableOpts,
+        numbering ? *numbering : diffPlan.numberingOptions, inferred);
+    if (issues) *issues = allocation.issues;
+    if (!allocation.issues.empty()) return nullptr;
     auto macro = std::make_unique<MacroCommand>("NIMBY 存档增量同步");
     std::vector<StationID> addedIds;
 
@@ -1177,18 +1521,8 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
 
     NimbyTrainIdAllocator trainAlloc = NimbyTrainIdAllocator::fromDocument(doc);
 
-    // 被替换或删除的既有车次释放其车次号占用
-    for (const auto& tItem : diffPlan.timetableItems) {
-        if (!tItem.selected) continue;
-        if (tItem.category == SyncDiffCategory::Modified ||
-            tItem.category == SyncDiffCategory::RemovedInSave) {
-            for (const auto& rid : tItem.matchedDerivedTrainIds) {
-                if (auto it = doc.trains.find(rid); it != doc.trains.end()) {
-                    trainAlloc.usedTrainNumbers.erase(it->second.trainNumber);
-                }
-            }
-        }
-    }
+    for (const auto& range : allocation.pendingNewRanges)
+        macro->addCommand(std::make_unique<CreateTrainNumberRangeCommand>(range));
 
     std::size_t nextTypeSeq = 1;
 
@@ -1223,56 +1557,47 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
         remapRouteSectionIds(route, actualSections, diffPlan.previewSectionNetById);
     };
 
-    for (const auto& tItem : diffPlan.timetableItems) {
+    for (const auto& tItem : items) {
         if (!tItem.selected) continue;
-
-        if (tItem.category == SyncDiffCategory::Added) {
-            if (tItem.timetablePlanIndex >= diffPlan.timetablePlan.items.size()) continue;
-            const auto& plannedLine = diffPlan.timetablePlan.items[tItem.timetablePlanIndex];
-            if (!plannedLine.routeValid || plannedLine.legs.empty()) continue;
-
-            const TrainTypeID typeId = ensureTrainType(plannedLine);
-            appendPlannedLineTrainCommands(
-                plannedLine, typeId, timetableOpts, trainAlloc, *macro, nullptr, nullptr,
-                remapRoute);
-        } else if (tItem.category == SyncDiffCategory::Modified) {
-            if (tItem.timetablePlanIndex >= diffPlan.timetablePlan.items.size()) continue;
-            const auto& plannedLine = diffPlan.timetablePlan.items[tItem.timetablePlanIndex];
-            if (!plannedLine.routeValid || plannedLine.legs.empty()) continue;
-
-            const TrainTypeID typeId = ensureTrainType(plannedLine);
-            std::vector<Train> newTpls;
-            std::vector<Train> newRuns;
-            buildPlannedLineTrains(plannedLine, typeId, timetableOpts, trainAlloc, newTpls,
-                                   newRuns, tItem.matchedTemplateTrainIds,
-                                   tItem.matchedDerivedTrainIds, remapRoute);
-
-            // 先删除多余的旧派生班次，再删除多余的旧模板
-            for (std::size_t ri = newRuns.size(); ri < tItem.matchedDerivedTrainIds.size(); ++ri) {
-                macro->addCommand(
-                    std::make_unique<DeleteTrainCommand>(tItem.matchedDerivedTrainIds[ri]));
-            }
-            for (std::size_t ti = newTpls.size(); ti < tItem.matchedTemplateTrainIds.size(); ++ti) {
-                macro->addCommand(
-                    std::make_unique<DeleteTrainCommand>(tItem.matchedTemplateTrainIds[ti]));
-            }
-
-            // 原子替换或新建模板
-            for (std::size_t ti = 0; ti < newTpls.size(); ++ti) {
-                if (ti < tItem.matchedTemplateTrainIds.size()) {
-                    macro->addCommand(std::make_unique<ReplaceTrainCommand>(std::move(newTpls[ti])));
-                } else {
-                    macro->addCommand(std::make_unique<CreateTrainCommand>(std::move(newTpls[ti])));
+        if (tItem.category == SyncDiffCategory::Added || tItem.category == SyncDiffCategory::Modified) {
+            const auto& line = diffPlan.timetablePlan.items.at(tItem.timetablePlanIndex);
+            if (!line.routeValid || line.legs.empty()) continue;
+            std::vector<TrainID> templates, runs;
+            std::unordered_set<TrainID> unused(tItem.matchedTemplateTrainIds.begin(),
+                                                tItem.matchedTemplateTrainIds.end());
+            for (const auto& leg : line.legs) {
+                TrainID id;
+                for (std::size_t i = 0; i < tItem.matchedTemplateTrainIds.size(); ++i) {
+                    const auto& candidate = tItem.matchedTemplateTrainIds[i];
+                    if (!doc.trains.count(candidate)) return nullptr;
+                    if (templateLeg(doc.trains.at(candidate), i) == leg.legIndex && unused.erase(candidate)) {
+                        id = candidate;
+                        break;
+                    }
                 }
+                templates.push_back(id);
             }
-            // 原子替换或新建派生班次
-            for (std::size_t ri = 0; ri < newRuns.size(); ++ri) {
-                if (ri < tItem.matchedDerivedTrainIds.size()) {
-                    macro->addCommand(std::make_unique<ReplaceTrainCommand>(std::move(newRuns[ri])));
+            for (const auto& e : tItem.dispatchMatches) runs.push_back(e.matchedTrainId);
+            std::vector<Train> newTpls, newRuns;
+            buildPlannedLineTrains(line, ensureTrainType(line), timetableOpts, trainAlloc,
+                                   newTpls, newRuns, templates, runs, remapRoute, &allocation);
+            for (const auto& id : tItem.removedTrainIds)
+                macro->addCommand(std::make_unique<DeleteTrainCommand>(id));
+            for (const auto& id : unused)
+                macro->addCommand(std::make_unique<DeleteTrainCommand>(id));
+
+            auto append = [&](Train& train) {
+                if (auto it = doc.trains.find(train.id); it != doc.trains.end()) {
+                    const auto& old = it->second;
+                    train.formation = old.formation;
+                    if (!old.directionLabel.empty()) train.directionLabel = old.directionLabel;
+                    macro->addCommand(std::make_unique<ReplaceTrainCommand>(std::move(train)));
                 } else {
-                    macro->addCommand(std::make_unique<CreateTrainCommand>(std::move(newRuns[ri])));
+                    macro->addCommand(std::make_unique<CreateTrainCommand>(std::move(train)));
                 }
-            }
+            };
+            for (auto& tr : newTpls) append(tr);
+            for (auto& tr : newRuns) append(tr);
         } else if (tItem.category == SyncDiffCategory::RemovedInSave) {
             for (const auto& rid : tItem.matchedDerivedTrainIds) {
                 macro->addCommand(std::make_unique<DeleteTrainCommand>(rid));

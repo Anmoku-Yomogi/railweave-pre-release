@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/Data.h"
-#include "logic/MeetingAnalyzer.h"
+#include "support/logic/MeetingAnalyzer.h"
 
 #include <QDialog>
 #include <QString>
