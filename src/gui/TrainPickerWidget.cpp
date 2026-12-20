@@ -17,6 +17,7 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QSignalBlocker>
+#include <QStyle>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
@@ -79,8 +80,15 @@ void TrainPickerWidget::buildUi() {
     pickerBtn_->setCursor(Qt::PointingHandCursor);
     pickerBtn_->setStyleSheet(QStringLiteral(
         "QToolButton { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 5px; "
-        "padding: 3px 8px; text-align: left; color: #1E293B; }"
+        "padding: 3px 18px 3px 6px; text-align: left; color: #1E293B; }"
         "QToolButton:hover { border-color: #94A3B8; background: #F8FAFC; }"));
+    // 右侧独立绘制箭头，保留左侧的车次颜色图标。
+    auto* arrow = new QLabel(pickerBtn_);
+    arrow->setAttribute(Qt::WA_TransparentForMouseEvents);
+    arrow->setPixmap(style()->standardIcon(QStyle::SP_ArrowDown).pixmap(QSize(12, 12)));
+    auto* arrowLayout = new QHBoxLayout(pickerBtn_);
+    arrowLayout->setContentsMargins(0, 0, 4, 0);
+    arrowLayout->addWidget(arrow, 0, Qt::AlignRight | Qt::AlignVCenter);
     connect(pickerBtn_, &QToolButton::clicked, this, &TrainPickerWidget::showPopup);
 
     filterBtn_ = new QToolButton(this);
@@ -272,14 +280,14 @@ QString TrainPickerWidget::formatTrainLabel(const core::ProjectDocument& doc,
 void TrainPickerWidget::updateBarDisplay() {
     if (!bridge_ || currentTrainId_.empty()) {
         pickerBtn_->setIcon(QIcon());
-        pickerBtn_->setText(QStringLiteral("%1 ▾").arg(emptyPlaceholder_));
+        pickerBtn_->setText(emptyPlaceholder_);
         return;
     }
     const auto& doc = bridge_->document();
     auto it = doc.trains.find(currentTrainId_);
     if (it == doc.trains.end()) {
         pickerBtn_->setIcon(QIcon());
-        pickerBtn_->setText(QStringLiteral("%1 ▾").arg(emptyPlaceholder_));
+        pickerBtn_->setText(emptyPlaceholder_);
         return;
     }
     const core::Train& tr = it->second;
@@ -290,7 +298,7 @@ void TrainPickerWidget::updateBarDisplay() {
         prefix = QStringLiteral("[%1] ").arg(QtSessionBridge::toQString(ttIt->second.diaName));
     }
     pickerBtn_->setIcon(makeColorSwatchIcon(c));
-    pickerBtn_->setText(QStringLiteral("%1%2 ▾").arg(prefix, formatTrainLabel(doc, tr)));
+    pickerBtn_->setText(prefix + formatTrainLabel(doc, tr));
 }
 
 void TrainPickerWidget::refresh() {

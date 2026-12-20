@@ -99,6 +99,13 @@ public:
     std::optional<core::Duration> quickSectionRunTime() const { return quickSectionRunTime_; }
     void setQuickSectionRunTime(std::optional<core::Duration> dur);
 
+    std::optional<core::SectionNetID> buildLinePreferredNetId() const { return buildLinePreferredNetId_; }
+    void setBuildLinePreferredNetId(const std::optional<core::SectionNetID>& netId);
+    std::optional<core::SectionNetID> extendLinePreferredNetId() const { return extendLinePreferredNetId_; }
+    void setExtendLinePreferredNetId(const std::optional<core::SectionNetID>& netId);
+    static std::vector<const core::Section*> traversableSections(
+        const core::RailwayNetwork& net, const core::StationID& from, const core::StationID& to);
+
     BuildLineMode buildLineMode() const { return buildLineMode_; }
     void setBuildLineMode(BuildLineMode mode);
 
@@ -142,11 +149,16 @@ public:
     void refreshAdaptiveLodNow();
     int transferClusterCount() const { return static_cast<int>(transferOverlays_.size()); }
     QPointF stationTransferVisualOffset(const core::StationID& id) const;
-    void scheduleAdaptiveLodRefresh();
+    void scheduleAdaptiveLodRefresh(bool interactiveZoom = false);
+    bool isInteractiveZooming() const { return interactiveZooming_; }
+    int lineBadgeLayoutCount() const { return lineBadgeLayoutCount_; }
     double activeViewZoom() const;
 
     StationGraphicsItem* findStationItem(const core::StationID& id) const;
     int crossingOverpassCount() const;
+    void updateCrossingOverpassForSection(const core::SectionID& sectionId);
+    int transferRebuildCount() const { return transferRebuildCount_; }
+    int crossingPathBuildCount() const;
     SectionGraphicsItem* findSectionItem(const core::SectionID& id) const;
     const QHash<QString, LineBadgeGraphicsItem*>& lineBadgeItems() const { return lineBadgeItems_; }
     const std::vector<ControlPointHandleItem*>& cpHandles() const { return cpHandles_; }
@@ -295,6 +307,9 @@ private:
     QRectF activeViewportSceneRect() const;
     void syncKeyStationVisuals();
     void syncKeyStationVisualsFor(const core::StationID& sid);
+    QPainterPath buildSectionsPreviewPainterPath(
+        const std::vector<core::SectionID>& sectionIds,
+        const std::vector<core::StationID>& fallbackStations) const;
     void updateBuildLineHoverPreview(const core::StationID* hoverTargetId);
     void updateExtendLineHoverPreview(const core::StationID* hoverTargetId);
     void finishBuildLine(const std::optional<QString>& overrideName = std::nullopt);
@@ -325,10 +340,25 @@ private:
     QuickSectionActionMode quickSectionActionMode_ = QuickSectionActionMode::Create;
     core::SectionNetID quickSectionNetId_ = core::RailwayNetwork::kDefaultNetId;
     std::optional<core::Duration> quickSectionRunTime_;
+    std::optional<core::SectionNetID> buildLinePreferredNetId_;
+    std::optional<core::SectionNetID> extendLinePreferredNetId_;
     BuildLineMode buildLineMode_ = BuildLineMode::AutoRoute;
     bool buildLineIncludeReverse_ = true;
     bool smartSnapDragEnabled_ = true;
 
+    friend class StationGraphicsItem;
+    bool interactiveZooming_ = false;
+    double lastSectionBoundsZoom_ = -1.0;
+    std::unordered_map<core::LineID, double> positionedLineBadgeZoom_;
+    int lineBadgeLayoutCount_ = 0;
+    bool transfersDirty_ = true;
+    double lastTransferZoom_ = -1.0;
+    bool lastTransferAdaptive_ = false;
+    bool lastTransferEnabled_ = false;
+    int transferRebuildCount_ = 0;
+    bool lodFullSyncDirty_ = true;
+    bool lastLodGeomAdaptive_ = true;
+    bool lastLodLabelActive_ = true;
     void refreshTransfers(double zoom, bool adaptive, bool enabled);
     std::vector<QGraphicsItem*> transferOverlays_;
     QHash<QString, StationGraphicsItem*> stationItems_;

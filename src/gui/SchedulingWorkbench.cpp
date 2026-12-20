@@ -4,6 +4,7 @@
 #include "gui/AssistDialogs.h"
 #include "gui/DiagramCanvasWidget.h"
 #include "gui/GuiUtils.h"
+#include "gui/IconFactory.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/RoutePanel.h"
 #include "gui/StationSearchUtils.h"
@@ -22,10 +23,14 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSignalBlocker>
+#include <QTabBar>
+#include <QWidgetAction>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QToolButton>
@@ -63,22 +68,26 @@ SchedulingWorkbench::SchedulingWorkbench(QtSessionBridge* bridge, QWidget* paren
 
 void SchedulingWorkbench::buildUi() {
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(6, 6, 6, 6);
-    root->setSpacing(6);
-
-    // =========================================================================
-    // 1. 顶部运行图控制栏（纵轴选择 + 视图/显示开关 + 操作按钮）
-    // =========================================================================
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
     auto* topBarFrame = new QFrame(this);
-    topBarFrame->setFrameShape(QFrame::StyledPanel);
+    topBarFrame->setObjectName(QStringLiteral("diagramToolbar"));
+    topBarFrame->setStyleSheet(QStringLiteral(
+        "QFrame#diagramToolbar { background: white; border-bottom: 1px solid #E2E8F0; }"
+        "QFrame#diagramToolbar QLabel { color: #334155; }"
+        "QFrame#diagramToolbar QToolButton, QFrame#diagramToolbar QPushButton {"
+        " color: #1E293B; background: white; border: 1px solid #CBD5E1; border-radius: 5px; padding: 4px 6px; }"
+        "QFrame#diagramToolbar QToolButton[popupButton=true] { padding-right: 16px; }"
+        "QFrame#diagramToolbar QToolButton:hover, QFrame#diagramToolbar QPushButton:hover { background: #F1F5F9; }"
+        "QFrame#diagramToolbar QPushButton:checked { background: #FDE6EB; color: #E60033; }"
+        "QFrame#diagramToolbar QPushButton:disabled { color: #94A3B8; }"));
     auto* topBarVBox = new QVBoxLayout(topBarFrame);
-    topBarVBox->setContentsMargins(8, 6, 8, 6);
+    topBarVBox->setContentsMargins(8, 5, 8, 5);
     topBarVBox->setSpacing(4);
-
     auto* axisRow = new QHBoxLayout();
-    axisRow->setSpacing(6);
+    axisRow->setSpacing(5);
+    topBarVBox->addLayout(axisRow);
 
-    axisRow->addWidget(new QLabel(QStringLiteral("运行图纵轴:"), topBarFrame));
     axisModeCombo_ = new QComboBox(topBarFrame);
     axisModeCombo_->addItem(QStringLiteral("按线路绘制"),
                             static_cast<int>(logic::DiagramAxisMode::ByLine));
@@ -97,9 +106,8 @@ void SchedulingWorkbench::buildUi() {
     auto* linePageLayout = new QHBoxLayout(linePage);
     linePageLayout->setContentsMargins(0, 0, 0, 0);
     linePageLayout->setSpacing(6);
-    linePageLayout->addWidget(new QLabel(QStringLiteral("逻辑线路:"), linePage));
     lineCombo_ = new QComboBox(linePage);
-    lineCombo_->setMinimumWidth(180);
+    lineCombo_->setMinimumWidth(120);
     linePageLayout->addWidget(lineCombo_, 1);
     modeInputStack_->addWidget(linePage);
 
@@ -108,39 +116,38 @@ void SchedulingWorkbench::buildUi() {
     auto* trainPageLayout = new QHBoxLayout(trainPage);
     trainPageLayout->setContentsMargins(0, 0, 0, 0);
     trainPageLayout->setSpacing(6);
-    trainPageLayout->addWidget(new QLabel(QStringLiteral("基准车次:"), trainPage));
     axisTrainPicker_ = new TrainPickerWidget(bridge_, trainPage);
     axisTrainPicker_->setRequireValidRoute(true);
     axisTrainPicker_->setEmptyPlaceholder(QStringLiteral("选择基准车次"));
-    axisTrainPicker_->setMinimumWidth(210);
+    axisTrainPicker_->setMinimumWidth(150);
     trainPageLayout->addWidget(axisTrainPicker_, 1);
     modeInputStack_->addWidget(trainPage);
 
     // Page 2: 自定义起终点
-    auto* customPage = new QWidget(modeInputStack_);
+    auto* customPage = new QWidget(topBarFrame);
     auto* customLayout = new QHBoxLayout(customPage);
     customLayout->setContentsMargins(0, 0, 0, 0);
     customLayout->setSpacing(4);
     customOriginCombo_ = new QComboBox(customPage);
-    customOriginCombo_->setMinimumWidth(110);
+    customOriginCombo_->setMinimumWidth(85);
     configureSearchableStationCombo(customOriginCombo_, QStringLiteral("搜索起点站..."));
     customOriginPickBtn_ = new QToolButton(customPage);
     customOriginPickBtn_->setText(QStringLiteral("筛选"));
     customOriginPickBtn_->setToolTip(QStringLiteral("按关键字/线路/等级筛选起点站"));
 
     customDestCombo_ = new QComboBox(customPage);
-    customDestCombo_->setMinimumWidth(110);
+    customDestCombo_->setMinimumWidth(85);
     configureSearchableStationCombo(customDestCombo_, QStringLiteral("搜索终点站..."));
     customDestPickBtn_ = new QToolButton(customPage);
     customDestPickBtn_->setText(QStringLiteral("筛选"));
     customDestPickBtn_->setToolTip(QStringLiteral("按关键字/线路/等级筛选终点站"));
 
     customViaCombo_ = new QComboBox(customPage);
-    customViaCombo_->setMinimumWidth(100);
+    customViaCombo_->setMinimumWidth(80);
     configureSearchableStationCombo(customViaCombo_, QStringLiteral("搜索途经站..."));
 
     customNetCombo_ = new QComboBox(customPage);
-    customNetCombo_->setMinimumWidth(105);
+    customNetCombo_->setMinimumWidth(80);
     customNetCombo_->setToolTip(QStringLiteral("优先沿所选线网寻路，无该网的区间可走其他线网"));
     findCustomAxisBtn_ = new QPushButton(QStringLiteral("寻路"), customPage);
     customCandidateCombo_ = new QComboBox(customPage);
@@ -154,72 +161,145 @@ void SchedulingWorkbench::buildUi() {
     customLayout->addWidget(customDestCombo_, 1);
     customLayout->addWidget(customDestPickBtn_);
     customLayout->addWidget(new QLabel(QStringLiteral("经:"), customPage));
-    customLayout->addWidget(customViaCombo_);
+    customLayout->addWidget(customViaCombo_, 1);
     customLayout->addWidget(new QLabel(QStringLiteral("线网:"), customPage));
-    customLayout->addWidget(customNetCombo_);
+    customLayout->addWidget(customNetCombo_, 1);
     customLayout->addWidget(findCustomAxisBtn_);
-    customLayout->addWidget(customCandidateCombo_, 1);
-    modeInputStack_->addWidget(customPage);
-
+    modeInputStack_->addWidget(customCandidateCombo_);
     axisRow->addWidget(modeInputStack_, 1);
+    topBarVBox->addWidget(customPage);
+    customPage->hide();
+    connect(modeInputStack_, &QStackedWidget::currentChanged, customPage,
+            [customPage](int index) { customPage->setVisible(index == 2); });
+
+    timeRangeCombo_ = new QComboBox(topBarFrame);
+    timeRangeCombo_->setObjectName(QStringLiteral("diagramTimeRange"));
+    timeRangeCombo_->setAccessibleName(QStringLiteral("时间范围"));
+    timeRangeCombo_->setToolTip(QStringLiteral(
+        "全天 00:00–24:00 · 运营日 05:00–25:00\n车次时段只调整初始视野，按住 Ctrl 滚动滚轮可缩回全天。"));
+    timeRangeCombo_->addItem(QStringLiteral("全天 00–24时"), 0);
+    timeRangeCombo_->addItem(QStringLiteral("运营日 05–25时"), 1);
+    timeRangeCombo_->addItem(QStringLiteral("适应列车"), 2);
+    axisRow->addWidget(timeRangeCombo_);
+
+    focusTrainBtn_ = new QPushButton(QStringLiteral("聚焦车次"), topBarFrame);
+    focusTrainBtn_->setObjectName(QStringLiteral("focusTrainBtn"));
+    axisRow->addWidget(focusTrainBtn_);
+
+    // QWidgetAction 保留已有控件及其信号，缩放与显示开关可连续操作。
+    auto popup = [topBarFrame, axisRow](const QString& name, const QString& text, const QString& tip = {}) {
+        auto* button = new QToolButton(topBarFrame);
+        button->setProperty("popupButton", true);
+        button->setObjectName(name);
+        button->setText(text);
+        if (!tip.isEmpty()) button->setToolTip(tip);
+        button->setPopupMode(QToolButton::InstantPopup);
+        auto* menu = new QMenu(button);
+        button->setMenu(menu);
+        auto* action = new QWidgetAction(menu);
+        auto* content = new QWidget(menu);
+        auto* layout = new QVBoxLayout(content);
+        layout->setContentsMargins(10, 8, 10, 8);
+        layout->setSpacing(6);
+        action->setDefaultWidget(content);
+        menu->addAction(action);
+        axisRow->addWidget(button);
+        return layout;
+    };
+    auto* display = popup(QStringLiteral("displayMenuBtn"), QStringLiteral("显示"));
+    auto* views = popup(QStringLiteral("viewMenuBtn"), QStringLiteral("视图"));
+    auto* tools = popup(QStringLiteral("zoomMenuBtn"), QStringLiteral("缩放/导出"),
+                        QStringLiteral("滚轮上下滚动，Shift+滚轮水平平移，Ctrl+滚轮缩放时间轴，Alt+滚轮调整站距。"));
 
     oppositeTrackCheck_ = new QCheckBox(QStringLiteral("含对向线"), topBarFrame);
     oppositeTrackCheck_->setChecked(true);
     oppositeTrackCheck_->setToolTip(QStringLiteral(
         "勾选后同时绘制复线区间的对向轨道列车；若区间为双向单线，则无论是否勾选均会绘制"));
-    axisRow->addWidget(oppositeTrackCheck_);
 
     parallelNetsCheck_ = new QCheckBox(QStringLiteral("含平行线网"), topBarFrame);
     parallelNetsCheck_->setChecked(false);
     parallelNetsCheck_->setToolTip(QStringLiteral(
         "合并显示同走廊其他平行复线网（如复复线快慢线）上的车次"));
-    axisRow->addWidget(parallelNetsCheck_);
 
-    invertAxisBtn_ = new QPushButton(QStringLiteral("倒置线路"), topBarFrame);
+    invertAxisBtn_ = new QPushButton(QStringLiteral("反转站序"), topBarFrame);
     invertAxisBtn_->setCheckable(true);
     invertAxisBtn_->setToolTip(QStringLiteral("上下倒置运行图站序纵轴与对齐时刻表行序"));
-    axisRow->addWidget(invertAxisBtn_);
 
     backToNetworkBtn_ = new QPushButton(QStringLiteral("返回线路图"), topBarFrame);
-    axisRow->addWidget(backToNetworkBtn_);
-
-    topBarVBox->addLayout(axisRow);
-
-    auto* viewRow = new QHBoxLayout();
-    viewRow->setSpacing(8);
-
-    viewRow->addWidget(new QLabel(QStringLiteral("时间范围:"), topBarFrame));
-    timeRangeCombo_ = new QComboBox(topBarFrame);
-    timeRangeCombo_->addItem(QStringLiteral("全天 00:00–24:00"), 0);
-    timeRangeCombo_->addItem(QStringLiteral("运营日 05:00–25:00"), 1);
-    timeRangeCombo_->addItem(QStringLiteral("自动适应列车"), 2);
-    viewRow->addWidget(timeRangeCombo_);
-
-    proportionalYCheck_ = new QCheckBox(QStringLiteral("按时分站距"), topBarFrame);
+    proportionalYCheck_ = new QCheckBox(QStringLiteral("按用时设站距"), topBarFrame);
+    proportionalYCheck_->setToolTip(QStringLiteral("区间运行时间越长，图中两站间距越大"));
     proportionalYCheck_->setChecked(true);
-    viewRow->addWidget(proportionalYCheck_);
 
     minuteLabelsCheck_ = new QCheckBox(QStringLiteral("分钟标注"), topBarFrame);
     minuteLabelsCheck_->setChecked(true);
-    viewRow->addWidget(minuteLabelsCheck_);
 
     conflictCheck_ = new QCheckBox(QStringLiteral("冲突高亮"), topBarFrame);
     conflictCheck_->setChecked(true);
-    viewRow->addWidget(conflictCheck_);
 
     showSignalBoxesCheck_ = new QCheckBox(QStringLiteral("显示信号场"), topBarFrame);
     showSignalBoxesCheck_->setChecked(true);
     showSignalBoxesCheck_->setToolTip(
         QStringLiteral("开启后在运行图与时刻表展示信号场位置；关闭后按客运站均分站距"));
-    viewRow->addWidget(showSignalBoxesCheck_);
 
-    showExternalLabelsCheck_ = new QCheckBox(QStringLiteral("显示外线始发终到标注"), topBarFrame);
+    showExternalLabelsCheck_ = new QCheckBox(QStringLiteral("显示跨线始发、终到站"), topBarFrame);
     showExternalLabelsCheck_->setChecked(true);
     showExternalLabelsCheck_->setToolTip(
         QStringLiteral("在运行图进出轴端头显示车次真实始发/终到站标注（← 〇〇发 / 〇〇行 →）"));
-    viewRow->addWidget(showExternalLabelsCheck_);
+    auto addSection = [display](const QString& text) {
+        auto* label = new QLabel(text, display->parentWidget());
+        label->setStyleSheet(QStringLiteral(
+            "color: #334155; background: #F1F5F9; padding: 4px 6px; font-weight: 600; border-radius: 4px;"));
+        display->addWidget(label);
+    };
+    auto addPair = [display](QWidget* left, QWidget* right) {
+        auto* pair = new QHBoxLayout;
+        pair->setSpacing(12);
+        pair->addWidget(left, 1);
+        pair->addWidget(right, 1);
+        display->addLayout(pair);
+    };
+    addSection(QStringLiteral("线路与车站"));
+    addPair(oppositeTrackCheck_, parallelNetsCheck_);
+    addPair(proportionalYCheck_, showSignalBoxesCheck_);
+    display->addWidget(invertAxisBtn_);
+    addSection(QStringLiteral("运行图标注"));
+    addPair(minuteLabelsCheck_, conflictCheck_);
+    auto* trainMode = new QComboBox(display->parentWidget());
+    trainLabelMode_ = trainMode;
+    trainMode->setObjectName(QStringLiteral("trainLabelModeCombo"));
+    trainMode->addItem(QStringLiteral("自动"), 0);
+    trainMode->addItem(QStringLiteral("仅选中及悬停"), 1);
+    trainMode->addItem(QStringLiteral("隐藏"), 2);
+    auto* trainRows = new QSpinBox(display->parentWidget());
+    trainLabelRows_ = trainRows;
+    trainRows->setObjectName(QStringLiteral("trainLabelRowsSpin"));
+    trainRows->setRange(1, 4);
+    trainRows->setValue(2);
+    trainRows->setToolTip(QStringLiteral("车次号重叠时，图上、下两侧各可排布的行数"));
+    auto* stopNodeMode = new QComboBox(display->parentWidget());
+    stopNodeMode_ = stopNodeMode;
+    stopNodeMode->setObjectName(QStringLiteral("stopNodeModeCombo"));
+    stopNodeMode->addItem(QStringLiteral("仅交互时显示"), 0);
+    stopNodeMode->addItem(QStringLiteral("仅选中车次显示"), 1);
+    stopNodeMode->addItem(QStringLiteral("全部显示"), 2);
+    stopNodeMode->addItem(QStringLiteral("始终隐藏"), 3);
+    auto* trainForm = new QFormLayout;
+    trainForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    trainForm->addRow(QStringLiteral("车次号"), trainMode);
+    trainForm->addRow(QStringLiteral("避让层数"), trainRows);
+    trainForm->addRow(QStringLiteral("停车节点"), stopNodeMode);
+    display->addLayout(trainForm);
+    addSection(QStringLiteral("跨线标注"));
+    display->addWidget(showExternalLabelsCheck_);
+    auto* externalMode = new QComboBox(display->parentWidget());
+    externalLabelMode_ = externalMode;
+    externalMode->setObjectName(QStringLiteral("externalLabelModeCombo"));
+    externalMode->setAccessibleName(QStringLiteral("跨线文字显示范围"));
+    externalMode->addItem(QStringLiteral("仅选中及悬停"), 0);
+    externalMode->addItem(QStringLiteral("全部"), 1);
+    display->addWidget(externalMode);
+    connect(showExternalLabelsCheck_, &QCheckBox::toggled, externalMode, &QWidget::setEnabled);
 
-    viewRow->addStretch(1);
 
     zoomOutBtn_ = new QToolButton(topBarFrame);
     zoomOutBtn_->setText(QStringLiteral("时间-"));
@@ -238,18 +318,17 @@ void SchedulingWorkbench::buildUi() {
     exportPngBtn_ = new QPushButton(QStringLiteral("导出 PNG"), topBarFrame);
     exportPngBtn_->setToolTip(QStringLiteral("将当前运行图导出为 PNG 图片"));
 
-    viewRow->addWidget(zoomOutBtn_);
-    viewRow->addWidget(zoomInBtn_);
-    viewRow->addWidget(zoomYOutBtn_);
-    viewRow->addWidget(zoomYInBtn_);
-    viewRow->addWidget(fitAllBtn_);
-    viewRow->addWidget(exportPngBtn_);
-
-    topBarVBox->addLayout(viewRow);
-
-    auto* configRow = new QHBoxLayout();
-    configRow->setSpacing(6);
-    configRow->addWidget(new QLabel(QStringLiteral("保存视图:"), topBarFrame));
+    auto* zoomRow = new QHBoxLayout();
+    zoomRow->addWidget(zoomOutBtn_);
+    zoomRow->addWidget(zoomInBtn_);
+    zoomRow->addWidget(zoomYOutBtn_);
+    zoomRow->addWidget(zoomYInBtn_);
+    tools->addLayout(zoomRow);
+    tools->addWidget(fitAllBtn_);
+    tools->addWidget(exportPngBtn_);
+    tools->addWidget(backToNetworkBtn_);
+    auto* tip = new QLabel(QStringLiteral("拖动时刻节点 · Shift 顺延后续站\nAlt 精调至秒"), topBarFrame);
+    tools->addWidget(tip);
 
     diagramConfigCombo_ = new QComboBox(topBarFrame);
     diagramConfigCombo_->setMinimumWidth(160);
@@ -268,35 +347,102 @@ void SchedulingWorkbench::buildUi() {
     deleteDiagramConfigBtn_ = new QPushButton(QStringLiteral("删除"), topBarFrame);
     deleteDiagramConfigBtn_->setToolTip(QStringLiteral("删除当前选中的运行图视图"));
 
-    configRow->addWidget(diagramConfigCombo_);
-    configRow->addWidget(saveDiagramConfigBtn_);
-    configRow->addWidget(newDiagramConfigBtn_);
-    configRow->addWidget(renameDiagramConfigBtn_);
-    configRow->addWidget(deleteDiagramConfigBtn_);
-    configRow->addStretch(1);
-
-    auto* dragTipLabel = new QLabel(
-        QStringLiteral("提示: 选中列车后可水平拖拽时刻节点（Shift 顺延后续站 / Alt 1s 精调）"),
-        topBarFrame);
-    dragTipLabel->setStyleSheet(QStringLiteral("color: #64748B; font-size: 11px;"));
-    configRow->addWidget(dragTipLabel);
-
-    topBarVBox->addLayout(configRow);
+    views->addWidget(diagramConfigCombo_);
+    views->addWidget(saveDiagramConfigBtn_);
+    views->addWidget(newDiagramConfigBtn_);
+    views->addWidget(renameDiagramConfigBtn_);
+    views->addWidget(deleteDiagramConfigBtn_);
+    for (auto* button : {saveDiagramConfigBtn_, newDiagramConfigBtn_, renameDiagramConfigBtn_,
+                         deleteDiagramConfigBtn_, exportPngBtn_, backToNetworkBtn_}) {
+        if (auto* menu = qobject_cast<QMenu*>(button->window())) {
+            connect(button, &QPushButton::clicked, menu, &QWidget::hide);
+        }
+    }
     root->addWidget(topBarFrame);
 
-    // =========================================================================
-    // 2. 主水平分割区：左侧排图/管理区 (~390px) + 右侧画布/时刻表工作区
-    // =========================================================================
+    auto* body = new QHBoxLayout();
+    body->setSpacing(0);
+    root->addLayout(body, 1);
+    auto* rail = new QFrame(this);
+    auto* railLayout = new QVBoxLayout(rail);
+    railLayout->setContentsMargins(0, 5, 0, 0);
+    railLayout->setSpacing(2);
+    body->addWidget(rail);
     mainSplitter_ = new QSplitter(Qt::Horizontal, this);
+    mainSplitter_->setChildrenCollapsible(false);
+    body->addWidget(mainSplitter_, 1);
 
-    // 左侧选项卡
-    leftTabs_ = new QTabWidget(mainSplitter_);
-    leftTabs_->setMinimumWidth(340);
+    // 保留各页自身最小尺寸，小窗口或参数展开时允许滚动。
+    auto makePane = [](QSplitter* splitter, QTabWidget* tabs, const QString& name) {
+        tabs->setDocumentMode(true);
+        tabs->tabBar()->hide();
+        auto* pane = new QScrollArea(splitter);
+        pane->setObjectName(name);
+        pane->setFrameShape(QFrame::NoFrame);
+        pane->setWidgetResizable(true);
+        pane->setWidget(tabs);
+        pane->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+        splitter->addWidget(pane);
+        return pane;
+    };
+    // 各页独立滚动，路径编辑器的最小高度不再撑开排图表。
+    editorPane_ = new QWidget(mainSplitter_);
+    editorPane_->setObjectName(QStringLiteral("editorPane"));
+    editorPane_->setMinimumWidth(220);
+    mainSplitter_->addWidget(editorPane_);
+    auto* editorLayout = new QVBoxLayout(editorPane_);
+    editorLayout->setContentsMargins(0, 0, 0, 0);
+    editorLayout->setSpacing(0);
+    auto* titleBar = new QFrame(editorPane_);
+    titleBar->setObjectName(QStringLiteral("editorTitleBar"));
+    titleBar->setStyleSheet(QStringLiteral(
+        "QFrame#editorTitleBar { background: #F8FAFC; border-bottom: 1px solid #E2E8F0; }"
+        "QLabel { color: #1E293B; font-weight: 600; }"
+        "QToolButton { color: #475569; border: none; padding: 3px 6px; border-radius: 4px; }"
+        "QToolButton:hover, QToolButton:focus { color: #E60033; background: #FDE6EB; }"));
+    auto* titleLayout = new QHBoxLayout(titleBar);
+    titleLayout->setContentsMargins(9, 2, 5, 2);
+    editorTitle_ = new QLabel(titleBar);
+    titleLayout->addWidget(editorTitle_, 1);
+    auto* editorCollapse = new QToolButton(titleBar);
+    editorCollapse->setObjectName(QStringLiteral("editorCollapseBtn"));
+    editorCollapse->setArrowType(Qt::LeftArrow);
+    editorCollapse->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    editorCollapse->setText(QStringLiteral("收起"));
+    editorCollapse->setToolTip(QStringLiteral("收起左侧编辑栏"));
+    editorCollapse->setAccessibleName(editorCollapse->toolTip());
+    editorCollapse->setFocusPolicy(Qt::StrongFocus);
+    titleLayout->addWidget(editorCollapse);
+    connect(editorCollapse, &QToolButton::clicked, this, &SchedulingWorkbench::collapseEditor);
+    editorLayout->addWidget(titleBar);
+    leftTabs_ = new QTabWidget(editorPane_);
+    leftTabs_->setDocumentMode(true);
+    leftTabs_->tabBar()->hide();
+    editorLayout->addWidget(leftTabs_, 1);
+    auto addEditor = [this](QWidget* page, const QString& title) {
+        auto* scroll = new QScrollArea(leftTabs_);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidgetResizable(true);
+        scroll->setWidget(page);
+        leftTabs_->addTab(scroll, title);
+        return scroll;
+    };
 
     // -------------------------------------------------------------------------
     // Tab 0: 列车排图与单站停站
     // -------------------------------------------------------------------------
     auto* schedTab = new QWidget(leftTabs_);
+    schedTab->setObjectName(QStringLiteral("scheduleEditor"));
+    schedTab->setStyleSheet(QStringLiteral(
+        "QWidget#scheduleEditor { background: white; }"
+        "QWidget#scheduleEditor > QPushButton { color: #334155; background: white;"
+        " border: 1px solid #CBD5E1; border-radius: 4px; padding: 4px 8px; }"
+        "QWidget#scheduleEditor > QPushButton:hover { background: #F1F5F9; }"
+        "QWidget#scheduleEditor > QPushButton:disabled { color: #94A3B8; background: #F8FAFC; }"
+        "QTableWidget#scheduleStops { border: 1px solid #E2E8F0; gridline-color: #E2E8F0;"
+        " alternate-background-color: #F8FAFC; selection-background-color: #FDE6EB; selection-color: #1E293B; }"
+        "QTableWidget#scheduleStops QHeaderView::section { background: #F1F5F9; color: #334155;"
+        " border: none; border-right: 1px solid #E2E8F0; padding: 4px 3px; }"));
     auto* schedLayout = new QVBoxLayout(schedTab);
     schedLayout->setContentsMargins(6, 6, 6, 6);
     schedLayout->setSpacing(6);
@@ -343,23 +489,25 @@ void SchedulingWorkbench::buildUi() {
 
     // 可折叠自定义排图参数区（默认收起，保持排图区简洁）
     auto* paramBox = new QFrame(schedTab);
-    paramBox->setFrameShape(QFrame::StyledPanel);
+    paramBox->setObjectName(QStringLiteral("scheduleParams"));
     paramBox->setStyleSheet(QStringLiteral(
-        "QFrame { border: 1px solid #E2E8F0; border-radius: 6px; background: #F8FAFC; }"));
+        "QFrame#scheduleParams { border: 1px solid #E2E8F0; border-radius: 5px; background: #F8FAFC; }"
+        "QLabel { color: #475569; }"));
     auto* paramBoxLayout = new QVBoxLayout(paramBox);
     paramBoxLayout->setContentsMargins(6, 4, 6, 4);
     paramBoxLayout->setSpacing(4);
 
     paramToggleBtn_ = new QToolButton(paramBox);
-    paramToggleBtn_->setText(QStringLiteral("▸ 排图推算参数"));
+    paramToggleBtn_->setText(QStringLiteral("排图推算参数"));
+    paramToggleBtn_->setArrowType(Qt::RightArrow);
     paramToggleBtn_->setCheckable(true);
     paramToggleBtn_->setChecked(false);
-    paramToggleBtn_->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    paramToggleBtn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     paramToggleBtn_->setAutoRaise(true);
     paramToggleBtn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     paramToggleBtn_->setStyleSheet(QStringLiteral(
         "QToolButton { text-align: left; font-weight: 600; color: #334155; padding: 2px 4px; border: none; }"
-        "QToolButton:hover { color: #1D4ED8; }"));
+        "QToolButton:hover, QToolButton:checked { color: #E60033; }"));
     paramBoxLayout->addWidget(paramToggleBtn_);
 
     paramContentWidget_ = new QWidget(paramBox);
@@ -393,11 +541,10 @@ void SchedulingWorkbench::buildUi() {
     penaltySpin_->setValue(30);
     penaltySpin_->setSuffix(QStringLiteral(" s"));
 
-    dwellPenaltyRow->addWidget(new QLabel(QStringLiteral("默认停站:"), paramContentWidget_));
     dwellPenaltyRow->addWidget(defaultDwellSpin_, 1);
     dwellPenaltyRow->addWidget(new QLabel(QStringLiteral("起停附加:"), paramContentWidget_));
     dwellPenaltyRow->addWidget(penaltySpin_, 1);
-    paramForm->addRow(QStringLiteral("停站时分:"), dwellPenaltyRow);
+    paramForm->addRow(QStringLiteral("默认停站:"), dwellPenaltyRow);
 
     auto* runFactorRow = new QHBoxLayout();
     runFactorRow->setSpacing(4);
@@ -424,9 +571,9 @@ void SchedulingWorkbench::buildUi() {
     runFactorRow->addWidget(fallbackRunSpin_, 1);
     runFactorRow->addWidget(new QLabel(QStringLiteral("系数:"), paramContentWidget_));
     runFactorRow->addWidget(factorOverrideSpin_, 1);
-    runFactorRow->addWidget(new QLabel(QStringLiteral("取整:"), paramContentWidget_));
-    runFactorRow->addWidget(roundingCombo_);
-    paramForm->addRow(QStringLiteral("兜底区间:"), runFactorRow);
+    fallbackRunSpin_->setToolTip(QStringLiteral("区间缺少运行时分时采用此值"));
+    paramForm->addRow(QStringLiteral("默认用时:"), runFactorRow);
+    paramForm->addRow(QStringLiteral("取整步长:"), roundingCombo_);
 
     paramContentWidget_->setVisible(false);
     paramBoxLayout->addWidget(paramContentWidget_);
@@ -451,11 +598,15 @@ void SchedulingWorkbench::buildUi() {
     auto* presetEndpointsBtn = new QPushButton(QStringLiteral("首末停"), schedTab);
     presetEndpointsBtn->setToolTip(QStringLiteral("仅首末两站停车，中间站通过"));
 
+    auto* presetLabel = new QLabel(QStringLiteral("停站预设"), schedTab);
+    presetLabel->setStyleSheet(QStringLiteral("font-weight: 600; color: #334155;"));
+    presetRow->addWidget(presetLabel);
     presetRow->addWidget(presetAllStopBtn);
     presetRow->addWidget(presetByTypeBtn);
+    presetRow->addWidget(presetEndpointsBtn);
+    presetRow->addStretch(1);
     presetRow->addWidget(minLevelSpin_);
     presetRow->addWidget(presetLevelApplyBtn);
-    presetRow->addWidget(presetEndpointsBtn);
     schedLayout->addLayout(presetRow);
 
     connect(presetAllStopBtn, &QPushButton::clicked, this, [this]() { onApplyStopPreset(0); });
@@ -467,7 +618,7 @@ void SchedulingWorkbench::buildUi() {
     auto* planFilterRow = new QHBoxLayout();
     planFilterRow->setSpacing(4);
     planStationSearchEdit_ = new QLineEdit(schedTab);
-    planStationSearchEdit_->setPlaceholderText(QStringLiteral("搜索/筛选单站（站名/副站名/Lv）..."));
+    planStationSearchEdit_->setPlaceholderText(QStringLiteral("搜索站名、副站名或等级"));
     planStationSearchEdit_->setClearButtonEnabled(true);
     planStopFilterCombo_ = new QComboBox(schedTab);
     planStopFilterCombo_->addItem(QStringLiteral("全部站"), 0);
@@ -479,15 +630,17 @@ void SchedulingWorkbench::buildUi() {
     planFilterRow->addWidget(planStopFilterCombo_);
     schedLayout->addLayout(planFilterRow);
 
-    // 单站定制停站表 (9 列：保留 0..6 索引，新增 7=到达 / 8=出发 快捷编辑)
+    // 仅调整可视列顺序，编辑及数据刷新仍使用 PlanColumn 逻辑索引。
     planTable_ = new QTableWidget(schedTab);
+    planTable_->setObjectName(QStringLiteral("scheduleStops"));
+    planTable_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     planTable_->setColumnCount(PlanColumnCount);
     planTable_->setHorizontalHeaderLabels({
         QStringLiteral("序"),
         QStringLiteral("车站"),
         QStringLiteral("停站类型"),
-        QStringLiteral("定制停站(s)"),
-        QStringLiteral("区间时分(s)"),
+        QStringLiteral("停站(s)"),
+        QStringLiteral("区间(s)"),
         QStringLiteral("线网"),
         QStringLiteral("站台"),
         QStringLiteral("锁定"),
@@ -499,9 +652,12 @@ void SchedulingWorkbench::buildUi() {
     planTable_->setSelectionMode(QAbstractItemView::SingleSelection);
     planTable_->setAlternatingRowColors(true);
     planTable_->setContextMenuPolicy(Qt::CustomContextMenu);
-    planTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    planTable_->horizontalHeader()->setSectionResizeMode(PlanStation, QHeaderView::Interactive);
-    planTable_->setColumnWidth(PlanStation, 128);
+    auto* planHeader = planTable_->horizontalHeader();
+    planHeader->moveSection(planHeader->visualIndex(PlanArrival), 2);
+    planHeader->moveSection(planHeader->visualIndex(PlanDeparture), 3);
+    planHeader->setSectionResizeMode(QHeaderView::ResizeToContents);
+    planHeader->setSectionResizeMode(PlanStation, QHeaderView::Interactive);
+    planTable_->setColumnWidth(PlanStation, 106);
     schedLayout->addWidget(planTable_, 1);
 
     planSummaryLabel_ = new QLabel(QStringLiteral("请选择一趟已配置路径的列车。"), schedTab);
@@ -514,7 +670,9 @@ void SchedulingWorkbench::buildUi() {
     bottomBtnRow->setSpacing(6);
     applyPlanBtn_ = new QPushButton(QStringLiteral("写入时刻表"), schedTab);
     applyPlanBtn_->setToolTip(QStringLiteral("按当前停站与参数推算并写入列车时刻表"));
-    applyPlanBtn_->setStyleSheet(QStringLiteral("font-weight: bold;"));
+    applyPlanBtn_->setStyleSheet(QStringLiteral(
+        "QPushButton:enabled { font-weight: 600; color: white; background: #E60033; border-color: #E60033; }"
+        "QPushButton:hover { background: #C9002C; }"));
     batchScheduleBtn_ = new QPushButton(QStringLiteral("批量排图"), schedTab);
     batchScheduleBtn_->setToolTip(QStringLiteral("按周期发车间隔批量排图"));
     reverseReturnBtn_ = new QPushButton(QStringLiteral("对向回程"), schedTab);
@@ -524,34 +682,33 @@ void SchedulingWorkbench::buildUi() {
     bottomBtnRow->addWidget(reverseReturnBtn_);
     schedLayout->addLayout(bottomBtnRow);
 
-    leftTabs_->addTab(schedTab, QStringLiteral("排图与停站"));
+    addEditor(schedTab, QStringLiteral("排图与停站"));
 
     // -------------------------------------------------------------------------
     // Tab 1: 列车列表
     // -------------------------------------------------------------------------
     trainsPage_ = new TrainsPage(bridge_, leftTabs_);
-    leftTabs_->addTab(trainsPage_, QStringLiteral("列车列表"));
+    addEditor(trainsPage_, QStringLiteral("列车列表"));
 
     // -------------------------------------------------------------------------
     // Tab 2: 列车种别
     // -------------------------------------------------------------------------
     trainTypesPage_ = new TrainTypesPage(bridge_, leftTabs_);
-    leftTabs_->addTab(trainTypesPage_, QStringLiteral("列车种别"));
+    addEditor(trainTypesPage_, QStringLiteral("列车种别"));
 
     // -------------------------------------------------------------------------
     // Tab 3: 路径构路
     // -------------------------------------------------------------------------
-    routeTabWidget_ = new QWidget(leftTabs_);
-    auto* routeTabLayout = new QVBoxLayout(routeTabWidget_);
+    auto* routePage = new QWidget(leftTabs_);
+    auto* routeTabLayout = new QVBoxLayout(routePage);
     routeTabLayout->setContentsMargins(4, 4, 4, 4);
     routeTabLayout->setSpacing(4);
-    pickRouteOnNetworkBtn_ = new QPushButton(QStringLiteral("在线路图画布交互选点"), routeTabWidget_);
-    routePanel_ = new RoutePanel(bridge_, nullptr, routeTabWidget_);
+    pickRouteOnNetworkBtn_ = new QPushButton(QStringLiteral("在线路图画布交互选点"), routePage);
+    routePanel_ = new RoutePanel(bridge_, nullptr, routePage);
     routeTabLayout->addWidget(pickRouteOnNetworkBtn_);
     routeTabLayout->addWidget(routePanel_, 1);
-    leftTabs_->addTab(routeTabWidget_, QStringLiteral("路径构路"));
+    routeTabWidget_ = addEditor(routePage, QStringLiteral("路径构路"));
 
-    mainSplitter_->addWidget(leftTabs_);
 
     // =========================================================================
     // 3. 右侧上下分割区：运行图画布 + 对齐/单站时刻表
@@ -559,16 +716,33 @@ void SchedulingWorkbench::buildUi() {
     rightSplitter_ = new QSplitter(Qt::Vertical, mainSplitter_);
 
     diagramCanvas_ = new DiagramCanvasWidget(rightSplitter_);
-    diagramCanvas_->setMinimumHeight(260);
+    diagramCanvas_->setMinimumSize(180, 140);
     rightSplitter_->addWidget(diagramCanvas_);
 
-    bottomTabs_ = new QTabWidget(rightSplitter_);
+    bottomTabs_ = new QTabWidget();
 
     axisTimetableTable_ = new QTableWidget(bottomTabs_);
     axisTimetableTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    axisTimetableTable_->horizontalHeader()->setSectionsClickable(true);
+    axisTimetableTable_->horizontalHeader()->setToolTip(QStringLiteral("双击车次号打开详细时刻表"));
     axisTimetableTable_->setSelectionBehavior(QAbstractItemView::SelectItems);
     axisTimetableTable_->setSelectionMode(QAbstractItemView::SingleSelection);
     axisTimetableTable_->setAlternatingRowColors(true);
+    axisTimetableTable_->setObjectName(QStringLiteral("axisTimetable"));
+    axisTimetableTable_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    axisTimetableTable_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    axisTimetableTable_->setStyleSheet(QStringLiteral(
+        "QTableWidget#axisTimetable { background: white; alternate-background-color: #F8FAFC;"
+        " color: #1E293B; border: none; gridline-color: #E2E8F0;"
+        " selection-background-color: #FDE6EB; selection-color: #9F1239; }"
+        "QTableWidget#axisTimetable::item { padding: 3px 7px; }"
+        "QTableWidget#axisTimetable::item:selected { border: 1px solid #E60033; }"
+        "QHeaderView::section, QTableCornerButton::section { background: #F1F5F9;"
+        " border: none; border-right: 1px solid #DCE3EB; border-bottom: 1px solid #DCE3EB;"
+        " padding: 4px 8px; }"
+        "QHeaderView::section:checked { background: #FDE6EB; }"));
+    axisTimetableTable_->verticalHeader()->setMinimumSectionSize(25);
+    axisTimetableTable_->horizontalHeader()->setMinimumSectionSize(84);
     axisTimetableTable_->horizontalHeader()->setDefaultAlignment(Qt::AlignCenter);
     axisTimetableTable_->verticalHeader()->setDefaultAlignment(Qt::AlignRight | Qt::AlignVCenter);
     bottomTabs_->addTab(axisTimetableTable_, QStringLiteral("线路时刻表"));
@@ -579,16 +753,167 @@ void SchedulingWorkbench::buildUi() {
     globalConflictPanel_ = new GlobalConflictPanel(bridge_, bottomTabs_);
     bottomTabs_->addTab(globalConflictPanel_, QStringLiteral("全网冲突"));
 
-    rightSplitter_->addWidget(bottomTabs_);
-    rightSplitter_->setStretchFactor(0, 2);
-    rightSplitter_->setStretchFactor(1, 1);
-
+    bottomPane_ = makePane(rightSplitter_, bottomTabs_, QStringLiteral("bottomPane"));
+    bottomPane_->setMinimumHeight(100);
+    rightSplitter_->setChildrenCollapsible(false);
+    rightSplitter_->setStretchFactor(0, 1);
+    rightSplitter_->setStretchFactor(1, 0);
     mainSplitter_->addWidget(rightSplitter_);
     mainSplitter_->setStretchFactor(0, 0);
     mainSplitter_->setStretchFactor(1, 1);
-    mainSplitter_->setSizes({395, 860});
+    editorPane_->hide();
+    bottomPane_->hide();
 
-    root->addWidget(mainSplitter_, 1);
+    auto* strip = new QFrame(this);
+    auto* stripLayout = new QHBoxLayout(strip);
+    stripLayout->setContentsMargins(5, 0, 5, 0);
+    stripLayout->setSpacing(2);
+    root->addWidget(strip);
+
+    const auto barStyle = QStringLiteral(
+        "QFrame { background: white; }"
+        "QToolButton { color: #334155; border: none; background: white; font-weight: 500; }"
+        "QToolButton:hover { background: #F1F5F9; }"
+        "QToolButton:checked { color: #E60033; background: #FDE6EB; font-weight: 600; }");
+    rail->setStyleSheet(barStyle + QStringLiteral(
+        "QFrame { border-right: 1px solid #E2E8F0; }"
+        "QToolButton { padding: 4px 2px 3px 0; border-left: 3px solid transparent; font-size: 11px; color: #475569; }"
+        "QToolButton:checked { border-left-color: #E60033; }"));
+    strip->setStyleSheet(barStyle + QStringLiteral(
+        "QFrame { border-top: 1px solid #E2E8F0; }"
+        "QToolButton { padding: 4px 10px 6px; border-top: 2px solid transparent; }"
+        "QToolButton:checked { border-top-color: #E60033; }"));
+
+    const QStringList labels{QStringLiteral("排图"), QStringLiteral("车次"),
+                             QStringLiteral("种别"), QStringLiteral("路径")};
+    constexpr IconId editorIcons[]{IconId::WorkspaceScheduling, IconId::DrawerTrains,
+                                   IconId::DrawerTrainTypes, IconId::DrawerRoutes};
+    for (int i = 0; i < leftTabs_->count(); ++i) {
+        auto* button = new QToolButton(rail);
+        button->setObjectName(QStringLiteral("editorPage%1Btn").arg(i));
+        button->setText(labels.at(i));
+        button->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+        button->setIcon(IconFactory::make(editorIcons[i], QColor("#475569"), QColor("#E60033")));
+        button->setIconSize(QSize(18, 18));
+        button->setFixedSize(56, 48);
+        button->setCursor(Qt::PointingHandCursor);
+        button->setToolTip(leftTabs_->tabText(i));
+        button->setCheckable(true);
+        railLayout->addWidget(button);
+        editorButtons_.push_back(button);
+        connect(button, &QToolButton::clicked, this, [this, i](bool checked) {
+            if (checked) showEditorPage(i);
+            else collapseEditor();
+        });
+    }
+    railLayout->addStretch();
+    for (int i = 0; i < bottomTabs_->count(); ++i) {
+        auto* button = new QToolButton(strip);
+        button->setObjectName(QStringLiteral("bottomPage%1Btn").arg(i));
+        button->setText(bottomTabs_->tabText(i));
+        button->setCheckable(true);
+        stripLayout->addWidget(button);
+        bottomButtons_.push_back(button);
+        connect(button, &QToolButton::clicked, this, [this, i](bool checked) {
+            if (checked) showBottomPage(i);
+            else collapseBottom();
+        });
+    }
+    stripLayout->addStretch();
+    bottomMaximizeBtn_ = new QToolButton(strip);
+    bottomMaximizeBtn_->setObjectName(QStringLiteral("bottomMaximizeBtn"));
+    bottomMaximizeBtn_->setText(QStringLiteral("最大化"));
+    bottomMaximizeBtn_->setToolTip(QStringLiteral("最大化底部面板"));
+    stripLayout->addWidget(bottomMaximizeBtn_);
+    connect(bottomMaximizeBtn_, &QToolButton::clicked, this, [this] {
+        if (bottomPane_->isHidden()) showBottomPage(bottomTabs_->currentIndex());
+        setBottomMaximized(!diagramCanvas_->isHidden());
+    });
+    bottomCollapseBtn_ = new QToolButton(strip);
+    bottomCollapseBtn_->setObjectName(QStringLiteral("bottomCollapseBtn"));
+    bottomCollapseBtn_->setArrowType(Qt::DownArrow);
+    bottomCollapseBtn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    bottomCollapseBtn_->setText(QStringLiteral("收起"));
+    bottomCollapseBtn_->setToolTip(QStringLiteral("收起底部面板并显示运行图"));
+    bottomCollapseBtn_->setAccessibleName(bottomCollapseBtn_->toolTip());
+    bottomCollapseBtn_->setFocusPolicy(Qt::StrongFocus);
+    bottomCollapseBtn_->setStyleSheet(QStringLiteral(
+        "QToolButton:disabled { color: #94A3B8; } QToolButton:focus { background: #FDE6EB; }"));
+    bottomCollapseBtn_->setEnabled(false);
+    stripLayout->addWidget(bottomCollapseBtn_);
+    connect(bottomCollapseBtn_, &QToolButton::clicked, this, &SchedulingWorkbench::collapseBottom);
+
+    connect(mainSplitter_, &QSplitter::splitterMoved, this, [this] {
+        editorWidth_ = editorPane_->width();
+    });
+    connect(rightSplitter_, &QSplitter::splitterMoved, this, [this] {
+        bottomHeight_ = bottomPane_->height();
+    });
+    connect(trainMode, &QComboBox::currentIndexChanged, diagramCanvas_, &DiagramCanvasWidget::setTrainLabelMode);
+    connect(trainRows, &QSpinBox::valueChanged, diagramCanvas_, &DiagramCanvasWidget::setTrainLabelRows);
+    connect(externalMode, &QComboBox::currentIndexChanged, diagramCanvas_, &DiagramCanvasWidget::setExternalLabelMode);
+    connect(stopNodeMode, &QComboBox::currentIndexChanged, diagramCanvas_, &DiagramCanvasWidget::setStopNodeMode);
+    diagramCanvas_->setTrainLabelMode(trainMode->currentIndex());
+    diagramCanvas_->setTrainLabelRows(trainRows->value());
+    diagramCanvas_->setExternalLabelMode(externalMode->currentIndex());
+    diagramCanvas_->setStopNodeMode(stopNodeMode->currentIndex());
+}
+
+void SchedulingWorkbench::collapseEditor() {
+    auto* button = editorButtons_[leftTabs_->currentIndex()];
+    button->setChecked(false);
+    editorPane_->hide();
+    button->setFocus();
+}
+
+void SchedulingWorkbench::collapseBottom() {
+    auto* button = bottomButtons_[bottomTabs_->currentIndex()];
+    button->setChecked(false);
+    setBottomMaximized(false);
+    bottomPane_->hide();
+    syncConflictAnalysis();
+    bottomCollapseBtn_->setEnabled(false);
+    button->setFocus();
+}
+
+void SchedulingWorkbench::showEditorPage(int index) {
+    if (index < 0 || index >= leftTabs_->count()) return;
+    leftTabs_->setCurrentIndex(index);
+    editorTitle_->setText(leftTabs_->tabText(index));
+    for (int i = 0; i < leftTabs_->count(); ++i) editorButtons_[i]->setChecked(i == index);
+    if (editorPane_->isHidden() || !editorWidth_) {
+        editorPane_->show();
+        auto* scroll = qobject_cast<QScrollArea*>(leftTabs_->currentWidget());
+        const int available = mainSplitter_->width() - mainSplitter_->handleWidth();
+        const int preferred = scroll->widget()->minimumSizeHint().width()
+                            + style()->pixelMetric(QStyle::PM_ScrollBarExtent) + 12;
+        const int autoWidth = std::min(std::clamp(preferred, 410, 510), available * 47 / 100);
+        const int width = editorWidth_ ? editorWidth_ : std::max(220, autoWidth);
+        mainSplitter_->setSizes({width, std::max(1, available - width)});
+    }
+}
+
+void SchedulingWorkbench::showBottomPage(int index) {
+    if (index < 0 || index >= bottomTabs_->count()) return;
+    bottomTabs_->setCurrentIndex(index);
+    bottomCollapseBtn_->setEnabled(true);
+    for (int i = 0; i < bottomTabs_->count(); ++i) bottomButtons_[i]->setChecked(i == index);
+    if (bottomPane_->isHidden() || (bottomTabs_->currentWidget() == globalConflictPanel_ &&
+                                    diagramCanvas_->isHidden())) {
+        bottomPane_->show();
+        setBottomMaximized(false);
+    }
+    syncConflictAnalysis();
+}
+
+void SchedulingWorkbench::setBottomMaximized(bool maximized) {
+    diagramCanvas_->setVisible(!maximized);
+    bottomMaximizeBtn_->setText(maximized ? QStringLiteral("还原") : QStringLiteral("最大化"));
+    bottomMaximizeBtn_->setToolTip(maximized ? QStringLiteral("还原运行图和底部面板")
+                                            : QStringLiteral("最大化底部面板"));
+    if (!maximized) {
+        rightSplitter_->setSizes({std::max(1, rightSplitter_->height() - bottomHeight_), bottomHeight_});
+    }
 }
 
 void SchedulingWorkbench::connectSignals() {
@@ -630,6 +955,14 @@ void SchedulingWorkbench::connectSignals() {
             this, &SchedulingWorkbench::onParallelNetsToggled);
     connect(invertAxisBtn_, &QPushButton::clicked,
             this, &SchedulingWorkbench::onInvertAxisClicked);
+    exitFocusShortcut_ = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    exitFocusShortcut_->setContext(Qt::WindowShortcut);
+    connect(exitFocusShortcut_, &QShortcut::activated, this, [this]() { leaveTrainFocus(true); });
+    connect(focusTrainBtn_, &QPushButton::clicked, this, [this]() {
+        if (focusSnapshot_) leaveTrainFocus(true);
+        else focusCurrentTrain(false);
+    });
+    updateTrainFocusControls();
     connect(timeRangeCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
             this, &SchedulingWorkbench::onTimeRangeChanged);
     connect(proportionalYCheck_, &QCheckBox::toggled,
@@ -663,6 +996,9 @@ void SchedulingWorkbench::connectSignals() {
         diagramCanvas_->zoomYBy(1.25);
     });
     connect(fitAllBtn_, &QToolButton::clicked, this, [this]() {
+        QSignalBlocker blocker(timeRangeCombo_);
+        timeRangeCombo_->setCurrentIndex(timeRangeCombo_->findData(2));
+        timeRangeCombo_->removeItem(timeRangeCombo_->findData(3));
         diagramCanvas_->resetZoom();
         diagramCanvas_->fitToTrains();
     });
@@ -748,9 +1084,12 @@ void SchedulingWorkbench::connectSignals() {
     connect(trainsPage_, &TrainsPage::trainSelected,
             this, [this](const QString& trainIdQ) {
                 const core::TrainID tid = QtSessionBridge::fromQString(trainIdQ);
-                diagramCanvas_->setSelectedTrainId(tid);
-                if (!populating_ && tid != currentTrainId_) {
-                    selectTrainForScheduling(tid);
+                if (populating_ || tid.empty()) return;
+                if (switchEditingTrain(tid)) {
+                    if (!focusSnapshot_) focusCurrentTrain(true);
+                } else {
+                    ScopedBoolGuard guard(populating_);
+                    trainsPage_->selectTrain(currentTrainId_);
                 }
             });
     connect(trainsPage_, &TrainsPage::editTimetableRequested,
@@ -759,7 +1098,7 @@ void SchedulingWorkbench::connectSignals() {
             });
     connect(trainsPage_, &TrainsPage::editTrainRouteRequested,
             this, [this](const QString& trainIdQ) {
-                leftTabs_->setCurrentWidget(routeTabWidget_);
+                showEditorPage(leftTabs_->indexOf(routeTabWidget_));
                 routePanel_->loadTrainForEditing(QtSessionBridge::fromQString(trainIdQ));
             });
 
@@ -773,7 +1112,8 @@ void SchedulingWorkbench::connectSignals() {
                 const core::TrainID tid = QtSessionBridge::fromQString(trainIdQ);
                 planCache_.erase(tid);
                 selectTrainForScheduling(tid);
-                rebuildAxisAndDisplay(true);
+                if (focusSnapshot_) focusCurrentTrain(true);
+                else rebuildAxisAndDisplay(true);
             });
 
     // 运行图画布与时刻表联动
@@ -792,18 +1132,54 @@ void SchedulingWorkbench::connectSignals() {
 
     connect(axisTimetableTable_, &QTableWidget::cellDoubleClicked,
             this, &SchedulingWorkbench::onAxisTimetableCellDoubleClicked);
+    connect(axisTimetableTable_, &QTableWidget::cellClicked, this, [this](int row, int col) {
+        if (const auto* item = axisTimetableTable_->item(row, col)) {
+            const auto id = QtSessionBridge::fromQString(item->data(Qt::UserRole).toString());
+            if (!id.empty()) diagramCanvas_->setSelectedTrainId(id);
+        }
+    });
+    connect(axisTimetableTable_->horizontalHeader(), &QHeaderView::sectionDoubleClicked,
+            this, [this](int col) {
+        if (const auto* header = axisTimetableTable_->horizontalHeaderItem(col)) {
+            const QString id = header->data(Qt::UserRole).toString();
+            if (!id.isEmpty()) emit openTimetableDialogRequested(id, QString());
+        }
+    });
     connect(stationTimetablePage_, &StationTimetablePage::openTrainTimetableRequested,
             this, &SchedulingWorkbench::openTimetableDialogRequested);
     if (globalConflictPanel_) {
         connect(globalConflictPanel_, &GlobalConflictPanel::jumpToConflictRequested,
                 this, &SchedulingWorkbench::jumpToConflict);
+        connect(bottomTabs_, &QTabWidget::currentChanged, this, &SchedulingWorkbench::syncConflictAnalysis);
+        connect(globalConflictPanel_, &GlobalConflictPanel::filteredConflictsChanged, this, [this]() {
+            if (conflictAnalysisActive_)
+                diagramCanvas_->setConflictAnalysis(true, globalConflictPanel_->filteredConflicts());
+        });
+        connect(diagramCanvas_, &DiagramCanvasWidget::conflictClicked, this, [this](const QString& key) {
+            if (conflictAnalysisActive_) globalConflictPanel_->selectConflictByKey(key);
+        });
     }
+}
+
+QString SchedulingWorkbench::diagramToolHint() const {
+    return conflictAnalysisActive_
+        ? QStringLiteral("单击红色区段查看冲突原因，选中后可用“智能消解”预览方案")
+        : QStringLiteral("单击运行线选车，双击编辑时刻表，拖动选中车次的节点调时");
+}
+
+void SchedulingWorkbench::syncConflictAnalysis() {
+    const bool active = !bottomPane_->isHidden() && bottomTabs_->currentWidget() == globalConflictPanel_;
+    if (conflictAnalysisActive_ == active) return;
+    conflictAnalysisActive_ = active;
+    if (active) globalConflictPanel_->refreshAll();
+    else diagramCanvas_->setConflictAnalysis(false, {});
+    emit statusHintChanged(QString(), false);
+    emit diagramToolHintChanged(diagramToolHint());
 }
 
 void SchedulingWorkbench::showGlobalConflictTab() {
     if (bottomTabs_ && globalConflictPanel_) {
-        bottomTabs_->setCurrentWidget(globalConflictPanel_);
-        globalConflictPanel_->refreshAll();
+        showBottomPage(2);
     }
 }
 
@@ -819,34 +1195,266 @@ void SchedulingWorkbench::jumpToConflict(const QString& trainId,
         return;
     }
 
-    selectTrainForScheduling(tid);
-    diagramCanvas_->setSelectedTrainId(tid);
-
-    bool visibleInCurrentAxis = false;
-    for (const auto& run : displayData_.trainRuns) {
-        if (run.trainId == tid && !run.segments.empty()) {
-            visibleInCurrentAxis = true;
-            break;
-        }
-    }
-    if (!visibleInCurrentAxis && axisModeCombo_) {
-        axisModeCombo_->setCurrentIndex(static_cast<int>(logic::DiagramAxisMode::ByTrain));
-        if (axisTrainPicker_) {
-            axisTrainPicker_->setCurrentTrainId(tid, true);
-        }
-    }
+    if (!switchEditingTrain(tid)) return;
+    showBottomPage(2);
+    if (diagramCanvas_->isHidden()) setBottomMaximized(false);
+    if (!focusSnapshot_) focusCurrentTrain(true);
 
     if (!occurrenceId.isEmpty()) {
         emit openTimetableDialogRequested(trainId, occurrenceId);
     }
 }
 
+bool SchedulingWorkbench::initializeDiagramAxis() {
+    if (!bridge_ || !initialAxisPending_ || !currentDiagramConfigId_.empty()) return false;
+
+    const auto& doc = bridge_->document();
+    const auto& net = doc.railwayNetwork;
+    for (int i = 0; i < lineCombo_->count(); ++i) {
+        const auto id = QtSessionBridge::fromQString(lineCombo_->itemData(i).toString());
+        if (!logic::DiagramService::buildAxisFromLine(net, id).success) continue;
+        QSignalBlocker blocker(timeRangeCombo_);
+        timeRangeCombo_->setCurrentIndex(timeRangeCombo_->findData(2));
+        selectLineAxis(id);
+        return true;
+    }
+
+    // 空文档可能分批收到列车和路径。保留首次选轴机会，直到有可用路径。
+    std::vector<const core::Train*> candidates;
+    for (const auto& [id, train] : doc.trains) {
+        if (!train.isTemplateOnly && train.route.occurrences.size() >= 2)
+            candidates.push_back(&train);
+    }
+    std::sort(candidates.begin(), candidates.end(), [this](const auto* a, const auto* b) {
+        if ((a->id == currentTrainId_) != (b->id == currentTrainId_))
+            return a->id == currentTrainId_;
+        return std::tie(a->trainNumber, a->id) < std::tie(b->trainNumber, b->id);
+    });
+    for (const auto* train : candidates) {
+        if (!logic::DiagramService::buildAxisFromTrain(net, *train).success) continue;
+        currentTrainId_ = train->id;
+        schedTrainPicker_->setCurrentTrainId(currentTrainId_, false);
+        selectTrainAxis(currentTrainId_);
+        fitTrainTimeWindow();
+        return true;
+    }
+    return false;
+}
+
+void SchedulingWorkbench::updateTrainFocusControls() {
+    const bool active = focusSnapshot_.has_value();
+    exitFocusShortcut_->setEnabled(active);
+    diagramCanvas_->setTrainFocusActive(active);
+    focusTrainBtn_->setText(active ? QStringLiteral("退出聚焦") : QStringLiteral("聚焦车次"));
+    focusTrainBtn_->setToolTip(active ? QStringLiteral("恢复聚焦前的视图 (Esc)")
+                                      : QStringLiteral("显示当前车次的完整路径和运行时段"));
+    focusTrainBtn_->setStyleSheet(active ? QStringLiteral(
+        "QPushButton { background: #C90032; color: white; border: 1px solid #B0002C; "
+        "border-radius: 4px; padding: 4px 9px; } QPushButton:hover { background: #AF002B; }")
+        : QString{});
+}
+
+void SchedulingWorkbench::enterTrainFocus() {
+    auto& view = focusSnapshot_.emplace();
+    // 保存实际投影，按线路或车次重建会丢失逐段切换的线网。
+    view.axis = currentAxis_;
+    view.valid = hasValidAxis_;
+    view.inverted = axisInverted_;
+    view.mode = axisModeCombo_->currentIndex();
+    view.line = lineCombo_->currentData();
+    view.axisTrain = axisTrainPicker_->currentTrainId();
+    view.origin = customOriginCombo_->currentData();
+    view.destination = customDestCombo_->currentData();
+    view.via = customViaCombo_->currentData();
+    view.net = customNetCombo_->currentData();
+    view.candidate = customCandidateCombo_->currentIndex();
+    view.diagram = currentDiagramConfigId_;
+    view.range = timeRangeCombo_->currentData().toInt();
+    view.start = diagramCanvas_->timeStart();
+    view.end = diagramCanvas_->timeEnd();
+    view.zoomX = diagramCanvas_->zoomX();
+    view.zoomY = diagramCanvas_->zoomY();
+    view.panX = diagramCanvas_->horizontalScrollOffset();
+    view.panY = diagramCanvas_->verticalScrollOffset();
+    for (auto* option : {oppositeTrackCheck_, parallelNetsCheck_, proportionalYCheck_,
+                         minuteLabelsCheck_, conflictCheck_, showSignalBoxesCheck_, showExternalLabelsCheck_})
+        view.displayOptions.emplace_back(option, option->isChecked());
+    view.trainLabelMode = trainLabelMode_->currentIndex();
+    view.trainLabelRows = trainLabelRows_->value();
+    view.externalLabelMode = externalLabelMode_->currentIndex();
+    view.stopNodeMode = stopNodeMode_->currentIndex();
+    view.axisFilter = axisTrainPicker_->filterCriteria();
+    view.scheduleFilter = schedTrainPicker_->filterCriteria();
+    view.stationSearch = planStationSearchEdit_->text();
+    view.stopFilter = planStopFilterCombo_->currentIndex();
+    view.editorTab = leftTabs_->currentIndex();
+    view.bottomTab = bottomTabs_->currentIndex();
+    view.editorVisible = !editorPane_->isHidden();
+    view.bottomVisible = !bottomPane_->isHidden();
+    view.maximized = diagramCanvas_->isHidden();
+    view.editorWidth = editorWidth_;
+    view.bottomHeight = bottomHeight_;
+    view.horizontalSizes = mainSplitter_->sizes();
+    view.verticalSizes = rightSplitter_->sizes();
+    updateTrainFocusControls();
+}
+
+void SchedulingWorkbench::leaveTrainFocus(bool restore) {
+    if (!focusSnapshot_) return;
+    auto view = std::move(*focusSnapshot_);
+    focusSnapshot_.reset();
+    updateTrainFocusControls();
+    if (!restore || !bridge_) return;
+
+    ScopedBoolGuard guard(populating_);
+    QSignalBlocker mode(axisModeCombo_), candidate(customCandidateCombo_), invert(invertAxisBtn_);
+    QSignalBlocker range(timeRangeCombo_);
+    axisModeCombo_->setCurrentIndex(view.mode);
+    modeInputStack_->setCurrentIndex(view.mode);
+    const auto restoreChoice = [](QComboBox* combo, const QVariant& id) {
+        QSignalBlocker blocker(combo);
+        const int index = combo->findData(id);
+        if (index >= 0) combo->setCurrentIndex(index);
+    };
+    restoreChoice(lineCombo_, view.line);
+    restoreChoice(customOriginCombo_, view.origin);
+    restoreChoice(customDestCombo_, view.destination);
+    restoreChoice(customViaCombo_, view.via);
+    restoreChoice(customNetCombo_, view.net);
+    customCandidateCombo_->setCurrentIndex(view.candidate);
+    axisInverted_ = view.inverted;
+    invertAxisBtn_->setChecked(axisInverted_);
+    currentDiagramConfigId_ = view.diagram;
+    repopulateDiagramConfigCombo();
+    const auto& doc = bridge_->document();
+    previousAxisTrainId_ = doc.trains.count(view.axisTrain) ? view.axisTrain : core::TrainID{};
+    axisTrainPicker_->setCurrentTrainId(previousAxisTrainId_, false);
+    axisTrainPicker_->setFilterCriteria(view.axisFilter);
+    schedTrainPicker_->setFilterCriteria(view.scheduleFilter);
+    filterPlanStations(view.stationSearch, view.stopFilter);
+    for (const auto& [option, checked] : view.displayOptions) {
+        QSignalBlocker blocker(option);
+        option->setChecked(checked);
+    }
+    trainLabelMode_->setCurrentIndex(view.trainLabelMode);
+    trainLabelRows_->setValue(view.trainLabelRows);
+    externalLabelMode_->setCurrentIndex(view.externalLabelMode);
+    stopNodeMode_->setCurrentIndex(view.stopNodeMode);
+    externalLabelMode_->setEnabled(showExternalLabelsCheck_->isChecked());
+    if (view.range == 3 && timeRangeCombo_->findData(3) < 0)
+        timeRangeCombo_->addItem(QStringLiteral("车次时段"), 3);
+    if (view.range != 3) timeRangeCombo_->removeItem(timeRangeCombo_->findData(3));
+    timeRangeCombo_->setCurrentIndex(timeRangeCombo_->findData(view.range));
+
+    // 恢复控件尺寸后再还原视口，以免缩放和平移量被临时尺寸截断。
+    editorWidth_ = view.editorWidth;
+    bottomHeight_ = view.bottomHeight;
+    leftTabs_->setCurrentIndex(view.editorTab);
+    editorTitle_->setText(leftTabs_->tabText(view.editorTab));
+    bottomTabs_->setCurrentIndex(view.bottomTab);
+    bottomCollapseBtn_->setEnabled(view.bottomVisible);
+    editorPane_->setVisible(view.editorVisible);
+    bottomPane_->setVisible(view.bottomVisible);
+    syncConflictAnalysis();
+    for (int i = 0; i < leftTabs_->count(); ++i)
+        editorButtons_[i]->setChecked(view.editorVisible && i == view.editorTab);
+    for (int i = 0; i < bottomTabs_->count(); ++i)
+        bottomButtons_[i]->setChecked(view.bottomVisible && i == view.bottomTab);
+    setBottomMaximized(view.maximized);
+    if (view.editorVisible) mainSplitter_->setSizes(view.horizontalSizes);
+    if (view.bottomVisible && !view.maximized) rightSplitter_->setSizes(view.verticalSizes);
+
+    const auto& net = doc.railwayNetwork;
+    const bool missingSource =
+        (view.axis.mode == logic::DiagramAxisMode::ByLine && lineCombo_->currentData() != view.line) ||
+        (view.axis.mode == logic::DiagramAxisMode::ByTrain && previousAxisTrainId_.empty()) ||
+        std::any_of(view.axis.sectionIds.begin(), view.axis.sectionIds.end(),
+                    [&net](const auto& id) { return !net.getSection(id); });
+    if (missingSource) {
+        if (view.axis.mode == logic::DiagramAxisMode::ByTrain)
+            axisTrainPicker_->setCurrentTrainId(currentTrainId_, false);
+        if (view.axis.mode == logic::DiagramAxisMode::CustomOriginDest) {
+            customCandidateCombo_->clear();
+            customAxes_.clear();
+        }
+        rebuildAxisAndDisplay(false);
+    } else {
+        currentAxis_ = std::move(view.axis);
+        hasValidAxis_ = view.valid;
+        rebuildDisplayData(false);
+    }
+    diagramCanvas_->setTimeRange(view.start, view.end);
+    diagramCanvas_->setZoomFactors(view.zoomX, view.zoomY);
+    diagramCanvas_->setHorizontalScrollOffset(view.panX);
+    diagramCanvas_->setVerticalScrollOffset(view.panY);
+}
+
+void SchedulingWorkbench::focusCurrentTrain(bool onlyIfOutsideAxis) {
+    if (!bridge_) return;
+    const auto& columns = displayData_.timetableColumns;
+    if (!focusSnapshot_ && onlyIfOutsideAxis && std::any_of(columns.begin(), columns.end(), [this](const auto& col) {
+            return col.trainId == currentTrainId_;
+        })) {
+        if (timeRangeCombo_->currentData().toInt() == 3) fitTrainTimeWindow();
+        return;
+    }
+    const auto& doc = bridge_->document();
+    const auto it = doc.trains.find(currentTrainId_);
+    if (it == doc.trains.end() || it->second.isTemplateOnly ||
+        !logic::DiagramService::buildAxisFromTrain(doc.railwayNetwork, it->second).success) {
+        if (focusSnapshot_) leaveTrainFocus(true);
+        if (!onlyIfOutsideAxis)
+            emit statusHintChanged(QStringLiteral("请先选择有完整路径的非模板列车。"), true);
+        return;
+    }
+    if (!onlyIfOutsideAxis && !focusSnapshot_) enterTrainFocus();
+    if (diagramCanvas_->isHidden()) setBottomMaximized(false);
+    setTrainAxisControls(currentTrainId_);
+    fitTrainTimeWindow();
+}
+
+void SchedulingWorkbench::fitTrainTimeWindow() {
+    // 使用运行图投影后的运营日秒数，跨午夜时保留次日的 24+ 小时。
+    std::optional<int64_t> first, last;
+    for (const auto& run : displayData_.trainRuns) {
+        if (run.trainId != currentTrainId_) continue;
+        for (const auto& segment : run.segments) {
+            for (const auto& point : segment.points) {
+                if (!first || point.timeSeconds < *first) first = point.timeSeconds;
+                if (!last || point.timeSeconds > *last) last = point.timeSeconds;
+            }
+        }
+    }
+    diagramCanvas_->resetZoom();
+    if (!first) {
+        diagramCanvas_->fitAllStations();
+        emit statusHintChanged(QStringLiteral("已显示列车路径，暂无可聚焦的运行时刻。"), false);
+        return;
+    }
+    const auto padding = std::max<int64_t>(600, (*last - *first) / 10);
+    const core::ServiceTime windowStart{std::max<int64_t>(0, *first - padding)};
+    const core::ServiceTime windowEnd{*last + padding};
+    // 车次时段仅用于取景。保留全天、原运营日和同轴其他车次的跨日时刻。
+    const auto axisEnd = std::max<int64_t>({86400, diagramCanvas_->timeEnd().seconds,
+                                            displayData_.maxDataTimeSeconds, windowEnd.seconds});
+    QSignalBlocker blocker(timeRangeCombo_);
+    if (timeRangeCombo_->findData(3) < 0)
+        timeRangeCombo_->addItem(QStringLiteral("车次时段"), 3);
+    timeRangeCombo_->setCurrentIndex(timeRangeCombo_->findData(3));
+    diagramCanvas_->setTimeRange(core::ServiceTime{0}, core::ServiceTime{axisEnd});
+    diagramCanvas_->fitTimeWindow(windowStart, windowEnd);
+    diagramCanvas_->fitAllStations();
+}
+
 void SchedulingWorkbench::refreshAll() {
+    const auto previousTrain = currentTrainId_;
     repopulateAxisSelectors();
     repopulateDiagramConfigCombo();
     repopulateSchedTrainCombo();
+    const bool initialized = initializeDiagramAxis();
     loadPlanForTrain(currentTrainId_);
-    rebuildAxisAndDisplay(true);
+    if (focusSnapshot_ && previousTrain != currentTrainId_) leaveTrainFocus(true);
+    else if (!initialized) rebuildAxisAndDisplay(false);
 
     if (trainsPage_) {
         trainsPage_->refresh();
@@ -863,6 +1471,7 @@ void SchedulingWorkbench::refreshAll() {
 }
 
 void SchedulingWorkbench::onDocumentReset() {
+    leaveTrainFocus(false);
     planCache_.clear();
     customAxes_.clear();
     {
@@ -872,6 +1481,15 @@ void SchedulingWorkbench::onDocumentReset() {
     }
     currentTrainId_.clear();
     currentDiagramConfigId_.clear();
+    initialAxisPending_ = true;
+    {
+        QSignalBlocker modeBlock(axisModeCombo_), rangeBlock(timeRangeCombo_);
+        axisModeCombo_->setCurrentIndex(0);
+        modeInputStack_->setCurrentIndex(0);
+        timeRangeCombo_->setCurrentIndex(0);
+        timeRangeCombo_->removeItem(timeRangeCombo_->findData(3));
+        diagramCanvas_->resetZoom();
+    }
     axisInverted_ = false;
     hasValidAxis_ = false;
     {
@@ -957,16 +1575,23 @@ void SchedulingWorkbench::onDataChanged(const std::vector<core::DataChangedEvent
     if (needDiagramConfigRefresh) {
         repopulateDiagramConfigCombo();
     }
+    const auto previousTrain = currentTrainId_;
     if (needTrainListRefresh) {
         repopulateSchedTrainCombo();
-        syncTemplateControlsFromCurrentTrain();
     }
-    if (currentTrainRouteOrDeleted) {
+    const bool initialized = (needAxisRefresh || needTrainListRefresh) && initializeDiagramAxis();
+    if (currentTrainRouteOrDeleted || previousTrain != currentTrainId_) {
         loadPlanForTrain(currentTrainId_);
     } else if (needPlanTableRefresh) {
         populatePlanTable();
     } else if (needPlanTimesRefresh) {
         refreshPlanTableTimesOnly();
+    }
+    if (initialized) return;
+    if (focusSnapshot_ && (currentTrainRouteOrDeleted || previousTrain != currentTrainId_)) {
+        if (previousTrain != currentTrainId_) leaveTrainFocus(true);
+        else focusCurrentTrain(true);
+        return;
     }
     if (needAxisRefresh) {
         rebuildAxisAndDisplay(false);
@@ -1012,7 +1637,12 @@ void SchedulingWorkbench::selectLineAxis(const core::LineID& lineId) {
 }
 
 void SchedulingWorkbench::selectTrainAxis(const core::TrainID& trainId) {
-    clearActiveDiagramConfigSelection();
+    leaveTrainFocus(false);
+    setTrainAxisControls(trainId);
+}
+
+void SchedulingWorkbench::setTrainAxisControls(const core::TrainID& trainId) {
+    clearActiveDiagramConfigSelection(true);
     axisInverted_ = false;
     {
         QSignalBlocker bInv(invertAxisBtn_);
@@ -1080,6 +1710,7 @@ bool SchedulingWorkbench::includeOppositeTrack() const {
 }
 
 void SchedulingWorkbench::toggleInvertAxis() {
+    leaveTrainFocus(false);
     axisInverted_ = !axisInverted_;
     {
         QSignalBlocker b(invertAxisBtn_);
@@ -1117,6 +1748,7 @@ std::size_t SchedulingWorkbench::switchAxisAllParallelHopsToNet(const core::Sect
 }
 
 void SchedulingWorkbench::refreshSwitchedAxis(const core::SectionNetID& targetNetId, std::size_t changed) {
+    leaveTrainFocus(false);
     const auto& net = bridge_->document().railwayNetwork;
     const auto* sn = net.getSectionNet(targetNetId);
     const QString name = QtSessionBridge::toQString(sn && !sn->name.empty() ? sn->name : targetNetId);
@@ -1214,10 +1846,12 @@ void SchedulingWorkbench::onLineComboChanged(int index) {
 }
 
 void SchedulingWorkbench::onAxisTrainChanged(const core::TrainID& trainId) {
-    (void)trainId;
-    if (populating_) {
+    if (populating_ || trainId.empty()) return;
+    if (!switchEditingTrain(trainId)) {
+        axisTrainPicker_->setCurrentTrainId(previousAxisTrainId_, false);
         return;
     }
+    if (focusSnapshot_) return;
     clearActiveDiagramConfigSelection();
     axisInverted_ = false;
     {
@@ -1328,8 +1962,11 @@ void SchedulingWorkbench::onInvertAxisClicked() {
 }
 
 void SchedulingWorkbench::onTimeRangeChanged(int index) {
-    (void)index;
+    const int mode = timeRangeCombo_->itemData(index).toInt();
+    if (mode == 3) return;
+    diagramCanvas_->resetZoom();
     rebuildDisplayData(true);
+    if (mode == 0 || mode == 1) diagramCanvas_->setZoomFactors(0, 1);
 }
 
 void SchedulingWorkbench::onProportionalYToggled(bool checked) {
@@ -1471,6 +2108,7 @@ void SchedulingWorkbench::rebuildAxisAndDisplay(bool fitTimeRangeIfAuto) {
     if (!bridge_) {
         return;
     }
+    previousAxisTrainId_ = axisTrainPicker_->currentTrainId();
     const auto& doc = bridge_->document();
     const auto& net = doc.railwayNetwork;
 
@@ -1537,11 +2175,20 @@ void SchedulingWorkbench::rebuildDisplayData(bool fitTimeRangeIfAuto) {
     diagramCanvas_->setShowExternalLabels(showExt);
     diagramCanvas_->setSelectedTrainId(currentTrainId_);
 
+    if (fitTimeRangeIfAuto && timeRangeCombo_->findData(3) >= 0) {
+        QSignalBlocker blocker(timeRangeCombo_);
+        if (timeRangeCombo_->currentData().toInt() == 3)
+            timeRangeCombo_->setCurrentIndex(timeRangeCombo_->findData(2));
+        timeRangeCombo_->removeItem(timeRangeCombo_->findData(3));
+    }
     const int rangeMode = timeRangeCombo_->currentData().toInt();
     if (rangeMode == 0) {
         diagramCanvas_->setTimeRange(core::ServiceTime{0}, core::ServiceTime{86400});
     } else if (rangeMode == 1) {
         diagramCanvas_->setTimeRange(core::ServiceTime{5 * 3600}, core::ServiceTime{25 * 3600});
+    } else if (rangeMode == 3 && displayData_.maxDataTimeSeconds > diagramCanvas_->timeEnd().seconds) {
+        // 改点后仅扩展可滚动范围，不重新聚焦或重置用户缩放。
+        diagramCanvas_->setTimeRange(core::ServiceTime{0}, core::ServiceTime{displayData_.maxDataTimeSeconds});
     } else if (fitTimeRangeIfAuto) {
         diagramCanvas_->fitToTrains();
     }

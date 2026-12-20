@@ -208,7 +208,9 @@ void SchedulingWorkbench::repopulateDiagramConfigCombo() {
     }
 }
 
-void SchedulingWorkbench::clearActiveDiagramConfigSelection() {
+void SchedulingWorkbench::clearActiveDiagramConfigSelection(bool keepFocus) {
+    if (!keepFocus) leaveTrainFocus(false);
+    initialAxisPending_ = false;
     if (currentDiagramConfigId_.empty() &&
         (!diagramConfigCombo_ || diagramConfigCombo_->currentIndex() == 0)) {
         return;
@@ -237,9 +239,11 @@ bool SchedulingWorkbench::applyDiagramConfig(const core::DiagramID& diagramId) {
     if (it == doc.diagramConfigs.end()) {
         return false;
     }
+    leaveTrainFocus(false);
     const core::DiagramConfig cfg = it->second;
     const auto& net = doc.railwayNetwork;
 
+    initialAxisPending_ = false;
     currentDiagramConfigId_ = diagramId;
     repopulateDiagramConfigCombo();
 
@@ -397,6 +401,7 @@ bool SchedulingWorkbench::applyDiagramConfig(const core::DiagramID& diagramId) {
     {
         ScopedBoolGuard guard(populating_);
         QSignalBlocker bRange(timeRangeCombo_);
+        timeRangeCombo_->removeItem(timeRangeCombo_->findData(3));
         if (cfg.timeStart.seconds == 0 && cfg.timeEnd.seconds == 86400) {
             timeRangeCombo_->setCurrentIndex(0);
         } else if (cfg.timeStart.seconds == 5 * 3600 && cfg.timeEnd.seconds == 25 * 3600) {
@@ -738,7 +743,7 @@ void SchedulingWorkbench::onQuickNewTrain() {
 
     selectTrainForScheduling(newId);
     if (openRouteCheck->isChecked()) {
-        leftTabs_->setCurrentWidget(routeTabWidget_);
+        showEditorPage(leftTabs_->indexOf(routeTabWidget_));
         routePanel_->loadTrainForEditing(newId);
     }
 }

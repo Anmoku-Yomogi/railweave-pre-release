@@ -469,6 +469,8 @@ void NetworkScene::onStationPreviewMoved(const core::StationID& stationId) {
 }
 
 void NetworkScene::endStationDrag() {
+    positionedLineBadgeZoom_.clear();
+    transfersDirty_ = true;
     clearSlideGuideLines();
     clearSnapGuides();
     dragAnchorStationId_.reset();

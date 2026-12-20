@@ -2142,6 +2142,8 @@ struct PhysicalHop {
 void indexPhysicalSegments(const TrackCsrGraph& g,
                            const std::vector<NimbyRawTrackNode>& tracks,
                            const std::unordered_map<uint64_t, std::size_t>& stationIndex,
+                           const std::vector<int>& cellOwner,
+                           const std::vector<StationID>& ownerStationIds,
                            const NimbyRawTimetableBundle& timetables,
                            const std::map<std::pair<int, int>, PhysicalHop>& directHops,
                            NimbyImportPlan& plan) {
@@ -2171,10 +2173,10 @@ void indexPhysicalSegments(const TrackCsrGraph& g,
             const auto& a = line.stops[i - 1];
             const auto& b = line.stops[i];
             const auto& waypoints = b.viaTrackIdsFromPrev;
-            const auto key = Index::makeSegmentKey(
-                NimbySaveStationImporter::makeStableStationId(a.stationNimbyId),
-                NimbySaveStationImporter::makeStableStationId(b.stationNimbyId),
-                a.primaryPlatformTrackId, b.primaryPlatformTrackId, waypoints);
+            const auto from = NimbySaveStationImporter::makeStableStationId(a.stationNimbyId);
+            const auto to = NimbySaveStationImporter::makeStableStationId(b.stationNimbyId);
+            const auto key = Index::makeSegmentKey(from, to, a.primaryPlatformTrackId,
+                                                   b.primaryPlatformTrackId, waypoints);
             if (!visited.insert(key).second) continue;
             std::vector<int> via;
             for (auto id : waypoints) {
@@ -2185,6 +2187,27 @@ void indexPhysicalSegments(const TrackCsrGraph& g,
             if (via.size() != waypoints.size()) continue;
             const auto path = tracePhysicalSegment(g, platforms(a, !via.empty()),
                                                    platforms(b, !via.empty()), via);
+            // 保留站台和经由点追踪得到的站序。未分配的单元或反复跨越同一单元
+            // 不能可靠投影为简单路径，此时仍保留原有的平行束投票。
+            std::vector<StationID> stations;
+            for (int u : path) {
+                const int owner = cellOwner[u];
+                if (owner < 0 || static_cast<std::size_t>(owner) >= ownerStationIds.size() ||
+                    ownerStationIds[owner].empty()) {
+                    stations.clear();
+                    break;
+                }
+                const auto& id = ownerStationIds[owner];
+                if (!stations.empty() && stations.back() == id) continue;
+                if (std::find(stations.begin(), stations.end(), id) != stations.end()) {
+                    stations.clear();
+                    break;
+                }
+                stations.push_back(id);
+            }
+            if (stations.size() > 2 && stations.front() == from && stations.back() == to) {
+                index.segmentStationPaths.emplace(key, std::move(stations));
+            }
             std::map<std::string, std::map<SectionNetID, int>> votes;
             int prev = -1;
             for (int u : path) {
@@ -2712,8 +2735,14 @@ void buildPlannedSectionEdgesAndInterlocking(
                   return a.corridorBundleIndex < b.corridorBundleIndex;
               });
 
-    if (timetables && plan.plannedMultiTrackCorridorCount > 0) {
-        indexPhysicalSegments(g, trackNodes, nimbyStationToIdx, *timetables, directHops, plan);
+    if (timetables) {
+        std::vector<StationID> ownerStationIds(nStations + pass2.sbOwnerToEntityIdx.size());
+        for (std::size_t i = 0; i < ownerStationIds.size(); ++i) {
+            const int entity = resolveEntityIdx(static_cast<int>(i));
+            if (entity >= 0) ownerStationIds[i] = activeEntities[entity].targetId;
+        }
+        indexPhysicalSegments(g, trackNodes, nimbyStationToIdx, pass2.cellOwner, ownerStationIds,
+                              *timetables, directHops, plan);
     }
 
     // 阶段 5b：按平行束推导独立信号场及普通分岔站的 2-Port 进路。

@@ -8,6 +8,7 @@
 #include <QGraphicsObject>
 #include <QGraphicsScene>
 #include <QPainter>
+#include <QPainterStateGuard>
 #include <QPainterPath>
 #include <QPainterPathStroker>
 #include <QPen>
@@ -50,6 +51,7 @@ public:
                QWidget* widget) override {
         (void)option;
         (void)widget;
+        QPainterStateGuard guard(painter);
         painter->setRenderHint(QPainter::Antialiasing, true);
         painter->setBrush(Qt::NoBrush);
 
@@ -106,6 +108,7 @@ public:
                QWidget* widget) override {
         (void)option;
         (void)widget;
+        QPainterStateGuard guard(painter);
         painter->setRenderHint(QPainter::Antialiasing, true);
         painter->setPen(QPen(Qt::white, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         painter->setBrush(color_);
@@ -160,6 +163,7 @@ public:
                QWidget* widget) override {
         (void)option;
         (void)widget;
+        QPainterStateGuard guard(painter);
         painter->setRenderHint(QPainter::Antialiasing, true);
 
         const double radius = pillRect_.height() * 0.5;

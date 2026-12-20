@@ -16,6 +16,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
@@ -683,6 +684,14 @@ void FloatingPropertyDrawer::buildLinePage() {
     layout->addWidget(new QLabel(QStringLiteral("有序站点:"), page));
     lineStationsList_ = new QListWidget(page);
     lineStationsList_->setMinimumHeight(110);
+    lineStationsList_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(lineStationsList_, &QListWidget::customContextMenuRequested, this, [this](QPoint pos) {
+        chooseLineSection(lineStationsList_->indexAt(pos).row(),
+                          lineStationsList_->viewport()->mapToGlobal(pos));
+    });
+    connect(lineStationsList_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
+        chooseLineSection(lineStationsList_->row(item), QCursor::pos());
+    });
     layout->addWidget(lineStationsList_, 1);
 
     auto* btnRow = new QHBoxLayout();
@@ -1469,6 +1478,13 @@ void FloatingPropertyDrawer::populateLinePage(const core::LineID& id) {
                        .arg(sec && !sec->name.empty()
                                 ? QtSessionBridge::toQString(sec->name)
                                 : QtSessionBridge::toQString(line->sectionIds[i]));
+            if (sec && i + 1 < line->stationIds.size()) {
+                if (const auto* sn = net.getSectionNet(sec->sectionNetId))
+                    row += QStringLiteral(" · ") + QtSessionBridge::toQString(sn->name);
+                const auto choices = NetworkScene::traversableSections(
+                    net, line->stationIds[i], line->stationIds[i + 1]);
+                if (choices.size() > 1) row += QStringLiteral(" [可双击/右键换网]");
+            }
             if (i < line->reverseSectionIds.size() && line->reverseSectionIds[i].has_value()) {
                 row += QStringLiteral(" (含对向)");
             }
@@ -1478,6 +1494,36 @@ void FloatingPropertyDrawer::populateLinePage(const core::LineID& id) {
 
     populating_ = false;
     openWithTitle(QStringLiteral("逻辑线路属性"), 3);
+}
+
+void FloatingPropertyDrawer::chooseLineSection(int row, const QPoint& globalPos) {
+    if (!bridge_ || row < 0) return;
+    const auto id = currentLineId_;
+    const auto& net = bridge_->document().railwayNetwork;
+    const auto* line = net.getLine(id);
+    const auto i = static_cast<std::size_t>(row);
+    if (!line || i >= line->sectionIds.size() || i + 1 >= line->stationIds.size()) return;
+    const auto choices = NetworkScene::traversableSections(net, line->stationIds[i], line->stationIds[i + 1]);
+    if (choices.size() < 2) return;
+
+    const auto original = line->sectionIds[i];
+    QMenu menu;
+    for (const auto* sec : choices) {
+        const auto* sn = net.getSectionNet(sec->sectionNetId);
+        if (!sn) continue;
+        auto* action = menu.addAction(QtSessionBridge::toQString(sn->name));
+        action->setCheckable(true);
+        action->setChecked(sec->id == original);
+        action->setData(QtSessionBridge::toQString(sec->id));
+    }
+    const auto* selected = menu.exec(globalPos);
+    if (!selected || selected->data().toString() == QtSessionBridge::toQString(original)) return;
+    line = net.getLine(id);
+    if (!line || i >= line->sectionIds.size() || line->sectionIds[i] != original) return;
+    core::Line updated = *line;
+    updated.sectionIds[i] = QtSessionBridge::fromQString(selected->data().toString());
+    if (updated.hasReverseTracks()) app::populateLineReverseSections(net, updated, true);
+    bridge_->execute(std::make_unique<app::EditLineCommand>(std::move(updated)), false);
 }
 
 void FloatingPropertyDrawer::populateSectionNetPage(const core::SectionNetID& id) {

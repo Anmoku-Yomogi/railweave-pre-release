@@ -157,6 +157,8 @@ struct NimbyTrackCorridorIndex {
         return key;
     }
     std::unordered_map<std::string, HopNets> segmentCorridorNets;
+    // 物理追踪跨过的有序车站与信号场（含两端），仅用于导入时匹配多跳路径。
+    std::unordered_map<std::string, std::vector<core::StationID>> segmentStationPaths;
 };
 
 /// 方案 A 自动识别生成的野外分叉独立信号场与进路禁止表规划。

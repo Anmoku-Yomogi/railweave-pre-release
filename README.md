@@ -1,9 +1,9 @@
-# NetDia (`beta-1.1.0-pre4`)
+# NetDia (`beta-1.1.0-pre5`)
 
 NetDia（原 RailWeave）是一款基于 **C++17 + Qt6 Widgets** 开发的桌面端铁路网络拓扑规划、列车时刻表编辑与列车运行图（排图）综合编辑器。
 
 > **架构设计文档**：详见 [design/ArchitectureDesign.md](design/ArchitectureDesign.md)  
-> **版本更新记录**：详见 [version/version.md](version/version.md)（当前版本：`beta-1.1.0-pre4`）
+> **版本更新记录**：详见 [version/version.md](version/version.md)（当前版本：`beta-1.1.0-pre5`）
 
 ---
 

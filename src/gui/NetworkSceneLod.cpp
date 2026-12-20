@@ -9,6 +9,7 @@
 #include <QPen>
 #include <QtMath>
 #include <QTimer>
+#include <QScopeGuard>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -129,6 +130,7 @@ public:
     }
     QRectF boundingRect() const override { return bounds_; }
     void paint(QPainter* p, const QStyleOptionGraphicsItem*, QWidget*) override {
+        p->save();
         p->setRenderHint(QPainter::Antialiasing);
         auto layer = [&](QColor color, double pad) {
             QPen pen(color, 2 * (maxRadius_ * scale_ + pad), Qt::SolidLine, Qt::RoundCap);
@@ -150,6 +152,7 @@ public:
         };
         layer(QColor(148,163,184,185), 4.4);
         layer(QColor(248,250,252,242), 3.2);
+        p->restore();
     }
 };
 
@@ -218,6 +221,15 @@ QPointF NetworkScene::stationTransferVisualOffset(const core::StationID& id) con
 
 void NetworkScene::refreshTransfers(double z, bool adaptive, bool enabled) {
     if (draggingStations_) return;
+    const bool zoomDependent = adaptive && enabled;
+    const bool zoomUnchanged = !zoomDependent || std::abs(z - lastTransferZoom_) < 1e-3;
+    if (!transfersDirty_ && adaptive == lastTransferAdaptive_ &&
+        enabled == lastTransferEnabled_ && zoomUnchanged) return;
+    transfersDirty_ = false;
+    lastTransferZoom_ = z;
+    lastTransferAdaptive_ = adaptive;
+    lastTransferEnabled_ = enabled;
+    ++transferRebuildCount_;
     for (auto* overlay : transferOverlays_) delete overlay;
     transferOverlays_.clear();
     std::vector<TransferNode> nodes;
@@ -267,13 +279,17 @@ void NetworkScene::refreshTransfers(double z, bool adaptive, bool enabled) {
     }
 }
 
-void NetworkScene::scheduleAdaptiveLodRefresh() {
-    if (lodRefreshTimer_ && !lodRefreshTimer_->isActive()) {
-        lodRefreshTimer_->start();
+void NetworkScene::scheduleAdaptiveLodRefresh(bool interactiveZoom) {
+    if (interactiveZoom) {
+        interactiveZooming_ = true;
+        lodRefreshTimer_->start(100);
+    } else if (!interactiveZooming_ && !lodRefreshTimer_->isActive()) {
+        lodRefreshTimer_->start(32);
     }
 }
 
 void NetworkScene::rebuildLineBadges() {
+    positionedLineBadgeZoom_.clear();
     for (auto it = lineBadgeItems_.begin(); it != lineBadgeItems_.end(); ++it) {
         if (it.value()) {
             removeItem(it.value());
@@ -427,17 +443,39 @@ void NetworkScene::rebuildLineBadges() {
 }
 
 void NetworkScene::refreshAdaptiveLodNow() {
+    const bool wasInteractiveZooming = interactiveZooming_;
+    interactiveZooming_ = false;
     if (lodRefreshTimer_) {
         lodRefreshTimer_->stop();
     }
     const double zoom = activeViewZoom();
     const QRectF vpScene = activeViewportSceneRect();
 
+    const auto repaintAfterZoom = qScopeGuard([&] {
+        if (wasInteractiveZooming) update(vpScene);
+    });
+
     LodDisplayConfig lodCfg = renderOptions_.lodConfig;
     lodCfg.normalize();
 
     const bool geomAdaptive = isAdaptiveZoomActive(renderOptions_.adaptiveLod, zoom);
-    for (auto* section : sectionItems_) section->ensureAdaptiveBoundsForViewZoom();
+    if (lodFullSyncDirty_ || ((geomAdaptive || lastLodGeomAdaptive_) &&
+                              std::abs(zoom - lastSectionBoundsZoom_) > 1e-3)) {
+        lastSectionBoundsZoom_ = zoom;
+        for (auto* section : sectionItems_) section->ensureAdaptiveBoundsForViewZoom();
+    }
+    if (geomAdaptive || lastLodGeomAdaptive_ || lodFullSyncDirty_) {
+        const double signalThreshold = std::min(lodCfg.midMaxZoom, lodCfg.signalBoxMinZoom);
+        for (auto* stItem : std::as_const(stationItems_)) {
+            if (!stItem->isModelVisible()) continue;
+            const bool keepImportant = stItem->isSelected() || stItem->isHighlighted() ||
+                                       stItem->isHoverHighlighted() || stItem->isPillShape();
+            const auto tier = stItem->visualTier();
+            stItem->setLodHidden(geomAdaptive && !keepImportant &&
+                ((tier == StationVisualTier::T3_Regular && zoom < lodCfg.midMaxZoom - 1e-4) ||
+                 (tier == StationVisualTier::T4_SignalBox && zoom < signalThreshold - 1e-4)));
+        }
+    }
     refreshTransfers(zoom, geomAdaptive, !geomAdaptive || zoom >= lodCfg.overviewMaxZoom);
     const bool labelLodActive =
         renderOptions_.adaptiveLod &&
@@ -485,6 +523,8 @@ void NetworkScene::refreshAdaptiveLodNow() {
                                   const QRectF& vpCullScene) {
         if (lineBadgeItems_.isEmpty()) return;
 
+        const double targetZoomKey = geomAdaptive ? zoom : 1.0;
+        std::vector<LineBadgeGraphicsItem*> positioned;
         std::vector<LineBadgeGraphicsItem*> badges;
         badges.reserve(static_cast<std::size_t>(lineBadgeItems_.size()));
         for (auto it = lineBadgeItems_.begin(); it != lineBadgeItems_.end(); ++it) {
@@ -493,9 +533,23 @@ void NetworkScene::refreshAdaptiveLodNow() {
             if (!vpCullScene.isNull() && !vpCullScene.contains(badge->anchorPos())) {
                 continue;
             }
+            const auto cached = positionedLineBadgeZoom_.find(badge->lineId());
+            if (cached != positionedLineBadgeZoom_.end() &&
+                std::abs(cached->second - targetZoomKey) < 1e-3) {
+                positioned.push_back(badge);
+                continue;
+            }
             badges.push_back(badge);
         }
         if (badges.empty()) return;
+        ++lineBadgeLayoutCount_;
+        const double pad = 260.0 / std::max(0.05, zoom);
+        QRectF obsCullScene;
+        for (auto* badge : badges) {
+            const auto p = badge->anchorPos();
+            obsCullScene |= QRectF(p, p).adjusted(-pad, -pad, pad, pad);
+        }
+        if (!vpCullScene.isNull()) obsCullScene &= vpCullScene;
 
         std::sort(badges.begin(), badges.end(),
                   [](const LineBadgeGraphicsItem* a, const LineBadgeGraphicsItem* b) {
@@ -503,15 +557,23 @@ void NetworkScene::refreshAdaptiveLodNow() {
                   });
 
         const QRectF vpCullScreen =
-            vpCullScene.isNull()
+            obsCullScene.isNull()
                 ? QRectF()
-                : QRectF(vpCullScene.left() * zoom - 160.0, vpCullScene.top() * zoom - 160.0,
-                         vpCullScene.width() * zoom + 320.0, vpCullScene.height() * zoom + 320.0);
+                : QRectF(obsCullScene.left() * zoom - 160.0, obsCullScene.top() * zoom - 160.0,
+                         obsCullScene.width() * zoom + 320.0, obsCullScene.height() * zoom + 320.0);
 
         ScreenSpatialGrid obstacleGrid(64.0);
         std::vector<QRectF> allObstacles;
         allObstacles.reserve(occupiedScreenRects.size() + 64);
+        for (auto* badge : positioned) {
+            const double scale = badge->isEffectiveAdaptiveLod() ? 1.0 : zoom;
+            const QRectF rect = QTransform::fromScale(scale, scale).mapRect(badge->badgeRect())
+                                    .translated(badge->pos() * zoom).adjusted(-3, -3, 3, 3);
+            obstacleGrid.insertRect(allObstacles.size(), rect);
+            allObstacles.push_back(rect);
+        }
         for (const QRectF& occ : occupiedScreenRects) {
+            if (!vpCullScreen.intersects(occ)) continue;
             const std::size_t idx = allObstacles.size();
             allObstacles.push_back(occ);
             obstacleGrid.insertRect(idx, occ);
@@ -520,8 +582,8 @@ void NetworkScene::refreshAdaptiveLodNow() {
         const bool gatherVisibleLabels = occupiedScreenRects.empty();
         for (auto it = stationItems_.cbegin(); it != stationItems_.cend(); ++it) {
             const StationGraphicsItem* stItem = it.value();
-            if (!stItem || !stItem->isVisible()) continue;
-            if (!vpCullScene.isNull() && !vpCullScene.contains(stItem->pos())) continue;
+            if (!stItem || !stItem->isModelVisible() || stItem->isLodHidden()) continue;
+            if (!obsCullScene.isNull() && !obsCullScene.contains(stItem->pos())) continue;
             const QPointF stScreen = (stItem->pos() + stItem->transferVisualOffset()) * zoom;
             const qreal rDot =
                 (geomAdaptive ? stItem->dampedScreenRadius(zoom) : (8.0 * zoom)) + 7.0;
@@ -561,10 +623,10 @@ void NetworkScene::refreshAdaptiveLodNow() {
                 if (!sec) continue;
                 const QPointF a = stationCurrentPos(sec->startStationId);
                 const QPointF b = stationCurrentPos(sec->endStationId);
-                if (!vpCullScene.isNull()) {
+                if (!obsCullScene.isNull()) {
                     const QRectF segSceneBox(std::min(a.x(), b.x()), std::min(a.y(), b.y()),
                                              std::abs(b.x() - a.x()), std::abs(b.y() - a.y()));
-                    if (!vpCullScene.intersects(segSceneBox.adjusted(-24.0, -24.0, 24.0, 24.0))) {
+                    if (!obsCullScene.intersects(segSceneBox.adjusted(-24.0, -24.0, 24.0, 24.0))) {
                         continue;
                     }
                 }
@@ -681,18 +743,27 @@ void NetworkScene::refreshAdaptiveLodNow() {
                 if (foundClean) break;
             }
             badge->setPos(bestPos);
+            positionedLineBadgeZoom_[badge->lineId()] = targetZoomKey;
             const std::size_t bIdx = placedBadges.size();
             placedBadges.push_back(bestRect);
             placedBadgeGrid.insertRect(bIdx, bestRect);
         }
     };
 
+    if (!geomAdaptive && !labelLodActive && !lodFullSyncDirty_ &&
+        !lastLodGeomAdaptive_ && !lastLodLabelActive_) {
+        if (!lineBadgeItems_.isEmpty()) positionLineBadges({}, paddedVp);
+        return;
+    }
+    lodFullSyncDirty_ = false;
+    lastLodGeomAdaptive_ = geomAdaptive;
+    lastLodLabelActive_ = labelLodActive;
     if (!geomAdaptive && !labelLodActive) {
         for (auto it = stationItems_.cbegin(); it != stationItems_.cend(); ++it) {
             StationGraphicsItem* stItem = it.value();
             if (!stItem || !stItem->labelItem()) continue;
             StationLabelItem* lbl = stItem->labelItem();
-            const bool wantVis = stItem->isVisible() && isLabelAllowed(stItem);
+            const bool wantVis = stItem->isModelVisible() && isLabelAllowed(stItem);
             if (!wantVis) {
                 if (lbl->isVisible()) lbl->setVisible(false);
                 continue;
@@ -730,7 +801,8 @@ void NetworkScene::refreshAdaptiveLodNow() {
         if (!stItem || !stItem->labelItem()) continue;
         StationLabelItem* lbl = stItem->labelItem();
 
-        if (!stItem->isVisible() || !isLabelAllowed(stItem)) {
+        if (stItem->isLodHidden()) continue;
+        if (!stItem->isModelVisible() || !isLabelAllowed(stItem)) {
             if (lbl->isVisible()) lbl->setVisible(false);
             continue;
         }
@@ -863,6 +935,7 @@ void NetworkScene::drawBackground(QPainter* painter, const QRectF& rect) {
 
     QPen minorPen(QColor("#F1F5F9"), 1.0);
     minorPen.setCosmetic(true);
+    painter->save();
     painter->setPen(minorPen);
     for (double x = left; x <= rect.right(); x += step) {
         painter->drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()));
@@ -881,6 +954,7 @@ void NetworkScene::drawBackground(QPainter* painter, const QRectF& rect) {
     if (rect.top() <= 0 && rect.bottom() >= 0) {
         painter->drawLine(QPointF(rect.left(), 0.0), QPointF(rect.right(), 0.0));
     }
+    painter->restore();
 }
 
 }  // namespace railweave::gui

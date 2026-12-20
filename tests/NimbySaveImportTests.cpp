@@ -3,6 +3,7 @@
 #include "app/TrainCommands.h"
 #include "core/Persistence.h"
 #include "core/Validation.h"
+#include "import/NimbyRouteRemapper.h"
 #include "import/NimbySaveStationImporter.h"
 #include "import/NimbySaveSyncDiff.h"
 #include "import/NimbyZstdCodec.h"
@@ -756,6 +757,28 @@ void testRealNimbySaveFileIfPresent() {
         assert(ttPlan.routableLineCount == 102);
         assert(ttPlan.plannedTemplateTrainCount == 66);
         assert(ttPlan.plannedDispatchedTrainCount == 960);
+        // 实档下行在香椎至福岡间有两个经由点，应从大井进站才能合法转往天神。
+        bool checkedGenkai = false;
+        for (const auto& item : ttPlan.items) {
+            if (item.code != "TK-K-01下り") continue;
+            assert(item.legs.size() == 1);
+            const auto& leg = item.legs.front();
+            assert(!leg.usedDirectionFallback && leg.matchedStopCount == 14);
+            const auto& records = leg.baseSchedule.records;
+            const Chain expected{"香椎", "千早", "筥松", "筥松信号场", "大井信号场 2",
+                                 "大井信号场", "大井", "福岡", "天神", "大名", "大濠公園",
+                                 "新今川橋", "早良区役所前", "姪浜"};
+            Chain actual;
+            for (const auto& rec : records) actual.push_back(planNameMap.at(rec.stationId));
+            const auto start = std::search(actual.begin(), actual.end(), expected.begin(), expected.end());
+            assert(start != actual.end());
+            const auto i = static_cast<std::size_t>(start - actual.begin());
+            assert(records[i + 7].departureTime && records[i + 7].departureTime->seconds == 4071);
+            assert(records[i + 13].arrivalTime && records[i + 13].arrivalTime->seconds == 4414);
+            assert(records.back().arrivalTime && records.back().arrivalTime->seconds == 6425);
+            checkedGenkai = true;
+        }
+        assert(checkedGenkai);
         // 既查原始站台/经由点的物理投票，也查实际生成的每一跳，双向各一次。
         std::set<std::string> verified;
         for (const auto& item : ttPlan.items) {
@@ -3202,6 +3225,48 @@ void testMultiTrackTimetableCorridorRemapping() {
     }
 }
 
+void testPhysicalApproachDeterminesAllowedExit() {
+    RailwayNetwork net;
+    for (const auto* id : {"A", "B", "C", "X", "Y", "Z"}) {
+        assert(net.addStation(Station{id, id, "", 1, ""}).success);
+    }
+    for (const std::string id : {"AB", "AX", "XB", "AY", "YB", "BC", "BZ", "ZC", "ZA"}) {
+        assert(net.addSection(Section{id, id, id.substr(0, 1), id.substr(1), std::nullopt,
+                                      SectionDirection::ForwardOnly, RailwayNetwork::kDefaultNetId,
+                                      std::nullopt}).success);
+    }
+    Station b = *net.getStation("B");
+    b.forbiddenTransitions = {{"AB", "BC"}};
+    assert(net.updateStation(b).success);
+    Station y = *net.getStation("Y");
+    y.forbiddenTransitions = {{"AY", "YB"}};
+    assert(net.updateStation(y).success);
+
+    NimbyTrackCorridorIndex index;
+    index.segmentStationPaths[index.makeSegmentKey("A", "B", 1, 2, {10, 20})] = {"A", "X", "B"};
+    index.segmentStationPaths[index.makeSegmentKey("A", "B", 1, 2, {20, 10})] = {"A", "Y", "B"};
+    index.segmentStationPaths[index.makeSegmentKey("A", "B", 1, 2, {30})] = {"A", "Z", "B"};
+    SegmentRouteCache cache;
+    auto route = [&](const std::vector<uint64_t>& via) {
+        const std::vector<ResolvedInputStop> stops{
+            {"A", "A", 0, 0, 0, 1, {}}, {"B", "B", 100, 110, 1, 2, via},
+            {"C", "C", 200, 200, 2, 3, {}}};
+        NimbyPlannedRouteLeg leg;
+        std::string error;
+        assert(NimbyRouteRemapper::buildLegRouteAndSchedule(
+            net, stops, true, true, 0, 0, cache, leg, error, &index));
+        assert(!leg.usedDirectionFallback);
+        assert(leg.anchorRunFromPrevSec == std::vector<int64_t>({0, 100, 90}));
+        return leg.route.sectionIds;
+    };
+    // 同一站对、相同站台，路径点顺序不同。禁止进路时仍需合法绕行，不能串缓存。
+    const std::vector<SectionID> detour{"AB", "BZ", "ZC"};
+    assert(route({}) == detour);
+    assert(route({10, 20}) == std::vector<SectionID>({"AX", "XB", "BC"}));
+    assert(route({20, 10}) == detour);
+    assert(route({30}) == detour);
+}
+
 }  // namespace
 
 int main() {
@@ -3210,6 +3275,7 @@ int main() {
     testSyntheticPlanATrackGraphAndWaypoints();
     testSyntheticMultiTrackMaxFlowAndGuardrails();
     testMultiTrackTimetableCorridorRemapping();
+    testPhysicalApproachDeterminesAllowedExit();
     testYJunctionSignalBoxAndInterlocking();
     testNearbyIndependentStationNotAbsorbed();
     testThreeWayAllConnectedWyeSignalBox();

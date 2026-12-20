@@ -39,14 +39,33 @@ bool canTraverse(const core::Section& sec,
     return false;
 }
 
+void preferNet(logic::PathFinder::RouteRequest& req, const core::RailwayNetwork& net,
+               const std::optional<core::SectionNetID>& preferred,
+               const std::vector<core::SectionID>& sections, bool head = false) {
+    if (preferred && net.getSectionNet(*preferred)) {
+        req.constraints.preferredNets = {*preferred};
+    } else if (!sections.empty()) {
+        if (const auto* sec = net.getSection(head ? sections.front() : sections.back()))
+            req.constraints.preferredNets = {sec->sectionNetId};
+    }
+}
+
+std::vector<core::StationID> routeStations(const logic::PathFinder::RouteCandidate& candidate) {
+    std::vector<core::StationID> ids;
+    for (const auto& stop : candidate.route.occurrences) ids.push_back(stop.stationId);
+    return ids;
+}
+
 std::optional<logic::PathFinder::RouteCandidate> findBuildLineAutoSegment(
     const core::RailwayNetwork& net,
     const std::vector<core::StationID>& committedStations,
-    const core::StationID& targetId) {
+    const core::StationID& targetId, const std::optional<core::SectionNetID>& preferredNetId,
+    const std::vector<core::SectionID>& committedSections) {
     if (committedStations.empty() || committedStations.back() == targetId) {
         return std::nullopt;
     }
     logic::PathFinder::RouteRequest req;
+    preferNet(req, net, preferredNetId, committedSections);
     req.origin = committedStations.back();
     req.destination = targetId;
     req.allowSignalBoxEndpoints = true;
@@ -72,7 +91,8 @@ struct ExtendLineCandidate {
 std::optional<ExtendLineCandidate> findExtendLineCandidate(const core::RailwayNetwork& net,
                                                            const core::Line& line,
                                                            const core::StationID& targetId,
-                                                           LineExtendEnd end) {
+                                                           LineExtendEnd end,
+                                                           const std::optional<core::SectionNetID>& preferredNetId) {
     if (line.stationIds.empty() || targetId.empty()) {
         return std::nullopt;
     }
@@ -83,11 +103,13 @@ std::optional<ExtendLineCandidate> findExtendLineCandidate(const core::RailwayNe
 
     auto runSearch = [&](const core::StationID& origin,
                          const core::StationID& dest,
+                         bool head,
                          std::size_t skipAvoidBegin,
                          std::size_t skipAvoidEnd,
                          std::optional<std::size_t> extraAllowIdx)
         -> std::optional<logic::PathFinder::RouteCandidate> {
         logic::PathFinder::RouteRequest req;
+        preferNet(req, net, preferredNetId, line.sectionIds, head);
         req.origin = origin;
         req.destination = dest;
         req.allowSignalBoxEndpoints = true;
@@ -107,14 +129,14 @@ std::optional<ExtendLineCandidate> findExtendLineCandidate(const core::RailwayNe
 
     std::optional<logic::PathFinder::RouteCandidate> tailCand;
     if (end != LineExtendEnd::Head && targetId != tailId) {
-        tailCand = runSearch(tailId, targetId, 0,
+        tailCand = runSearch(tailId, targetId, false, 0,
                              line.stationIds.size() > 1 ? line.stationIds.size() - 1 : 0,
                              closingHeadToTail ? std::optional<std::size_t>(0) : std::nullopt);
     }
 
     std::optional<logic::PathFinder::RouteCandidate> headCand;
     if (end != LineExtendEnd::Tail && targetId != headId) {
-        headCand = runSearch(targetId, headId, 1, line.stationIds.size(),
+        headCand = runSearch(targetId, headId, true, 1, line.stationIds.size(),
                              closingTailToHead
                                  ? std::optional<std::size_t>(line.stationIds.size() - 1)
                                  : std::nullopt);
@@ -234,6 +256,46 @@ void NetworkScene::setQuickSectionRunTime(std::optional<core::Duration> dur) {
     emit quickSectionConfigChanged();
 }
 
+std::vector<const core::Section*> NetworkScene::traversableSections(
+    const core::RailwayNetwork& net, const core::StationID& from, const core::StationID& to) {
+    std::vector<const core::Section*> result;
+    for (const auto* sec : net.getSectionsBetween(from, to))
+        if (canTraverse(*sec, from, to)) result.push_back(sec);
+    return result;
+}
+
+QPainterPath NetworkScene::buildSectionsPreviewPainterPath(
+    const std::vector<core::SectionID>& sectionIds,
+    const std::vector<core::StationID>& fallbackStations) const {
+    QPainterPath path;
+    for (std::size_t i = 0; i < sectionIds.size(); ++i) {
+        const auto* item = findSectionItem(sectionIds[i]);
+        if (item && !item->renderedPath().isEmpty()) {
+            path.addPath(item->renderedPath());
+        } else if (i + 1 < fallbackStations.size()) {
+            path.moveTo(stationCurrentPos(fallbackStations[i]));
+            path.lineTo(stationCurrentPos(fallbackStations[i + 1]));
+        }
+    }
+    return path;
+}
+
+void NetworkScene::setBuildLinePreferredNetId(const std::optional<core::SectionNetID>& netId) {
+    if (buildLinePreferredNetId_ == netId) return;
+    buildLinePreferredNetId_ = netId;
+    if (toolMode_ == EditorTool::BuildLine)
+        updateBuildLineHoverPreview(hoveredBuildLineTargetId_ ? &*hoveredBuildLineTargetId_ : nullptr);
+    emit buildLineStateChanged();
+}
+
+void NetworkScene::setExtendLinePreferredNetId(const std::optional<core::SectionNetID>& netId) {
+    if (extendLinePreferredNetId_ == netId) return;
+    extendLinePreferredNetId_ = netId;
+    if (toolMode_ == EditorTool::ExtendLine)
+        updateExtendLineHoverPreview(hoveredExtendLineTargetId_ ? &*hoveredExtendLineTargetId_ : nullptr);
+    emit extendLineStateChanged();
+}
+
 void NetworkScene::setBuildLineMode(BuildLineMode mode) {
     if (buildLineMode_ == mode) return;
     buildLineMode_ = mode;
@@ -258,14 +320,8 @@ bool NetworkScene::undoLastBuildLineSegment() {
         if (buildingLineStations_.size() > 1) buildingLineStations_.pop_back();
     }
     if (previewLinePath_) {
-        QPainterPath path;
-        if (!buildingLineStations_.empty()) {
-            path.moveTo(stationCurrentPos(buildingLineStations_.front()));
-            for (std::size_t i = 1; i < buildingLineStations_.size(); ++i) {
-                path.lineTo(stationCurrentPos(buildingLineStations_[i]));
-            }
-        }
-        previewLinePath_->setPath(path);
+        previewLinePath_->setPath(buildSectionsPreviewPainterPath(
+            buildingLineSections_, buildingLineStations_));
     }
     updateBuildLineHoverPreview(hoveredBuildLineTargetId_ ? &*hoveredBuildLineTargetId_ : nullptr);
     emit buildLineStateChanged();
@@ -297,7 +353,8 @@ void NetworkScene::updateBuildLineHoverPreview(const core::StationID* hoverTarge
 
     if (buildLineMode_ == BuildLineMode::AutoRoute) {
         auto seg = findBuildLineAutoSegment(bridge_->document().railwayNetwork,
-                                            buildingLineStations_, *hoverTargetId);
+                                            buildingLineStations_, *hoverTargetId,
+                                            buildLinePreferredNetId_, buildingLineSections_);
         if (!seg || seg->route.occurrences.size() < 2) {
             const auto* stTarget = bridge_->document().railwayNetwork.getStation(*hoverTargetId);
             emit reachabilityHintChanged(
@@ -307,11 +364,7 @@ void NetworkScene::updateBuildLineHoverPreview(const core::StationID* hoverTarge
                 true);
             return;
         }
-        QPainterPath hp;
-        hp.moveTo(stationCurrentPos(buildingLineStations_.back()));
-        for (std::size_t i = 1; i < seg->route.occurrences.size(); ++i) {
-            hp.lineTo(stationCurrentPos(seg->route.occurrences[i].stationId));
-        }
+        const auto hp = buildSectionsPreviewPainterPath(seg->route.sectionIds, routeStations(*seg));
         QPen hPen(QColor("#10B981"), 3.5, Qt::DotLine);
         hPen.setCosmetic(true);
         previewLineHoverPath_ = addPath(hp, hPen);
@@ -342,7 +395,8 @@ void NetworkScene::updateExtendLineHoverPreview(const core::StationID* hoverTarg
     if (!line || line->stationIds.empty()) {
         return;
     }
-    auto cand = findExtendLineCandidate(net, *line, *hoverTargetId, extendLineEnd_);
+    auto cand = findExtendLineCandidate(net, *line, *hoverTargetId, extendLineEnd_,
+                                        extendLinePreferredNetId_);
     const auto* stTarget = net.getStation(*hoverTargetId);
     const QString targetName =
         stTarget ? QtSessionBridge::toQString(stTarget->name)
@@ -354,11 +408,8 @@ void NetworkScene::updateExtendLineHoverPreview(const core::StationID* hoverTarg
         return;
     }
 
-    QPainterPath hp;
-    hp.moveTo(stationCurrentPos(cand->route.route.occurrences.front().stationId));
-    for (std::size_t i = 1; i < cand->route.route.occurrences.size(); ++i) {
-        hp.lineTo(stationCurrentPos(cand->route.route.occurrences[i].stationId));
-    }
+    const auto hp = buildSectionsPreviewPainterPath(cand->route.route.sectionIds,
+                                                    routeStations(cand->route));
     QPen hPen(QColor("#10B981"), 3.5, Qt::DotLine);
     hPen.setCosmetic(true);
     previewLineHoverPath_ = addPath(hp, hPen);
@@ -811,11 +862,46 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
 
         if (toolMode_ == EditorTool::BuildLine) {
             auto* stItem = stationItemAt(event->scenePos());
-            if (!stItem) {
+            const auto& net = bridge_->document().railwayNetwork;
+            core::StationID clickedId;
+            const core::Section* hit = nullptr;
+            if (stItem) {
+                clickedId = stItem->stationId();
+            } else if (!buildingLineStations_.empty()) {
+                const auto& from = buildingLineStations_.back();
+                // 相邻轨道的命中区域可能重叠，按到实际轨迹的距离选择。
+                double best = std::numeric_limits<double>::infinity();
+                for (auto* item : items(event->scenePos())) {
+                    if (item->type() != SectionGraphicsItem::Type) continue;
+                    auto* track = static_cast<SectionGraphicsItem*>(item);
+                    const auto* sec = net.getSection(track->sectionId());
+                    if (!sec || (sec->startStationId != from && sec->endStationId != from)) continue;
+                    const auto& to = sec->startStationId == from ? sec->endStationId : sec->startStationId;
+                    for (auto* candidate : traversableSections(net, from, to)) {
+                        if (candidate->sectionNetId != sec->sectionNetId) continue;
+                        const auto pos = track->mapFromScene(event->scenePos());
+                        const auto points = track->renderedPath().toSubpathPolygons();
+                        for (const auto& poly : points) {
+                            for (qsizetype i = 1; i < poly.size(); ++i) {
+                                const auto delta = poly[i] - poly[i - 1];
+                                const double len2 = QPointF::dotProduct(delta, delta);
+                                if (len2 == 0) continue;
+                                const double t = QPointF::dotProduct(pos - poly[i - 1], delta) / len2;
+                                const auto nearPoint = poly[i - 1] + delta * std::clamp(t, 0., 1.);
+                                const double distance = QLineF(pos, nearPoint).length();
+                                if (distance >= best) continue;
+                                best = distance;
+                                hit = candidate;
+                                clickedId = to;
+                            }
+                        }
+                    }
+                }
+            }
+            if (clickedId.empty()) {
                 event->accept();
                 return;
             }
-            const core::StationID clickedId = stItem->stationId();
             if (buildingLineStations_.empty()) {
                 buildingLineStations_.push_back(clickedId);
                 QPainterPath p;
@@ -833,9 +919,14 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
                 return;
             }
 
-            if (buildLineMode_ == BuildLineMode::AutoRoute) {
+            if (hit) {
+                buildingLineStations_.push_back(clickedId);
+                buildingLineSections_.push_back(hit->id);
+                buildingLineHopCounts_.push_back(1);
+            } else if (buildLineMode_ == BuildLineMode::AutoRoute) {
                 auto seg = findBuildLineAutoSegment(bridge_->document().railwayNetwork,
-                                                    buildingLineStations_, clickedId);
+                                                    buildingLineStations_, clickedId,
+                                                    buildLinePreferredNetId_, buildingLineSections_);
                 if (!seg || seg->route.occurrences.size() < 2 ||
                     seg->route.sectionIds.empty()) {
                     QMessageBox::warning(
@@ -852,14 +943,7 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
                 }
                 buildingLineHopCounts_.push_back(seg->route.sectionIds.size());
             } else {
-                // 查找所有合法方向连接的区间
-                std::vector<const core::Section*> validSecs;
-                for (const core::Section* s :
-                     bridge_->document().railwayNetwork.getSectionsBetween(prevId, clickedId)) {
-                    if (canTraverse(*s, prevId, clickedId)) {
-                        validSecs.push_back(s);
-                    }
-                }
+                const auto validSecs = traversableSections(net, prevId, clickedId);
 
                 if (validSecs.empty()) {
                     QMessageBox::warning(nullptr, QStringLiteral("无法连接"),
@@ -869,15 +953,20 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
                 }
 
                 core::SectionID chosenSecId;
-                if (validSecs.size() == 1) {
+                const auto preferred = std::find_if(validSecs.begin(), validSecs.end(),
+                    [this](const auto* s) { return s->sectionNetId == buildLinePreferredNetId_; });
+                if (preferred != validSecs.end()) {
+                    chosenSecId = (*preferred)->id;
+                } else if (validSecs.size() == 1) {
                     chosenSecId = validSecs.front()->id;
                 } else {
                     QMenu pickMenu;
                     for (const core::Section* s : validSecs) {
+                        const auto* sn = net.getSectionNet(s->sectionNetId);
                         const QString label = QStringLiteral("%1 (%2)")
                                                   .arg(QtSessionBridge::toQString(
                                                            s->name.empty() ? s->id : s->name),
-                                                       QtSessionBridge::toQString(s->sectionNetId));
+                                                       QtSessionBridge::toQString(sn ? sn->name : s->sectionNetId));
                         QAction* act = pickMenu.addAction(label);
                         act->setData(QtSessionBridge::toQString(s->id));
                     }
@@ -895,12 +984,8 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
             }
 
             if (previewLinePath_) {
-                QPainterPath path;
-                path.moveTo(stationCurrentPos(buildingLineStations_.front()));
-                for (std::size_t i = 1; i < buildingLineStations_.size(); ++i) {
-                    path.lineTo(stationCurrentPos(buildingLineStations_[i]));
-                }
-                previewLinePath_->setPath(path);
+                previewLinePath_->setPath(buildSectionsPreviewPainterPath(
+                    buildingLineSections_, buildingLineStations_));
             }
             updateBuildLineHoverPreview(nullptr);
             emit buildLineStateChanged();
@@ -1779,7 +1864,7 @@ bool NetworkScene::extendLineToStation(const core::LineID& lineId,
         return false;
     }
 
-    auto cand = findExtendLineCandidate(net, *orig, targetId, end);
+    auto cand = findExtendLineCandidate(net, *orig, targetId, end, extendLinePreferredNetId_);
     if (!cand) {
         const auto* stTarget = net.getStation(targetId);
         const QString targetName =

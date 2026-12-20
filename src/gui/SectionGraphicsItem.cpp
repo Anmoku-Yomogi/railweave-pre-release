@@ -96,6 +96,7 @@ void SectionGraphicsItem::syncFromModel(
     prepareGeometryChange();
     const auto& meta = metaIt->second;
     merged_ = meta.visualKind == TrackVisualKind::MergedDoubleTrack;
+    mergedMateId_ = meta.mergedMateId;
     secondary_ = meta.isMergedSecondary;
     setZValue(secondary_ ? 2.01 : 2.0);
     canonicalSign_ = sec->startStationId < sec->endStationId ? 1 : -1;
@@ -160,6 +161,7 @@ void SectionGraphicsItem::syncFromModel(
     }
 
     arrows_.clear();
+    ++geometryVersion_;
     if (direction_ != core::SectionDirection::Bidirectional && path_.length() > 0)
         arrows_ = path_.length() > 260 ? std::vector<double>{.28,.5,.72} : std::vector<double>{.5};
 
@@ -214,6 +216,7 @@ void SectionGraphicsItem::setReachHighlight(double intensity, bool softDim) {
     if (reachHighlightIntensity_ == intensity && reachHighlightSoftDim_ == softDim) return;
     reachHighlightIntensity_ = intensity;
     reachHighlightSoftDim_ = softDim;
+    if (scene_) scene_->updateCrossingOverpassForSection(sectionId_);
     if (casingItem_) casingItem_->update();
     update();
 }
@@ -235,14 +238,79 @@ SectionGraphicsItem::StrokeGeometry SectionGraphicsItem::strokeGeometry(
     const double scale = useAdaptive
         ? computeDampedScreenSize(lineWidth_, z, 1.8, lineWidth_) / (lineWidth_ * z) : 1.0;
     const double offset = parallelOffset_ * scale;
-    const QPainterPath active = scale == 1 || parallelOffset_ == 0 ? path_ : offsetPath(offset);
-    return {z, baseW, drawW, offset, useAdaptive, active};
+    if (scale == 1.0 || parallelOffset_ == 0.0)
+        return {z, baseW, drawW, offset, useAdaptive, path_};
+    if (cachedAdaptiveVersion_ != geometryVersion_ ||
+        !(std::abs(cachedAdaptiveOffset_ - offset) < 1e-4)) {
+        cachedAdaptivePath_ = offsetPath(offset);
+        cachedAdaptiveOffset_ = offset;
+        cachedAdaptiveVersion_ = geometryVersion_;
+        ++adaptivePathBuildCount_;
+    }
+    return {z, baseW, drawW, offset, useAdaptive, cachedAdaptivePath_};
 }
 
-void SectionGraphicsItem::paintPathSnippet(QPainter* painter, const QStyleOptionGraphicsItem* option,
-                                           double start, double end, bool casingPass) const {
-    if (secondary_ || !isVisible() || dimmed_) return;
-    const auto stroke = strokeGeometry(painter, option);
+bool SectionGraphicsItem::resolveHaloStyle(QColor& outColor, double& outExtra) const {
+    if (isSelected()) {
+        outColor = QColor("#2563EB");
+        outColor.setAlpha(mouseHovered_ ? 140 : 115);
+        outExtra = mouseHovered_ ? 6.0 : 5.2;
+    } else if (mouseHovered_) {
+        outColor = QColor("#38BDF8");
+        outColor.setAlpha(85);
+        outExtra = 3.4;
+    } else if (highlighted_) {
+        outColor = QColor("#F59E0B");
+        outColor.setAlpha(90);
+        outExtra = 4.5;
+    } else if (reachHighlightIntensity_ > 0) {
+        outColor = QColor("#06B6D4");
+        outColor.setAlpha(qRound(125 * reachHighlightIntensity_));
+        outExtra = 1.5 + 4.0 * reachHighlightIntensity_;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+void SectionGraphicsItem::paintHalo(QPainter* painter, const StrokeGeometry& stroke,
+                                    Qt::PenCapStyle cap) const {
+    QColor color;
+    double extra;
+    if (!resolveHaloStyle(color, extra)) return;
+    QPen pen(color, stroke.width + extra, Qt::SolidLine, cap, Qt::RoundJoin);
+    pen.setCosmetic(stroke.adaptive);
+    painter->setPen(pen);
+    painter->setBrush(Qt::NoBrush);
+    painter->drawPath(stroke.path);
+}
+
+bool SectionGraphicsItem::paintPathSnippet(QPainter* painter, const QStyleOptionGraphicsItem* option,
+                                           double start, double end, bool casingPass, SnippetCache& cache, bool reuse) const {
+    if (secondary_ || !isVisible() || dimmed_) return false;
+    auto stroke = strokeGeometry(painter, option);
+    const double key = stroke.adaptive ? std::round(stroke.zoom * 1e6) / 1e6 : 1.0;
+    const bool rebuild = !reuse && (cache.version != geometryVersion() || cache.adaptive != stroke.adaptive ||
+                         cache.zoom != key);
+    if (rebuild) {
+        cache.version = geometryVersion();
+        cache.adaptive = stroke.adaptive;
+        cache.zoom = key;
+        cache.cachedTrimmedPath = stroke.path.trimmed(start, end);
+    }
+    // Reach and hover can change band spacing independently of the center path.
+    if (!reuse && bandColors_.size() >= 2 && (rebuild || cache.bandWidth != stroke.width)) {
+        cache.bandWidth = stroke.width;
+        cache.cachedBandPaths.resize(bandColors_.size());
+        const double k = bandColors_.size();
+        const double width = stroke.width / k;
+        for (size_t i = 0; i < bandColors_.size(); ++i) {
+            const double delta = canonicalSign_ * (i - (k - 1) * .5) * width;
+            cache.cachedBandPaths[i] =
+                offsetPath(stroke.offset + delta / (stroke.adaptive ? stroke.zoom : 1)).trimmed(start, end);
+        }
+    }
+    stroke.path = cache.cachedTrimmedPath;
     painter->save();
     painter->setRenderHint(QPainter::Antialiasing);
     painter->setBrush(Qt::NoBrush);
@@ -251,15 +319,23 @@ void SectionGraphicsItem::paintPathSnippet(QPainter* painter, const QStyleOption
                  Qt::FlatCap, Qt::RoundJoin);
         pen.setCosmetic(stroke.adaptive);
         painter->setPen(pen);
-        painter->drawPath(stroke.path.trimmed(start, end));
+        painter->drawPath(stroke.path);
     } else {
-        paintTrack(painter, stroke, Qt::FlatCap, start, end);
+        paintHalo(painter, stroke, Qt::FlatCap);
+        paintTrack(painter, stroke, Qt::FlatCap, &cache.cachedBandPaths);
+        // The secondary item normally paints above the primary track.
+        if (merged_ && !mergedMateId_.empty() && scene_) {
+            const auto* mate = scene_->findSectionItem(mergedMateId_);
+            if (mate && (mate->isSelected() || mate->isMouseHovered()))
+                mate->paintHalo(painter, stroke, Qt::FlatCap);
+        }
     }
     painter->restore();
+    return rebuild;
 }
 
 void SectionGraphicsItem::paintTrack(QPainter* painter, const StrokeGeometry& geometry,
-                                    Qt::PenCapStyle cap, double start, double end) const {
+                                    Qt::PenCapStyle cap, const std::vector<QPainterPath>* bands) const {
     const auto& [z, baseW, drawW, offset, useAdaptive, active] = geometry;
     const bool normal = !isSelected() && !mouseHovered_ && !highlighted_;
     QColor drawColor = color_;
@@ -274,18 +350,38 @@ void SectionGraphicsItem::paintTrack(QPainter* painter, const StrokeGeometry& ge
         pen.setCosmetic(useAdaptive);
         painter->setPen(pen);
         painter->setBrush(Qt::NoBrush);
-        painter->drawPath(cap == Qt::FlatCap ? path.trimmed(start, end) : path);
+        painter->drawPath(path);
     };
-    if (bandColors_.size() < 2) stroke(active, drawColor, drawW);
-    else {
-        const double k = bandColors_.size();
-        const double width = drawW / k;
-        for (size_t i = 0; i < bandColors_.size(); ++i) {
-            QColor c = bandColors_[i];
-            c.setAlpha(std::min(c.alpha(), drawColor.alpha()));
-            const double delta = canonicalSign_ * (i - (k - 1) * .5) * width;
-            stroke(offsetPath(offset + delta / (useAdaptive ? z : 1)), c, width);
+    if (bandColors_.size() < 2 || (bands && bands->size() != bandColors_.size()) ||
+        (!bands && useAdaptive && scene_ && scene_->isInteractiveZooming())) {
+        stroke(active, drawColor, drawW);
+        return;
+    }
+    const double k = bandColors_.size();
+    const double width = drawW / k;
+    if (!bands) {
+        const double key = useAdaptive ? std::round(z * 1e4) / 1e4 : 1.0;
+        if (cachedBandsVersion_ != geometryVersion_ || cachedBandsAdaptive_ != useAdaptive ||
+            cachedBandsZoom_ != key || cachedBandsWidth_ != drawW || cachedBandsOffset_ != offset ||
+            cachedBandsPaths_.size() != bandColors_.size()) {
+            cachedBandsPaths_.resize(bandColors_.size());
+            for (size_t i = 0; i < bandColors_.size(); ++i) {
+                const double delta = canonicalSign_ * (i - (k - 1) * .5) * width;
+                cachedBandsPaths_[i] = offsetPath(offset + delta / (useAdaptive ? z : 1));
+                ++adaptivePathBuildCount_;
+            }
+            cachedBandsVersion_ = geometryVersion_;
+            cachedBandsAdaptive_ = useAdaptive;
+            cachedBandsZoom_ = key;
+            cachedBandsWidth_ = drawW;
+            cachedBandsOffset_ = offset;
         }
+        bands = &cachedBandsPaths_;
+    }
+    for (size_t i = 0; i < bandColors_.size(); ++i) {
+        QColor c = bandColors_[i];
+        c.setAlpha(std::min(c.alpha(), drawColor.alpha()));
+        stroke((*bands)[i], c, width);
     }
 }
 
@@ -293,46 +389,17 @@ void SectionGraphicsItem::paint(QPainter* painter,
                                 const QStyleOptionGraphicsItem* option,
                                 QWidget* widget) {
     (void)widget;
-    painter->setRenderHint(QPainter::Antialiasing, true);
 
     const auto geometry = strokeGeometry(painter, option);
     const auto& [z, baseW, drawW, offset, useAdaptive, active] = geometry;
     const bool normal = !isSelected() && !mouseHovered_ && !highlighted_;
-    const bool reach = normal && reachHighlightIntensity_ > 0;
     if (secondary_ && !mouseHovered_ && !isSelected()) return;
     painter->save();
-    if (isSelected() || mouseHovered_ || highlighted_ || reach) {
-        QColor halo;
-        double haloExtra = 4.5;
-        if (isSelected()) {
-            halo = QColor("#2563EB");
-            halo.setAlpha(mouseHovered_ ? 140 : 115);
-            haloExtra = mouseHovered_ ? 6.0 : 5.2;
-        } else if (mouseHovered_) {
-            halo = QColor("#38BDF8");
-            halo.setAlpha(85);
-            haloExtra = 3.4;
-        } else if (reach) {
-            halo = QColor("#06B6D4");
-            halo.setAlpha(qRound(125 * reachHighlightIntensity_));
-            haloExtra = 1.5 + 4.0 * reachHighlightIntensity_;
-        } else {
-            halo = QColor("#F59E0B");
-            halo.setAlpha(90);
-            haloExtra = 4.5;
-        }
-        QPen haloPen(halo, drawW + haloExtra, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-        if (useAdaptive) haloPen.setCosmetic(true);
-        painter->setPen(haloPen);
-        painter->setBrush(Qt::NoBrush);
-        painter->drawPath(active);
-    }
-
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    paintHalo(painter, geometry, Qt::RoundCap);
     if (!secondary_) paintTrack(painter, geometry, Qt::RoundCap);
-    painter->restore();
 
-    // 合线仅在单轨交互时显示方向。
-    if (!arrows_.empty() && (!merged_ || isSelected() || (secondary_ && mouseHovered_))) {
+    if (!arrows_.empty() && !merged_) {
         QPolygonF arrow;
         arrow << QPointF(5.2, 0.0) << QPointF(-3.6, -3.2) << QPointF(-1.7, 0.0)
               << QPointF(-3.6, 3.2);
@@ -362,6 +429,7 @@ void SectionGraphicsItem::paint(QPainter* painter,
             painter->restore();
         }
     }
+    painter->restore();
 }
 
 QVariant SectionGraphicsItem::itemChange(GraphicsItemChange change, const QVariant& value) {
@@ -369,6 +437,7 @@ QVariant SectionGraphicsItem::itemChange(GraphicsItemChange change, const QVaria
     if (change == ItemSelectedHasChanged) {
         ensureAdaptiveBoundsForViewZoom();
         if (casingItem_) casingItem_->update();
+        if (scene_) scene_->updateCrossingOverpassForSection(sectionId_);
     }
     return QGraphicsItem::itemChange(change, value);
 }
@@ -379,6 +448,7 @@ void SectionGraphicsItem::hoverEnterEvent(QGraphicsSceneHoverEvent* event) {
         mouseHovered_ = true;
         ensureAdaptiveBoundsForViewZoom();
         if (casingItem_) casingItem_->update();
+        if (scene_) scene_->updateCrossingOverpassForSection(sectionId_);
         update();
     }
 }
@@ -389,6 +459,7 @@ void SectionGraphicsItem::hoverLeaveEvent(QGraphicsSceneHoverEvent* event) {
         mouseHovered_ = false;
         ensureAdaptiveBoundsForViewZoom();
         if (casingItem_) casingItem_->update();
+        if (scene_) scene_->updateCrossingOverpassForSection(sectionId_);
         update();
     }
 }

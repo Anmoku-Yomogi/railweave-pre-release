@@ -64,7 +64,8 @@ bool isRecordRequiredComplete(const core::ScheduleRecord& rec, bool isFirst, boo
         case core::StopType::None:
             return true;
         case core::StopType::Pass:
-            return rec.departureTime.has_value();
+            // Intermediate pass times can be interpolated between timed stops.
+            return (!isFirst && !isLast) || rec.departureTime.has_value();
         case core::StopType::Stop:
             if (isFirst && isLast) {
                 return true;

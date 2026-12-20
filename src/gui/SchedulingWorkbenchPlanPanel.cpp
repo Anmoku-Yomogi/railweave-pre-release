@@ -92,6 +92,7 @@ void SchedulingWorkbench::selectTrainForScheduling(const core::TrainID& trainId)
         ScopedBoolGuard guard(populating_);
         trainsPage_->selectTrain(trainId);
     }
+    if (focusSnapshot_) focusCurrentTrain(true);
 }
 
 void SchedulingWorkbench::setStationStopTypeInPlan(std::size_t row,
@@ -206,9 +207,7 @@ void SchedulingWorkbench::setParamSectionExpanded(bool expanded) {
     if (paramToggleBtn_) {
         QSignalBlocker b(paramToggleBtn_);
         paramToggleBtn_->setChecked(expanded);
-        paramToggleBtn_->setText(expanded
-                                     ? QStringLiteral("▾ 排图推算参数")
-                                     : QStringLiteral("▸ 排图推算参数"));
+        paramToggleBtn_->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
     }
     if (paramContentWidget_) {
         paramContentWidget_->setVisible(expanded);
@@ -239,23 +238,29 @@ bool SchedulingWorkbench::confirmDiscardOrSavePlan(const QString& actionLabel) {
         return applyCurrentSchedulePlan();
     }
     if (choice == QMessageBox::Discard) {
+        // 切换车次前会缓存当前方案，先从已保存的时刻表还原，避免切回后恢复已丢弃的草稿。
+        planCache_.erase(currentTrainId_);
+        loadPlanForTrain(currentTrainId_);
         setPlanDirty(false);
         return true;
     }
     return false;
 }
 
+bool SchedulingWorkbench::switchEditingTrain(core::TrainID trainId) {
+    if (populating_ || trainId.empty()) return false;
+    ScopedBoolGuard guard(populating_);
+    if (trainId != currentTrainId_ && !confirmDiscardOrSavePlan(QStringLiteral("切换目标列车"))) {
+        schedTrainPicker_->setCurrentTrainId(currentTrainId_, false);
+        diagramCanvas_->setSelectedTrainId(currentTrainId_);
+        return false;
+    }
+    selectTrainForScheduling(trainId);
+    return true;
+}
+
 void SchedulingWorkbench::onSchedTrainChanged(const core::TrainID& tid) {
-    if (populating_ || tid.empty()) {
-        return;
-    }
-    if (tid != currentTrainId_ && !confirmDiscardOrSavePlan(QStringLiteral("切换目标列车"))) {
-        if (schedTrainPicker_) {
-            schedTrainPicker_->setCurrentTrainId(currentTrainId_, false);
-        }
-        return;
-    }
-    selectTrainForScheduling(tid);
+    if (switchEditingTrain(tid) && !focusSnapshot_) focusCurrentTrain(true);
 }
 
 void SchedulingWorkbench::onOpenCurrentTimetable() {
@@ -271,7 +276,7 @@ void SchedulingWorkbench::onOpenCurrentRouteConfig() {
         emit statusHintChanged(QStringLiteral("请先选择一趟列车。"), true);
         return;
     }
-    leftTabs_->setCurrentWidget(routeTabWidget_);
+    showEditorPage(leftTabs_->indexOf(routeTabWidget_));
     routePanel_->loadTrainForEditing(currentTrainId_);
     emit requestPickRouteOnNetwork(QtSessionBridge::toQString(currentTrainId_));
 }

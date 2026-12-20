@@ -7,6 +7,7 @@
 #include <QFontMetricsF>
 #include <QGraphicsSceneMouseEvent>
 #include <QPainter>
+#include <QPainterStateGuard>
 #include <QPen>
 #include <QPolygonF>
 #include <QStyleOptionGraphicsItem>
@@ -306,6 +307,7 @@ void StationLabelItem::paint(QPainter* painter,
                              QWidget* widget) {
     (void)option;
     (void)widget;
+    QPainterStateGuard guard(painter);
     painter->setRenderHint(QPainter::TextAntialiasing, true);
     ensureMetricsCache();
 
@@ -392,7 +394,9 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
     const core::Station* st = doc.railwayNetwork.getStation(stationId_);
     auto layIt = layout.stationLayouts.find(stationId_);
     if (!st || layIt == layout.stationLayouts.end()) {
+        modelVisible_ = false;
         setVisible(false);
+        if (labelItem_) labelItem_->setVisible(false);
         return;
     }
 
@@ -500,7 +504,8 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
     const bool hiddenBySignalBoxToggle = isSignalBox_ && !options.showSignalBoxes;
     const bool itemVisible = sl.visible && !lineFilteredOut && !hiddenBySignalBoxToggle;
     const bool labelAllowed = isSignalBox_ ? options.showSignalBoxNames : options.showStationNames;
-    setVisible(itemVisible);
+    modelVisible_ = itemVisible;
+    setVisible(modelVisible_ && !lodHidden_);
     setZValue(isSignalBox_ ? 8.5 : 10.0);
     setPos(sl.pos.x, sl.pos.y);
 
@@ -545,7 +550,7 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
     }
     labelItem_->setPos(labelPos);
     labelItem_->refreshStationGeometry();
-    if (!itemVisible || !labelAllowed) {
+    if (!modelVisible_ || !labelAllowed) {
         labelItem_->setVisible(false);
     }
     updatingFromModel_ = false;
@@ -616,6 +621,8 @@ void StationGraphicsItem::ensureAdaptiveBoundsForViewZoom() {
 void StationGraphicsItem::setHoverHighlight(bool hover) {
     if (hoverHighlight_ != hover) {
         hoverHighlight_ = hover;
+        if (hover && modelVisible_) setLodHidden(false);
+        if (scene_) scene_->scheduleAdaptiveLodRefresh();
         ensureAdaptiveBoundsForViewZoom();
         update();
     }
@@ -689,21 +696,21 @@ void StationGraphicsItem::paint(QPainter* painter,
     const bool hoverAny = hoverHighlight_ || mouseHovered_;
     const bool important = isSelected() || highlighted_ || hoverAny;
     if (useAdaptive && !important) {
-        if (!isPillShape_ && visualTier_ == StationVisualTier::T3_Regular && z < lodConfig_.overviewMaxZoom) {
+        if (!isPillShape_ && visualTier_ == StationVisualTier::T3_Regular && z < lodConfig_.midMaxZoom - 1e-4) {
             return;
         }
-        if (visualTier_ == StationVisualTier::T4_SignalBox &&
-            z < std::min(lodConfig_.midMaxZoom, lodConfig_.signalBoxMinZoom)) {
+        if (!isPillShape_ && visualTier_ == StationVisualTier::T4_SignalBox &&
+            z < std::min(lodConfig_.midMaxZoom, lodConfig_.signalBoxMinZoom) - 1e-4) {
             return;
         }
     }
 
+    painter->save();
     painter->setRenderHint(QPainter::Antialiasing, true);
 
     const double drawR = useAdaptive ? dampedScreenRadius(z) : radius_;
     const double drawScale = useAdaptive ? (1.0 / z) : 1.0;
 
-    painter->save();
     painter->translate(transferVisualOffset_);
     if (useAdaptive) {
         painter->scale(drawScale, drawScale);
@@ -829,6 +836,20 @@ void StationGraphicsItem::paint(QPainter* painter,
     painter->restore();
 }
 
+void StationGraphicsItem::setLodHidden(bool hidden) {
+    if (lodHidden_ == hidden) return;
+    lodHidden_ = hidden;
+    if (scene_) scene_->transfersDirty_ = true;
+    const bool vis = modelVisible_ && !lodHidden_;
+    if (isVisible() != vis) setVisible(vis);
+}
+
+void StationGraphicsItem::setSelected(bool selected) {
+    // Qt rejects selection of invisible items before notifying itemChange.
+    if (selected && modelVisible_) setLodHidden(false);
+    QGraphicsItem::setSelected(selected);
+}
+
 QVariant StationGraphicsItem::itemChange(GraphicsItemChange change, const QVariant& value) {
     if (change == ItemPositionChange && !updatingFromModel_ && scene_) {
         return scene_->constrainStationDragPosition(stationId_, value.toPointF());
@@ -837,6 +858,9 @@ QVariant StationGraphicsItem::itemChange(GraphicsItemChange change, const QVaria
         scene_->onStationPreviewMoved(stationId_);
     }
     if (change == ItemSelectedHasChanged) {
+        if (isSelected() && lodHidden_) setLodHidden(false);
+        // selectEntities blocks scene selection signals during batch changes.
+        if (scene_) scene_->scheduleAdaptiveLodRefresh();
         ensureAdaptiveBoundsForViewZoom();
         if (labelItem_) {
             labelItem_->update();

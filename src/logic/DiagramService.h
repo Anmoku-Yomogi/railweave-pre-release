@@ -70,6 +70,7 @@ struct DiagramPoint {
     core::StopType stopType = core::StopType::None;
     core::OccurrenceID occurrenceId;
     bool isArrival = false;
+    core::SectionID incomingSectionId{};  ///< 到达该点的实际物理区间，起点和停站线为空
 };
 
 /// 单趟列车在运行图上连续匹配的运行线段。

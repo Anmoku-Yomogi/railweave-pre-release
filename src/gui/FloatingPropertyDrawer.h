@@ -65,6 +65,7 @@ private:
     void populateMultiStationPage(const std::vector<core::StationID>& ids);
     void populateSectionPage(const core::SectionID& id);
     void populateLinePage(const core::LineID& id);
+    void chooseLineSection(int row, const QPoint& globalPos);
     void populateSectionNetPage(const core::SectionNetID& id);
     void populateSectionPickerPage(const core::SectionID& clickedSectionId);
     void openWithTitle(const QString& title, int pageIndex);

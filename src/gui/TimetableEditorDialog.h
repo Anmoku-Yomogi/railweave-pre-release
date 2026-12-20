@@ -64,6 +64,9 @@ private slots:
 
 private:
     void buildUi();
+    void applyStopFilter();
+    std::vector<std::size_t> selectedVisibleRows() const;
+    void copySelectedTimes();
     void loadDraftFromDocument();
     void markDraftDirty(const QString& hintText = {});
     bool confirmCloseWithUnsavedPrompt();
@@ -89,6 +92,7 @@ private:
     QLabel* nimbyHintLabel_ = nullptr;
     QComboBox* crossMidnightCombo_ = nullptr;
     QCheckBox* showSecondsCheck_ = nullptr;
+    QCheckBox* stopsOnlyCheck_ = nullptr;
     QToolButton* initSkeletonBtn_ = nullptr;
 
     QCheckBox* cascadeCheck_ = nullptr;

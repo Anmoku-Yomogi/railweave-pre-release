@@ -298,7 +298,8 @@ bool bfsShortestSegmentRoute(const RailwayNetwork& net,
                              const SectionNetID& preferredNetId,
                              const SectionNetID& continuityNetId,
                              const NimbyTrackCorridorIndex::HopNets* hints,
-                             TrainRoute& segRouteOut) {
+                             TrainRoute& segRouteOut,
+                             const std::vector<StationID>* stationPath) {
     if (stA.empty() || stB.empty() || stA == stB || !net.getStation(stA) || !net.getStation(stB)) {
         return false;
     }
@@ -388,6 +389,10 @@ bool bfsShortestSegmentRoute(const RailwayNetwork& net,
             }
             const bool startToEnd = (sec->startStationId == cur.stationId);
             const StationID& v = startToEnd ? sec->endStationId : sec->startStationId;
+            if (stationPath) {
+                const auto next = static_cast<std::size_t>(cur.cost.hops) + 1;
+                if (next >= stationPath->size() || v != (*stationPath)[next]) continue;
+            }
             if (v == cur.stationId || v == stA) {
                 continue;
             }
@@ -571,19 +576,20 @@ bool NimbyRouteRemapper::buildLegRouteAndSchedule(const RailwayNetwork& net,
             deriveSegmentNetPreferences(net, stopA, stopB, prevSecId, corridorIndex);
 
         const NimbyTrackCorridorIndex::HopNets* hints = nullptr;
+        const std::vector<StationID>* stationPath = nullptr;
         std::string physicalKey;
-        if (corridorIndex && !corridorIndex->segmentCorridorNets.empty()) {
-            auto key = NimbyTrackCorridorIndex::makeSegmentKey(
+        if (corridorIndex && (!corridorIndex->segmentCorridorNets.empty() ||
+                              !corridorIndex->segmentStationPaths.empty())) {
+            physicalKey = NimbyTrackCorridorIndex::makeSegmentKey(
                 stA, stB, stopA.primaryPlatformTrackId, stopB.primaryPlatformTrackId,
                 stopB.viaTrackIdsFromPrev);
-            auto it = corridorIndex->segmentCorridorNets.find(key);
-            if (it != corridorIndex->segmentCorridorNets.end()) {
-                hints = &it->second;
-                physicalKey = std::move(key);
-            }
+            auto it = corridorIndex->segmentCorridorNets.find(physicalKey);
+            if (it != corridorIndex->segmentCorridorNets.end()) hints = &it->second;
+            auto path = corridorIndex->segmentStationPaths.find(physicalKey);
+            if (path != corridorIndex->segmentStationPaths.end()) stationPath = &path->second;
         }
         const auto& directPreference = hopPreference(hints, stA, stB, netPref.preferredNetId);
-        auto findSegment = [&](bool ignoreDir, TrainRoute& segRouteOut) -> bool {
+        auto findDirect = [&](bool ignoreDir, TrainRoute& segRouteOut) -> bool {
             // 优先 O(1) 直连区间检查（按 preferredNetId > continuityNetId > sec->id 精准配轨）
             const Section* directBest = nullptr;
             bool bestDirBlocked = true;
@@ -623,10 +629,17 @@ bool NimbyRouteRemapper::buildLegRouteAndSchedule(const RailwayNetwork& net,
                                                         : TraversalDirection::EndToStart};
                 return true;
             }
+            return false;
+        };
 
+        auto findSegment = [&](bool ignoreDir, TrainRoute& segRouteOut) -> bool {
+            // 物理走廊可能比直连或最少跳数路径多经过信号场，且决定下一段的进站进路。
+            // 仅在方向和联锁均允许时优先使用，否则沿用原有寻路与回退规则。
+            const bool followPath = stationPath && !ignoreDir;
+            if (!followPath && findDirect(ignoreDir, segRouteOut)) return true;
             std::string cacheKey = makeSegmentCacheKey(
                 stA, stB, prevSecId, ignoreDir, netPref.preferredNetId, netPref.continuityNetId);
-            if (hints) {
+            if (hints || followPath) {
                 cacheKey.push_back('\0');
                 cacheKey.append(physicalKey);
             }
@@ -639,9 +652,13 @@ bool NimbyRouteRemapper::buildLegRouteAndSchedule(const RailwayNetwork& net,
             }
 
             TrainRoute bfsRoute;
-            if (!bfsShortestSegmentRoute(net, stA, stB, prevSecId, ignoreDir,
-                                         netPref.preferredNetId, netPref.continuityNetId,
-                                         hints, bfsRoute)) {
+            auto search = [&](const std::vector<StationID>* path) {
+                return bfsShortestSegmentRoute(net, stA, stB, prevSecId, ignoreDir,
+                                               netPref.preferredNetId, netPref.continuityNetId,
+                                               hints, bfsRoute, path);
+            };
+            const bool matched = followPath && (search(stationPath) || findDirect(false, bfsRoute));
+            if (!matched && !search(nullptr)) {
                 segCache.emplace(cacheKey, std::nullopt);
                 return false;
             }

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstdint>
+#include <limits>
+
 #include "core/Data.h"
 #include "gui/RenderOptions.h"
 
@@ -42,10 +45,21 @@ public:
     void ensureAdaptiveBoundsForViewZoom();
     void setReachHighlight(double intensity, bool softDim);
     const core::SectionID& sectionId() const { return sectionId_; }
+    const QPainterPath& renderedPath() const { return path_; }
     bool isDimmed() const { return dimmed_; }
     bool isSecondary() const { return secondary_; }
-    void paintPathSnippet(QPainter*, const QStyleOptionGraphicsItem*, double startFraction,
-                          double endFraction, bool casingPass) const;
+    std::uint64_t geometryVersion() const { return geometryVersion_; }
+    int adaptivePathBuildCount() const { return adaptivePathBuildCount_; }
+    struct SnippetCache {
+        std::uint64_t version = 0;
+        bool adaptive = false;
+        double zoom = -1;
+        double bandWidth = -1;
+        QPainterPath cachedTrimmedPath;
+        std::vector<QPainterPath> cachedBandPaths;
+    };
+    bool paintPathSnippet(QPainter*, const QStyleOptionGraphicsItem*, double startFraction,
+                          double endFraction, bool casingPass, SnippetCache& cache, bool reuse = false) const;
     bool isMouseHovered() const { return mouseHovered_; }
 
     void syncFromModel(const core::ProjectDocument& doc,
@@ -77,12 +91,27 @@ private:
         QPainterPath path;
     };
     void paintTrack(QPainter*, const StrokeGeometry&, Qt::PenCapStyle,
-                    double start = 0, double end = 1) const;
+                    const std::vector<QPainterPath>* bands = nullptr) const;
     StrokeGeometry strokeGeometry(QPainter*, const QStyleOptionGraphicsItem*) const;
 
+    bool resolveHaloStyle(QColor& outColor, double& outExtra) const;
+    void paintHalo(QPainter*, const StrokeGeometry&, Qt::PenCapStyle) const;
+
     core::SectionID sectionId_;
+    core::SectionID mergedMateId_;
     NetworkScene* scene_ = nullptr;
 
+    std::uint64_t geometryVersion_ = 0;
+    mutable std::uint64_t cachedAdaptiveVersion_ = 0;
+    mutable double cachedAdaptiveOffset_ = std::numeric_limits<double>::quiet_NaN();
+    mutable QPainterPath cachedAdaptivePath_;
+    mutable std::uint64_t cachedBandsVersion_ = 0;
+    mutable bool cachedBandsAdaptive_ = false;
+    mutable double cachedBandsZoom_ = -1.0;
+    mutable double cachedBandsWidth_ = -1.0;
+    mutable double cachedBandsOffset_ = std::numeric_limits<double>::quiet_NaN();
+    mutable std::vector<QPainterPath> cachedBandsPaths_;
+    mutable int adaptivePathBuildCount_ = 0;
     QPainterPath path_;
     QPainterPath centerPath_;
     QPainterPath hitShape_;

@@ -1,10 +1,13 @@
 #pragma once
 
 #include "core/Data.h"
+#include "gui/TrainFilterIndex.h"
 #include "logic/DiagramService.h"
 #include "logic/TimeUtils.h"
 
 #include <QString>
+#include <QShortcut>
+#include <QVariant>
 #include <QWidget>
 #include <cstddef>
 #include <cstdint>
@@ -79,7 +82,10 @@ public:
     QTableWidget* axisTimetableTable() const { return axisTimetableTable_; }
     QTableWidget* planTable() const { return planTable_; }
     QTabWidget* bottomTabs() const { return bottomTabs_; }
+    void showEditorPage(int index);
+    void showBottomPage(int index);
     GlobalConflictPanel* globalConflictPanel() const { return globalConflictPanel_; }
+    QString diagramToolHint() const;
     void showGlobalConflictTab();
     void jumpToConflict(const QString& trainId,
                         const QString& sectionId = {},
@@ -115,6 +121,7 @@ signals:
     void requestPickRouteOnNetwork(const QString& trainId);
     void openTimetableDialogRequested(const QString& trainId, const QString& occId);
     void statusHintChanged(const QString& text, bool isError);
+    void diagramToolHintChanged(const QString& text);
 
 private slots:
     void onDataChanged(const std::vector<railweave::core::DataChangedEvent>& events);
@@ -174,9 +181,43 @@ private:
     void buildUi();
     void connectSignals();
 
+    bool initializeDiagramAxis();
+    void focusCurrentTrain(bool onlyIfOutsideAxis);
+    void fitTrainTimeWindow();
+    bool initialAxisPending_ = true;
+
+    struct FocusSnapshot {
+        logic::DiagramAxis axis;
+        bool valid, inverted;
+        int mode, candidate, range;
+        QVariant line, origin, destination, via, net;
+        core::TrainID axisTrain;
+        core::DiagramID diagram;
+        core::ServiceTime start, end;
+        double zoomX, zoomY, panX, panY;
+        std::vector<std::pair<QCheckBox*, bool>> displayOptions;
+        int trainLabelMode, trainLabelRows, externalLabelMode, stopNodeMode;
+        TrainFilterCriteria axisFilter, scheduleFilter;
+        QString stationSearch;
+        int stopFilter;
+        int editorTab, bottomTab, editorWidth, bottomHeight;
+        bool editorVisible, bottomVisible, maximized;
+        QList<int> horizontalSizes, verticalSizes;
+    };
+    std::optional<FocusSnapshot> focusSnapshot_;
+    QComboBox* trainLabelMode_ = nullptr;
+    QSpinBox* trainLabelRows_ = nullptr;
+    QComboBox* externalLabelMode_ = nullptr;
+    QComboBox* stopNodeMode_ = nullptr;
+    QShortcut* exitFocusShortcut_ = nullptr;
+    void enterTrainFocus();
+    void leaveTrainFocus(bool restore);
+    void updateTrainFocusControls();
+    void setTrainAxisControls(const core::TrainID& trainId);
+
     void repopulateAxisSelectors();
     void repopulateDiagramConfigCombo();
-    void clearActiveDiagramConfigSelection();
+    void clearActiveDiagramConfigSelection(bool keepFocus = false);
     void repopulateSchedTrainCombo();
     core::DiagramConfig buildDiagramConfigSnapshot(const core::DiagramID& id,
                                                    const std::string& name) const;
@@ -196,6 +237,8 @@ private:
     void cacheCurrentPlan();
     void setPlanDirty(bool dirty);
     bool confirmDiscardOrSavePlan(const QString& actionLabel);
+    bool switchEditingTrain(core::TrainID trainId);
+    core::TrainID previousAxisTrainId_;
     void openCustomStationPicker(QComboBox* targetCombo, const QString& title);
 
     logic::DiagramRenderOptions buildRenderOptions() const;
@@ -236,6 +279,7 @@ private:
     QCheckBox* parallelNetsCheck_ = nullptr;
     QPushButton* invertAxisBtn_ = nullptr;
     QComboBox* timeRangeCombo_ = nullptr;
+    QPushButton* focusTrainBtn_ = nullptr;
     QCheckBox* proportionalYCheck_ = nullptr;
     QCheckBox* minuteLabelsCheck_ = nullptr;
     QCheckBox* conflictCheck_ = nullptr;
@@ -256,6 +300,19 @@ private:
     QPushButton* deleteDiagramConfigBtn_ = nullptr;
 
     // 主布局与左侧选项卡
+    void setBottomMaximized(bool maximized);
+    QWidget* editorPane_ = nullptr;
+    QLabel* editorTitle_ = nullptr;
+    QToolButton* bottomCollapseBtn_ = nullptr;
+    void collapseEditor();
+    void collapseBottom();
+    QWidget* bottomPane_ = nullptr;
+    std::vector<QToolButton*> editorButtons_;
+    std::vector<QToolButton*> bottomButtons_;
+    QToolButton* bottomMaximizeBtn_ = nullptr;
+    int editorWidth_ = 0;  // 用户拖动分隔条前，按当前页的最小宽度分配。
+    int bottomHeight_ = 240;
+
     QSplitter* mainSplitter_ = nullptr;
     QTabWidget* leftTabs_ = nullptr;
 
@@ -303,6 +360,8 @@ private:
     QTableWidget* axisTimetableTable_ = nullptr;
     StationTimetablePage* stationTimetablePage_ = nullptr;
     GlobalConflictPanel* globalConflictPanel_ = nullptr;
+    bool conflictAnalysisActive_ = false;
+    void syncConflictAnalysis();
 };
 
 }  // namespace railweave::gui

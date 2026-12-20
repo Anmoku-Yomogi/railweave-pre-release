@@ -62,6 +62,9 @@ private:
 
     NetworkScene* networkScene_ = nullptr;
     QtSessionBridge* bridge_ = nullptr;
+    bool suppressScrollSignals_ = false;
+    bool hasMouseScenePos_ = false;
+    QPointF lastMouseScenePos_;
     bool panning_ = false;
     bool spacePressed_ = false;
     bool panShiftHeld_ = false;

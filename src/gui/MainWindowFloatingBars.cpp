@@ -16,8 +16,29 @@
 #include <QSpinBox>
 #include <QToolButton>
 #include <QWidget>
+#include <algorithm>
 
 namespace railweave::gui {
+
+namespace {
+void syncLineNets(QComboBox* combo, const core::RailwayNetwork& net,
+                  const std::optional<core::SectionNetID>& preferred, const QString& automatic) {
+    QSignalBlocker blocker(combo);
+    combo->clear();
+    combo->addItem(automatic, QStringLiteral(""));
+    std::vector<const core::SectionNet*> nets;
+    for (const auto& entry : net.sectionNets()) nets.push_back(&entry.second);
+    std::sort(nets.begin(), nets.end(), [](const auto* a, const auto* b) {
+        if (a->isDefault != b->isDefault) return a->isDefault;
+        if (a->name != b->name) return a->name < b->name;
+        return a->id < b->id;
+    });
+    for (const auto* sn : nets) {
+        combo->addItem(QtSessionBridge::toQString(sn->name), QtSessionBridge::toQString(sn->id));
+        if (sn->id == preferred) combo->setCurrentIndex(combo->count() - 1);
+    }
+}
+}  // namespace
 
 void MainWindow::setupQuickSectionBar() {
     quickSectionBar_ = new QWidget(canvasContainer_);
@@ -300,6 +321,13 @@ void MainWindow::setupBuildLineBar() {
 
     row->addWidget(btnBuildAutoRoute_);
     row->addWidget(btnBuildStepByStep_);
+    row->addWidget(new QLabel(QStringLiteral("线网:"), buildLineBar_));
+    cmbBuildLineNet_ = new QComboBox(buildLineBar_);
+    row->addWidget(cmbBuildLineNet_);
+    connect(cmbBuildLineNet_, &QComboBox::currentIndexChanged, this, [this](int) {
+        const auto id = QtSessionBridge::fromQString(cmbBuildLineNet_->currentData().toString());
+        scene_->setBuildLinePreferredNetId(id.empty() ? std::nullopt : std::make_optional(id));
+    });
     row->addWidget(chkBuildLineIncludeReverse_);
     row->addWidget(btnBuildUndoSeg_);
     row->addWidget(btnBuildFinish_);
@@ -314,6 +342,8 @@ void MainWindow::refreshBuildLineBar() {
     const bool visible = (scene_->toolMode() == EditorTool::BuildLine);
     buildLineBar_->setVisible(visible);
     if (visible) {
+        syncLineNets(cmbBuildLineNet_, bridge_->document().railwayNetwork,
+                     scene_->buildLinePreferredNetId(), QStringLiteral("自动 (全部线网)"));
         QSignalBlocker b1(btnBuildAutoRoute_), b2(btnBuildStepByStep_),
             b3(chkBuildLineIncludeReverse_);
         btnBuildAutoRoute_->setChecked(scene_->buildLineMode() == BuildLineMode::AutoRoute);
@@ -402,6 +432,13 @@ void MainWindow::setupExtendLineBar() {
     row->addWidget(btnExtendAuto_);
     row->addWidget(btnExtendHead_);
     row->addWidget(btnExtendTail_);
+    row->addWidget(new QLabel(QStringLiteral("线网:"), extendLineBar_));
+    cmbExtendLineNet_ = new QComboBox(extendLineBar_);
+    row->addWidget(cmbExtendLineNet_);
+    connect(cmbExtendLineNet_, &QComboBox::currentIndexChanged, this, [this](int) {
+        const auto id = QtSessionBridge::fromQString(cmbExtendLineNet_->currentData().toString());
+        scene_->setExtendLinePreferredNetId(id.empty() ? std::nullopt : std::make_optional(id));
+    });
     row->addWidget(btnExtendSearch_);
     row->addWidget(btnExtendDone_);
     row->addWidget(lblExtendLineHint_, 1);
@@ -415,6 +452,8 @@ void MainWindow::refreshExtendLineBar() {
         (scene_->toolMode() == EditorTool::ExtendLine) && scene_->extendingLineId().has_value();
     extendLineBar_->setVisible(visible);
     if (visible) {
+        syncLineNets(cmbExtendLineNet_, bridge_->document().railwayNetwork,
+                     scene_->extendLinePreferredNetId(), QStringLiteral("自动 (沿用端点线网)"));
         const core::Line* line =
             bridge_->document().railwayNetwork.getLine(*scene_->extendingLineId());
         if (!line || line->stationIds.empty()) {

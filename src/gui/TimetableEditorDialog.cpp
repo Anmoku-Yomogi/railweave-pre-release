@@ -16,15 +16,18 @@
 #include <QDialogButtonBox>
 #include <QFile>
 #include <QFileDialog>
+#include <QFontMetrics>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QResizeEvent>
 #include <QShortcut>
 #include <QSpinBox>
 #include <QTableWidget>
@@ -41,14 +44,53 @@ namespace railweave::gui {
 
 namespace {
 
+class ScheduleTable final : public QTableWidget {
+public:
+    using QTableWidget::QTableWidget;
+
+    void fitColumns() {
+        const QFontMetrics fm = fontMetrics();
+        const int unit = fm.horizontalAdvance(QStringLiteral("站"));
+        const int time = fm.horizontalAdvance(QStringLiteral("88:88:88(+10)")) + 18;
+        const int duration = fm.horizontalAdvance(QStringLiteral("888:88:88")) + 18;
+        int widths[] = {std::max(44, fm.horizontalAdvance(QStringLiteral("8888")) + 12),
+                        unit * 7 + 16, unit * 5 + 18, unit * 4 + 28,
+                        time, time, duration, std::max(duration, 6 * unit + 18), 4 * unit + 12};
+        int spare = viewport()->width();
+        for (int width : widths) spare -= width;
+        // Share the extra width between the station, times, durations and platform.
+        const int share = std::max(0, spare) / 7;
+        widths[1] += 2 * share;
+        for (int col = 4; col <= 8; ++col) widths[col] += share;
+        for (int col = 0; col < 9; ++col) setColumnWidth(col, widths[col]);
+        verticalHeader()->setDefaultSectionSize(std::max(30, fm.height() + 14));
+    }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override {
+        QTableWidget::resizeEvent(event);
+        if (columnCount() == 9 && event->size().width() != event->oldSize().width()) fitColumns();
+    }
+};
+
+QString validationText(const core::ValidationResult& issue) {
+    if (issue.errorCode == "MISSING_REQUIRED_TIME") return QStringLiteral("缺少到达或出发时刻");
+    if (issue.errorCode == "ARRIVAL_AFTER_DEPARTURE") return QStringLiteral("到达时刻晚于出发时刻");
+    if (issue.errorCode == "LONG_DWELL_TIME") return QStringLiteral("停站时长超过设定值");
+    if (issue.errorCode == "TIME_INVERSION_ALONG_ROUTE") return QStringLiteral("时刻早于前站");
+    if (issue.errorCode == "ZERO_SECTION_RUN_TIME") return QStringLiteral("区间运行时长为零");
+    if (issue.errorCode == "TOTAL_DURATION_EXCEEDS_24H") return QStringLiteral("总历时超过 24 小时");
+    return QtSessionBridge::toQString(issue.message);
+}
+
 QString completenessText(logic::TimetableCompleteness comp) {
     switch (comp) {
         case logic::TimetableCompleteness::Empty:
-            return QStringLiteral("空白 (Empty)");
+            return QStringLiteral("空白");
         case logic::TimetableCompleteness::Partial:
-            return QStringLiteral("部分完成 (Partial)");
+            return QStringLiteral("部分完成");
         case logic::TimetableCompleteness::Complete:
-            return QStringLiteral("完整 (Complete)");
+            return QStringLiteral("完整");
     }
     return QStringLiteral("未知");
 }
@@ -77,7 +119,7 @@ TimetableEditorDialog::TimetableEditorDialog(QtSessionBridge* bridge,
                                              QWidget* parent)
     : QDialog(parent), bridge_(bridge), trainId_(trainId) {
     setWindowTitle(QStringLiteral("列车时刻表编辑器"));
-    resize(980, 620);
+    resize(1040, 640);
     buildUi();
     loadDraftFromDocument();
 
@@ -123,9 +165,9 @@ void TimetableEditorDialog::buildUi() {
     exceed24Badge_->hide();
 
     crossMidnightCombo_ = new QComboBox(this);
-    crossMidnightCombo_->addItem(QStringLiteral("24:30 (24+)"),
+    crossMidnightCombo_->addItem(QStringLiteral("24:30"),
                                  static_cast<int>(logic::CrossMidnightStyle::Extended24));
-    crossMidnightCombo_->addItem(QStringLiteral("+1 00:30"),
+    crossMidnightCombo_->addItem(QStringLiteral("00:30(+1)"),
                                  static_cast<int>(logic::CrossMidnightStyle::DaySuffix));
     {
         const int defCmIdx = crossMidnightCombo_->findData(
@@ -145,7 +187,7 @@ void TimetableEditorDialog::buildUi() {
             this, &TimetableEditorDialog::onCrossMidnightStyleChanged);
 
     initSkeletonBtn_ = new QToolButton(this);
-    initSkeletonBtn_->setText(QStringLiteral("初始化骨架"));
+    initSkeletonBtn_->setText(QStringLiteral("初始化时刻表"));
     initSkeletonBtn_->setPopupMode(QToolButton::InstantPopup);
     initSkeletonBtn_->setToolButtonStyle(Qt::ToolButtonTextOnly);
     auto* initMenu = new QMenu(initSkeletonBtn_);
@@ -154,10 +196,10 @@ void TimetableEditorDialog::buildUi() {
         logic::ScheduleInitMode mode;
     };
     const InitOption options[] = {
-        {QStringLiteral("全部置空 (Blank)"), logic::ScheduleInitMode::Blank},
-        {QStringLiteral("仅首末站停车 (EndpointsOnly)"), logic::ScheduleInitMode::EndpointsOnly},
-        {QStringLiteral("全站停车 (AllStop)"), logic::ScheduleInitMode::AllStop},
-        {QStringLiteral("按车站等级停站 (ByStationLevel)"), logic::ScheduleInitMode::ByStationLevel},
+        {QStringLiteral("全部置空"), logic::ScheduleInitMode::Blank},
+        {QStringLiteral("仅首末站停车"), logic::ScheduleInitMode::EndpointsOnly},
+        {QStringLiteral("全站停车"), logic::ScheduleInitMode::AllStop},
+        {QStringLiteral("按车站等级停站"), logic::ScheduleInitMode::ByStationLevel},
     };
     for (const auto& opt : options) {
         QAction* act = initMenu->addAction(opt.label);
@@ -187,15 +229,15 @@ void TimetableEditorDialog::buildUi() {
     auto* batchRow = new QHBoxLayout();
     batchRow->setSpacing(6);
 
-    cascadeCheck_ = new QCheckBox(QStringLiteral("联动顺延后续时刻"), this);
+    cascadeCheck_ = new QCheckBox(QStringLiteral("联动后续时刻"), this);
     cascadeCheck_->setChecked(true);
     cascadeCheck_->setToolTip(QStringLiteral("修改停站时长或区间运行时分时，自动平移后续各站时刻"));
 
-    shiftBtn_ = new QPushButton(QStringLiteral("平移时刻..."), this);
-    uniformDwellBtn_ = new QPushButton(QStringLiteral("统一停站..."), this);
-    interpolateBtn_ = new QPushButton(QStringLiteral("线性插值填充"), this);
-    pasteTsvBtn_ = new QPushButton(QStringLiteral("粘贴 TSV..."), this);
-    exportCsvBtn_ = new QPushButton(QStringLiteral("导出 CSV..."), this);
+    shiftBtn_ = new QPushButton(QStringLiteral("平移时刻…"), this);
+    uniformDwellBtn_ = new QPushButton(QStringLiteral("统一停站…"), this);
+    interpolateBtn_ = new QPushButton(QStringLiteral("插值补时"), this);
+    pasteTsvBtn_ = new QPushButton(QStringLiteral("粘贴 TSV…"), this);
+    exportCsvBtn_ = new QPushButton(QStringLiteral("导出 CSV…"), this);
 
     connect(shiftBtn_, &QPushButton::clicked, this, &TimetableEditorDialog::onShiftSchedule);
     connect(uniformDwellBtn_, &QPushButton::clicked, this, &TimetableEditorDialog::onUniformDwell);
@@ -203,6 +245,11 @@ void TimetableEditorDialog::buildUi() {
     connect(pasteTsvBtn_, &QPushButton::clicked, this, &TimetableEditorDialog::onPasteTsv);
     connect(exportCsvBtn_, &QPushButton::clicked, this, &TimetableEditorDialog::onExportCsv);
 
+    stopsOnlyCheck_ = new QCheckBox(QStringLiteral("仅看停车站"), this);
+    stopsOnlyCheck_->setObjectName(QStringLiteral("stopsOnlyCheck"));
+    stopsOnlyCheck_->setToolTip(QStringLiteral("保留原站序。平移、插值和联动仍按完整线路计算。"));
+    interpolateBtn_->setToolTip(QStringLiteral("补齐所选区间内的时刻，含隐藏站。未选区间时应用于全程。"));
+    batchRow->addWidget(stopsOnlyCheck_);
     batchRow->addWidget(cascadeCheck_);
     batchRow->addStretch(1);
     batchRow->addWidget(shiftBtn_);
@@ -213,7 +260,8 @@ void TimetableEditorDialog::buildUi() {
     root->addLayout(batchRow);
 
     // --- 3. 时刻表电子表格 ---
-    table_ = new QTableWidget(this);
+    auto* schedule = new ScheduleTable(this);
+    table_ = schedule;
     table_->setColumnCount(9);
     table_->setHorizontalHeaderLabels({
         QStringLiteral("序"),
@@ -235,16 +283,14 @@ void TimetableEditorDialog::buildUi() {
                               QAbstractItemView::AnyKeyPressed);
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
 
-    auto* hdr = table_->horizontalHeader();
-    hdr->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(1, QHeaderView::Stretch);
-    hdr->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(4, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(5, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(6, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(7, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(8, QHeaderView::ResizeToContents);
+    table_->setWordWrap(false);
+    table_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    schedule->fitColumns();
+    connect(stopsOnlyCheck_, &QCheckBox::toggled, this, &TimetableEditorDialog::applyStopFilter);
+    auto* copy = new QShortcut(QKeySequence::Copy, table_);
+    copy->setContext(Qt::WidgetShortcut);
+    connect(copy, &QShortcut::activated, this, &TimetableEditorDialog::copySelectedTimes);
+    table_->setToolTip(QStringLiteral("Ctrl+C 复制所选行的到达、出发时刻和停站类型"));
 
     connect(table_, &QTableWidget::itemChanged,
             this, &TimetableEditorDialog::onTableItemChanged);
@@ -428,14 +474,16 @@ void TimetableEditorDialog::updateHeaderAndSummary(const core::ProjectDocument& 
     if (!train.directionLabel.empty()) {
         info += QStringLiteral(" [") + QtSessionBridge::toQString(train.directionLabel) + QStringLiteral("]");
     }
+    trainInfoLabel_->setToolTip(info);
+    trainInfoLabel_->setWordWrap(true);
     trainInfoLabel_->setText(info);
     setWindowTitle(QStringLiteral("时刻表编辑器 - %1%2")
                        .arg(QtSessionBridge::toQString(train.trainNumber),
-                            dirty_ ? QStringLiteral(" *（未保存）") : QString()));
+                            dirty_ ? QStringLiteral(" *") : QString()));
 
     if (saveBtn_) {
         saveBtn_->setEnabled(dirty_);
-        saveBtn_->setText(dirty_ ? QStringLiteral("保存修改 * (Ctrl+S)")
+        saveBtn_->setText(dirty_ ? QStringLiteral("保存修改 (Ctrl+S)")
                                  : QStringLiteral("已保存"));
         saveBtn_->setStyleSheet(
             dirty_ ? QStringLiteral("QPushButton { background: #2563EB; color: #FFFFFF; font-weight: bold; padding: 5px 12px; border-radius: 5px; }")
@@ -464,18 +512,18 @@ void TimetableEditorDialog::updateHeaderAndSummary(const core::ProjectDocument& 
                 }
             }
             nimbyHintLabel_->setText(
-                QStringLiteral("NIMBY 线路模板：修改停站时长将同步影响该线路下全部 %1 趟派生班次，并支持直接写回游戏存档。")
+                QStringLiteral("NIMBY 线路模板 · 停站时长将同步到 %1 趟派生班次，可直接写回存档。")
                     .arg(syncedChildrenCount));
             nimbyHintLabel_->setStyleSheet(QStringLiteral(
                 "background: #ECFEFF; color: #0F766E; border: 1px solid #99F6E4; "
-                "border-radius: 4px; padding: 6px 8px; font-size: 12px;"));
+                "border-radius: 4px; padding: 5px 8px;"));
             nimbyHintLabel_->show();
         } else if (train.nimbySource.has_value() && !train.isTemplateOnly) {
             nimbyHintLabel_->setText(QStringLiteral(
-                "NIMBY 派生班次：若仅修改本趟停站时长，写回存档时将被拦截并生成副线路引导清单；如需全线调整请编辑对应基底模板。"));
+                "NIMBY 派生班次 · 单独修改停站时长会阻止写回并生成副线路清单。调整全线请编辑模板。"));
             nimbyHintLabel_->setStyleSheet(QStringLiteral(
                 "background: #FFFBEB; color: #B45309; border: 1px solid #FDE68A; "
-                "border-radius: 4px; padding: 6px 8px; font-size: 12px;"));
+                "border-radius: 4px; padding: 5px 8px;"));
             nimbyHintLabel_->show();
         } else {
             nimbyHintLabel_->hide();
@@ -542,6 +590,7 @@ void TimetableEditorDialog::refresh() {
 
         // Col 1: 车站
         auto* stItem = new QTableWidgetItem(stName);
+        stItem->setToolTip(stName);
         stItem->setFlags(stItem->flags() & ~Qt::ItemIsEditable);
         if (isSignalBox) {
             stItem->setForeground(QColor(QStringLiteral("#0F766E")));
@@ -713,11 +762,55 @@ void TimetableEditorDialog::refresh() {
         table_->setItem(row, 8, platItem);
     }
 
+    applyStopFilter();
     applyValidationColoring(doc, train);
 
-    if (prevRow >= 0 && prevRow < table_->rowCount() && prevCol >= 0 && prevCol < table_->columnCount()) {
+    if (prevRow >= 0 && prevRow < table_->rowCount() && !table_->isRowHidden(prevRow) &&
+        prevCol >= 0 && prevCol < table_->columnCount()) {
         table_->setCurrentCell(prevRow, prevCol);
     }
+}
+
+void TimetableEditorDialog::applyStopFilter() {
+    // Hide rows in place. All editor callbacks still use original schedule indices.
+    const bool filtered = stopsOnlyCheck_->isChecked();
+    const int current = table_->currentRow();
+    int first = -1;
+    for (int row = 0; row < table_->rowCount(); ++row) {
+        const bool hide = filtered && draftSchedule_.records[row].stopType != core::StopType::Stop;
+        table_->setRowHidden(row, hide);
+        if (!hide && first < 0) first = row;
+    }
+    if (current >= 0 && table_->isRowHidden(current)) {
+        table_->clearSelection();
+        table_->setCurrentCell(-1, -1);
+    }
+    pasteTsvBtn_->setEnabled(first >= 0);
+    if (filtered && first < 0) {
+        stopsOnlyCheck_->setText(QStringLiteral("仅看停车站（无停车站）"));
+    } else {
+        stopsOnlyCheck_->setText(QStringLiteral("仅看停车站"));
+    }
+}
+
+std::vector<std::size_t> TimetableEditorDialog::selectedVisibleRows() const {
+    std::vector<std::size_t> rows;
+    for (const auto& index : table_->selectionModel()->selectedRows()) {
+        if (!table_->isRowHidden(index.row())) rows.push_back(static_cast<std::size_t>(index.row()));
+    }
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+void TimetableEditorDialog::copySelectedTimes() {
+    QStringList lines;
+    for (const auto row : selectedVisibleRows()) {
+        const auto& rec = draftSchedule_.records[row];
+        lines << formatTimeCell(rec.arrivalTime, true) + QLatin1Char('\t') +
+                 formatTimeCell(rec.departureTime, true) + QLatin1Char('\t') +
+                 stopTypeDisplayText(rec.stopType);
+    }
+    if (!lines.isEmpty()) QApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
 }
 
 void TimetableEditorDialog::applyValidationColoring(const core::ProjectDocument& doc,
@@ -760,7 +853,7 @@ void TimetableEditorDialog::applyValidationColoring(const core::ProjectDocument&
             ++warnCount;
         }
         if (firstErrorMsg.isEmpty()) {
-            firstErrorMsg = QtSessionBridge::toQString(issue.message);
+            firstErrorMsg = validationText(issue);
         }
     }
 
@@ -782,7 +875,7 @@ void TimetableEditorDialog::applyValidationColoring(const core::ProjectDocument&
                 issue.severity == core::ValidationSeverity::Structural) {
                 hasBlocking = true;
             }
-            tooltips.push_back(QtSessionBridge::toQString(issue.message));
+            tooltips.push_back(validationText(issue));
         }
 
         const QColor tint = hasBlocking ? errorBg : warnBg;
@@ -798,16 +891,16 @@ void TimetableEditorDialog::applyValidationColoring(const core::ProjectDocument&
 
     if (issues.empty()) {
         setStatusWarning(
-            dirty_ ? QStringLiteral("时刻表校验通过（有未保存修改，请点击“保存修改”或按 Ctrl+S）")
-                   : QStringLiteral("时刻表校验通过"),
+            dirty_ ? QStringLiteral("校验通过 · 未保存")
+                   : QStringLiteral("校验通过"),
             false);
     } else {
-        QString summary = QStringLiteral("校验发现 %1 个错误，%2 个警告：%3")
+        QString summary = QStringLiteral("%1 项错误 · %2 项警告　%3")
                               .arg(errorCount)
                               .arg(warnCount)
                               .arg(firstErrorMsg);
-        if (!trainLevelIssues.empty() && trainLevelIssues.front().message != firstErrorMsg.toStdString()) {
-            summary += QStringLiteral(" | ") + QtSessionBridge::toQString(trainLevelIssues.front().message);
+        if (!trainLevelIssues.empty() && validationText(trainLevelIssues.front()) != firstErrorMsg) {
+            summary += QStringLiteral(" | ") + validationText(trainLevelIssues.front());
         }
         if (dirty_) {
             summary += QStringLiteral(" （未保存）");
@@ -821,6 +914,8 @@ void TimetableEditorDialog::focusOccurrence(const core::OccurrenceID& occId) {
     for (int row = 0; row < table_->rowCount(); ++row) {
         if (QTableWidgetItem* idxItem = table_->item(row, 0)) {
             if (idxItem->data(Qt::UserRole).toString() == target) {
+                if (table_->isRowHidden(row)) stopsOnlyCheck_->setChecked(false);
+                table_->setCurrentCell(row, 1);
                 table_->selectRow(row);
                 table_->scrollToItem(idxItem, QAbstractItemView::PositionAtCenter);
                 table_->setFocus();
@@ -890,8 +985,8 @@ void TimetableEditorDialog::applyInitializeMode(int modeInt) {
     if (summary.completeness != logic::TimetableCompleteness::Empty) {
         const auto reply = QMessageBox::question(
             this,
-            QStringLiteral("确认初始化骨架"),
-            QStringLiteral("当前时刻表已包含停站或时刻记录，重新初始化骨架将覆盖当前编辑内容。是否继续？"));
+            QStringLiteral("确认初始化时刻表"),
+            QStringLiteral("当前时刻表已包含停站或时刻记录，重新初始化时刻表将覆盖当前编辑内容。是否继续？"));
         if (reply != QMessageBox::Yes) {
             return;
         }
@@ -1158,18 +1253,14 @@ void TimetableEditorDialog::onShiftSchedule() {
     form->addRow(QStringLiteral("时间偏移:"), shiftEdit);
 
     auto* allRadio = new QRadioButton(QStringLiteral("全列车 (第 1 ~ %1 站)").arg(n), &dlg);
-    auto* rangeRadio = new QRadioButton(QStringLiteral("指定行范围"), &dlg);
+    auto* rangeRadio = new QRadioButton(QStringLiteral("指定站序范围（含隐藏站）"), &dlg);
 
     int selMin = 0;
     int selMax = static_cast<int>(n) - 1;
-    const auto ranges = table_->selectedRanges();
-    if (!ranges.isEmpty()) {
-        selMin = static_cast<int>(n) - 1;
-        selMax = 0;
-        for (const auto& r : ranges) {
-            selMin = std::min(selMin, r.topRow());
-            selMax = std::max(selMax, r.bottomRow());
-        }
+    const auto rows = selectedVisibleRows();
+    if (!rows.empty()) {
+        selMin = static_cast<int>(rows.front());
+        selMax = static_cast<int>(rows.back());
         if (selMin > 0 || selMax < static_cast<int>(n) - 1) {
             rangeRadio->setChecked(true);
         } else {
@@ -1258,16 +1349,7 @@ void TimetableEditorDialog::onUniformDwell() {
     dwellEdit->setPlaceholderText(QStringLiteral("例如 2 (分钟), 02:30"));
     form->addRow(QStringLiteral("统一停站时长:"), dwellEdit);
 
-    std::vector<std::size_t> selectedRows;
-    for (const auto& r : table_->selectedRanges()) {
-        for (int row = r.topRow(); row <= r.bottomRow(); ++row) {
-            if (row >= 0 && static_cast<std::size_t>(row) < n) {
-                selectedRows.push_back(static_cast<std::size_t>(row));
-            }
-        }
-    }
-    std::sort(selectedRows.begin(), selectedRows.end());
-    selectedRows.erase(std::unique(selectedRows.begin(), selectedRows.end()), selectedRows.end());
+    auto selectedRows = selectedVisibleRows();
 
     auto* onlySelectedCheck = new QCheckBox(
         QStringLiteral("仅应用于当前选中的 %1 行").arg(selectedRows.size()), &dlg);
@@ -1325,18 +1407,10 @@ void TimetableEditorDialog::onInterpolateLinear() {
 
     std::size_t startIdx = 0;
     std::size_t endIdx = n - 1;
-    const auto ranges = table_->selectedRanges();
-    if (!ranges.isEmpty()) {
-        int minRow = static_cast<int>(n) - 1;
-        int maxRow = 0;
-        for (const auto& r : ranges) {
-            minRow = std::min(minRow, r.topRow());
-            maxRow = std::max(maxRow, r.bottomRow());
-        }
-        if (minRow >= 0 && maxRow > minRow && static_cast<std::size_t>(maxRow) < n) {
-            startIdx = static_cast<std::size_t>(minRow);
-            endIdx = static_cast<std::size_t>(maxRow);
-        }
+    const auto rows = selectedVisibleRows();
+    if (rows.size() >= 2) {
+        startIdx = rows.front();
+        endIdx = rows.back();
     }
 
     auto res = logic::TimetableService::interpolateLinear(draftSchedule_, startIdx, endIdx);
@@ -1362,14 +1436,33 @@ void TimetableEditorDialog::onPasteTsv() {
         return;
     }
 
-    const int curRow = table_->currentRow();
-    const std::size_t startRow = (curRow >= 0 && static_cast<std::size_t>(curRow) < currentSched.records.size())
-                                     ? static_cast<std::size_t>(curRow)
-                                     : 0;
-    const std::string tsvStd = QtSessionBridge::fromQString(clipText);
-
-    auto parsedRes = logic::TimetableService::parseClipboardGrid(
-        tsvStd, currentSched, startRow, true, &doc.railwayNetwork);
+    // Preserve the parser's endpoint rules. Insert empty placeholders for
+    // filtered gaps, then merge only the visible destinations into the draft.
+    QStringList lines = clipText.split(QLatin1Char('\n'));
+    while (!lines.isEmpty() && lines.last().trimmed().isEmpty()) lines.removeLast();
+    QStringList expanded;
+    std::vector<int> destinations;
+    int row = std::max(0, table_->currentRow());
+    for (const auto& line : lines) {
+        while (row < table_->rowCount() && table_->isRowHidden(row)) {
+            if (!destinations.empty()) expanded << QStringLiteral("\t");
+            ++row;
+        }
+        if (row == table_->rowCount()) {
+            QMessageBox::warning(this, QStringLiteral("粘贴 TSV"), QStringLiteral("剩余可见站数不足。"));
+            return;
+        }
+        destinations.push_back(row++);
+        expanded << line;
+    }
+    if (destinations.empty()) return;
+    const int startRow = destinations.front();
+    const auto tsvStd = QtSessionBridge::fromQString(expanded.join(QLatin1Char('\n')));
+    auto parse = [&](bool autoMidnight) {
+        return logic::TimetableService::parseClipboardGrid(
+            tsvStd, currentSched, startRow, autoMidnight, &doc.railwayNetwork);
+    };
+    auto parsedRes = parse(true);
     if (!parsedRes.success) {
         QMessageBox::warning(this, QStringLiteral("解析剪贴板失败"),
                              QtSessionBridge::toQString(parsedRes.errorMessage));
@@ -1403,9 +1496,9 @@ void TimetableEditorDialog::onPasteTsv() {
     core::Schedule candidateSched = std::move(parsedRes.value);
     auto populatePreview = [&]() {
         const auto& recs = candidateSched.records;
-        previewTable->setRowCount(static_cast<int>(recs.size() - startRow));
-        for (std::size_t i = startRow; i < recs.size(); ++i) {
-            const int r = static_cast<int>(i - startRow);
+        previewTable->setRowCount(static_cast<int>(destinations.size()));
+        for (int r = 0; r < previewTable->rowCount(); ++r) {
+            const int i = destinations[r];
             const auto& rec = recs[i];
             const core::Station* st = doc.railwayNetwork.getStation(rec.stationId);
             const QString stName = st ? QtSessionBridge::toQString(st->name)
@@ -1420,8 +1513,7 @@ void TimetableEditorDialog::onPasteTsv() {
     populatePreview();
 
     connect(autoMidnightCheck, &QCheckBox::toggled, &dlg, [&](bool checked) {
-        auto nextRes = logic::TimetableService::parseClipboardGrid(
-            tsvStd, currentSched, startRow, checked, &doc.railwayNetwork);
+        auto nextRes = parse(checked);
         if (nextRes.success) {
             candidateSched = std::move(nextRes.value);
             populatePreview();
@@ -1437,7 +1529,7 @@ void TimetableEditorDialog::onPasteTsv() {
         return;
     }
 
-    draftSchedule_ = std::move(candidateSched);
+    for (int index : destinations) draftSchedule_.records[index] = std::move(candidateSched.records[index]);
     markDraftDirty();
 }
 

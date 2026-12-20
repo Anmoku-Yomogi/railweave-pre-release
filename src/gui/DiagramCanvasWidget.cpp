@@ -5,22 +5,30 @@
 #include <QColor>
 #include <QFont>
 #include <QFontMetrics>
+#include <QLineF>
 #include <QMouseEvent>
 #include <QPaintEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
-#include <QPolygonF>
+#include <QPainterPathStroker>
 #include <QRectF>
 #include <QResizeEvent>
 #include <QScrollBar>
+#include <QSemaphore>
 #include <QSignalBlocker>
+#include <QStaticText>
+#include <QThreadPool>
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <optional>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace railweave::gui {
@@ -35,14 +43,14 @@ constexpr double kLeftTimeInset = 24.0;
 constexpr double kRightTimeInset = 24.0;
 
 constexpr double kMinZoomXFloor = 0.08;
-constexpr double kMaxZoomX = 25.0;
+constexpr double kMaxFitZoomX = 25.0;
+constexpr double kMaxZoomX = 100.0;
 constexpr double kMinZoomY = 0.15;
 constexpr double kMaxZoomY = 8.0;
 constexpr double kHitThresholdPx = 7.0;
 constexpr int kScrollBarExtent = 14;
 constexpr int kStationLabelWidth = 152;
 constexpr int kCorridorBadgeWidth = 56;
-constexpr double kPi = 3.14159265358979323846;
 
 bool showNetBadge(const logic::DiagramStationRow& row) {
     return row.nextHopHasParallelNets ||
@@ -92,19 +100,1048 @@ double distancePointToSegment(const QPointF& p, const QPointF& a, const QPointF&
     return std::hypot(p.x() - projX, p.y() - projY);
 }
 
-QString formatMinuteDigits(int64_t timeSeconds) {
+int minuteOfHour(int64_t timeSeconds) {
     const int64_t totalMinutes = (timeSeconds >= 0) ? (timeSeconds / 60) : ((timeSeconds - 59) / 60);
-    const int minute = static_cast<int>(((totalMinutes % 60) + 60) % 60);
-    return QString::number(minute).rightJustified(2, QLatin1Char('0'));
+    return static_cast<int>(((totalMinutes % 60) + 60) % 60);
 }
 
-bool rectsOverlap(const QRectF& a, const std::vector<QRectF>& existing) {
-    for (const auto& r : existing) {
-        if (a.intersects(r)) {
-            return true;
+constexpr double kLeaderBoxMargin = 0.85;
+constexpr double kBandBoxGapX = 6.0;
+constexpr double kLeaderOverlapNearPx = 2.0;
+
+struct LeaderPath {
+    std::array<QPointF, 12> pts{};
+    int count = 0;
+    double penWidth = 1.0;
+
+    void clear(double width = 1.0) {
+        count = 0;
+        penWidth = width;
+    }
+
+    bool addPoint(const QPointF& pt) {
+        if (count > 0) {
+            const QPointF& last = pts[count - 1];
+            if (std::hypot(pt.x() - last.x(), pt.y() - last.y()) <= 1e-3) {
+                return true;
+            }
+            if (count >= 2) {
+                const QPointF& prev = pts[count - 2];
+                if (std::abs(prev.x() - last.x()) <= 1e-3 &&
+                    std::abs(last.x() - pt.x()) <= 1e-3 &&
+                    (last.y() - prev.y()) * (pt.y() - last.y()) >= 0.0) {
+                    pts[count - 1] = pt;
+                    return true;
+                }
+                if (std::abs(prev.y() - last.y()) <= 1e-3 &&
+                    std::abs(last.y() - pt.y()) <= 1e-3 &&
+                    (last.x() - prev.x()) * (pt.x() - last.x()) >= 0.0) {
+                    pts[count - 1] = pt;
+                    return true;
+                }
+            }
+        }
+        if (count >= static_cast<int>(pts.size())) return false;
+        pts[count++] = pt;
+        return true;
+    }
+
+    bool empty() const { return count < 2; }
+
+    QPainterPath toPainterPath() const {
+        QPainterPath path;
+        if (count < 2) return path;
+        path.moveTo(pts[0]);
+        for (int i = 1; i < count; ++i) {
+            path.lineTo(pts[i]);
+        }
+        return path;
+    }
+
+    double totalLength() const {
+        double len = 0.0;
+        for (int i = 0; i + 1 < count; ++i) {
+            len += std::hypot(pts[i + 1].x() - pts[i].x(), pts[i + 1].y() - pts[i].y());
+        }
+        return len;
+    }
+
+    double horizontalTravel() const {
+        double travel = 0.0;
+        for (int i = 0; i + 1 < count; ++i) {
+            travel += std::abs(pts[i + 1].x() - pts[i].x());
+        }
+        return travel;
+    }
+};
+
+struct LeaderInteraction {
+    int crossings = 0;
+    double overlapLength = 0.0;
+};
+
+double pointDistSq(const QPointF& a, const QPointF& b) {
+    const double dx = a.x() - b.x();
+    const double dy = a.y() - b.y();
+    return dx * dx + dy * dy;
+}
+
+bool segmentIntersectsRect(const QPointF& a, const QPointF& b, const QRectF& rect) {
+    const double minX = std::min(a.x(), b.x());
+    const double maxX = std::max(a.x(), b.x());
+    const double minY = std::min(a.y(), b.y());
+    const double maxY = std::max(a.y(), b.y());
+    if (maxX < rect.left() || minX > rect.right() || maxY < rect.top() || minY > rect.bottom()) {
+        return false;
+    }
+    const double dx = b.x() - a.x();
+    const double dy = b.y() - a.y();
+    double t0 = 0.0;
+    double t1 = 1.0;
+    auto clip = [&](double p, double q) {
+        if (std::abs(p) <= 1e-12) return q >= 0.0;
+        const double r = q / p;
+        if (p < 0.0) {
+            if (r > t1) return false;
+            if (r > t0) t0 = r;
+        } else {
+            if (r < t0) return false;
+            if (r < t1) t1 = r;
+        }
+        return true;
+    };
+    return clip(-dx, a.x() - rect.left()) &&
+           clip(dx, rect.right() - a.x()) &&
+           clip(-dy, a.y() - rect.top()) &&
+           clip(dy, rect.bottom() - a.y()) &&
+           t0 <= t1;
+}
+
+void accumulateSegmentInteraction(const QPointF& a1, const QPointF& a2,
+                                  const QPointF& b1, const QPointF& b2,
+                                  const QPointF& sharedAnchor,
+                                  LeaderInteraction& out) {
+    if (std::max(a1.x(), a2.x()) + kLeaderOverlapNearPx < std::min(b1.x(), b2.x()) ||
+        std::min(a1.x(), a2.x()) - kLeaderOverlapNearPx > std::max(b1.x(), b2.x()) ||
+        std::max(a1.y(), a2.y()) + kLeaderOverlapNearPx < std::min(b1.y(), b2.y()) ||
+        std::min(a1.y(), a2.y()) - kLeaderOverlapNearPx > std::max(b1.y(), b2.y())) {
+        return;
+    }
+
+    const QPointF da = a2 - a1;
+    const QPointF db = b2 - b1;
+    const double lenA = std::hypot(da.x(), da.y());
+    const double lenB = std::hypot(db.x(), db.y());
+    if (lenA <= 1e-4 || lenB <= 1e-4) return;
+
+    const double denom = da.x() * db.y() - da.y() * db.x();
+    const double sinAngle = std::abs(denom) / (lenA * lenB);
+
+    if (sinAngle < 0.08) {
+        const double ux = da.x() / lenA;
+        const double uy = da.y() / lenA;
+        const double perp1 = std::abs((b1.x() - a1.x()) * (-uy) + (b1.y() - a1.y()) * ux);
+        const double perp2 = std::abs((b2.x() - a1.x()) * (-uy) + (b2.y() - a1.y()) * ux);
+        if (0.5 * (perp1 + perp2) > kLeaderOverlapNearPx) return;
+        const double proj1 = (b1.x() - a1.x()) * ux + (b1.y() - a1.y()) * uy;
+        const double proj2 = (b2.x() - a1.x()) * ux + (b2.y() - a1.y()) * uy;
+        const double lo = std::max(0.0, std::min(proj1, proj2));
+        const double hi = std::min(lenA, std::max(proj1, proj2));
+        if (hi > lo + 0.5) {
+            double overlap = hi - lo;
+            if (pointDistSq(a1, sharedAnchor) <= 1.0 && pointDistSq(b1, sharedAnchor) <= 1.0 && lo < 2.0) {
+                overlap = std::max(0.0, overlap - (2.0 - lo));
+            }
+            out.overlapLength += overlap;
+        }
+        return;
+    }
+
+    const QPointF diff = b1 - a1;
+    const double t = (diff.x() * db.y() - diff.y() * db.x()) / denom;
+    const double u = (diff.x() * da.y() - diff.y() * da.x()) / denom;
+    if (t >= -1e-4 && t <= 1.0 + 1e-4 && u >= -1e-4 && u <= 1.0 + 1e-4) {
+        const QPointF hit = a1 + da * std::clamp(t, 0.0, 1.0);
+        if (pointDistSq(hit, sharedAnchor) <= 4.0) return;
+        out.crossings += 1;
+    }
+}
+
+bool leaderStaysOutsideOwnBox(const LeaderPath& path, const QRectF& box) {
+    if (path.empty()) return false;
+    const QRectF inner = box.adjusted(0.6, 0.6, -0.6, -0.6);
+    const QRectF outer = box.adjusted(-0.2, -0.2, 0.2, 0.2);
+    for (int i = 0; i + 1 < path.count; ++i) {
+        if (inner.width() > 0.0 && inner.height() > 0.0 &&
+            segmentIntersectsRect(path.pts[i], path.pts[i + 1], inner)) {
+            return false;
+        }
+        if (i + 2 < path.count && segmentIntersectsRect(path.pts[i], path.pts[i + 1], outer)) {
+            return false;
         }
     }
-    return false;
+    return true;
+}
+
+class LabelObstacleIndex {
+public:
+    explicit LabelObstacleIndex(const QRectF& bounds)
+        : originX_(bounds.left()),
+          originY_(bounds.top()) {
+        const double w = std::max(1.0, bounds.width());
+        const double h = std::max(1.0, bounds.height());
+        cellW_ = std::max(64.0, w / 64.0);
+        cellH_ = std::max(28.0, h / 64.0);
+        cols_ = std::clamp(static_cast<int>(std::ceil(w / cellW_)), 1, 64);
+        rows_ = std::clamp(static_cast<int>(std::ceil(h / cellH_)), 1, 64);
+        const std::size_t cellCount = static_cast<std::size_t>(cols_) * static_cast<std::size_t>(rows_);
+        boxCells_.resize(cellCount);
+        segCells_.resize(cellCount);
+    }
+
+    void addBox(const QRectF& box) {
+        const std::uint32_t idx = static_cast<std::uint32_t>(boxes_.size());
+        boxes_.push_back(box);
+        boxStamp_.push_back(0);
+        int x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+        cellRange(box, x0, x1, y0, y1);
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                boxCells_[cellIndex(x, y)].push_back(idx);
+            }
+        }
+    }
+
+    void addLeader(const LeaderPath& path) {
+        if (path.empty()) return;
+        const double pad = 0.5 * path.penWidth + kLeaderOverlapNearPx;
+        for (int i = 0; i + 1 < path.count; ++i) {
+            const QPointF& a = path.pts[i];
+            const QPointF& b = path.pts[i + 1];
+            if (std::hypot(b.x() - a.x(), b.y() - a.y()) <= 1e-3) continue;
+            const std::uint32_t idx = static_cast<std::uint32_t>(segments_.size());
+            segments_.push_back({a, b, path.penWidth});
+            segStamp_.push_back(0);
+            const QRectF aabb = QRectF(a, b).normalized().adjusted(-pad, -pad, pad, pad);
+            int x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+            cellRange(aabb, x0, x1, y0, y1);
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    segCells_[cellIndex(x, y)].push_back(idx);
+                }
+            }
+        }
+    }
+
+    bool collidesWithBox(const QRectF& paddedRect) const {
+        int x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+        cellRange(paddedRect, x0, x1, y0, y1);
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                for (const std::uint32_t idx : boxCells_[cellIndex(x, y)]) {
+                    if (boxes_[idx].intersects(paddedRect)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool collidesWithLeader(const QRectF& boxRect, double margin) const {
+        const double queryPad = 1.0 + margin;
+        int x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+        cellRange(boxRect.adjusted(-queryPad, -queryPad, queryPad, queryPad), x0, x1, y0, y1);
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                for (const std::uint32_t idx : segCells_[cellIndex(x, y)]) {
+                    const auto& seg = segments_[idx];
+                    const double pad = 0.5 * seg.penWidth + margin;
+                    if (segmentIntersectsRect(seg.a, seg.b, boxRect.adjusted(-pad, -pad, pad, pad))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    bool leaderCollidesWithBoxes(const LeaderPath& path, double margin) const {
+        if (path.empty()) return true;
+        const double pad = 0.5 * path.penWidth + margin;
+        for (int i = 0; i + 1 < path.count; ++i) {
+            const QPointF& a = path.pts[i];
+            const QPointF& b = path.pts[i + 1];
+            const QRectF aabb = QRectF(a, b).normalized().adjusted(-pad, -pad, pad, pad);
+            int x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+            cellRange(aabb, x0, x1, y0, y1);
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    for (const std::uint32_t idx : boxCells_[cellIndex(x, y)]) {
+                        if (segmentIntersectsRect(a, b, boxes_[idx].adjusted(-pad, -pad, pad, pad))) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    LeaderInteraction leaderInteraction(const LeaderPath& path) const {
+        LeaderInteraction out;
+        if (path.empty()) return out;
+        for (int i = 0; i + 1 < path.count; ++i) {
+            const QPointF& a = path.pts[i];
+            const QPointF& b = path.pts[i + 1];
+            const std::uint32_t stamp = nextSegStamp();
+            const QRectF aabb = QRectF(a, b).normalized().adjusted(
+                -kLeaderOverlapNearPx, -kLeaderOverlapNearPx,
+                kLeaderOverlapNearPx, kLeaderOverlapNearPx);
+            int x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+            cellRange(aabb, x0, x1, y0, y1);
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    for (const std::uint32_t idx : segCells_[cellIndex(x, y)]) {
+                        if (segStamp_[idx] == stamp) continue;
+                        segStamp_[idx] = stamp;
+                        const auto& seg = segments_[idx];
+                        accumulateSegmentInteraction(a, b, seg.a, seg.b, path.pts[0], out);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    void collectBoxesInRect(const QRectF& area, std::vector<QRectF>& out) const {
+        out.clear();
+        const std::uint32_t stamp = nextBoxStamp();
+        int x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+        cellRange(area, x0, x1, y0, y1);
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                for (const std::uint32_t idx : boxCells_[cellIndex(x, y)]) {
+                    if (boxStamp_[idx] == stamp) continue;
+                    boxStamp_[idx] = stamp;
+                    if (boxes_[idx].intersects(area)) {
+                        out.push_back(boxes_[idx]);
+                    }
+                }
+            }
+        }
+    }
+
+private:
+    struct Segment {
+        QPointF a;
+        QPointF b;
+        double penWidth;
+    };
+
+    std::size_t cellIndex(int x, int y) const {
+        return static_cast<std::size_t>(y) * static_cast<std::size_t>(cols_) +
+               static_cast<std::size_t>(x);
+    }
+
+    void cellRange(const QRectF& rect, int& x0, int& x1, int& y0, int& y1) const {
+        x0 = std::clamp(static_cast<int>(std::floor((rect.left() - originX_) / cellW_)), 0, cols_ - 1);
+        x1 = std::clamp(static_cast<int>(std::floor((rect.right() - originX_) / cellW_)), 0, cols_ - 1);
+        y0 = std::clamp(static_cast<int>(std::floor((rect.top() - originY_) / cellH_)), 0, rows_ - 1);
+        y1 = std::clamp(static_cast<int>(std::floor((rect.bottom() - originY_) / cellH_)), 0, rows_ - 1);
+    }
+
+    std::uint32_t nextSegStamp() const {
+        ++curSegStamp_;
+        if (curSegStamp_ == 0) {
+            std::fill(segStamp_.begin(), segStamp_.end(), 0);
+            curSegStamp_ = 1;
+        }
+        return curSegStamp_;
+    }
+
+    std::uint32_t nextBoxStamp() const {
+        ++curBoxStamp_;
+        if (curBoxStamp_ == 0) {
+            std::fill(boxStamp_.begin(), boxStamp_.end(), 0);
+            curBoxStamp_ = 1;
+        }
+        return curBoxStamp_;
+    }
+
+    double originX_ = 0.0;
+    double originY_ = 0.0;
+    double cellW_ = 64.0;
+    double cellH_ = 28.0;
+    int cols_ = 1;
+    int rows_ = 1;
+    std::vector<QRectF> boxes_;
+    std::vector<Segment> segments_;
+    std::vector<std::vector<std::uint32_t>> boxCells_;
+    std::vector<std::vector<std::uint32_t>> segCells_;
+    mutable std::vector<std::uint32_t> segStamp_;
+    mutable std::vector<std::uint32_t> boxStamp_;
+    mutable std::uint32_t curSegStamp_ = 0;
+    mutable std::uint32_t curBoxStamp_ = 0;
+};
+
+struct ScoredLeader {
+    LeaderPath path;
+    double cost = std::numeric_limits<double>::infinity();
+    int crossings = 0;
+    double overlapLength = 0.0;
+};
+
+void considerLeader(const LeaderPath& path, const QRectF& box, const LabelObstacleIndex& obstacles,
+                    std::optional<ScoredLeader>& best) {
+    // Crossings and overlap can only increase the geometric cost.
+    const double base = path.totalLength() + 0.45 * path.horizontalTravel()
+                        + 6.0 * std::max(0, path.count - 2);
+    if (best && base >= best->cost) return;
+    if (!leaderStaysOutsideOwnBox(path, box)) return;
+    if (obstacles.leaderCollidesWithBoxes(path, kLeaderBoxMargin)) return;
+    const auto inter = obstacles.leaderInteraction(path);
+    const double cost = base + 42.0 * static_cast<double>(inter.crossings)
+                        + 18.0 * inter.overlapLength;
+    if (!best || cost < best->cost)
+        best = ScoredLeader{path, cost, inter.crossings, inter.overlapLength};
+}
+
+std::optional<ScoredLeader> findBestInPlotLeader(const QPointF& anchor,
+                                                 const QRectF& box,
+                                                 const QRectF& bounds,
+                                                 double penWidth,
+                                                 const LabelObstacleIndex& obstacles) {
+    if (bounds.width() <= 4.0 || bounds.height() <= 4.0) return std::nullopt;
+    const double minX = bounds.left() + 1.5;
+    const double maxX = bounds.right() - 1.5;
+    const double minY = bounds.top() + 1.5;
+    const double maxY = bounds.bottom() - 1.5;
+
+    std::optional<ScoredLeader> best;
+    auto tryPath = [&](const LeaderPath& cand) {
+        if (cand.empty()) return;
+        for (int i = 1; i < cand.count; ++i) {
+            if (cand.pts[i].x() < bounds.left() - 0.5 || cand.pts[i].x() > bounds.right() + 0.5 ||
+                cand.pts[i].y() < bounds.top() - 0.5 || cand.pts[i].y() > bounds.bottom() + 0.5) {
+                return;
+            }
+        }
+        considerLeader(cand, box, obstacles, best);
+    };
+
+    const bool below = box.top() >= anchor.y() - 0.5;
+    const bool above = box.bottom() <= anchor.y() + 0.5;
+    if (!below && !above) {
+        const double edgeX = (anchor.x() <= box.center().x()) ? box.left() : box.right();
+        const double attachY = (box.height() > 6.0)
+                                   ? std::clamp(anchor.y(), box.top() + 3.0, box.bottom() - 3.0)
+                                   : box.center().y();
+        LeaderPath direct;
+        direct.clear(penWidth);
+        direct.addPoint(anchor);
+        direct.addPoint(QPointF(edgeX, attachY));
+        tryPath(direct);
+        return best;
+    }
+
+    const double sign = below ? 1.0 : -1.0;
+    const double edgeY = below ? box.top() : box.bottom();
+    const double attachMin = (box.width() > 6.0) ? (box.left() + 3.0) : box.center().x();
+    const double attachMax = (box.width() > 6.0) ? (box.right() - 3.0) : box.center().x();
+    const double clampedX = std::clamp(anchor.x(), attachMin, attachMax);
+    const double distY = std::abs(edgeY - anchor.y());
+
+    // 1. Direct straight line candidates
+    const double directXs[] = {clampedX, attachMin, attachMax, box.center().x()};
+    for (double attX : directXs) {
+        LeaderPath cand;
+        cand.clear(penWidth);
+        cand.addPoint(anchor);
+        cand.addPoint(QPointF(attX, edgeY));
+        tryPath(cand);
+    }
+    if (best && best->crossings == 0 && best->overlapLength == 0.0 &&
+        best->path.pts[1].x() == clampedX) {
+        return best;
+    }
+
+    // 2. Short orthogonal bends before inner tier boxes
+    for (double d0 : {3.5, 2.0, 5.0}) {
+        if (d0 >= distY - 1.0) continue;
+        const double by0 = std::clamp(anchor.y() + sign * d0, minY, maxY);
+        for (double attX : {clampedX, attachMin, attachMax}) {
+            const double dir = (attX > anchor.x()) ? 1.0 : ((attX < anchor.x()) ? -1.0 : 0.0);
+            const double stemXs[] = {
+                std::clamp(anchor.x(), minX, maxX),
+                std::clamp(anchor.x() + dir * std::min(3.0, std::abs(attX - anchor.x())), minX, maxX),
+            };
+            for (double sx : stemXs) {
+                LeaderPath cand;
+                cand.clear(penWidth);
+                cand.addPoint(anchor);
+                cand.addPoint(QPointF(sx, by0));
+                cand.addPoint(QPointF(attX, by0));
+                cand.addPoint(QPointF(attX, edgeY));
+                tryPath(cand);
+            }
+        }
+    }
+
+    // 3. Gap-routed dogleg around blocking in-plot boxes
+    if (distY > 9.0) {
+        const double stripTop = std::min(anchor.y(), edgeY) + 0.5;
+        const double stripBot = std::max(anchor.y(), edgeY) - 0.5;
+        if (stripBot > stripTop) {
+            const double searchLeft = std::max(minX, std::min(anchor.x(), box.left()) - 60.0);
+            const double searchRight = std::min(maxX, std::max(anchor.x(), box.right()) + 60.0);
+            std::vector<QRectF> blockers;
+            obstacles.collectBoxesInRect(
+                QRectF(searchLeft, stripTop, std::max(1.0, searchRight - searchLeft), stripBot - stripTop),
+                blockers);
+            if (!blockers.empty()) {
+                std::sort(blockers.begin(), blockers.end(), [](const QRectF& a, const QRectF& b) {
+                    return a.left() < b.left();
+                });
+                std::vector<double> gapXs;
+                gapXs.reserve(blockers.size() * 3 + 4);
+                const double pad = 0.5 * penWidth + kLeaderBoxMargin;
+                for (std::size_t i = 0; i < blockers.size(); ++i) {
+                    gapXs.push_back(std::clamp(blockers[i].left() - 3.0, minX, maxX));
+                    gapXs.push_back(std::clamp(blockers[i].right() + 3.0, minX, maxX));
+                    if (i + 1 < blockers.size()) {
+                        const double gapW = blockers[i + 1].left() - blockers[i].right();
+                        if (gapW >= 2.0 * pad + 0.1) {
+                            gapXs.push_back(std::clamp(0.5 * (blockers[i].right() + blockers[i + 1].left()),
+                                                       minX, maxX));
+                        }
+                    }
+                }
+                std::sort(gapXs.begin(), gapXs.end(), [&](double a, double b) {
+                    return (std::abs(a - anchor.x()) + std::abs(a - clampedX)) <
+                           (std::abs(b - anchor.x()) + std::abs(b - clampedX));
+                });
+                std::vector<double> uniqueGaps;
+                for (double gx : gapXs) {
+                    if (std::none_of(uniqueGaps.begin(), uniqueGaps.end(),
+                                     [&](double prev) { return std::abs(prev - gx) < 1.2; })) {
+                        uniqueGaps.push_back(gx);
+                        if (uniqueGaps.size() >= 8) break;
+                    }
+                }
+                const double bendY1 = std::clamp(edgeY - sign * 2.5, minY, maxY);
+                for (double gx : uniqueGaps) {
+                    const double attX = std::clamp(gx, attachMin, attachMax);
+                    const double dir = (gx > anchor.x()) ? 1.0 : ((gx < anchor.x()) ? -1.0 : 0.0);
+                    for (double d0 : {3.5, 2.0, 5.0}) {
+                        if (d0 >= distY - 3.5) continue;
+                        const double by0 = std::clamp(anchor.y() + sign * d0, minY, maxY);
+                        for (int stemMode = 0; stemMode < 2; ++stemMode) {
+                            const double sx = (stemMode == 0)
+                                                  ? std::clamp(anchor.x(), minX, maxX)
+                                                  : std::clamp(anchor.x() + dir * std::min(3.0, std::abs(gx - anchor.x())),
+                                                               minX, maxX);
+                            LeaderPath cand;
+                            cand.clear(penWidth);
+                            cand.addPoint(anchor);
+                            cand.addPoint(QPointF(sx, by0));
+                            cand.addPoint(QPointF(gx, by0));
+                            if (std::abs(gx - attX) <= 1e-3) {
+                                cand.addPoint(QPointF(gx, edgeY));
+                            } else {
+                                cand.addPoint(QPointF(gx, bendY1));
+                                cand.addPoint(QPointF(attX, bendY1));
+                                cand.addPoint(QPointF(attX, edgeY));
+                            }
+                            tryPath(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return best;
+}
+
+std::optional<ScoredLeader> findBestBandLeader(const QPointF& anchor,
+                                               const QRectF& box,
+                                               int row,
+                                               bool lower,
+                                               double edge,
+                                               int labelRowHeight,
+                                               double bandLeft,
+                                               double bandRight,
+                                               double penWidth,
+                                               const std::vector<std::vector<QRectF>>& rowBoxes,
+                                               const LabelObstacleIndex& obstacles) {
+    if (bandRight <= bandLeft) return std::nullopt;
+    const double sign = lower ? 1.0 : -1.0;
+    const double boxEdgeY = lower ? box.top() : box.bottom();
+    const double attachMin = (box.width() > 6.0) ? (box.left() + 3.0) : box.center().x();
+    const double attachMax = (box.width() > 6.0) ? (box.right() - 3.0) : box.center().x();
+    const double clampedX = std::clamp(anchor.x(), attachMin, attachMax);
+    const double pad = 0.5 * penWidth + kLeaderBoxMargin;
+
+    std::optional<ScoredLeader> best;
+    auto tryPath = [&](const LeaderPath& cand) {
+        if (cand.empty()) return;
+        for (int i = 1; i < cand.count; ++i) {
+            if (cand.pts[i].x() < bandLeft - 0.5 || cand.pts[i].x() > bandRight + 0.5) {
+                return;
+            }
+        }
+        considerLeader(cand, box, obstacles, best);
+    };
+
+    auto isRowClearAtX = [&](int r, double x) {
+        if (r < 0 || r >= static_cast<int>(rowBoxes.size())) return true;
+        for (const auto& b : rowBoxes[static_cast<std::size_t>(r)]) {
+            if (x >= b.left() - pad && x <= b.right() + pad) return false;
+        }
+        return true;
+    };
+    auto isClearRange = [&](int minR, int maxR, double x) {
+        for (int r = minR; r <= maxR; ++r) {
+            if (!isRowClearAtX(r, x)) return false;
+        }
+        return true;
+    };
+
+    // 1. Direct vertical & small stem fan-out when anchor is aligned with box
+    if (anchor.x() >= attachMin && anchor.x() <= attachMax) {
+        LeaderPath direct;
+        direct.clear(penWidth);
+        direct.addPoint(anchor);
+        direct.addPoint(QPointF(anchor.x(), boxEdgeY));
+        tryPath(direct);
+        if (best && best->crossings == 0 && best->overlapLength == 0.0) {
+            return best;
+        }
+        for (double dx : {-3.0, 3.0, -5.0, 5.0}) {
+            const double sx = anchor.x() + dx;
+            if (sx < attachMin || sx > attachMax || sx < bandLeft || sx > bandRight) continue;
+            LeaderPath fan;
+            fan.clear(penWidth);
+            fan.addPoint(anchor);
+            fan.addPoint(QPointF(sx, edge + sign * 3.5));
+            fan.addPoint(QPointF(sx, boxEdgeY));
+            tryPath(fan);
+        }
+    }
+
+    // 2. Channel-0 jog + vertical rise to box edge (works for shifted row 0 and unblocked outer rows)
+    const double attachTargets[] = {clampedX, attachMin, attachMax};
+    for (double attX : attachTargets) {
+        if (row > 0 && !isClearRange(0, row - 1, attX)) continue;
+        const double dir = (attX > anchor.x()) ? 1.0 : ((attX < anchor.x()) ? -1.0 : 0.0);
+        for (double d0 : {3.5, 2.0, 5.0}) {
+            const double by0 = edge + sign * d0;
+            const double stemOffsets[] = {0.0, 3.0, 6.0};
+            for (double so : stemOffsets) {
+                if (so > 0.0 && dir == 0.0) continue;
+                const double sx = std::clamp(
+                    anchor.x() + dir * std::min(so, std::abs(attX - anchor.x())),
+                    bandLeft, bandRight);
+                LeaderPath cand;
+                cand.clear(penWidth);
+                cand.addPoint(anchor);
+                cand.addPoint(QPointF(sx, by0));
+                cand.addPoint(QPointF(attX, by0));
+                cand.addPoint(QPointF(attX, boxEdgeY));
+                tryPath(cand);
+            }
+        }
+    }
+
+    if (row <= 0) return best;
+
+    auto collectGapXs = [&](int minR, int maxR, double refA, double refB, std::size_t maxCount) {
+        const double lo = std::max(bandLeft, std::min(refA, refB) - 85.0);
+        const double hi = std::min(bandRight, std::max(refA, refB) + 85.0);
+        std::vector<double> raw;
+        raw.reserve(32);
+        raw.push_back(std::clamp(refA, bandLeft, bandRight));
+        raw.push_back(std::clamp(refB, bandLeft, bandRight));
+        raw.push_back(std::clamp(attachMin, bandLeft, bandRight));
+        raw.push_back(std::clamp(attachMax, bandLeft, bandRight));
+        raw.push_back(std::clamp(box.center().x(), bandLeft, bandRight));
+
+        std::vector<QRectF> nearby;
+        for (int r = minR; r <= maxR; ++r) {
+            if (r < 0 || r >= static_cast<int>(rowBoxes.size())) continue;
+            nearby.clear();
+            for (const auto& b : rowBoxes[static_cast<std::size_t>(r)]) {
+                if (b.right() >= lo - 12.0 && b.left() <= hi + 12.0) {
+                    nearby.push_back(b);
+                }
+            }
+            std::sort(nearby.begin(), nearby.end(), [](const QRectF& a, const QRectF& b) {
+                return a.left() < b.left();
+            });
+            for (std::size_t i = 0; i < nearby.size(); ++i) {
+                raw.push_back(std::clamp(nearby[i].left() - 3.0, bandLeft, bandRight));
+                raw.push_back(std::clamp(nearby[i].left() - 1.8, bandLeft, bandRight));
+                raw.push_back(std::clamp(nearby[i].right() + 3.0, bandLeft, bandRight));
+                raw.push_back(std::clamp(nearby[i].right() + 1.8, bandLeft, bandRight));
+                if (i + 1 < nearby.size()) {
+                    const double gapW = nearby[i + 1].left() - nearby[i].right();
+                    if (gapW >= 2.0 * pad + 0.1) {
+                        const double mid = 0.5 * (nearby[i].right() + nearby[i + 1].left());
+                        raw.push_back(std::clamp(mid, bandLeft, bandRight));
+                        if (gapW >= 2.0 * pad + 2.4) {
+                            raw.push_back(std::clamp(mid - 1.2, bandLeft, bandRight));
+                            raw.push_back(std::clamp(mid + 1.2, bandLeft, bandRight));
+                        }
+                    }
+                }
+            }
+        }
+        std::vector<double> clear;
+        for (double gx : raw) {
+            if (isClearRange(minR, maxR, gx)) clear.push_back(gx);
+        }
+        std::sort(clear.begin(), clear.end(), [&](double a, double b) {
+            return (std::abs(a - refA) + std::abs(a - refB)) <
+                   (std::abs(b - refA) + std::abs(b - refB));
+        });
+        std::vector<double> unique;
+        unique.reserve(maxCount);
+        for (double gx : clear) {
+            if (std::none_of(unique.begin(), unique.end(),
+                             [&](double prev) { return std::abs(prev - gx) < 1.0; })) {
+                unique.push_back(gx);
+                if (unique.size() >= maxCount) break;
+            }
+        }
+        return unique;
+    };
+
+    // 3a. Single vertical corridor through all inner rows 0..row-1
+    const double bendYr = edge + sign * (5.0 + row * labelRowHeight);
+    const auto singleGaps = collectGapXs(0, row - 1, anchor.x(), clampedX, 10);
+    for (double gx : singleGaps) {
+        const double attX = std::clamp(gx, attachMin, attachMax);
+        const double dir = (gx > anchor.x()) ? 1.0 : ((gx < anchor.x()) ? -1.0 : 0.0);
+        for (double d0 : {3.5, 2.0, 5.0}) {
+            const double by0 = edge + sign * d0;
+            for (int stemMode = 0; stemMode < 2; ++stemMode) {
+                if (stemMode == 1 && dir == 0.0) continue;
+                const double sx = (stemMode == 0)
+                                      ? std::clamp(anchor.x(), bandLeft, bandRight)
+                                      : std::clamp(anchor.x() + dir * std::min(3.0, std::abs(gx - anchor.x())),
+                                                   bandLeft, bandRight);
+                LeaderPath cand;
+                cand.clear(penWidth);
+                cand.addPoint(anchor);
+                cand.addPoint(QPointF(sx, by0));
+                cand.addPoint(QPointF(gx, by0));
+                if (std::abs(gx - attX) <= 1e-3) {
+                    cand.addPoint(QPointF(gx, boxEdgeY));
+                } else {
+                    cand.addPoint(QPointF(gx, bendYr));
+                    cand.addPoint(QPointF(attX, bendYr));
+                    cand.addPoint(QPointF(attX, boxEdgeY));
+                }
+                tryPath(cand);
+            }
+        }
+    }
+
+    // 3b. Staircase corridor across staggered inner rows when row >= 2
+    if (row >= 2 && (!best || best->cost > 95.0)) {
+        const double by1 = edge + sign * (5.0 + labelRowHeight);
+        const double by2 = edge + sign * (5.0 + 2 * labelRowHeight);
+        const auto gaps0 = collectGapXs(0, 0, anchor.x(), box.center().x(), 4);
+        for (double g0 : gaps0) {
+            const auto gaps1 = collectGapXs(1, 1, g0, clampedX, 4);
+            for (double g1 : gaps1) {
+                for (double d0 : {3.5, 2.0}) {
+                    const double by0 = edge + sign * d0;
+                    if (row == 2) {
+                        const double attX = std::clamp(g1, attachMin, attachMax);
+                        LeaderPath cand;
+                        cand.clear(penWidth);
+                        cand.addPoint(anchor);
+                        cand.addPoint(QPointF(std::clamp(anchor.x(), bandLeft, bandRight), by0));
+                        cand.addPoint(QPointF(g0, by0));
+                        cand.addPoint(QPointF(g0, by1));
+                        cand.addPoint(QPointF(g1, by1));
+                        if (std::abs(g1 - attX) <= 1e-3) {
+                            cand.addPoint(QPointF(g1, boxEdgeY));
+                        } else {
+                            cand.addPoint(QPointF(g1, by2));
+                            cand.addPoint(QPointF(attX, by2));
+                            cand.addPoint(QPointF(attX, boxEdgeY));
+                        }
+                        tryPath(cand);
+                    } else if (row == 3) {
+                        const double by3 = edge + sign * (5.0 + 3 * labelRowHeight);
+                        const auto gaps2 = collectGapXs(2, 2, g1, clampedX, 3);
+                        for (double g2 : gaps2) {
+                            const double attX = std::clamp(g2, attachMin, attachMax);
+                            LeaderPath cand;
+                            cand.clear(penWidth);
+                            cand.addPoint(anchor);
+                            cand.addPoint(QPointF(std::clamp(anchor.x(), bandLeft, bandRight), by0));
+                            cand.addPoint(QPointF(g0, by0));
+                            cand.addPoint(QPointF(g0, by1));
+                            cand.addPoint(QPointF(g1, by1));
+                            cand.addPoint(QPointF(g1, by2));
+                            cand.addPoint(QPointF(g2, by2));
+                            if (std::abs(g2 - attX) <= 1e-3) {
+                                cand.addPoint(QPointF(g2, boxEdgeY));
+                            } else {
+                                cand.addPoint(QPointF(g2, by3));
+                                cand.addPoint(QPointF(attX, by3));
+                                cand.addPoint(QPointF(attX, boxEdgeY));
+                            }
+                            tryPath(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return best;
+}
+
+// Neighbouring endpoints share a widening gap between the inner labels.
+// Route the outside pair away from the anchor immediately, leaving the
+// centre clear for the next pair. Keep the ordinary search as a fallback.
+struct FanSlot {
+    int tier = -1;
+    int side = 0;
+    double inset = 0;
+    bool useExit = false;
+
+    double left(double x, double width) const {
+        return x + side * (inset + width / 2) - width / 2;
+    }
+};
+
+std::optional<LeaderPath> fanLeader(const QPointF& anchor, const QRectF& box, int tier,
+                                    double penWidth, const LabelObstacleIndex& obstacles) {
+    const bool lower = box.top() > anchor.y();
+    const double targetX = std::clamp(anchor.x(), box.left() + 3.0, box.right() - 3.0);
+    const double targetY = lower ? box.top() : box.bottom();
+    LeaderPath path;
+    path.clear(penWidth);
+    path.addPoint(anchor);
+    if (tier == 0) {
+        path.addPoint(anchor + QPointF(std::clamp(targetX - anchor.x(), -4.0, 4.0),
+                                       lower ? 3.0 : -3.0));
+    }
+    path.addPoint(QPointF(targetX, targetY));
+    if (!leaderStaysOutsideOwnBox(path, box) ||
+        obstacles.leaderCollidesWithBoxes(path, kLeaderBoxMargin)) return std::nullopt;
+    const auto interaction = obstacles.leaderInteraction(path);
+    if (interaction.crossings || interaction.overlapLength > 0.5) return std::nullopt;
+    return path;
+}
+
+// Place complete labels only after all polylines are drawn. A shared 2D spatial
+// index checks boxes and actual leader polylines together, including on export.
+struct TrainLabels {
+    struct Minute {
+        QString text;
+        double width = 0;
+        QStaticText glyphs;
+    };
+    std::array<Minute, 60> minuteMetrics;
+    enum class Kind { Number, External, Minute };
+    struct Number {
+        core::TrainID id;
+        QString text;
+        QColor color;
+        int priority;
+        QPointF entry;
+        QPointF exit;
+        bool fromBottom;
+        FanSlot fan{};
+    };
+    std::vector<Number> numbers;
+    struct Candidate {
+        QRectF rect;
+        QPointF anchor;
+        int tier = 0;
+        bool fromExit = false;
+        bool preferred = false;
+        bool fan = false;
+    };
+    struct Label {
+        Kind kind;
+        int priority;
+        QString text;
+        QFont font;
+        QColor color;
+        std::vector<Candidate> candidates;
+        core::TrainID trainId;
+        int minute = -1;
+    };
+    std::vector<Label> pending;
+    QPainterPath selectedStroke;
+    bool selectionVisible = false;
+
+    template <typename OnNumberDrawn>
+    void draw(QPainter& p, const QRect& plot, LabelObstacleIndex& obstacles,
+              OnNumberDrawn&& onNumberDrawn) {
+        std::stable_sort(pending.begin(), pending.end(), [](const Label& a, const Label& b) {
+            if (a.priority != b.priority) return a.priority > b.priority;
+            return a.kind < b.kind;
+        });
+        const QRectF bounds = QRectF(plot).adjusted(1, 1, -1, -1);
+        struct Placed {
+            const Label* label;
+            QRectF rect;
+            QPointF anchor;
+            LeaderPath leader;
+        };
+        std::vector<Placed> placed;
+        placed.reserve(pending.size());
+        for (const auto& label : pending) {
+            if (label.kind != Kind::Number) {
+                for (const auto& cand : label.candidates) {
+                    if (!bounds.contains(cand.rect) || selectedStroke.intersects(cand.rect)) continue;
+                    if (obstacles.collidesWithBox(cand.rect.adjusted(-1.0, -1.0, 1.0, 1.0))) continue;
+                    if (obstacles.collidesWithLeader(cand.rect, kLeaderBoxMargin)) continue;
+                    obstacles.addBox(cand.rect);
+                    placed.push_back({&label, cand.rect, cand.anchor, {}});
+                    break;
+                }
+                continue;
+            }
+
+            const double penWidth = label.priority ? 1.5 : 1.0;
+            bool committed = false;
+            for (const auto& cand : label.candidates) {
+                if (!cand.preferred) continue;
+                if (!bounds.contains(cand.rect) || selectedStroke.intersects(cand.rect)) continue;
+                if (obstacles.collidesWithBox(cand.rect.adjusted(-kBandBoxGapX, -1.5, kBandBoxGapX, 1.5))) continue;
+                if (obstacles.collidesWithLeader(cand.rect, kLeaderBoxMargin)) continue;
+                std::optional<LeaderPath> path;
+                if (cand.fan) {
+                    path = fanLeader(cand.anchor, cand.rect, cand.tier, penWidth, obstacles);
+                } else if (auto leader = findBestInPlotLeader(cand.anchor, cand.rect, bounds, penWidth, obstacles)) {
+                    path = leader->path;
+                }
+                if (!path) continue;
+                obstacles.addBox(cand.rect);
+                obstacles.addLeader(*path);
+                placed.push_back({&label, cand.rect, cand.anchor, *path});
+                committed = true;
+                break;
+            }
+            if (committed) continue;
+
+            auto tryPhase = [&](bool useExitPhase) {
+                std::optional<Placed> best;
+                double bestScore = std::numeric_limits<double>::infinity();
+                for (const auto& cand : label.candidates) {
+                    if (cand.preferred || cand.fromExit != useExitPhase) continue;
+                    const double dx = std::abs(cand.rect.center().x() - cand.anchor.x());
+                    const double base = static_cast<double>(cand.tier) * 24.0 + dx * 0.55;
+                    const double dy = std::abs(cand.rect.center().y() - cand.anchor.y()) - cand.rect.height() / 2;
+                    if (base + dy >= bestScore) continue;
+                    if (!bounds.contains(cand.rect) || selectedStroke.intersects(cand.rect)) continue;
+                    if (obstacles.collidesWithBox(cand.rect.adjusted(-kBandBoxGapX, -1.5, kBandBoxGapX, 1.5))) continue;
+                    if (obstacles.collidesWithLeader(cand.rect, kLeaderBoxMargin)) continue;
+                    auto leader = findBestInPlotLeader(cand.anchor, cand.rect, bounds, penWidth, obstacles);
+                    if (!leader) continue;
+                    const double score = base + leader->cost;
+                    if (score < bestScore) {
+                        bestScore = score;
+                        best = Placed{&label, cand.rect, cand.anchor, leader->path};
+                        if (cand.tier == 0 && dx <= 1.0 && leader->crossings == 0 &&
+                            leader->overlapLength <= 0.5 && leader->path.count == 2) {
+                            break;
+                        }
+                    }
+                }
+                if (best) {
+                    obstacles.addBox(best->rect);
+                    obstacles.addLeader(best->leader);
+                    placed.push_back(*best);
+                    return true;
+                }
+                return false;
+            };
+            if (!tryPhase(false)) {
+                tryPhase(true);
+            }
+        }
+        p.save();
+        for (const auto& item : placed) {
+            if (item.label->kind != Kind::Number || item.leader.empty()) continue;
+            p.setPen(QPen(item.label->color, item.leader.penWidth,
+                          Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(item.leader.toPainterPath());
+        }
+        for (const auto& item : placed) {
+            const auto& label = *item.label;
+            const auto& rect = item.rect;
+            p.setFont(label.font);
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(255, 255, 255, 238));
+            p.drawRoundedRect(rect, 3, 3);
+            if (label.kind == Kind::Number) {
+                if (label.priority > 0) {
+                    p.setPen(QPen(label.color, label.priority == 2 ? 1.5 : 1.0));
+                    p.setBrush(Qt::NoBrush);
+                    p.drawRoundedRect(rect, 3, 3);
+                } else {
+                    const double edgeY = rect.top() >= item.anchor.y() - 0.5
+                                             ? rect.top()
+                                             : (rect.bottom() <= item.anchor.y() + 0.5
+                                                    ? rect.bottom()
+                                                    : (rect.center().y() >= item.anchor.y()
+                                                           ? rect.top()
+                                                           : rect.bottom()));
+                    p.setPen(QPen(label.color, 1.0));
+                    p.drawLine(QPointF(rect.left() + 2.0, edgeY),
+                               QPointF(rect.right() - 2.0, edgeY));
+                }
+                p.setPen(label.color.darker(140));
+                p.drawText(rect, Qt::AlignCenter, label.text);
+                onNumberDrawn(label.trainId, label.text, rect, item.anchor);
+            } else if (label.minute >= 0) {
+                p.setPen(label.color);
+                const auto& glyphs = minuteMetrics[label.minute].glyphs;
+                p.drawStaticText(rect.center() - QPointF(glyphs.size().width() / 2,
+                                                         glyphs.size().height() / 2), glyphs);
+            } else {
+                p.setPen(label.color);
+                p.drawText(rect, Qt::AlignCenter, label.text);
+            }
+        }
+        p.restore();
+    }
+};
+
+double maxNumberBandLead(const QRect& plot) {
+    return std::clamp(plot.height() * 0.14, 22.0, 60.0);
+}
+
+bool canReachNumberBand(const QPointF& anchor, bool lower, const QRect& plot) {
+    const double edge = lower ? static_cast<double>(plot.bottom() + 1)
+                              : static_cast<double>(plot.top());
+    return std::abs(anchor.y() - edge) <= maxNumberBandLead(plot);
+}
+
+// Clip before choosing an anchor so a long segment spanning the viewport
+// remains labelled even when both station endpoints are off screen.
+QLineF visiblePart(const QPointF& a, const QPointF& b, const QRectF& plot) {
+    const QPointF delta = b - a;
+    double start = 0.0, end = 1.0;
+    auto clip = [&](double origin, double step, double low, double high) {
+        if (step == 0.0) return origin >= low && origin <= high;
+        double t0 = (low - origin) / step, t1 = (high - origin) / step;
+        if (t0 > t1) std::swap(t0, t1);
+        start = std::max(start, t0);
+        end = std::min(end, t1);
+        return start < end;
+    };
+    if (!clip(a.x(), delta.x(), plot.left(), plot.right()) ||
+        !clip(a.y(), delta.y(), plot.top(), plot.bottom())) return {};
+    return QLineF(a + delta * start, a + delta * end);
 }
 
 QString formatSignedTimeDelta(int64_t deltaSeconds) {
@@ -155,10 +1192,44 @@ struct DiagramCanvasWidget::State {
     logic::CrossMidnightStyle timeStyle = logic::CrossMidnightStyle::Extended24;
     bool showMinuteLabels = true;
     bool showConflicts = true;
+    bool conflictAnalysis = false;
+    std::vector<logic::GlobalConflict> globalConflicts;
+    struct ProjectedConflict {
+        std::size_t index;
+        int64_t start, end;
+        double fromY, toY;
+    };
+    struct ConflictHit {
+        std::size_t index;
+        QLineF line;
+    };
+    std::vector<ProjectedConflict> projectedConflicts;
+    mutable std::vector<ConflictHit> conflictHits;
+    double savedZoomY = 1.0;
+    double savedPanY = 0.0;
     bool showSignalBoxes = true;
     bool showExternalLabels = true;
+    bool trainFocusActive = false;
+    int trainLabelMode = 0;
+    int trainLabelRows = 2;
+    int externalLabelMode = 0;
+    int stopNodeMode = 0; // 0 仅交互时显示，1 仅选中车次显示，2 全部显示，3 始终隐藏
+    QFont trainLabelFont;
+    int labelRowHeight = 20;
     int64_t timeStartSec = 0;
     int64_t timeEndSec = 86400;
+
+    // Only opaque, unselected strokes are reusable. All labels, hits, editing
+    // handles and highlight passes are still resolved for the current frame.
+    struct LineLayer {
+        QImage image;
+        QRect plot;
+        double zx = 0, zy = 0, x = 0, y = 0;
+        int64_t start = 0, end = 0;
+        core::TrainID selected;
+    };
+    mutable LineLayer lineLayer;
+    bool opaqueTrainColors = true;
 
     double zoomX = 1.0;
     double zoomY = 1.0;
@@ -187,6 +1258,7 @@ struct DiagramCanvasWidget::State {
         core::TrainID trainId;
         core::OccurrenceID occurrenceId;
         bool isArrival = false;
+        core::StopType stopType = core::StopType::Stop;
         int64_t timeSeconds = 0;
         std::size_t stationIndex = 0;
         std::size_t segmentIndex = 0;
@@ -194,11 +1266,55 @@ struct DiagramCanvasWidget::State {
         QPointF screenPos;
     };
 
+    struct HoveredNode {
+        core::TrainID trainId;
+        core::OccurrenceID occurrenceId;
+        bool isArrival = false;
+        std::size_t stationIndex = 0;
+        std::size_t segmentIndex = 0;
+        std::size_t pointIndex = 0;
+
+        bool operator==(const HoveredNode& other) const {
+            return trainId == other.trainId &&
+                   occurrenceId == other.occurrenceId &&
+                   isArrival == other.isArrival &&
+                   stationIndex == other.stationIndex &&
+                   segmentIndex == other.segmentIndex &&
+                   pointIndex == other.pointIndex;
+        }
+        bool operator!=(const HoveredNode& other) const {
+            return !(*this == other);
+        }
+    };
+    std::optional<HoveredNode> hoveredNode;
+
     QScrollBar* hScrollBar = nullptr;
     QScrollBar* vScrollBar = nullptr;
 
     QString lastEmittedHoverInfo;
     mutable std::vector<HitSegment> hitSegments;
+    struct NumberHit {
+        QRectF rect;
+        HitSegment segment;
+    };
+    mutable std::vector<NumberHit> numberHits;
+    std::optional<NumberHit> hoveredNumber;
+
+    const NumberHit* hitTestNumber(const QPointF& pos) const {
+        for (const auto& hit : numberHits) {
+            if (hit.rect.contains(pos)) return &hit;
+        }
+        return nullptr;
+    }
+
+    int numberBandHeight(int height, bool forExport) const {
+        if (conflictAnalysis || trainLabelMode == 2 || data.trainRuns.empty()) return 0;
+        // Leave most of a short viewport for the running lines.
+        const int rows = forExport ? trainLabelRows :
+            std::clamp((height - topRulerHeight - kScrollBarExtent) / (6 * labelRowHeight),
+                       1, trainLabelRows);
+        return rows * labelRowHeight + 6;
+    }
     mutable std::vector<NetBadgeHit> netBadges;
 
     const NetBadgeHit* hitTestNetBadge(const QPointF& pos) const {
@@ -210,11 +1326,12 @@ struct DiagramCanvasWidget::State {
 
     QRect plotRectForSize(const QRect& targetRect, bool forExport = false) const {
         const int left = targetRect.left() + leftAxisWidth;
-        const int top = targetRect.top() + topRulerHeight;
+        const int band = numberBandHeight(targetRect.height(), forExport);
+        const int top = targetRect.top() + topRulerHeight + band;
         const int rPad = forExport ? rightPad : kScrollBarExtent;
         const int bPad = forExport ? bottomPad : kScrollBarExtent;
         const int w = std::max(1, targetRect.width() - leftAxisWidth - rPad);
-        const int h = std::max(1, targetRect.height() - topRulerHeight - bPad);
+        const int h = std::max(1, targetRect.height() - topRulerHeight - bPad - 2 * band);
         return QRect(left, top, w, h);
     }
 
@@ -302,7 +1419,7 @@ struct DiagramCanvasWidget::State {
         const int hy = widgetRect.bottom() - kScrollBarExtent + 1;
 
         vScrollBar->setGeometry(vx,
-                                widgetRect.top() + topRulerHeight,
+                                plotRect.top(),
                                 kScrollBarExtent,
                                 std::max(1, plotRect.height()));
         hScrollBar->setGeometry(widgetRect.left() + leftAxisWidth,
@@ -329,6 +1446,22 @@ struct DiagramCanvasWidget::State {
             vScrollBar->setValue(static_cast<int>(std::llround(panY)));
             vScrollBar->setEnabled(maxPY > 0);
         }
+    }
+
+    void fitHorizontalWindow(const QRect& widgetRect, int64_t start, int64_t end, int64_t minSpan) {
+        const QRect plot = plotRectForSize(widgetRect);
+        start = std::clamp(start, timeStartSec, timeEndSec);
+        end = std::clamp(end, start, timeEndSec);
+        const double totalSpan = static_cast<double>(timeEndSec - timeStartSec);
+        const double fitSpan = static_cast<double>(std::max(minSpan, end - start));
+        const double usableW = std::max(1.0, plot.width() - kLeftTimeInset - kRightTimeInset);
+        const double baseW = baseContentW(plot);
+        zoomX = std::clamp(usableW * totalSpan / (fitSpan * baseW), minZoomXForPlot(plot), kMaxFitZoomX);
+        // Centre using the actual zoom, including when capped or fitting a minimum span.
+        const double centre = static_cast<double>(start - timeStartSec) + (end - start) * 0.5;
+        panX = std::clamp(centre / totalSpan * baseW * zoomX - usableW * 0.5,
+                          0.0, maxPanXForWidget(widgetRect));
+        layoutAndSyncScrollBars(widgetRect);
     }
 
     void zoomXAround(double factor, double anchorX, const QRect& widgetRect) {
@@ -375,6 +1508,10 @@ struct DiagramCanvasWidget::State {
         const HitSegment* best = nullptr;
         double bestDist = maxDist;
         for (auto it = hitSegments.rbegin(); it != hitSegments.rend(); ++it) {
+            if (pos.x() < std::min(it->p1.x(), it->p2.x()) - bestDist ||
+                pos.x() > std::max(it->p1.x(), it->p2.x()) + bestDist ||
+                pos.y() < std::min(it->p1.y(), it->p2.y()) - bestDist ||
+                pos.y() > std::max(it->p1.y(), it->p2.y()) + bestDist) continue;
             const double d = distancePointToSegment(pos, it->p1, it->p2);
             if (d <= bestDist) {
                 bestDist = d;
@@ -416,6 +1553,7 @@ struct DiagramCanvasWidget::State {
                         best = NodeHit{run.trainId,
                                        pt.occurrenceId,
                                        pt.isArrival,
+                                       pt.stopType,
                                        pt.timeSeconds,
                                        pt.stationIndex,
                                        sIdx,
@@ -445,6 +1583,202 @@ struct DiagramCanvasWidget::State {
         return best;
     }
 
+    // A train can visit a station more than once and parallel tracks can share
+    // the same display rows. Index by train and route occurrence, then verify
+    // the physical section (or platform station) before caching geometry.
+    void projectConflicts() {
+        projectedConflicts.clear();
+        conflictHits.clear();
+        if (!conflictAnalysis || globalConflicts.empty()) return;
+        using Occurrences = std::unordered_map<core::OccurrenceID, std::vector<std::size_t>>;
+        std::unordered_map<core::TrainID, Occurrences> byTrain;
+        for (std::size_t i = 0; i < globalConflicts.size(); ++i) {
+            const auto& c = globalConflicts[i];
+            if (c.conflictKey.empty() || c.endSeconds < c.startSeconds) continue;
+            if (!c.occA.empty()) byTrain[c.trainA][c.occA].push_back(i);
+            if (!c.occB.empty()) byTrain[c.trainB][c.occB].push_back(i);
+        }
+        std::vector<bool> platformDrawn(globalConflicts.size(), false);
+        for (const auto& run : data.trainRuns) {
+            const auto train = byTrain.find(run.trainId);
+            if (train == byTrain.end()) continue;
+            for (const auto& segment : run.segments) {
+                const auto& points = segment.points;
+                for (std::size_t j = 0; j < points.size(); ++j) {
+                    const auto& pt = points[j];
+                    const auto occ = train->second.find(pt.occurrenceId);
+                    if (occ == train->second.end() || pt.stationIndex >= data.stationRows.size()) continue;
+                    for (const auto i : occ->second) {
+                        const auto& c = globalConflicts[i];
+                        if (c.type == logic::GlobalConflictType::PlatformOverlap) {
+                            if (platformDrawn[i] || pt.stopType != core::StopType::Stop ||
+                                c.stationId.empty() || data.stationRows[pt.stationIndex].stationId != c.stationId)
+                                continue;
+                            projectedConflicts.push_back({i, c.startSeconds, c.endSeconds,
+                                                          pt.yNormalized, pt.yNormalized});
+                            platformDrawn[i] = true;
+                        } else if (j + 1 < points.size() && !c.sectionId.empty()) {
+                            const auto& next = points[j + 1];
+                            if (next.incomingSectionId != c.sectionId) continue;
+                            // The headway check can concern either the entry or exit.
+                            // Highlight this traversal only, never the adjacent hops.
+                            projectedConflicts.push_back({i, pt.timeSeconds, next.timeSeconds,
+                                                          pt.yNormalized, next.yNormalized});
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const logic::GlobalConflict* hitTestConflict(const QPointF& pos) const {
+        const logic::GlobalConflict* best = nullptr;
+        double distance = kHitThresholdPx;
+        for (const auto& hit : conflictHits) {
+            if (!QRectF(hit.line.p1(), hit.line.p2()).normalized()
+                    .adjusted(-distance, -distance, distance, distance).contains(pos)) continue;
+            const double d = distancePointToSegment(pos, hit.line.p1(), hit.line.p2());
+            if (d <= distance) {
+                best = &globalConflicts[hit.index];
+                distance = d;
+            }
+        }
+        return best;
+    }
+
+    void drawConflictAnalysis(QPainter& p, const QRect& plot, double zx, double zy,
+                              double px, double py, bool forExport) const {
+        auto screen = [&](int64_t seconds, double y) {
+            return QPointF(timeToX(seconds, plot, zx, px), normYToY(y, plot, zy, py));
+        };
+        p.save();
+        p.setClipRect(plot);
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor(QStringLiteral("#CBD5E1")), 1.1));
+        for (const auto& run : data.trainRuns) {
+            for (const auto& seg : run.segments) {
+                if (seg.points.size() < 2) continue;
+                QPainterPath path;
+                const auto& first = seg.points.front();
+                path.moveTo(screen(first.timeSeconds, first.yNormalized));
+                for (std::size_t i = 1; i < seg.points.size(); ++i)
+                    path.lineTo(screen(seg.points[i].timeSeconds, seg.points[i].yNormalized));
+                p.drawPath(path);
+            }
+        }
+        p.setPen(QPen(QColor(QStringLiteral("#DC2626")), 4.5, Qt::SolidLine, Qt::RoundCap));
+        for (const auto& c : projectedConflicts) {
+            QPointF a = screen(c.start, c.fromY);
+            QPointF b = screen(c.end, c.toY);
+            if (globalConflicts[c.index].type == logic::GlobalConflictType::PlatformOverlap &&
+                b.x() - a.x() < 6.0) {
+                const double mid = (a.x() + b.x()) * 0.5;
+                a.setX(mid - 3.0);
+                b.setX(mid + 3.0);
+            }
+            const auto visible = visiblePart(a, b, QRectF(plot));
+            if (visible.isNull()) continue;
+            p.drawLine(visible);
+            if (!forExport) conflictHits.push_back({c.index, visible});
+        }
+        p.restore();
+    }
+
+    bool drawOrdinaryLayer(QPainter& painter, const QRect& plot, double zx, double zy,
+                           double x, double y) const {
+        // A small overscan lets integer-pixel pans reuse strokes without scaling.
+        constexpr int margin = 104;
+        const qreal dpr = painter.device()->devicePixelRatioF();
+        const QRect bounds = plot.adjusted(-margin, -margin, margin, margin);
+        const QSize pixels(qCeil(bounds.width() * dpr), qCeil(bounds.height() * dpr));
+        if (qint64(pixels.width()) * pixels.height() > 16 * 1024 * 1024) return false;
+        auto& layer = lineLayer;
+        const QPointF delta(layer.x - x, layer.y - y);
+        const bool reusable = !layer.image.isNull() && layer.plot == plot &&
+            layer.start == timeStartSec && layer.end == timeEndSec &&
+            layer.selected == selectedTrainId && layer.zx == zx && layer.zy == zy &&
+            layer.image.devicePixelRatio() == dpr &&
+            std::abs(delta.x()) <= margin - 4 && std::abs(delta.y()) <= margin - 4 &&
+            std::round(delta.x() * dpr) == delta.x() * dpr &&
+            std::round(delta.y() * dpr) == delta.y() * dpr;
+        if (!reusable) {
+            if (layer.image.size() != pixels)
+                layer.image = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
+            if (layer.image.isNull()) return false;
+            layer.image.setDevicePixelRatio(dpr);
+            layer.image.fill(Qt::transparent);
+            layer.plot = plot;
+            layer.start = timeStartSec;
+            layer.end = timeEndSec;
+            layer.selected = selectedTrainId;
+            layer.zx = zx;
+            layer.zy = zy;
+            layer.x = x;
+            layer.y = y;
+            struct Stroke { QLineF line; QPen pen; };
+            std::vector<Stroke> strokes;
+            const QRectF visible = QRectF(bounds).adjusted(-2, -2, 2, 2);
+            for (const auto& run : data.trainRuns) {
+                if (!selectedTrainId.empty() && run.trainId == selectedTrainId) continue;
+                QColor color(QtSessionBridge::toQString(run.colorHex));
+                if (!color.isValid()) color = QColor(0x25, 0x63, 0xEB);
+                const QPen pen(color, 1.8, toQtPenStyle(run.lineStyle), Qt::RoundCap, Qt::RoundJoin);
+                const QPen dwellPen(color, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+                for (const auto& seg : run.segments) {
+                    QPointF prev;
+                    for (std::size_t k = 0; k < seg.points.size(); ++k) {
+                        const auto& pt = seg.points[k];
+                        const QPointF next(timeToX(pt.timeSeconds, plot, zx, x),
+                                           normYToY(pt.yNormalized, plot, zy, y));
+                        if (k && segmentIntersectsRect(prev, next, visible)) {
+                            const auto& a = seg.points[k - 1];
+                            const bool dwell = a.stationIndex == pt.stationIndex && a.timeSeconds != pt.timeSeconds;
+                            strokes.push_back({QLineF(prev, next), dwell ? dwellPen : pen});
+                        }
+                        prev = next;
+                    }
+                }
+            }
+            // Each raster painter owns disjoint physical scanlines. Jobs only
+            // read the projected strokes, never QWidget or mutable canvas state.
+            auto* pool = QThreadPool::globalInstance();
+            const int strips = std::clamp(static_cast<int>(strokes.size() / 400),
+                                          1, std::clamp(pool->maxThreadCount(), 1, 8));
+            auto* pixelsStart = layer.image.bits();
+            const auto stride = layer.image.bytesPerLine();
+            const auto hints = painter.renderHints();
+            auto paintStrip = [&](int i) {
+                const int start = pixels.height() * i / strips;
+                const int end = pixels.height() * (i + 1) / strips;
+                QImage part(pixelsStart + start * stride, pixels.width(), end - start, stride,
+                            QImage::Format_ARGB32_Premultiplied);
+                part.setDevicePixelRatio(dpr);
+                QPainter raster(&part);
+                raster.setRenderHints(hints);
+                const double top = bounds.top() + start / dpr;
+                const double bottom = bounds.top() + end / dpr;
+                raster.translate(-bounds.left(), -top);
+                for (const auto& stroke : strokes) {
+                    const auto& l = stroke.line;
+                    if (std::max(l.y1(), l.y2()) < top - 2 || std::min(l.y1(), l.y2()) > bottom + 2)
+                        continue;
+                    raster.setPen(stroke.pen);
+                    raster.drawLine(l);
+                }
+            };
+            auto done = std::make_shared<QSemaphore>();
+            int pending = 0;
+            for (int i = 1; i < strips; ++i) {
+                if (pool->tryStart([&, i, done] { paintStrip(i); done->release(); })) ++pending;
+                else paintStrip(i);
+            }
+            paintStrip(0);
+            if (pending) done->acquire(pending);
+        }
+        painter.drawImage(QPointF(bounds.topLeft()) + QPointF(layer.x - x, layer.y - y), layer.image);
+        return true;
+    }
+
     void drawTrainRun(QPainter& p,
                       const logic::DiagramTrainRun& run,
                       const QRect& plotRect,
@@ -453,7 +1787,8 @@ struct DiagramCanvasWidget::State {
                       double usePanX,
                       double usePanY,
                       bool forExport,
-                      std::vector<QRectF>& minuteLabelRects) const {
+                      bool detailed,
+                      TrainLabels& labels, bool strokesCached = false) const {
         QColor lineColor(QtSessionBridge::toQString(run.colorHex));
         if (!lineColor.isValid()) {
             lineColor = QColor(QStringLiteral("#2563EB"));
@@ -462,37 +1797,37 @@ struct DiagramCanvasWidget::State {
         const bool isSelected = (!selectedTrainId.empty() && run.trainId == selectedTrainId);
         const bool isHovered = (!hoveredTrainId.empty() && run.trainId == hoveredTrainId);
         const bool highlighted = (isSelected || isHovered) && !forExport;
-        const double coreWidth = highlighted ? 2.8 : 1.8;
+        const int priority = !highlighted ? 0 : isSelected ? 2 : 1;
+        const bool focused = trainFocusActive && labels.selectionVisible;
+        const bool muted = focused && !highlighted;
+        const double coreWidth = highlighted ? (isSelected && focused ? 3.0 : 2.3) : muted ? 1.4 : 1.8;
+        const QColor labelColor = muted ? QColor(QStringLiteral("#64748B")) : lineColor.darker(120);
+        if (muted) lineColor.setAlpha(135);
 
         QPen corePen(lineColor, coreWidth, toQtPenStyle(run.lineStyle), Qt::RoundCap, Qt::RoundJoin);
-        QPen dwellPen(lineColor, coreWidth + 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        QPen dwellPen(lineColor, coreWidth, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
         QPen haloPen;
         if (highlighted) {
             QColor haloColor = lineColor;
-            haloColor.setAlpha(85);
-            haloPen = QPen(haloColor, coreWidth + 5.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+            haloColor.setAlpha(focused ? 75 : 45);
+            haloPen = QPen(haloColor, coreWidth + (focused ? 5.0 : 3.0), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
         }
 
         const QString trainNumStr = QtSessionBridge::toQString(run.trainNumber);
         const QRectF plotRectF(plotRect);
 
-        QFont labelFont = p.font();
-        labelFont.setPointSizeF(8.5);
-        labelFont.setBold(true);
-        const QFontMetricsF labelFm(labelFont);
-
+        const bool showNumber = !trainNumStr.isEmpty() &&
+            (trainLabelMode == 0 || (trainLabelMode == 1 && (isSelected || highlighted)));
         QFont minFont = p.font();
         minFont.setPointSizeF(7.0);
         minFont.setBold(false);
         const QFontMetricsF minFm(minFont);
 
-        struct LabelCandidate {
-            QPointF a;
-            QPointF b;
-            double len = 0.0;
-        };
+        const bool minutes = showMinuteLabels && (forExport || detailed || priority == 2);
+        using Kind = TrainLabels::Kind;
 
-        for (const auto& seg : run.segments) {
+        for (std::size_t sIdx = 0; sIdx < run.segments.size(); ++sIdx) {
+            const auto& seg = run.segments[sIdx];
             if (seg.points.empty()) {
                 continue;
             }
@@ -507,6 +1842,10 @@ struct DiagramCanvasWidget::State {
 
             if (!forExport) {
                 for (std::size_t k = 0; k + 1 < screenPts.size(); ++k) {
+                    const auto& a = screenPts[k];
+                    const auto& b = screenPts[k + 1];
+                    if (!QRectF(a, b).normalized().adjusted(-kHitThresholdPx, -kHitThresholdPx,
+                        kHitThresholdPx, kHitThresholdPx).intersects(plotRectF)) continue;
                     hitSegments.push_back(HitSegment{
                         run.trainId,
                         trainNumStr,
@@ -523,30 +1862,38 @@ struct DiagramCanvasWidget::State {
                 for (std::size_t k = 1; k < screenPts.size(); ++k) {
                     path.lineTo(screenPts[k]);
                 }
-                p.setPen(haloPen);
                 p.setBrush(Qt::NoBrush);
+                if (isSelected) {
+                    QPainterPathStroker stroker;
+                    stroker.setWidth(coreWidth + 3.0);
+                    labels.selectedStroke.addPath(stroker.createStroke(path));
+                    if (focused) {
+                        p.setPen(QPen(Qt::white, coreWidth + 6.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                        p.drawPath(path);
+                    }
+                }
+                p.setPen(haloPen);
                 p.drawPath(path);
             }
 
             // 2. Core line segments
-            LabelCandidate bestLabelSeg;
+            std::optional<QPointF> entry;
+            QPointF exit;
             for (std::size_t k = 0; k + 1 < screenPts.size(); ++k) {
                 const QPointF& p1 = screenPts[k];
                 const QPointF& p2 = screenPts[k + 1];
                 const bool isDwell = (seg.points[k].stationIndex == seg.points[k + 1].stationIndex) &&
                                      (seg.points[k].timeSeconds != seg.points[k + 1].timeSeconds);
-                p.setPen(isDwell ? dwellPen : corePen);
-                p.drawLine(p1, p2);
+                if (!strokesCached) {
+                    p.setPen(isDwell ? dwellPen : corePen);
+                    p.drawLine(p1, p2);
+                }
 
-                if (!isDwell) {
-                    const QPointF mid = 0.5 * (p1 + p2);
-                    const bool visible = plotRectF.adjusted(-20, -20, 20, 20).contains(mid) ||
-                                         plotRectF.intersects(QRectF(p1, p2).normalized());
-                    if (visible) {
-                        const double segLen = std::hypot(p2.x() - p1.x(), p2.y() - p1.y());
-                        if (segLen > bestLabelSeg.len) {
-                            bestLabelSeg = LabelCandidate{p1, p2, segLen};
-                        }
+                if (showNumber) {
+                    const auto line = visiblePart(p1, p2, plotRectF);
+                    if (!line.isNull()) {
+                        if (!entry) entry = line.p1();
+                        exit = line.p2();
                     }
                 }
             }
@@ -559,19 +1906,45 @@ struct DiagramCanvasWidget::State {
                     continue;
                 }
 
-                if (pt.stopType == core::StopType::Stop) {
-                    p.setPen(QPen(QColor(QStringLiteral("#FFFFFF")), 1.0));
+                const bool isSignalBox =
+                    pt.stationIndex < data.stationRows.size() &&
+                    data.stationRows[pt.stationIndex].isSignalBox;
+                const bool isHoveredEditableStopNode =
+                    !forExport && !isDraggingNode && stopNodeMode == 0 && isSelected &&
+                    dragEditEnabled && !isSignalBox &&
+                    pt.stopType == core::StopType::Stop && !pt.occurrenceId.empty() &&
+                    hoveredNode.has_value() &&
+                    hoveredNode->trainId == run.trainId &&
+                    hoveredNode->occurrenceId == pt.occurrenceId &&
+                    hoveredNode->isArrival == pt.isArrival &&
+                    hoveredNode->stationIndex == pt.stationIndex &&
+                    hoveredNode->segmentIndex == sIdx &&
+                    hoveredNode->pointIndex == k;
+                const bool drawPersistentStopNode =
+                    !forExport && !isSignalBox && pt.stopType == core::StopType::Stop &&
+                    (stopNodeMode == 2 || (stopNodeMode == 1 && isSelected));
+
+                if (drawPersistentStopNode || isHoveredEditableStopNode) {
+                    p.setPen(QPen(QColor(QStringLiteral("#FFFFFF")),
+                                  isHoveredEditableStopNode ? 1.5 : 1.0));
                     p.setBrush(lineColor);
-                    p.drawEllipse(sp, 3.0, 3.0);
-                } else if (pt.stopType == core::StopType::Pass) {
-                    p.setPen(QPen(lineColor, 1.3));
-                    p.setBrush(QColor(QStringLiteral("#FFFFFF")));
-                    p.drawEllipse(sp, 2.2, 2.2);
+                    const double radius = isHoveredEditableStopNode ? 4.0 : 3.0;
+                    p.drawEllipse(sp, radius, radius);
                 }
 
-                if (showMinuteLabels && pt.stopType == core::StopType::Stop) {
-                    const QString minText = formatMinuteDigits(pt.timeSeconds);
-                    const double tw = minFm.horizontalAdvance(minText) + 2.0;
+                if (minutes && pt.stopType == core::StopType::Stop) {
+                    const int minute = minuteOfHour(pt.timeSeconds);
+                    auto& metric = labels.minuteMetrics[minute];
+                    if (metric.text.isEmpty()) {
+                        metric.text = QString::number(minute).rightJustified(2, QLatin1Char('0'));
+                        metric.width = minFm.horizontalAdvance(metric.text) + 2.0;
+                        if (!forExport) {
+                            metric.glyphs.setText(metric.text);
+                            metric.glyphs.setTextFormat(Qt::PlainText);
+                            metric.glyphs.prepare(p.transform(), minFont);
+                        }
+                    }
+                    const double tw = metric.width;
                     const double th = minFm.height();
 
                     double dx = 4.0;
@@ -598,62 +1971,22 @@ struct DiagramCanvasWidget::State {
                         dy = -th - 1.0;
                     }
 
+                    if (priority == 2) dx = pt.isArrival ? -tw - 5.0 : 5.0;
                     const QRectF minRect(sp.x() + dx, sp.y() + dy, tw, th);
-                    if (plotRectF.contains(minRect) && !rectsOverlap(minRect.adjusted(-1, -1, 1, 1), minuteLabelRects)) {
-                        p.save();
-                        p.setFont(minFont);
-                        p.setPen(QColor(QStringLiteral("#334155")));
-                        p.drawText(minRect, Qt::AlignCenter, minText);
-                        p.restore();
-                        minuteLabelRects.push_back(minRect);
-                    }
+                    const QRectF alternate(sp.x() + dx, sp.y() + (dy > 0 ? -th - 1.0 : 2.0), tw, th);
+                    labels.pending.push_back({Kind::Minute, priority, metric.text, minFont,
+                                              QColor(0x33, 0x41, 0x55),
+                                              {{minRect, {}}, {alternate, {}}}, {}, forExport ? -1 : minute});
                 }
             }
 
-            // 4. Train number badge
-            if (!trainNumStr.isEmpty() && bestLabelSeg.len >= 4.0) {
-                QPointF a = bestLabelSeg.a;
-                QPointF b = bestLabelSeg.b;
-                if (b.x() < a.x()) {
-                    std::swap(a, b);
-                }
-                const QPointF mid = 0.5 * (a + b);
-                const double textW = labelFm.horizontalAdvance(trainNumStr) + 8.0;
-                const double textH = labelFm.height() + 2.0;
-
-                p.save();
-                p.setFont(labelFont);
-                if (bestLabelSeg.len >= textW + 10.0) {
-                    const double dx = b.x() - a.x();
-                    const double dy = b.y() - a.y();
-                    double angleDeg = std::atan2(dy, dx) * 180.0 / kPi;
-                    if (angleDeg > 90.0) {
-                        angleDeg -= 180.0;
-                    } else if (angleDeg <= -90.0) {
-                        angleDeg += 180.0;
-                    }
-                    p.translate(mid);
-                    p.rotate(angleDeg);
-                    const QRectF pill(-textW * 0.5, -textH - 2.0, textW, textH);
-                    p.setPen(Qt::NoPen);
-                    p.setBrush(QColor(255, 255, 255, 220));
-                    p.drawRoundedRect(pill, 3.0, 3.0);
-                    p.setPen(lineColor);
-                    p.drawText(pill, Qt::AlignCenter, trainNumStr);
-                } else {
-                    const QPointF anchor = plotRectF.contains(mid) ? mid : a;
-                    const QRectF pill(anchor.x() + 4.0, anchor.y() - textH * 0.5, textW, textH);
-                    p.setPen(QPen(lineColor, 0.9));
-                    p.setBrush(QColor(255, 255, 255, 235));
-                    p.drawRoundedRect(pill, 4.0, 4.0);
-                    p.setPen(lineColor);
-                    p.drawText(pill, Qt::AlignCenter, trainNumStr);
-                }
-                p.restore();
+            if (entry) {
+                const bool fromBottom = entry->y() == exit.y() ? seg.isOppositeDirection : entry->y() > exit.y();
+                labels.numbers.push_back({run.trainId, trainNumStr, lineColor, priority, *entry, exit, fromBottom});
             }
 
             // 5. 外线始发 / 终到端头标注（← 〇〇发 / 〇〇行 →），纳入碰撞矩形池避免互遮
-            if (showExternalLabels && !screenPts.empty()) {
+            if (showExternalLabels && (externalLabelMode == 1 || isSelected || highlighted)) {
                 QFont extFont = p.font();
                 extFont.setPointSizeF(7.4);
                 extFont.setItalic(true);
@@ -675,8 +2008,8 @@ struct DiagramCanvasWidget::State {
                     }
 
                     const double yNudges[] = {0.0, -14.0, 14.0, -26.0, 26.0};
-                    QRectF chosen;
-                    bool found = false;
+                    TrainLabels::Label label{Kind::External, priority, text, extFont,
+                                             labelColor, {}, {}};
                     for (double dy : yNudges) {
                         QRectF cand(baseCenter.x() - w * 0.5, baseCenter.y() + dy - h * 0.5, w, h);
                         if (cand.left() < plotRectF.left() + 2.0) {
@@ -691,30 +2024,9 @@ struct DiagramCanvasWidget::State {
                         if (cand.bottom() > plotRectF.bottom() - 2.0) {
                             cand.moveBottom(plotRectF.bottom() - 2.0);
                         }
-                        if (!rectsOverlap(cand.adjusted(-1.0, -1.0, 1.0, 1.0), minuteLabelRects)) {
-                            chosen = cand;
-                            found = true;
-                            break;
-                        }
+                        label.candidates.push_back({cand, {}});
                     }
-                    if (!found) {
-                        chosen = QRectF(
-                            std::clamp(baseCenter.x() - w * 0.5, plotRectF.left() + 2.0,
-                                       std::max(plotRectF.left() + 2.0, plotRectF.right() - w - 2.0)),
-                            std::clamp(baseCenter.y() - h * 0.5, plotRectF.top() + 2.0,
-                                       std::max(plotRectF.top() + 2.0, plotRectF.bottom() - h - 2.0)),
-                            w, h);
-                    }
-
-                    p.save();
-                    p.setFont(extFont);
-                    p.setPen(QPen(lineColor.lighter(125), 0.8));
-                    p.setBrush(QColor(255, 255, 255, 228));
-                    p.drawRoundedRect(chosen, 3.0, 3.0);
-                    p.setPen(lineColor.darker(115));
-                    p.drawText(chosen, Qt::AlignCenter, text);
-                    p.restore();
-                    minuteLabelRects.push_back(chosen);
+                    labels.pending.push_back(std::move(label));
                 };
 
                 if (seg.startsOutsideAxis && !seg.originLabel.empty() &&
@@ -741,11 +2053,376 @@ struct DiagramCanvasWidget::State {
         }
     }
 
+    void planNumberFans(TrainLabels& labels, const QRect& plot, int band) const {
+        struct Endpoint {
+            TrainLabels::Number* number;
+            QPointF anchor;
+            bool lower;
+            bool inBand;
+        };
+        std::vector<Endpoint> ends;
+        ends.reserve(labels.numbers.size());
+        for (auto& number : labels.numbers) {
+            const bool entry = canReachNumberBand(number.entry, number.fromBottom, plot);
+            const bool exit = !entry && canReachNumberBand(number.exit, !number.fromBottom, plot);
+            number.fan.useExit = exit;
+            ends.push_back({&number, exit ? number.exit : number.entry,
+                            exit ? !number.fromBottom : number.fromBottom, entry || exit});
+        }
+        // Sort by the endpoint actually labelled, independent of paint priority.
+        std::sort(ends.begin(), ends.end(), [](const Endpoint& a, const Endpoint& b) {
+            if (a.inBand != b.inBand) return a.inBand < b.inBand;
+            if (a.lower != b.lower) return a.lower < b.lower;
+            if (a.anchor.y() != b.anchor.y()) return a.anchor.y() < b.anchor.y();
+            if (a.anchor.x() != b.anchor.x()) return a.anchor.x() < b.anchor.x();
+            return a.number->id < b.number->id;
+        });
+        for (auto first = ends.begin(); first != ends.end();) {
+            auto last = first + 1;
+            while (last != ends.end() && last->inBand == first->inBand && last->lower == first->lower &&
+                   last->anchor.y() == first->anchor.y() && last->anchor.x() - first->anchor.x() <= 18.0)
+                ++last;
+            const int count = static_cast<int>(last - first);
+            const int rows = std::min(first->inBand ? (band - 6) / labelRowHeight : 3, (count + 1) / 2);
+            for (int i = 0; count > 1 && i < count; ++i) {
+                const int opposite = count - 1 - i;
+                const int tier = std::min(i, opposite);
+                if (tier >= rows) continue;
+                auto& slot = first[i].number->fan;
+                slot.tier = tier;
+                slot.side = i < opposite ? -1 : (i > opposite ? 1 : 0);
+                // Each outer stem attaches 3px inside its box, with 2px clearance.
+                slot.inset = 4.0 + 5.0 * (rows - 1 - tier);
+            }
+            first = last;
+        }
+    }
+
+    void queueMidSectionNumbers(QPainter& p, const QRect& plot, bool forExport,
+                                TrainLabels& labels) const {
+        if (labels.numbers.empty()) return;
+        const QFontMetricsF fm(trainLabelFont, p.device());
+        const QRectF plotF(plot);
+        const QRectF bounds = plotF.adjusted(1.0, 1.0, -1.0, -1.0);
+        const double h = std::ceil(fm.height()) + 3.0;
+        constexpr double kFirstGap = 7.0;
+        constexpr double kTierGap = 5.0;
+
+        std::vector<TrainLabels::Number> bandNumbers;
+        bandNumbers.reserve(labels.numbers.size());
+        for (auto& number : labels.numbers) {
+            if (canReachNumberBand(number.entry, number.fromBottom, plot) ||
+                canReachNumberBand(number.exit, !number.fromBottom, plot)) {
+                bandNumbers.push_back(std::move(number));
+                continue;
+            }
+            const double w = std::ceil(fm.horizontalAdvance(number.text)) + 8.0;
+            if (w > bounds.width() || h > bounds.height()) continue;
+
+            TrainLabels::Label label{TrainLabels::Kind::Number, number.priority, number.text,
+                                     trainLabelFont, number.color, {}, number.id};
+            if (!forExport && hoveredNumber && hoveredNumber->segment.trainId == number.id) {
+                const auto& prevBox = hoveredNumber->rect;
+                const auto& prevAnchor = hoveredNumber->segment.p1;
+                if (plotF.contains(prevBox) &&
+                    (prevAnchor == number.entry || prevAnchor == number.exit)) {
+                    label.candidates.push_back({prevBox, prevAnchor, 0, false, true});
+                }
+            }
+            const auto& fan = number.fan;
+            if (fan.tier >= 0) {
+                const double gap = kFirstGap + fan.tier * (h + kTierGap);
+                const double y = number.entry.y() + (number.fromBottom ? gap : -gap - h);
+                const QRectF box(fan.left(number.entry.x(), w), y, w, h);
+                if (!label.candidates.empty() && label.candidates.front().rect == box)
+                    label.candidates.clear();
+                label.candidates.push_back({box, number.entry, fan.tier, false, true, true});
+            }
+            auto addCandidates = [&](const QPointF& anchor, bool lower, bool fromExit, int tierBase, int maxTiers) {
+                const double left = bounds.left();
+                const double right = bounds.right() - w;
+                const double offsetsNear[] = {
+                    0.0,
+                    w * 0.55 + 3.0, -(w * 0.55 + 3.0),
+                    w + kBandBoxGapX, -(w + kBandBoxGapX),
+                };
+                const double offsetsOuter[] = {
+                    0.0,
+                    w * 0.65 + 4.0, -(w * 0.65 + 4.0),
+                };
+                for (int t = 0; t < maxTiers; ++t) {
+                    const double gap = kFirstGap + static_cast<double>(t) * (h + kTierGap);
+                    const double y = lower ? (anchor.y() + gap) : (anchor.y() - gap - h);
+                    if (y < bounds.top() || y + h > bounds.bottom()) continue;
+                    const double* offs = (t < 2) ? offsetsNear : offsetsOuter;
+                    const int count = (t < 2) ? 5 : 3;
+                    for (int k = 0; k < count; ++k) {
+                        const double x = std::clamp(anchor.x() + offs[k] - 0.5 * w, left, right);
+                        label.candidates.push_back({QRectF(x, y, w, h), anchor, tierBase + t, fromExit, false});
+                    }
+                }
+            };
+            addCandidates(number.entry, number.fromBottom, false, 0, 3);
+            addCandidates(number.exit, !number.fromBottom, true, 0, 3);
+            // Opposite-side fallback when both preferred sides are saturated or near plot edges
+            addCandidates(number.entry, !number.fromBottom, true, 3, 2);
+            addCandidates(number.exit, number.fromBottom, true, 4, 2);
+            labels.pending.push_back(std::move(label));
+        }
+        labels.numbers = std::move(bandNumbers);
+    }
+
+    void drawNumberBands(QPainter& p, const QRect& plot, int band, bool forExport,
+                         std::vector<TrainLabels::Number>& numbers,
+                         LabelObstacleIndex& obstacles) const {
+        if (band <= 0) return;
+        const int rows = (band - 6) / labelRowHeight;
+        if (rows <= 0) return;
+        const QFontMetricsF fm(trainLabelFont, p.device());
+        const QRectF top(plot.left(), plot.top() - band, plot.width(), band);
+        const QRectF bottom(plot.left(), plot.bottom() + 1, plot.width(), band);
+        const double boxH = std::max(10.0, static_cast<double>(labelRowHeight - 4));
+        const double bandLeft = static_cast<double>(plot.left()) + 2.0;
+        const double bandRight = static_cast<double>(plot.left() + plot.width()) - 2.0;
+        p.save();
+        p.setClipRect(QRectF(plot).united(top).united(bottom));
+        p.fillRect(top, QColor(QStringLiteral("#FAFBFD")));
+        p.fillRect(bottom, QColor(QStringLiteral("#FAFBFD")));
+        p.setFont(trainLabelFont);
+        p.setBrush(Qt::NoBrush);
+
+        // Reserve labels by priority, then by time. Keep labels near their own
+        // endpoints, preferring inner rows with small horizontal shifts before
+        // stepping out and routing leaders through gaps without crossing boxes.
+        using Number = TrainLabels::Number;
+        std::stable_sort(numbers.begin(), numbers.end(), [](const Number& a, const Number& b) {
+            if (a.priority != b.priority) return a.priority > b.priority;
+            return a.entry.x() < b.entry.x();
+        });
+        struct Placement {
+            const Number* number;
+            QPointF anchor;
+            QRectF box;
+            bool lower;
+            LeaderPath leader;
+        };
+        std::vector<Placement> placed;
+        placed.reserve(numbers.size());
+        std::vector<std::vector<QRectF>> rowBoxes[2];
+        rowBoxes[0].resize(static_cast<std::size_t>(rows));
+        rowBoxes[1].resize(static_cast<std::size_t>(rows));
+        const double maxLead = maxNumberBandLead(plot);
+
+        auto rowTopY = [&](double edge, bool lower, int row) {
+            const double nearDist = 7.0 + static_cast<double>(row * labelRowHeight);
+            return lower ? (edge + nearDist) : (edge - nearDist - boxH);
+        };
+        auto rowCenterY = [&](double edge, bool lower, int row) {
+            return rowTopY(edge, lower, row) + 0.5 * boxH;
+        };
+        auto commit = [&](const Number& number, const QPointF& anchor, const QRectF& box,
+                          bool lower, int row, const LeaderPath& leader) {
+            const int side = lower ? 1 : 0;
+            auto& occupied = rowBoxes[side][static_cast<std::size_t>(row)];
+            occupied.insert(std::lower_bound(occupied.begin(), occupied.end(), box.left(),
+                [](const QRectF& b, double x) { return b.left() < x; }), box);
+            obstacles.addBox(box);
+            obstacles.addLeader(leader);
+            placed.push_back({&number, anchor, box, lower, leader});
+        };
+
+        for (const auto& number : numbers) {
+            const double width = std::ceil(fm.horizontalAdvance(number.text)) + 10.0;
+            if (width > plot.width() - 4) continue;
+            const double penWidth = number.priority ? 1.5 : 1.0;
+
+            const auto& fan = number.fan;
+            if (fan.tier >= 0) {
+                const QPointF anchor = fan.useExit ? number.exit : number.entry;
+                const bool lower = fan.useExit ? !number.fromBottom : number.fromBottom;
+                const double edge = lower ? bottom.top() : top.bottom();
+                const QRectF box(fan.left(anchor.x(), width), rowTopY(edge, lower, fan.tier), width, boxH);
+                const bool pinned = !forExport && hoveredNumber && hoveredNumber->segment.trainId == number.id;
+                if ((!pinned || hoveredNumber->rect == box) && box.left() >= bandLeft && box.right() <= bandRight &&
+                    !obstacles.collidesWithBox(box.adjusted(-kBandBoxGapX, -1.0, kBandBoxGapX, 1.0)) &&
+                    !obstacles.collidesWithLeader(box, kLeaderBoxMargin)) {
+                    if (auto path = fanLeader(anchor, box, fan.tier, penWidth, obstacles)) {
+                        commit(number, anchor, box, lower, fan.tier, *path);
+                        continue;
+                    }
+                }
+            }
+
+            // Keep the label under the pointer stable when hover or selection
+            // changes the placement order, including the second click of a double click.
+            if (!forExport && hoveredNumber && hoveredNumber->segment.trainId == number.id) {
+                const auto& previous = *hoveredNumber;
+                const auto& box = previous.rect;
+                const auto& anchor = previous.segment.p1;
+                const bool lower = bottom.contains(box);
+                const bool upper = !lower && top.contains(box);
+                if ((lower || upper) && (anchor == number.entry || anchor == number.exit)) {
+                    const double edge = lower ? bottom.top() : top.bottom();
+                    const double dist = std::abs(box.center().y() - edge) - 5.0;
+                    const int row = static_cast<int>(std::floor(dist / labelRowHeight));
+                    if (row >= 0 && row < rows &&
+                        std::abs(box.center().y() - rowCenterY(edge, lower, row)) <= 2.5 &&
+                        !obstacles.collidesWithBox(box.adjusted(-kBandBoxGapX, -1.0, kBandBoxGapX, 1.0)) &&
+                        !obstacles.collidesWithLeader(box, kLeaderBoxMargin)) {
+                        const int side = lower ? 1 : 0;
+                        if (auto leader = findBestBandLeader(anchor, box, row, lower, edge,
+                                                             labelRowHeight, bandLeft, bandRight,
+                                                             penWidth, rowBoxes[side], obstacles)) {
+                            commit(number, anchor, box, lower, row, leader->path);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            auto placeOnEnd = [&](const QPointF& anchor, bool lower, bool wideFallback) {
+                const double edge = lower ? bottom.top() : top.bottom();
+                if (std::abs(anchor.y() - edge) > maxLead) return false;
+                const double left = bandLeft;
+                const double right = bandRight - width;
+                if (right < left) return false;
+                const int side = lower ? 1 : 0;
+                const double maxDx = wideFallback ? std::max(185.0, 2.6 * width)
+                                                  : std::max(88.0, 1.25 * width);
+
+                struct CandidateChoice {
+                    QRectF box;
+                    int row = 0;
+                    LeaderPath leader;
+                    double score = std::numeric_limits<double>::infinity();
+                };
+                std::optional<CandidateChoice> best;
+
+                for (int row = 0; row < rows; ++row) {
+                    const double yTop = rowTopY(edge, lower, row);
+                    const double vertical = std::abs(anchor.y() - (lower ? yTop : yTop + boxH));
+                    const double rowCost = static_cast<double>(row) * 28.0;
+                    if (best && rowCost + vertical >= best->score) break;
+
+                    // Prove there is room for a box before generating shifts and paths.
+                    const auto& occupied = rowBoxes[side][static_cast<std::size_t>(row)];
+                    double firstX = std::max(left, anchor.x() - maxDx - width * 0.5);
+                    const double lastX = std::min(right, anchor.x() + maxDx - width * 0.5);
+                    for (const auto& b : occupied) {
+                        if (b.left() >= firstX + width + kBandBoxGapX - 1e-6) break;
+                        firstX = std::max(firstX, b.right() + kBandBoxGapX);
+                    }
+                    if (firstX > lastX + 1e-6) continue;
+                    std::vector<double> xs;
+                    xs.reserve(16);
+                    if (!wideFallback) {
+                        for (double shift : {0.0, 0.45, -0.45, 0.95, -0.95}) {
+                            xs.push_back(std::clamp(anchor.x() + width * (shift - 0.5), left, right));
+                        }
+                    } else {
+                        for (double shift : {0.0, 0.50, -0.50, 1.05, -1.05, 1.60, -1.60, 2.15, -2.15}) {
+                            xs.push_back(std::clamp(anchor.x() + width * (shift - 0.5), left, right));
+                        }
+                    }
+                    for (const auto& b : occupied) {
+                        if (std::abs(b.center().x() - anchor.x()) <= maxDx + width) {
+                            xs.push_back(std::clamp(b.right() + kBandBoxGapX, left, right));
+                            xs.push_back(std::clamp(b.right() + kBandBoxGapX + 4.0, left, right));
+                            xs.push_back(std::clamp(b.left() - kBandBoxGapX - width, left, right));
+                            xs.push_back(std::clamp(b.left() - kBandBoxGapX - 4.0 - width, left, right));
+                        }
+                    }
+                    std::sort(xs.begin(), xs.end(), [&](double a, double b) {
+                        return std::abs((a + 0.5 * width) - anchor.x()) <
+                               std::abs((b + 0.5 * width) - anchor.x());
+                    });
+                    std::vector<double> uniqueXs;
+                    uniqueXs.reserve(xs.size());
+                    for (double x : xs) {
+                        if (std::abs((x + 0.5 * width) - anchor.x()) > maxDx) continue;
+                        if (std::none_of(uniqueXs.begin(), uniqueXs.end(),
+                                         [&](double prev) { return std::abs(prev - x) < 1.5; })) {
+                            uniqueXs.push_back(x);
+                        }
+                    }
+
+                    bool fastDone = false;
+                    for (double x : uniqueXs) {
+                        const QRectF box(x, yTop, width, boxH);
+                        const double dx = std::abs(box.center().x() - anchor.x());
+                        const double base = rowCost + dx * 0.65;
+                        const double travel = std::max(0.0, dx - width * 0.5 + 3.0);
+                        if (best && base + std::hypot(travel, vertical) + 0.45 * travel >= best->score)
+                            break;
+                        if (obstacles.collidesWithBox(box.adjusted(-kBandBoxGapX, -1.0, kBandBoxGapX, 1.0))) {
+                            continue;
+                        }
+                        if (obstacles.collidesWithLeader(box, kLeaderBoxMargin)) {
+                            continue;
+                        }
+                        auto leader = findBestBandLeader(anchor, box, row, lower, edge,
+                                                         labelRowHeight, bandLeft, bandRight,
+                                                         penWidth, rowBoxes[side], obstacles);
+                        if (!leader) continue;
+                        const double score = base + leader->cost;
+                        if (!best || score < best->score) {
+                            best = CandidateChoice{box, row, leader->path, score};
+                            if (row == 0 && !wideFallback && dx <= 1.0 &&
+                                leader->crossings == 0 && leader->overlapLength <= 0.5 &&
+                                leader->path.count == 2) {
+                                fastDone = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (fastDone) break;
+                }
+                if (!best) return false;
+                commit(number, anchor, best->box, lower, best->row, best->leader);
+                return true;
+            };
+
+            if (!placeOnEnd(number.entry, number.fromBottom, false) &&
+                !placeOnEnd(number.exit, !number.fromBottom, false) &&
+                !placeOnEnd(number.entry, number.fromBottom, true)) {
+                placeOnEnd(number.exit, !number.fromBottom, true);
+            }
+        }
+
+        // Paint leaders using the exact paths verified against all boxes.
+        for (const auto& item : placed) {
+            const auto& number = *item.number;
+            p.setPen(QPen(number.color, item.leader.penWidth,
+                          Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(item.leader.toPainterPath());
+        }
+        for (const auto& item : placed) {
+            const auto& number = *item.number;
+            const auto& box = item.box;
+            p.fillRect(box, QColor(QStringLiteral("#FAFBFD")));
+            if (number.priority) {
+                p.setPen(QPen(number.color, number.priority == 2 ? 1.5 : 1.0));
+                p.drawRoundedRect(box, 3, 3);
+            } else {
+                const double y = item.lower ? box.top() : box.bottom();
+                p.setPen(QPen(number.color, 1.0));
+                p.drawLine(QPointF(box.left() + 2, y), QPointF(box.right() - 2, y));
+            }
+            p.setPen(number.color.darker(140));
+            p.drawText(box, Qt::AlignCenter, number.text);
+            if (!forExport)
+                numberHits.push_back({box, {number.id, number.text, item.anchor, item.anchor}});
+        }
+        p.restore();
+    }
+
     void drawCorridorBadges(QPainter& p, std::size_t i, double right, double midY,
-                            double spacing, const QFont& badgeFont, bool forExport) const {
+                            double spacing, const QFont& badgeFont, bool forExport,
+                            bool showTrackType) const {
         const auto& row = data.stationRows[i];
         p.setFont(badgeFont);
-        if (spacing >= 16.0 && (row.nextHopBidirectionalSingle || row.nextHopHasOppositeTrack)) {
+        if (showTrackType) {
             const bool single = row.nextHopBidirectionalSingle;
             const QRectF rect(right - 25.0, midY - 7.0, 18.0, 14.0);
             p.setPen(QPen(QColor(single ? "#D97706" : "#CBD5E1"), 0.9));
@@ -791,7 +2468,9 @@ struct DiagramCanvasWidget::State {
         p.fillRect(targetRect, QColor(QStringLiteral("#FFFFFF")));
 
         if (!forExport) {
+            conflictHits.clear();
             hitSegments.clear();
+            numberHits.clear();
             netBadges.clear();
         }
 
@@ -804,7 +2483,7 @@ struct DiagramCanvasWidget::State {
             p.setPen(QColor(QStringLiteral("#64748B")));
             p.drawText(targetRect.adjusted(24, 24, -24, -24),
                        Qt::AlignCenter | Qt::TextWordWrap,
-                       QStringLiteral("暂无运行图数据，请先选择线路/车次或配置列车路径与时刻"));
+                       QStringLiteral("选择线路或车次，查看运行图"));
             p.restore();
             return;
         }
@@ -828,7 +2507,7 @@ struct DiagramCanvasWidget::State {
         p.setClipRect(plotRect.adjusted(0, -4, 0, 4));
 
         // 1. Bidirectional single-track corridor strips
-        for (std::size_t i = 0; i + 1 < data.stationRows.size(); ++i) {
+        for (std::size_t i = 0; !conflictAnalysis && i + 1 < data.stationRows.size(); ++i) {
             if (!data.stationRows[i].nextHopBidirectionalSingle) {
                 continue;
             }
@@ -875,7 +2554,7 @@ struct DiagramCanvasWidget::State {
         p.save();
         p.setClipRect(plotRect);
 
-        if (yContentBottom > yContentTop) {
+        if (!conflictAnalysis && yContentBottom > yContentTop) {
             if (show1m) {
                 p.setPen(QPen(QColor(QStringLiteral("#F1F5F9")), 0.8));
                 for (int64_t t = alignUp(visStart, 60); t <= visEnd; t += 60) {
@@ -918,7 +2597,7 @@ struct DiagramCanvasWidget::State {
         }
 
         // 3. Station horizontal lines
-        if (contentRightX > contentLeftX) {
+        if (!conflictAnalysis && contentRightX > contentLeftX) {
             for (const auto& row : data.stationRows) {
                 if (row.isSignalBox && !showSignalBoxes) {
                     continue;
@@ -939,7 +2618,7 @@ struct DiagramCanvasWidget::State {
         }
 
         // 4. Conflicts overlay
-        if (showConflicts) {
+        if (!conflictAnalysis && showConflicts) {
             for (const auto& conflict : data.conflicts) {
                 if (conflict.hopIndex + 1 >= data.stationRows.size()) {
                     continue;
@@ -966,34 +2645,80 @@ struct DiagramCanvasWidget::State {
         p.restore();  // restore strict plotRect clip
 
         // 5. Train polylines
-        std::vector<QRectF> minuteLabelRects;
+        TrainLabels labels;
+        const double averageHop = baseContentH(plotRect) * useZoomY / (data.stationRows.size() - 1);
+        const bool detailed = show10m && averageHop >= 24.0;
         std::vector<const logic::DiagramTrainRun*> normalRuns;
         std::vector<const logic::DiagramTrainRun*> hoveredRuns;
         std::vector<const logic::DiagramTrainRun*> selectedRuns;
-        normalRuns.reserve(data.trainRuns.size());
-
-        for (const auto& run : data.trainRuns) {
-            if (!forExport && !selectedTrainId.empty() && run.trainId == selectedTrainId) {
-                selectedRuns.push_back(&run);
-            } else if (!forExport && !hoveredTrainId.empty() && run.trainId == hoveredTrainId) {
-                hoveredRuns.push_back(&run);
-            } else {
-                normalRuns.push_back(&run);
+        if (conflictAnalysis) {
+            drawConflictAnalysis(p, plotRect, useZoomX, useZoomY, usePanX, usePanY, forExport);
+        } else {
+            normalRuns.reserve(data.trainRuns.size());
+            for (const auto& run : data.trainRuns) {
+                if (!forExport && !selectedTrainId.empty() && run.trainId == selectedTrainId) {
+                    selectedRuns.push_back(&run);
+                } else if (!forExport && !hoveredTrainId.empty() && run.trainId == hoveredTrainId) {
+                    hoveredRuns.push_back(&run);
+                } else {
+                    normalRuns.push_back(&run);
+                }
             }
         }
 
+        // Selection can refer to a template or a train outside the visible axis.
+        auto hasVisibleLine = [&](const logic::DiagramTrainRun* run) {
+            for (const auto& segment : run->segments) {
+                std::optional<QPointF> previous;
+                for (const auto& pt : segment.points) {
+                    const QPointF point(timeToX(pt.timeSeconds, plotRect, useZoomX, usePanX),
+                                        normYToY(pt.yNormalized, plotRect, useZoomY, usePanY));
+                    if (previous && !visiblePart(*previous, point, QRectF(plotRect)).isNull()) return true;
+                    previous = point;
+                }
+            }
+            return false;
+        };
+        labels.selectionVisible = std::any_of(selectedRuns.begin(), selectedRuns.end(), hasVisibleLine);
+        const bool cached = !forExport && !conflictAnalysis && !trainFocusActive && stopNodeMode != 2 &&
+                            opaqueTrainColors && data.trainRuns.size() >= 32 &&
+                            drawOrdinaryLayer(p, plotRect, useZoomX, useZoomY, usePanX, usePanY);
         for (const auto* run : normalRuns) {
-            drawTrainRun(p, *run, plotRect, useZoomX, useZoomY, usePanX, usePanY, forExport, minuteLabelRects);
+            drawTrainRun(p, *run, plotRect, useZoomX, useZoomY, usePanX, usePanY, forExport, detailed, labels, cached);
         }
         for (const auto* run : hoveredRuns) {
-            drawTrainRun(p, *run, plotRect, useZoomX, useZoomY, usePanX, usePanY, forExport, minuteLabelRects);
+            drawTrainRun(p, *run, plotRect, useZoomX, useZoomY, usePanX, usePanY, forExport, detailed, labels);
         }
         for (const auto* run : selectedRuns) {
-            drawTrainRun(p, *run, plotRect, useZoomX, useZoomY, usePanX, usePanY, forExport, minuteLabelRects);
+            drawTrainRun(p, *run, plotRect, useZoomX, useZoomY, usePanX, usePanY, forExport, detailed, labels);
         }
 
+        const int band = numberBandHeight(targetRect.height(), forExport);
+        const QRectF obstacleBounds = (band > 0)
+            ? QRectF(plotRect)
+                  .united(QRectF(plotRect.left(), plotRect.top() - band, plotRect.width(), band))
+                  .united(QRectF(plotRect.left(), plotRect.bottom() + 1, plotRect.width(), band))
+            : QRectF(plotRect);
+        LabelObstacleIndex obstacles(obstacleBounds);
+
+        p.restore();  // end plot area clip before painting upper/lower number bands
+        if (band > 0) {
+            planNumberFans(labels, plotRect, band);
+            queueMidSectionNumbers(p, plotRect, forExport, labels);
+            drawNumberBands(p, plotRect, band, forExport, labels.numbers, obstacles);
+        }
+
+        p.save();
+        p.setClipRect(plotRect.adjusted(0, -4, 0, 4));
+        labels.draw(p, plotRect, obstacles, [&](const core::TrainID& id, const QString& text,
+                                                const QRectF& box, const QPointF& anchor) {
+            if (!forExport) {
+                numberHits.push_back({box, {id, text, anchor, anchor}});
+            }
+        });
+
         // 5.5 Ghost dashed drag preview & floating delta pill
-        if (isDraggingNode && !forExport) {
+        if (!conflictAnalysis && isDraggingNode && !forExport) {
             for (const auto& run : data.trainRuns) {
                 if (run.trainId != dragTrainId || dragSegmentIndex >= run.segments.size()) {
                     continue;
@@ -1074,13 +2799,15 @@ struct DiagramCanvasWidget::State {
                 p.drawLine(QPointF(ghostScreen.x(), plotRect.top()),
                            QPointF(ghostScreen.x(), plotRect.bottom()));
 
-                p.setPen(QPen(previewColor, 1.5));
-                p.setBrush(QColor(255, 255, 255, 210));
-                p.drawEllipse(origScreen, 4.5, 4.5);
+                if (stopNodeMode != 3) {
+                    p.setPen(QPen(previewColor, 1.5));
+                    p.setBrush(QColor(255, 255, 255, 210));
+                    p.drawEllipse(origScreen, 4.5, 4.5);
 
-                p.setPen(QPen(QColor(QStringLiteral("#FFFFFF")), 1.5));
-                p.setBrush(previewColor);
-                p.drawEllipse(ghostScreen, 5.0, 5.0);
+                    p.setPen(QPen(QColor(QStringLiteral("#FFFFFF")), 1.5));
+                    p.setBrush(previewColor);
+                    p.drawEllipse(ghostScreen, 5.0, 5.0);
+                }
 
                 // Floating delta pill tooltip
                 const QString targetStr = QtSessionBridge::toQString(
@@ -1126,7 +2853,7 @@ struct DiagramCanvasWidget::State {
         // 6. Sticky Left Station Column (drawn LAST over clipped areas)
         {
             const QRect leftColRect(targetRect.left(),
-                                    targetRect.top() + topRulerHeight,
+                                    plotRect.top(),
                                     leftAxisWidth,
                                     plotRect.height());
             p.save();
@@ -1142,6 +2869,7 @@ struct DiagramCanvasWidget::State {
             badgeFont.setBold(true);
 
             double lastLabelY = -1e9;
+            std::optional<bool> lastSingle;
             for (std::size_t i = 0; i < data.stationRows.size(); ++i) {
                 const auto& row = data.stationRows[i];
                 if (row.isSignalBox && !showSignalBoxes) {
@@ -1153,11 +2881,18 @@ struct DiagramCanvasWidget::State {
                 while (!showSignalBoxes && next < data.stationRows.size() && data.stationRows[next].isSignalBox) {
                     ++next;
                 }
-                if (next < data.stationRows.size()) {
+                if (!conflictAnalysis && next < data.stationRows.size()) {
                     const double yNext = normYToY(data.stationRows[next].yNormalized, plotRect, useZoomY, usePanY);
                     const double mid = (y + yNext) / 2;
                     if (mid >= leftColRect.top() && mid <= leftColRect.bottom()) {
-                        drawCorridorBadges(p, i, plotRect.left(), mid, yNext - y, badgeFont, forExport);
+                        const bool single = row.nextHopBidirectionalSingle;
+                        const bool known = single || row.nextHopHasOppositeTrack;
+                        const bool fits = yNext - y >= 16.0 && mid >= leftColRect.top() + 7 &&
+                                          mid <= leftColRect.bottom() - 7;
+                        const bool showType = known && fits && lastSingle != single;
+                        if (!known) lastSingle.reset();
+                        else if (showType) lastSingle = single;
+                        drawCorridorBadges(p, i, plotRect.left(), mid, yNext - y, badgeFont, forExport, showType);
                     }
                 }
                 if (y < leftColRect.top() - 20.0 || y > leftColRect.bottom() + 20.0) {
@@ -1184,7 +2919,7 @@ struct DiagramCanvasWidget::State {
                 p.setFont(stFont);
                 const QFontMetrics fm(stFont);
 
-                const bool showLevelBadge = (!row.isSignalBox && row.level >= 4);
+                const bool showLevelBadge = (!conflictAnalysis && !row.isSignalBox && row.level >= 4);
                 const int rightReserve = showLevelBadge ? 34 : 10;
                 const int textWidth = kStationLabelWidth - 8 - rightReserve;
 
@@ -1224,67 +2959,47 @@ struct DiagramCanvasWidget::State {
             p.setClipRect(rulerRect);
             p.fillRect(rulerRect, QColor(QStringLiteral("#F8FAFC")));
             p.setPen(QPen(QColor(QStringLiteral("#CBD5E1")), 1.0));
-            p.drawLine(QPointF(plotRect.left(), plotRect.top()),
-                       QPointF(rulerRect.right(), plotRect.top()));
-
-            int64_t labelStepSec = 3600;
-            if (pxPerHour < 14.0) {
-                labelStepSec = 14400;
-            } else if (pxPerHour < 21.0) {
-                labelStepSec = 10800;
-            } else if (pxPerHour < 42.0) {
-                labelStepSec = 7200;
-            }
+            p.drawLine(QPointF(plotRect.left(), rulerRect.bottom()),
+                       QPointF(rulerRect.right(), rulerRect.bottom()));
 
             QFont hourFont = p.font();
             hourFont.setPointSizeF(8.5);
             hourFont.setBold(true);
+            QFont tickFont = hourFont;
+            tickFont.setPointSizeF(7.5);
+            tickFont.setBold(false);
 
-            QFont halfHourFont = p.font();
-            halfHourFont.setPointSizeF(7.5);
-            halfHourFont.setBold(false);
-
-            const int64_t startAligned = (visStart >= 0)
-                                             ? ((visStart / labelStepSec) * labelStepSec)
-                                             : (((visStart - labelStepSec + 1) / labelStepSec) * labelStepSec);
-
-            for (int64_t t = startAligned; t <= visEnd + labelStepSec; t += labelStepSec) {
-                if (t < timeStartSec || t > timeEndSec) {
-                    continue;
+            auto timeText = [&](int64_t t, bool seconds) {
+                return QtSessionBridge::toQString(
+                    logic::TimeFormatter::formatServiceTime(core::ServiceTime{t}, seconds, timeStyle));
+            };
+            // Allow for seconds and day suffixes as well as the bold hour marks.
+            const QFontMetricsF fm(hourFont, p.device());
+            const auto widthFor = [&](bool seconds) {
+                return std::ceil(std::max(fm.horizontalAdvance(timeText(visStart, seconds)),
+                                          fm.horizontalAdvance(timeText(visEnd, seconds)))) + 6.0;
+            };
+            const double minuteWidth = widthFor(false);
+            const double secondWidth = widthFor(true);
+            int64_t step = 86400;
+            for (int candidate : {1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800,
+                                  3600, 7200, 10800, 14400, 21600, 43200}) {
+                const double width = candidate < 60 ? secondWidth : minuteWidth;
+                if (pxPerHour * candidate / 3600.0 >= width + 10.0) {
+                    step = candidate;
+                    break;
                 }
-                const double x = timeToX(t, plotRect, useZoomX, usePanX);
-                if (x < plotRect.left() - 28.0 || x > plotRect.right() + 28.0) {
-                    continue;
-                }
-                p.setPen(QPen(QColor(QStringLiteral("#94A3B8")), 1.1));
-                p.drawLine(QPointF(x, plotRect.top() - 6.0), QPointF(x, plotRect.top()));
-
-                const QString lbl = QtSessionBridge::toQString(
-                    logic::TimeFormatter::formatServiceTime(core::ServiceTime{t}, false, timeStyle));
-                p.setFont(hourFont);
-                p.setPen(QColor(QStringLiteral("#1E293B")));
-                p.drawText(QRectF(x - 32.0, targetRect.top() + 3.0, 64.0, topRulerHeight - 10.0),
-                           Qt::AlignCenter,
-                           lbl);
             }
-
-            if (pxPerHour >= 140.0) {
-                for (int64_t t = alignUp(visStart, 1800); t <= visEnd; t += 1800) {
-                    if (t % 3600 == 0) {
-                        continue;
-                    }
-                    const double x = timeToX(t, plotRect, useZoomX, usePanX);
-                    p.setPen(QPen(QColor(QStringLiteral("#CBD5E1")), 1.0));
-                    p.drawLine(QPointF(x, plotRect.top() - 4.0), QPointF(x, plotRect.top()));
-
-                    const QString lbl = QtSessionBridge::toQString(
-                        logic::TimeFormatter::formatServiceTime(core::ServiceTime{t}, false, timeStyle));
-                    p.setFont(halfHourFont);
-                    p.setPen(QColor(QStringLiteral("#64748B")));
-                    p.drawText(QRectF(x - 28.0, targetRect.top() + 5.0, 56.0, topRulerHeight - 11.0),
-                               Qt::AlignCenter,
-                               lbl);
-                }
+            const double width = step < 60 ? secondWidth : minuteWidth;
+            for (int64_t t = alignUp(visStart, step); t <= visEnd; t += step) {
+                const bool hour = t % 3600 == 0;
+                const double x = timeToX(t, plotRect, useZoomX, usePanX);
+                p.setPen(QPen(QColor(hour ? "#94A3B8" : "#CBD5E1"), 1.0));
+                p.drawLine(QPointF(x, rulerRect.bottom() - (hour ? 6.0 : 4.0)), QPointF(x, rulerRect.bottom()));
+                p.setFont(hour ? hourFont : tickFont);
+                p.setPen(QColor(hour ? "#1E293B" : "#64748B"));
+                p.drawText(QRectF(x - width / 2, targetRect.top() + 3.0, width, topRulerHeight - 10.0),
+                           Qt::AlignCenter, timeText(t, step < 60));
             }
             p.restore();
         }
@@ -1333,6 +3048,10 @@ struct DiagramCanvasWidget::State {
 DiagramCanvasWidget::DiagramCanvasWidget(QWidget* parent)
     : QWidget(parent),
       state_(std::make_unique<State>()) {
+    state_->trainLabelFont = font();
+    state_->trainLabelFont.setPointSizeF(8.5);
+    state_->trainLabelFont.setBold(true);
+    state_->labelRowHeight = QFontMetrics(state_->trainLabelFont, this).height() + 6;
     setMouseTracking(true);
     setFocusPolicy(Qt::WheelFocus);
     setMinimumSize(420, 260);
@@ -1342,11 +3061,13 @@ DiagramCanvasWidget::DiagramCanvasWidget(QWidget* parent)
 
     connect(state_->hScrollBar, &QScrollBar::valueChanged, this, [this](int val) {
         state_->panX = static_cast<double>(val);
+        state_->hoveredNode.reset();
         state_->clampPan(rect());
         update();
     });
     connect(state_->vScrollBar, &QScrollBar::valueChanged, this, [this](int val) {
         state_->panY = static_cast<double>(val);
+        state_->hoveredNode.reset();
         state_->clampPan(rect());
         update();
     });
@@ -1356,8 +3077,17 @@ DiagramCanvasWidget::DiagramCanvasWidget(QWidget* parent)
 DiagramCanvasWidget::~DiagramCanvasWidget() = default;
 
 void DiagramCanvasWidget::setDisplayData(const logic::DiagramDisplayData& data) {
+    state_->lineLayer = {};
+    state_->opaqueTrainColors = std::all_of(data.trainRuns.begin(), data.trainRuns.end(), [](const auto& run) {
+        return QColor(QtSessionBridge::toQString(run.colorHex)).alpha() == 255;
+    });
     state_->data = data;
+    state_->projectConflicts();
     state_->netBadges.clear();
+    state_->numberHits.clear();
+    state_->hoveredNumber.reset();
+    state_->hoveredNode.reset();
+    state_->hitSegments.clear();
     const bool hasBadges = std::any_of(data.stationRows.begin(), data.stationRows.end(), showNetBadge);
     state_->leftAxisWidth = kStationLabelWidth + (hasBadges ? kCorridorBadgeWidth : 0);
     state_->isDraggingNode = false;
@@ -1370,8 +3100,54 @@ void DiagramCanvasWidget::setSelectedTrainId(const core::TrainID& trainId) {
     if (state_->selectedTrainId != trainId) {
         state_->selectedTrainId = trainId;
         state_->isDraggingNode = false;
+        state_->hoveredNode.reset();
         update();
     }
+}
+
+void DiagramCanvasWidget::setTrainFocusActive(bool active) {
+    if (state_->trainFocusActive == active) return;
+    state_->trainFocusActive = active;
+    update();
+}
+
+void DiagramCanvasWidget::setTrainLabelMode(int mode) {
+    mode = std::clamp(mode, 0, 2);
+    if (state_->trainLabelMode == mode) return;
+    state_->trainLabelMode = mode;
+    state_->numberHits.clear();
+    state_->hoveredNumber.reset();
+    state_->hoveredNode.reset();
+    state_->clampPan(rect());
+    state_->layoutAndSyncScrollBars(rect());
+    update();
+}
+
+void DiagramCanvasWidget::setTrainLabelRows(int rows) {
+    rows = std::clamp(rows, 1, 4);
+    if (state_->trainLabelRows == rows) return;
+    state_->trainLabelRows = rows;
+    state_->numberHits.clear();
+    state_->hoveredNumber.reset();
+    state_->hoveredNode.reset();
+    state_->clampPan(rect());
+    state_->layoutAndSyncScrollBars(rect());
+    update();
+}
+
+void DiagramCanvasWidget::setExternalLabelMode(int mode) {
+    mode = std::clamp(mode, 0, 1);
+    if (state_->externalLabelMode == mode) return;
+    state_->externalLabelMode = mode;
+    update();
+}
+
+void DiagramCanvasWidget::setStopNodeMode(int mode) {
+    mode = std::clamp(mode, 0, 3);
+    if (state_->stopNodeMode == mode) return;
+    state_->stopNodeMode = mode;
+    state_->hoveredNode.reset();
+    update();
 }
 
 void DiagramCanvasWidget::setCrossMidnightStyle(logic::CrossMidnightStyle style) {
@@ -1395,9 +3171,44 @@ void DiagramCanvasWidget::setShowConflicts(bool show) {
     }
 }
 
+void DiagramCanvasWidget::setConflictAnalysis(bool enabled,
+                                              const std::vector<logic::GlobalConflict>& conflicts) {
+    if (!enabled && !state_->conflictAnalysis) return;
+    if (enabled != state_->conflictAnalysis) {
+        if (enabled) {
+            state_->savedZoomY = state_->zoomY;
+            state_->savedPanY = state_->panY;
+        } else {
+            state_->zoomY = state_->savedZoomY;
+            state_->panY = state_->savedPanY;
+        }
+        state_->conflictAnalysis = enabled;
+        state_->isDraggingNode = false;
+        state_->isPanning = false;
+        state_->hoveredTrainId.clear();
+        state_->hoveredNumber.reset();
+        state_->hoveredNode.reset();
+        state_->numberHits.clear();
+        state_->hitSegments.clear();
+        state_->netBadges.clear();
+        state_->clampPan(rect());
+        state_->layoutAndSyncScrollBars(rect());
+    }
+    if (enabled) state_->globalConflicts = conflicts;
+    else state_->globalConflicts.clear();
+    state_->projectConflicts();
+    unsetCursor();
+    if (!state_->lastEmittedHoverInfo.isEmpty()) {
+        state_->lastEmittedHoverInfo.clear();
+        emit hoveredInfoChanged(QString());
+    }
+    update();
+}
+
 void DiagramCanvasWidget::setShowSignalBoxes(bool show) {
     if (state_->showSignalBoxes != show) {
         state_->showSignalBoxes = show;
+        state_->hoveredNode.reset();
         update();
     }
 }
@@ -1420,6 +3231,7 @@ bool DiagramCanvasWidget::showExternalLabels() const {
 void DiagramCanvasWidget::setTimeRange(core::ServiceTime start, core::ServiceTime end) {
     state_->timeStartSec = start.seconds;
     state_->timeEndSec = std::max(start.seconds + 60, end.seconds);
+    state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
     update();
@@ -1431,6 +3243,19 @@ core::ServiceTime DiagramCanvasWidget::timeStart() const {
 
 core::ServiceTime DiagramCanvasWidget::timeEnd() const {
     return core::ServiceTime{state_->timeEndSec};
+}
+
+core::ServiceTime DiagramCanvasWidget::visibleTimeStart() const {
+    const QRect plot = state_->plotRectForSize(rect());
+    const double t = state_->xToTime(plot.left() + kLeftTimeInset, plot, state_->zoomX, state_->panX);
+    return core::ServiceTime{static_cast<int64_t>(std::llround(t))};
+}
+
+core::ServiceTime DiagramCanvasWidget::visibleTimeEnd() const {
+    const QRect plot = state_->plotRectForSize(rect());
+    // QRect::right() is inclusive, while content width uses the outer edge.
+    const double t = state_->xToTime(plot.right() + 1.0 - kRightTimeInset, plot, state_->zoomX, state_->panX);
+    return core::ServiceTime{static_cast<int64_t>(std::llround(t))};
 }
 
 double DiagramCanvasWidget::zoomX() const {
@@ -1445,6 +3270,7 @@ void DiagramCanvasWidget::setZoomFactors(double zx, double zy) {
     const QRect plotRect = state_->plotRectForSize(rect(), false);
     state_->zoomX = std::clamp(zx, state_->minZoomXForPlot(plotRect), kMaxZoomX);
     state_->zoomY = std::clamp(zy, state_->minZoomYForPlot(plotRect), kMaxZoomY);
+    state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
     update();
@@ -1452,15 +3278,25 @@ void DiagramCanvasWidget::setZoomFactors(double zx, double zy) {
 
 void DiagramCanvasWidget::setDragEditEnabled(bool enabled) {
     state_->dragEditEnabled = enabled;
-    if (!enabled && state_->isDraggingNode) {
-        state_->isDraggingNode = false;
-        unsetCursor();
-        update();
+    if (!enabled) {
+        bool needUpdate = false;
+        if (state_->isDraggingNode) {
+            state_->isDraggingNode = false;
+            unsetCursor();
+            needUpdate = true;
+        }
+        if (state_->hoveredNode.has_value()) {
+            state_->hoveredNode.reset();
+            needUpdate = true;
+        }
+        if (needUpdate) {
+            update();
+        }
     }
 }
 
 bool DiagramCanvasWidget::isDragEditEnabled() const {
-    return state_->dragEditEnabled;
+    return state_->dragEditEnabled && !state_->conflictAnalysis;
 }
 
 bool DiagramCanvasWidget::simulateDragPoint(const core::TrainID& trainId,
@@ -1468,7 +3304,7 @@ bool DiagramCanvasWidget::simulateDragPoint(const core::TrainID& trainId,
                                             bool isArrival,
                                             int64_t deltaSeconds,
                                             bool cascadeFollowing) {
-    if (!state_->dragEditEnabled || trainId.empty() || occId.empty()) {
+    if (!isDragEditEnabled() || trainId.empty() || occId.empty()) {
         return false;
     }
     for (const auto& run : state_->data.trainRuns) {
@@ -1496,12 +3332,14 @@ bool DiagramCanvasWidget::simulateDragPoint(const core::TrainID& trainId,
 void DiagramCanvasWidget::zoomXBy(double factor) {
     const QRect plotRect = state_->plotRectForSize(rect(), false);
     state_->zoomXAround(factor, plotRect.center().x(), rect());
+    state_->hoveredNode.reset();
     update();
 }
 
 void DiagramCanvasWidget::zoomYBy(double factor) {
     const QRect plotRect = state_->plotRectForSize(rect(), false);
     state_->zoomYAround(factor, plotRect.center().y(), rect());
+    state_->hoveredNode.reset();
     update();
 }
 
@@ -1510,6 +3348,7 @@ void DiagramCanvasWidget::resetZoom() {
     state_->zoomY = 1.0;
     state_->panX = 0.0;
     state_->panY = 0.0;
+    state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
     update();
@@ -1519,8 +3358,16 @@ void DiagramCanvasWidget::fitAllStations() {
     const QRect plotRect = state_->plotRectForSize(rect(), false);
     state_->zoomY = state_->minZoomYForPlot(plotRect);
     state_->panY = 0.0;
+    state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
+    update();
+}
+
+void DiagramCanvasWidget::fitTimeWindow(core::ServiceTime start, core::ServiceTime end) {
+    if (end.seconds < start.seconds) return;
+    state_->hoveredNode.reset();
+    state_->fitHorizontalWindow(rect(), start.seconds, end.seconds, 60);
     update();
 }
 
@@ -1545,28 +3392,11 @@ void DiagramCanvasWidget::fitToTrains() {
         state_->timeEndSec = ((targetEnd + 1799) / 1800) * 1800;
     }
 
-    const int64_t fitStart = std::max(state_->timeStartSec, minT - pad);
-    const int64_t fitEnd = std::min(state_->timeEndSec, maxT + pad);
-    const int64_t totalSpan = std::max<int64_t>(60, state_->timeEndSec - state_->timeStartSec);
-    const int64_t fitSpan = std::max<int64_t>(1800, fitEnd - fitStart);
-
-    const QRect plotRect = state_->plotRectForSize(rect(), false);
-    const double usableW =
-        std::max(1.0, static_cast<double>(plotRect.width()) - kLeftTimeInset - kRightTimeInset);
-    const double targetSpanW = usableW * (static_cast<double>(totalSpan) / static_cast<double>(fitSpan));
-
-    state_->zoomX = std::clamp(targetSpanW / state_->baseContentW(plotRect),
-                               state_->minZoomXForPlot(plotRect),
-                               kMaxZoomX);
     // 保持纵向站距舒适可读（不把长线路全部压扁到一屏内）
     state_->zoomY = 1.0;
-
-    const double spanW = state_->baseContentW(plotRect) * state_->zoomX;
-    state_->panX =
-        (static_cast<double>(fitStart - state_->timeStartSec) / static_cast<double>(totalSpan)) * spanW;
     state_->panY = 0.0;
-    state_->clampPan(rect());
-    state_->layoutAndSyncScrollBars(rect());
+    state_->hoveredNode.reset();
+    state_->fitHorizontalWindow(rect(), minT - pad, maxT + pad, 1800);
     update();
 }
 
@@ -1590,6 +3420,7 @@ double DiagramCanvasWidget::verticalScrollOffset() const {
 
 void DiagramCanvasWidget::setHorizontalScrollOffset(double x) {
     state_->panX = x;
+    state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
     update();
@@ -1597,6 +3428,7 @@ void DiagramCanvasWidget::setHorizontalScrollOffset(double x) {
 
 void DiagramCanvasWidget::setVerticalScrollOffset(double y) {
     state_->panY = y;
+    state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
     update();
@@ -1612,6 +3444,7 @@ QImage DiagramCanvasWidget::renderToImage(int minWidth, int minHeight) const {
                          static_cast<int>(std::ceil(kLeftTimeInset + kRightTimeInset +
                                                     hours * kDefaultPxPerHour));
     const int naturalH = state_->topRulerHeight + state_->bottomPad +
+                         2 * state_->numberBandHeight(minHeight, true) +
                          static_cast<int>(std::ceil(kTopPlotInset + kBottomPlotInset +
                                                     static_cast<double>(hops) * kDefaultPxPerHop));
 
@@ -1638,6 +3471,7 @@ void DiagramCanvasWidget::paintEvent(QPaintEvent* event) {
 
 void DiagramCanvasWidget::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
+    state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
 }
@@ -1665,18 +3499,13 @@ void DiagramCanvasWidget::wheelEvent(QWheelEvent* event) {
     } else if (mods & Qt::ControlModifier) {
         const double factor = (delta > 0) ? 1.18 : (1.0 / 1.18);
         state_->zoomXAround(factor, pos.x(), rect());
-    } else if (mods & Qt::ShiftModifier) {
-        state_->panX -= static_cast<double>(delta) * 0.8;
-        state_->clampPan(rect());
-        state_->layoutAndSyncScrollBars(rect());
-    } else if (state_->maxPanYForWidget(rect()) > 1.0) {
-        state_->panY -= static_cast<double>(delta) * 0.8;
-        state_->clampPan(rect());
-        state_->layoutAndSyncScrollBars(rect());
     } else {
-        const double factor = (delta > 0) ? 1.18 : (1.0 / 1.18);
-        state_->zoomXAround(factor, pos.x(), rect());
+        double& offset = (mods & Qt::ShiftModifier) ? state_->panX : state_->panY;
+        offset -= static_cast<double>(delta) * 0.8;
+        state_->clampPan(rect());
+        state_->layoutAndSyncScrollBars(rect());
     }
+    state_->hoveredNode.reset();
     event->accept();
     update();
 }
@@ -1684,6 +3513,14 @@ void DiagramCanvasWidget::wheelEvent(QWheelEvent* event) {
 void DiagramCanvasWidget::mousePressEvent(QMouseEvent* event) {
     const QPointF pos = event->position();
     const QRect plotRect = state_->plotRectForSize(rect(), false);
+    if (state_->conflictAnalysis) {
+        if (event->button() == Qt::LeftButton && plotRect.contains(pos.toPoint())) {
+            if (const auto* hit = state_->hitTestConflict(pos))
+                emit conflictClicked(QtSessionBridge::toQString(hit->conflictKey));
+        }
+        event->accept();
+        return;
+    }
 
     if (event->button() == Qt::LeftButton || event->button() == Qt::RightButton) {
         if (const auto* hit = state_->hitTestNetBadge(pos)) {
@@ -1696,6 +3533,15 @@ void DiagramCanvasWidget::mousePressEvent(QMouseEvent* event) {
     }
 
     if (event->button() == Qt::LeftButton) {
+        if (const auto* number = state_->hitTestNumber(pos)) {
+            state_->hoveredNumber = *number;
+            state_->hoveredNode.reset();
+            state_->selectedTrainId = number->segment.trainId;
+            update();
+            emit trainClicked(QtSessionBridge::toQString(state_->selectedTrainId));
+            event->accept();
+            return;
+        }
         if (pos.x() < plotRect.left() && pos.y() >= plotRect.top() &&
             pos.y() <= plotRect.bottom() && state_->data.stationRows.size() >= 2) {
             if (const auto* st = state_->nearestStationAtY(pos.y(), plotRect, 28.0)) {
@@ -1710,6 +3556,7 @@ void DiagramCanvasWidget::mousePressEvent(QMouseEvent* event) {
                 !state_->selectedTrainId.empty()) {
                 if (const auto nodeHit = state_->hitTestSelectedTrainNode(pos, plotRect, kHitThresholdPx)) {
                     state_->isDraggingNode = true;
+                    state_->hoveredNode.reset();
                     state_->dragTrainId = nodeHit->trainId;
                     state_->dragOccId = nodeHit->occurrenceId;
                     state_->dragIsArrival = nodeHit->isArrival;
@@ -1729,12 +3576,17 @@ void DiagramCanvasWidget::mousePressEvent(QMouseEvent* event) {
 
             if (const auto* hit = state_->hitTestTrain(pos, kHitThresholdPx)) {
                 state_->selectedTrainId = hit->trainId;
+                state_->hoveredNode.reset();
                 update();
                 emit trainClicked(QtSessionBridge::toQString(hit->trainId));
                 event->accept();
                 return;
             }
             state_->isPanning = true;
+            if (state_->hoveredNode.has_value()) {
+                state_->hoveredNode.reset();
+                update();
+            }
             state_->panDragStart = pos;
             state_->panOriginX = state_->panX;
             state_->panOriginY = state_->panY;
@@ -1744,6 +3596,10 @@ void DiagramCanvasWidget::mousePressEvent(QMouseEvent* event) {
         }
     } else if (event->button() == Qt::MiddleButton && plotRect.contains(pos.toPoint())) {
         state_->isPanning = true;
+        if (state_->hoveredNode.has_value()) {
+            state_->hoveredNode.reset();
+            update();
+        }
         state_->panDragStart = pos;
         state_->panOriginX = state_->panX;
         state_->panOriginY = state_->panY;
@@ -1758,6 +3614,17 @@ void DiagramCanvasWidget::mousePressEvent(QMouseEvent* event) {
 void DiagramCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
     const QPointF pos = event->position();
     const QRect plotRect = state_->plotRectForSize(rect(), false);
+    if (state_->conflictAnalysis) {
+        const auto* hit = plotRect.contains(pos.toPoint()) ? state_->hitTestConflict(pos) : nullptr;
+        setCursor(hit ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        const QString info = hit ? QtSessionBridge::toQString(hit->description) : QString();
+        if (info != state_->lastEmittedHoverInfo) {
+            state_->lastEmittedHoverInfo = info;
+            emit hoveredInfoChanged(info);
+        }
+        event->accept();
+        return;
+    }
 
     if (state_->isDraggingNode) {
         const double rawDelta =
@@ -1793,6 +3660,7 @@ void DiagramCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
         const QPointF delta = pos - state_->panDragStart;
         state_->panX = state_->panOriginX - delta.x();
         state_->panY = state_->panOriginY - delta.y();
+        state_->hoveredNode.reset();
         state_->clampPan(rect());
         state_->layoutAndSyncScrollBars(rect());
         update();
@@ -1801,8 +3669,16 @@ void DiagramCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
     }
 
     if (state_->data.stationRows.size() < 2) {
+        bool needUpdate = false;
         if (!state_->hoveredTrainId.empty()) {
             state_->hoveredTrainId.clear();
+            needUpdate = true;
+        }
+        if (state_->hoveredNode.has_value()) {
+            state_->hoveredNode.reset();
+            needUpdate = true;
+        }
+        if (needUpdate) {
             update();
         }
         unsetCursor();
@@ -1810,13 +3686,19 @@ void DiagramCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
     }
 
     const bool inPlot = plotRect.contains(pos.toPoint());
-    const auto* hit = inPlot ? state_->hitTestTrain(pos, kHitThresholdPx) : nullptr;
+    const auto* number = state_->hitTestNumber(pos);
+    if (number) state_->hoveredNumber = *number;
+    else state_->hoveredNumber.reset();
+    const auto* hit = number ? &number->segment :
+                      inPlot ? state_->hitTestTrain(pos, kHitThresholdPx) : nullptr;
     const core::TrainID newHovered = hit ? hit->trainId : core::TrainID{};
+    bool needUpdate = false;
     if (newHovered != state_->hoveredTrainId) {
         state_->hoveredTrainId = newHovered;
-        update();
+        needUpdate = true;
     }
 
+    std::optional<State::HoveredNode> newHoveredNode;
     QString info;
     if (inPlot) {
         const int64_t tSec = std::max<int64_t>(
@@ -1862,7 +3744,21 @@ void DiagramCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
         }
         const std::optional<State::NodeHit> nodeHit =
             state_->hitTestSelectedTrainNode(pos, plotRect, kHitThresholdPx);
+        if (state_->stopNodeMode == 0 && !number && nodeHit &&
+            nodeHit->stopType == core::StopType::Stop) {
+            newHoveredNode = State::HoveredNode{
+                nodeHit->trainId,
+                nodeHit->occurrenceId,
+                nodeHit->isArrival,
+                nodeHit->stationIndex,
+                nodeHit->segmentIndex,
+                nodeHit->pointIndex,
+            };
+        }
         setCursor(nodeHit ? Qt::SizeHorCursor : (hit ? Qt::PointingHandCursor : Qt::ArrowCursor));
+    } else if (number) {
+        info = QStringLiteral("车次 %1").arg(number->segment.trainNumber);
+        setCursor(Qt::PointingHandCursor);
     } else if (pos.x() < plotRect.left() && pos.y() >= plotRect.top() && pos.y() <= plotRect.bottom()) {
         if (const auto* badge = state_->hitTestNetBadge(pos)) {
             info = badge->tooltip;
@@ -1877,6 +3773,14 @@ void DiagramCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
         }
     } else {
         unsetCursor();
+    }
+
+    if (newHoveredNode != state_->hoveredNode) {
+        state_->hoveredNode = std::move(newHoveredNode);
+        needUpdate = true;
+    }
+    if (needUpdate) {
+        update();
     }
 
     if (info != state_->lastEmittedHoverInfo) {
@@ -1895,6 +3799,7 @@ void DiagramCanvasWidget::mouseReleaseEvent(QMouseEvent* event) {
         const int64_t delta = state_->dragDeltaSeconds;
         const bool cascade = state_->dragCascade;
         state_->isDraggingNode = false;
+        state_->hoveredNode.reset();
         unsetCursor();
         update();
         if (std::abs(delta) > 0) {
@@ -1909,6 +3814,7 @@ void DiagramCanvasWidget::mouseReleaseEvent(QMouseEvent* event) {
     }
     if (state_->isPanning && (event->button() == Qt::LeftButton || event->button() == Qt::MiddleButton)) {
         state_->isPanning = false;
+        state_->hoveredNode.reset();
         unsetCursor();
         event->accept();
         return;
@@ -1917,12 +3823,20 @@ void DiagramCanvasWidget::mouseReleaseEvent(QMouseEvent* event) {
 }
 
 void DiagramCanvasWidget::mouseDoubleClickEvent(QMouseEvent* event) {
+    if (state_->conflictAnalysis) {
+        event->accept();
+        return;
+    }
     const QPointF pos = event->position();
     const QRect plotRect = state_->plotRectForSize(rect(), false);
 
-    if (event->button() == Qt::LeftButton && plotRect.contains(pos.toPoint())) {
-        if (const auto* hit = state_->hitTestTrain(pos, kHitThresholdPx)) {
+    if (event->button() == Qt::LeftButton) {
+        const auto* number = state_->hitTestNumber(pos);
+        const auto* hit = number ? &number->segment :
+                          plotRect.contains(pos.toPoint()) ? state_->hitTestTrain(pos) : nullptr;
+        if (hit) {
             state_->selectedTrainId = hit->trainId;
+            state_->hoveredNode.reset();
             update();
             emit trainDoubleClicked(QtSessionBridge::toQString(hit->trainId));
             event->accept();
@@ -1934,8 +3848,17 @@ void DiagramCanvasWidget::mouseDoubleClickEvent(QMouseEvent* event) {
 
 void DiagramCanvasWidget::leaveEvent(QEvent* event) {
     Q_UNUSED(event);
+    state_->hoveredNumber.reset();
+    bool needUpdate = false;
     if (!state_->hoveredTrainId.empty()) {
         state_->hoveredTrainId.clear();
+        needUpdate = true;
+    }
+    if (state_->hoveredNode.has_value()) {
+        state_->hoveredNode.reset();
+        needUpdate = true;
+    }
+    if (needUpdate) {
         update();
     }
     if (!state_->lastEmittedHoverInfo.isEmpty()) {

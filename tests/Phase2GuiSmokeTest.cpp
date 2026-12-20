@@ -320,6 +320,238 @@ static void testTransferClusters() {
     }
 }
 
+static void testLowZoomCullingAndCaching() {
+    ProjectDocument doc;
+    NetworkLayout layout;
+    layout.id = layout.name = "low_zoom";
+    auto& net = doc.railwayNetwork;
+    for (int i = 0; i < 1240; ++i) {
+        const auto id = std::to_string(i);
+        const int level = i % 10 == 0 ? 9 : i % 10 == 1 ? 5 : 2;
+        Station station{id, id, "", level, ""};
+        if (i % 10 == 3) station.kind = StationKind::SignalBox;
+        const auto result = net.addStation(station);
+        assert(result.success);
+        auto& sl = layout.stationLayouts[id];
+        sl.stationId = id;
+        sl.visible = true;
+        sl.pos = Point2D{(i % 40 - 20) * 55., (i / 40 - 15) * 55.};
+    }
+    const auto secondNet = net.addSectionNet(SectionNet{"parallel", "Parallel"});
+    assert(secondNet.success);
+    for (int i = 0; i < 16; ++i) {
+        const auto id = "track" + std::to_string(i);
+        const auto a = std::to_string((i / 4 + 14) * 40 + 18 + (i % 4 / 2) * 2);
+        const auto b = std::to_string(std::stoi(a) + 1);
+        Section sec;
+        sec.id = sec.name = id;
+        sec.startStationId = a;
+        sec.endStationId = b;
+        sec.direction = SectionDirection::Bidirectional;
+        sec.sectionNetId = i % 2 ? "parallel" : RailwayNetwork::kDefaultNetId;
+        const auto added = net.addSection(sec);
+        assert(added.success);
+        auto& sl = layout.sectionLayouts[id];
+        sl.sectionId = id;
+        sl.visible = true;
+        sl.parallelOffset = i % 2 ? 8. : -8.;
+        sl.controlPoints.push_back(Offset2D{0., i % 2 ? 30. : -30.});
+        for (const auto* color : {"#0088cc", "#cc3300"}) {
+            const auto lid = id + color;
+            const auto result = net.addLine(Line{lid, lid, {a, b}, {id}, {}, {}});
+            assert(result.success);
+            layout.lineLayouts[lid] = LineLayout{lid, color};
+        }
+    }
+    doc.networkLayouts.emplace(layout.id, std::move(layout));
+    QtSessionBridge bridge;
+    bridge.session().loadDocument(std::move(doc), false);
+    NetworkScene scene(&bridge);
+    NetworkView view(&scene, &bridge);
+    RenderOptions opts;
+    scene.setRenderOptions(opts);
+    view.centerOn(0, 0);
+    assert(scene.lineBadgeItems().size() == 32);
+    auto checkStations = [&](bool sleep) {
+        int tiers[4]{};
+        for (int i = 0; i < 1240; ++i) {
+            auto* st = scene.findStationItem(std::to_string(i));
+            assert(st && st->isModelVisible());
+            const auto tier = st->visualTier();
+            if (tier == StationVisualTier::T1_Hub) ++tiers[0];
+            if (tier == StationVisualTier::T2_Backbone) ++tiers[1];
+            if (tier == StationVisualTier::T3_Regular) ++tiers[2];
+            if (tier == StationVisualTier::T4_SignalBox) ++tiers[3];
+            const bool hidden = sleep && (tier == StationVisualTier::T3_Regular ||
+                                          tier == StationVisualTier::T4_SignalBox);
+            assert(st->isLodHidden() == hidden && st->isVisible() == !hidden);
+            if (hidden) assert(!st->labelItem()->isVisible());
+        }
+        assert(tiers[0] && tiers[1] && tiers[2] > 800 && tiers[3] >= 100);
+    };
+    view.setZoomFactor(.45);
+    checkStations(true);
+    auto* small = scene.findStationItem("2");
+    assert(small->isLodHidden());
+    small->setSelected(true);
+    assert(small->isSelected() && small->isVisible() && !small->isLodHidden());
+    scene.refreshAdaptiveLodNow();
+    assert(small->isVisible());
+    small->setSelected(false);
+    scene.refreshAdaptiveLodNow();
+    checkStations(true);
+    view.setZoomFactor(.85);
+    checkStations(false);
+    view.setZoomFactor(.45);
+    opts.lodConfig.midMaxZoom = .40;
+    scene.setRenderOptions(opts);
+    checkStations(false);
+    scene.setRenderOptions(RenderOptions{});
+    checkStations(true);
+
+    QImage frame(640, 480, QImage::Format_ARGB32_Premultiplied);
+    auto render = [&] {
+        frame.fill(Qt::white);
+        QPainter painter(&frame);
+        view.render(&painter, QRectF(view.viewport()->rect()), view.viewport()->rect());
+    };
+    auto builds = [&] {
+        int total = 0;
+        for (int i = 0; i < 16; ++i)
+            total += scene.findSectionItem("track" + std::to_string(i))->adaptivePathBuildCount();
+        return total;
+    };
+    for (double z : {.45, 2.5}) {
+        view.setZoomFactor(z);
+        view.centerOn(0, 0);
+        scene.refreshAdaptiveLodNow();
+        render();
+        const int paths = builds(), transfers = scene.transferRebuildCount();
+        const int badges = scene.lineBadgeLayoutCount();
+        assert(paths >= 16 * 3 && badges > 0);
+        QElapsedTimer timer;
+        timer.start();
+        for (int i = 0; i < 20; ++i) {
+            const int dir = i < 10 ? 1 : -1;
+            view.panByViewportPixels(2 * dir, dir);
+            scene.refreshAdaptiveLodNow();
+            if (z < 1) render();
+        }
+        const double avg = timer.nsecsElapsed() / 20e6;
+        std::cout << "[Perf] 1240 stations 32 badges " << z * 100 << "% pan + LOD"
+                  << (z < 1 ? " + render" : "") << " avg=" << avg << " ms, paths="
+                  << builds() - paths << ", transfers=" << scene.transferRebuildCount() - transfers
+                  << ", badges=" << scene.lineBadgeLayoutCount() - badges << std::endl;
+        assert(builds() == paths && scene.transferRebuildCount() == transfers);
+        assert(scene.lineBadgeLayoutCount() == badges);
+    }
+    view.setZoomFactor(.85);
+    const int before = scene.transferRebuildCount();
+    for (int i = 0; i < 5; ++i) {
+        view.zoomBy(.9);
+        scene.scheduleAdaptiveLodRefresh(false);
+        assert(scene.isInteractiveZooming() && scene.transferRebuildCount() == before);
+    }
+    scene.refreshAdaptiveLodNow();
+    assert(!scene.isInteractiveZooming() && scene.transferRebuildCount() == before + 1);
+    checkStations(true);
+}
+
+static void testHighZoomPerformance() {
+    ProjectDocument doc;
+    NetworkLayout layout;
+    layout.id = layout.name = "high_zoom";
+    auto& net = doc.railwayNetwork;
+    for (int i = 0; i < 210; ++i) {
+        const double x = (i % 15) * 400., y = (i / 15) * 400.;
+        const auto prefix = std::to_string(i) + "_";
+        auto station = [&](const char* suffix, double dx, double dy) {
+            const auto id = prefix + suffix;
+            const auto result = net.addStation(Station{id, id, "", 5, ""});
+            assert(result.success);
+            auto& sl = layout.stationLayouts[id];
+            sl.stationId = id;
+            sl.pos = Point2D{x + dx, y + dy};
+            sl.visible = true;
+            return id;
+        };
+        auto section = [&](const char* suffix, std::string a, std::string b) {
+            Section sec;
+            sec.id = sec.name = prefix + suffix;
+            sec.startStationId = a;
+            sec.endStationId = b;
+            sec.direction = SectionDirection::Bidirectional;
+            sec.sectionNetId = RailwayNetwork::kDefaultNetId;
+            const auto result = net.addSection(sec);
+            assert(result.success);
+            auto& sl = layout.sectionLayouts[sec.id];
+            sl.sectionId = sec.id;
+            sl.visible = true;
+        };
+        section("h", station("w", -120, 0), station("e", 120, 0));
+        section("v", station("n", 0, -120), station("s", 0, 120));
+        station("a", 120, 120);
+        station("b", i % 2 ? 126 : 142, 120);
+    }
+    doc.networkLayouts.emplace(layout.id, std::move(layout));
+    QtSessionBridge bridge;
+    bridge.session().loadDocument(std::move(doc), false);
+    NetworkScene scene(&bridge);
+    NetworkView view(&scene, &bridge);
+    scene.setRenderOptions(RenderOptions{});
+    view.setZoomFactor(2.5);
+    scene.refreshAdaptiveLodNow();
+    assert(scene.crossingOverpassCount() == 210);
+    assert(scene.transferClusterCount() == 105);
+    const int initial = scene.transferRebuildCount();
+    int changes = 0;
+    QObject::connect(&view, &NetworkView::viewportChanged, [&] { ++changes; });
+    QElapsedTimer timer;
+    timer.start();
+    for (int i = 0; i < 20; ++i) {
+        view.panByViewportPixels(12, 8);
+        scene.refreshAdaptiveLodNow();
+    }
+    const double avg = timer.nsecsElapsed() / 20e6;
+    std::cout << "[Perf] 1260 stations 250% pan + LOD avg=" << avg
+              << " ms, rebuilds=" << scene.transferRebuildCount() - initial << std::endl;
+    assert(changes == 20);
+    assert(scene.transferRebuildCount() == initial);
+    assert(avg < 2.0);
+    for (double z : {3.5, 1.8}) {
+        view.zoomBy(z / view.currentZoom());
+        scene.refreshAdaptiveLodNow();
+        assert(scene.transferRebuildCount() == initial);
+    }
+    assert(changes == 22);
+    view.setZoomFactor(.45);
+    assert(scene.transferRebuildCount() > initial);
+    assert(scene.transferClusterCount() == 210);
+
+    view.setZoomFactor(2.5);
+    QGraphicsItem* overlay = nullptr;
+    for (auto* item : scene.items())
+        if (item->zValue() == 2.2) overlay = item;
+    assert(overlay && overlay->flags().testFlag(QGraphicsItem::ItemUsesExtendedStyleOption));
+    QImage image(200, 200, QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    painter.translate(100, 100);
+    painter.scale(2.5, 2.5);
+    QStyleOptionGraphicsItem option;
+    option.exposedRect = QRectF(-40, -40, 80, 80);
+    const int before = scene.crossingPathBuildCount();
+    overlay->paint(&painter, &option, nullptr);
+    assert(scene.crossingPathBuildCount() == before + 1);
+    assert(image.pixelColor(100, 100).alpha() > 0);
+    timer.restart();
+    for (int i = 0; i < 100; ++i) overlay->paint(&painter, &option, nullptr);
+    const double renderAvg = timer.nsecsElapsed() / 100e6;
+    assert(scene.crossingPathBuildCount() == before + 1);
+    std::cout << "[Perf] 250% small viewport 1/210 crossings avg=" << renderAvg
+              << " ms, cached frames=100" << std::endl;
+}
+
 static void testTrackRendering() {
     QtSessionBridge bridge;
     NetworkScene scene(&bridge);
@@ -378,9 +610,13 @@ static void testTrackRendering() {
     auto merged = render("m");
     assert(merged.pixel(50,20) == merged.pixel(25,20) && qAlpha(merged.pixel(25,24)));
     assert(!qAlpha(render("z").pixel(50,20)));
-    scene.selectEntities({},{"z"});
-    auto selected = render("z");
-    assert(selected.pixel(50,20) != selected.pixel(25,20));
+    for (const auto* id : {"m", "z"}) {
+        scene.selectEntities({}, {id});
+        const auto selected = render(id);
+        assert(selected.pixel(50,20) == selected.pixel(25,20));
+        const auto halo = selected.pixelColor(25,25);
+        assert(halo.alpha() > 0 && halo.blue() > halo.green() && halo.green() > halo.red());
+    }
     scene.selectEntities({"p"},{});
     assert(scene.stationReachHighlightedSections().at("m") == 2);
     assert(qAlpha(render("m").pixel(25,25)) > qAlpha(merged.pixel(25,25)));
@@ -472,6 +708,27 @@ static void testCrossingOverpassCasing() {
             assert(red(image.pixelColor(mid, mid + sign * qRound(10 * zoom))));
         }
     }
+    for (const auto* id : {"Z0", "Z1"}) {
+        scene.selectEntities({}, {id});
+        const auto image = render(2.);
+        const int mid = image.width() / 2;
+        const auto center = image.pixelColor(mid, mid);
+        assert(center == image.pixelColor(mid + 80, mid));
+        if (scene.findSectionItem(id)->isSecondary())
+            assert(center.red() < 160 && center.blue() > 120 && center.green() > 40);
+        else
+            assert(red(center));
+        // The white casing is tinted by the translucent selection halo.
+        for (int y : {mid - 10, mid + 9}) {
+            const auto edge = image.pixelColor(mid, y);
+            const auto away = image.pixelColor(mid + 80, y);
+            assert(edge.red() > 140 && edge.green() > 165 && edge.blue() > 230);
+            assert(std::abs(edge.red() - away.red()) <= 6);
+            assert(std::abs(edge.green() - away.green()) <= 6);
+            assert(std::abs(edge.blue() - away.blue()) <= 6);
+        }
+    }
+    scene.clearSelection();
     auto opts = scene.renderOptions();
     opts.highlightedNetId = RailwayNetwork::kDefaultNetId;
     scene.setRenderOptions(opts);
@@ -731,8 +988,97 @@ static void testCrossSectionParallelAvoidance() {
         assert(!meta.avoidedVisualPoints.empty());
 }
 
+static void testParallelLineSelection() {
+    MainWindow window;
+    window.show();
+    auto* scene = window.scene();
+    auto* bridge = window.bridge();
+    const auto layout = bridge->activeLayoutId();
+    const auto& net = bridge->document().railwayNetwork;
+    auto run = [&](std::unique_ptr<EditorCommand> cmd) {
+        assert(bridge->execute(std::move(cmd), false).success);
+    };
+    for (int i = 0; i < 3; ++i) {
+        StationID id(1, static_cast<char>('A' + i));
+        run(std::make_unique<CreateStationCommand>(
+            Station{id, id, "", 3, ""}, layout, Point2D{(i - 1) * 180., 0.}));
+    }
+    run(std::make_unique<CreateSectionNetCommand>(SectionNet{"net2", "平行复线网 2"}));
+    for (const SectionNetID& id : std::vector<SectionNetID>{RailwayNetwork::kDefaultNetId, "net2"}) {
+        for (const std::string pair : {"AB", "BC"}) {
+            run(buildCreateDoubleTrackCommand(bridge->document(), pair.substr(0, 1), pair.substr(1),
+                id, id + pair, id + "R" + pair, pair, Duration{120}, layout, DoubleTrackHandedness::Left));
+        }
+    }
+    QApplication::processEvents();
+    auto click = [&](QPointF pos) {
+        QGraphicsSceneMouseEvent event(QEvent::GraphicsSceneMousePress);
+        event.setButton(Qt::LeftButton);
+        event.setButtons(Qt::LeftButton);
+        event.setScenePos(pos);
+        QApplication::sendEvent(scene, &event);
+    };
+    auto selectSecond = [](QComboBox* combo, const QString& automatic) {
+        assert(combo && combo->isVisible() && combo->count() == 3);
+        assert(combo->itemText(0) == automatic && combo->itemData(0).toString().isEmpty());
+        assert(combo->itemData(1).toString() == QtSessionBridge::toQString(RailwayNetwork::kDefaultNetId));
+        assert(combo->itemText(2) == QStringLiteral("平行复线网 2"));
+        assert(combo->itemData(2).toString() == QStringLiteral("net2"));
+        combo->setCurrentIndex(2);
+    };
+    scene->setToolMode(EditorTool::BuildLine);
+    scene->setBuildLineMode(BuildLineMode::AutoRoute);
+    scene->setBuildLineIncludeReverse(true);
+    selectSecond(window.buildLineNetCombo(), QStringLiteral("自动 (全部线网)"));
+    assert(scene->buildLinePreferredNetId() == "net2");
+    click(scene->findStationItem("A")->pos());
+    click(scene->findStationItem("C")->pos());
+    scene->finishBuildLineNow(QStringLiteral("平行线路"));
+    assert(net.lines().size() == 1);
+    const auto built = net.lines().begin()->second;
+    assert((built.sectionIds == std::vector<SectionID>{"net2AB", "net2BC"}));
+    assert(built.reverseSectionIds.size() == 2);
+    for (const auto& id : built.reverseSectionIds)
+        assert(id && net.getSection(*id) && net.getSection(*id)->sectionNetId == "net2");
+
+    for (auto mode : {BuildLineMode::AutoRoute, BuildLineMode::StepByStep}) {
+        scene->setToolMode(EditorTool::BuildLine);
+        scene->setBuildLineMode(mode);
+        scene->setBuildLinePreferredNetId(std::nullopt);
+        assert(window.buildLineNetCombo()->currentIndex() == 0);
+        click(scene->findStationItem("A")->pos());
+        auto* track = scene->findSectionItem("net2AB");
+        assert(track && !track->renderedPath().isEmpty());
+        click(track->renderedPath().pointAtPercent(0.5));
+        assert((scene->buildingLineStations() == std::vector<StationID>{"A", "B"}));
+        assert(scene->buildingLineSections() == std::vector<SectionID>{"net2AB"});
+        if (mode == BuildLineMode::StepByStep) scene->setBuildLinePreferredNetId("net2");
+        click(scene->findStationItem("C")->pos());
+        assert(scene->buildingLineSections() == built.sectionIds);
+        scene->cancelBuildLine();
+    }
+
+    const SectionID first = std::string(RailwayNetwork::kDefaultNetId) + "AB";
+    run(std::make_unique<CreateLineCommand>(Line{"base", "基础", {"A", "B"}, {first}, {}, {}}, layout));
+    scene->startExtendLine("base");
+    selectSecond(window.extendLineNetCombo(), QStringLiteral("自动 (沿用端点线网)"));
+    assert(scene->extendLinePreferredNetId() == "net2");
+    assert(scene->extendLineToStation("base", "C"));
+    assert((net.getLine("base")->sectionIds == std::vector<SectionID>{first, "net2BC"}));
+    scene->setExtendLinePreferredNetId(std::nullopt);
+    assert(window.extendLineNetCombo()->currentIndex() == 0);
+    scene->stopExtendLine();
+    run(std::make_unique<CreateLineCommand>(Line{"tail", "尾", {"A", "B"}, {"net2AB"}, {}, {}}, layout));
+    run(std::make_unique<CreateLineCommand>(Line{"head", "首", {"B", "C"}, {"net2BC"}, {}, {}}, layout));
+    assert(scene->extendLineToStation("tail", "C"));
+    assert(scene->extendLineToStation("head", "A"));
+    assert(net.getLine("tail")->sectionIds == built.sectionIds);
+    assert(net.getLine("head")->sectionIds == built.sectionIds);
+}
+
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
+    testParallelLineSelection();
     testCrossingOverpassCasing();
     testSignalBoxSeamlessJunction();
     testCrossSectionParallelAvoidance();
@@ -740,6 +1086,8 @@ int main(int argc, char* argv[]) {
     testStationReachHighlight();
     testTrackRendering();
     testTransferClusters();
+    testHighZoomPerformance();
+    testLowZoomCullingAndCaching();
     testPillTransfer();
 
     MainWindow win;

@@ -91,6 +91,10 @@ public:
     StationGraphicsItem(core::StationID stationId, NetworkScene* scene);
 
     int type() const override { return Type; }
+    bool isModelVisible() const { return modelVisible_; }
+    bool isLodHidden() const { return lodHidden_; }
+    void setLodHidden(bool hidden);
+    void setSelected(bool selected);
     const core::StationID& stationId() const { return stationId_; }
     void setTransferVisualOffset(const QPointF& sceneOffset, const QPointF& clusterOutwardDir = {});
     QPointF transferVisualOffset() const { return transferVisualOffset_; }
@@ -141,6 +145,8 @@ private:
     double pillExtension(double zoom) const;
     void ensureAdaptiveBoundsForViewZoom();
 
+    bool modelVisible_ = true;
+    bool lodHidden_ = false;
     core::StationID stationId_;
     NetworkScene* scene_ = nullptr;
     StationLabelItem* labelItem_ = nullptr;

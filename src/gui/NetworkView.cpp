@@ -18,6 +18,7 @@
 #include <QTextEdit>
 #include <QTimer>
 #include <QWheelEvent>
+#include <QScopedValueRollback>
 #include <algorithm>
 #include <cmath>
 
@@ -51,6 +52,7 @@ NetworkView::NetworkView(NetworkScene* scene, QtSessionBridge* bridge, QWidget* 
     setRenderHint(QPainter::Antialiasing, true);
     setRenderHint(QPainter::TextAntialiasing, true);
     setViewportUpdateMode(SmartViewportUpdate);
+    setOptimizationFlag(QGraphicsView::DontSavePainterState, true);
     setTransformationAnchor(AnchorUnderMouse);
     setResizeAnchor(AnchorViewCenter);
     setDragMode(RubberBandDrag);
@@ -62,10 +64,12 @@ NetworkView::NetworkView(NetworkScene* scene, QtSessionBridge* bridge, QWidget* 
     connect(panTimer_, &QTimer::timeout, this, &NetworkView::onKeyboardPanTick);
 
     connect(horizontalScrollBar(), &QScrollBar::valueChanged, this, [this](int) {
+        if (suppressScrollSignals_) return;
         if (networkScene_) networkScene_->scheduleAdaptiveLodRefresh();
         emit viewportChanged();
     });
     connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int) {
+        if (suppressScrollSignals_) return;
         if (networkScene_) networkScene_->scheduleAdaptiveLodRefresh();
         emit viewportChanged();
     });
@@ -113,9 +117,10 @@ void NetworkView::zoomBy(double factor) {
     const double next = std::clamp(cur * factor, kMinZoom, kMaxZoom);
     if (std::abs(next - cur) < 1e-6) return;
     const double applied = next / cur;
+    QScopedValueRollback guard(suppressScrollSignals_, true);
     scale(applied, applied);
     syncDragModeForState();
-    if (networkScene_) networkScene_->scheduleAdaptiveLodRefresh();
+    if (networkScene_) networkScene_->scheduleAdaptiveLodRefresh(true);
     emit zoomChanged(currentZoom());
     emit viewportChanged();
 }
@@ -124,6 +129,7 @@ void NetworkView::setZoomFactor(double zoom) {
     const double clamped = std::clamp(zoom, kMinZoom, kMaxZoom);
     QTransform t;
     t.scale(clamped, clamped);
+    QScopedValueRollback guard(suppressScrollSignals_, true);
     setTransform(t);
     syncDragModeForState();
     if (networkScene_) networkScene_->refreshAdaptiveLodNow();
@@ -262,6 +268,7 @@ void NetworkView::panByViewportPixels(double dx, double dy) {
         0.5 * (mapToScene(QPoint(0, 0)) +
                mapToScene(QPoint(viewport()->width(), viewport()->height())));
     const double z = std::max(0.001, currentZoom());
+    QScopedValueRollback guard(suppressScrollSignals_, true);
     const QPointF nextCenter(oldCenter.x() + dx / z, oldCenter.y() + dy / z);
     if (networkScene_) {
         const QSizeF viewSize(static_cast<double>(viewport()->width()) / z,
@@ -368,7 +375,11 @@ void NetworkView::wheelEvent(QWheelEvent* event) {
     if (angle != 0.0) {
         const double factor = angle > 0.0 ? 1.15 : (1.0 / 1.15);
         zoomBy(factor);
-        ensureViewportWithinScene();
+        const QRectF visible = mapToScene(viewport()->rect()).boundingRect();
+        if (!sceneRect().contains(visible.adjusted(-400., -400., 400., 400.))) {
+            QScopedValueRollback guard(suppressScrollSignals_, true);
+            ensureViewportWithinScene();
+        }
         event->accept();
         return;
     }
@@ -402,8 +413,15 @@ void NetworkView::mousePressEvent(QMouseEvent* event) {
 }
 
 void NetworkView::mouseMoveEvent(QMouseEvent* event) {
-    emit mouseScenePosChanged(mapToScene(event->pos()));
+    const QPointF scenePos = mapToScene(event->pos());
+    const QPointF delta = scenePos - lastMouseScenePos_;
+    if (!panning_ && (!hasMouseScenePos_ || QPointF::dotProduct(delta, delta) > .25)) {
+        lastMouseScenePos_ = scenePos;
+        hasMouseScenePos_ = true;
+        emit mouseScenePosChanged(scenePos);
+    }
     if (panning_) {
+        QScopedValueRollback guard(suppressScrollSignals_, true);
         const QPoint totalDelta = event->pos() - panStartPos_;
         const double z = std::max(0.001, currentZoom());
         const QPointF nextCenter(panStartCenter_.x() - static_cast<double>(totalDelta.x()) / z,
@@ -431,6 +449,8 @@ void NetworkView::mouseMoveEvent(QMouseEvent* event) {
             horizontalScrollBar()->setValue(panStartHScroll_ - totalDelta.x());
             verticalScrollBar()->setValue(panStartVScroll_ - totalDelta.y());
         }
+        if (networkScene_) networkScene_->scheduleAdaptiveLodRefresh();
+        emit viewportChanged();
         event->accept();
         return;
     }
@@ -441,6 +461,7 @@ void NetworkView::mouseReleaseEvent(QMouseEvent* event) {
     if (panning_ &&
         (event->button() == Qt::MiddleButton || event->button() == Qt::LeftButton)) {
         panning_ = false;
+        if (networkScene_) networkScene_->scheduleAdaptiveLodRefresh(false);
         syncDragModeForState();
         event->accept();
         return;

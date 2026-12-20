@@ -3,19 +3,26 @@
 #include "core/Data.h"
 #include "gui/AppSettings.h"
 #include "gui/AssistDialogs.h"
+#include "gui/DiagramCanvasWidget.h"
 #include "gui/MainWindow.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/SchedulingWorkbench.h"
 #include "gui/TimetableEditorDialog.h"
+#include "gui/TrainPickerWidget.h"
 #include "logic/ConflictChecker.h"
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QLabel>
+#include <QMouseEvent>
+#include <QPushButton>
 #include <QSettings>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTemporaryDir>
+#include <QToolButton>
+#include <QWheelEvent>
 #include <cassert>
 #include <iostream>
 #include <memory>
@@ -151,10 +158,114 @@ int main(int argc, char* argv[]) {
     assistWin.setWorkspaceMode(WorkspaceMode::Scheduling);
     SchedulingWorkbench* wb = assistWin.schedulingWorkbench();
     assert(wb != nullptr && wb->globalConflictPanel() != nullptr);
+    wb->selectLineAxis("line_main");
+    auto* canvas = wb->diagramCanvas();
+    canvas->setTimeRange(ServiceTime{7*3600 + 45*60}, ServiceTime{8*3600 + 30*60});
+    canvas->setDragEditEnabled(true);
+    wb->showBottomPage(0);
+    wb->findChild<QToolButton*>("bottomMaximizeBtn")->click();
     wb->showGlobalConflictTab();
     QApplication::processEvents();
     const int initialConflicts = wb->globalConflictPanel()->conflictCount();
     assert(initialConflicts >= 1);
+    {
+        auto* panel = wb->globalConflictPanel();
+        assert(canvas->isVisible() && !canvas->isDragEditEnabled());
+        assert(!canvas->simulateDragPoint("tr_k901", "ok1", false, 60, false));
+        auto redPoint = [canvas]() {
+            const QImage image = canvas->grab().toImage();
+            for (int y = image.height()/2; y > 0; --y)
+                for (int x = 0; x < image.width(); ++x)
+                    if (image.pixelColor(x,y) == QColor(0xdc, 0x26, 0x26))
+                        return QPointF(x, y) / image.devicePixelRatio();
+            return QPointF(-1, -1);
+        };
+        const auto point = redPoint();
+        assert(point.x() >= 0);
+        const auto before = wb->schedTrainPicker()->currentTrainId();
+        panel->table()->clearSelection();
+        assert(!canvas->renderToImage().isNull());
+        QMouseEvent press(QEvent::MouseButtonPress, point, canvas->mapToGlobal(point),
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(canvas, &press);
+        QApplication::processEvents();
+        const auto sel = panel->selectedConflict();
+        assert(sel && sel->sectionId == "secAB");
+        auto* detail = panel->findChild<QLabel*>("conflictDetailLabel");
+        assert(detail && detail->isVisible() && detail->text().contains(QStringLiteral("单线对向")));
+        assert(detail->text().contains("K901") && detail->text().contains("L102"));
+        assert(panel->findChild<QPushButton*>("assistFixBtn")->isEnabled());
+        assert(wb->schedTrainPicker()->currentTrainId() == before);
+
+        // 同车、同经停位置但不同区间，以及同区间的其他经停，均不应误报。
+        auto wrong = *sel;
+        wrong.sectionId = "parallel";
+        canvas->setConflictAnalysis(true, {wrong});
+        assert(redPoint().x() < 0);
+        wrong = *sel;
+        wrong.occA = wrong.occB = "other_occurrence";
+        canvas->setConflictAnalysis(true, {wrong});
+        assert(redPoint().x() < 0);
+        wb->findChild<QToolButton*>("bottomCollapseBtn")->click();
+        assert(canvas->isDragEditEnabled());
+        wb->showGlobalConflictTab();
+        assert(redPoint().x() >= 0);
+
+        // 从不含冲突车次的轴双击跳转，实际走到“车次时段”，不能预先重置缩放。
+        wb->setAxisMode(DiagramAxisMode::CustomOriginDest);
+        assert(canvas->displayData().timetableColumns.empty());
+        panel->table()->cellDoubleClicked(0, 0);
+        QApplication::processEvents();
+        auto* dialog = assistWin.findChild<TimetableEditorDialog*>();
+        assert(dialog && dialog->isVisible());
+        dialog->close();
+        QApplication::processEvents();
+        assert(wb->findChild<QComboBox*>("diagramTimeRange")->currentData().toInt() == 3);
+        auto wheel = [canvas](int x, int delta, Qt::KeyboardModifiers mods) {
+            const QPointF pos(x, canvas->height()/2);
+            QWheelEvent ev(pos, canvas->mapToGlobal(pos), {}, QPoint(0, delta),
+                           Qt::NoButton, mods, Qt::NoScrollPhase, false);
+            QApplication::sendEvent(canvas, &ev);
+            QApplication::processEvents();
+        };
+        const auto trainZoom = canvas->zoomX();
+        const auto trainWidth = canvas->contentWidth();
+        const auto trainStart = canvas->visibleTimeStart();
+        const auto trainEnd = canvas->visibleTimeEnd();
+        assert(trainStart.seconds > 0 && trainEnd.seconds - trainStart.seconds < 7200);
+        wheel(canvas->width()/2, -120, Qt::NoModifier);
+        assert(canvas->visibleTimeStart() == trainStart && canvas->visibleTimeEnd() == trainEnd);
+        wheel(canvas->width()/2, -120, Qt::ControlModifier);
+        assert(canvas->zoomX() < trainZoom && canvas->contentWidth() < trainWidth);
+        assert(canvas->visibleTimeStart() < trainStart && trainEnd < canvas->visibleTimeEnd());
+        assert(canvas->timeStart().seconds == 0 && canvas->timeEnd().seconds >= 86400);
+        assert(canvas->horizontalScrollOffset() > 0);
+        for (int i = 0; i < 40; ++i) wheel(canvas->width()/2, -120, Qt::ControlModifier);
+        assert(canvas->horizontalScrollOffset() < 1 && canvas->contentWidth() <= canvas->width());
+        assert(canvas->visibleTimeStart().seconds == 0 && canvas->visibleTimeEnd().seconds >= 86400);
+        // 图内和站名列都沿纵向滚动，到达边界后不应自动切换为缩放。
+        canvas->setZoomFactors(2.0, 2.0);
+        canvas->setHorizontalScrollOffset(100.0);
+        const auto offset = canvas->horizontalScrollOffset();
+        canvas->setVerticalScrollOffset(80.0);
+        const auto pan = canvas->verticalScrollOffset();
+        assert(pan > 0);
+        wheel(canvas->width()/2, 120, Qt::NoModifier);
+        assert(canvas->verticalScrollOffset() < pan);
+        wheel(canvas->width()/2, 120, Qt::NoModifier);
+        assert(canvas->verticalScrollOffset() == 0);
+        wheel(25, -120, Qt::NoModifier);
+        assert(canvas->verticalScrollOffset() > 0);
+        assert(canvas->zoomX() == 2.0 && canvas->horizontalScrollOffset() == offset);
+        const auto vertical = canvas->verticalScrollOffset();
+        wheel(canvas->width()/2, 120, Qt::ShiftModifier);
+        assert(canvas->horizontalScrollOffset() < offset && canvas->verticalScrollOffset() == vertical);
+        wheel(canvas->width()/2, 120, Qt::AltModifier);
+        assert(canvas->zoomY() > 2.0 && canvas->zoomX() == 2.0);
+        wheel(canvas->width()/2, -120, Qt::ControlModifier);
+        assert(canvas->zoomX() < 2.0);
+        canvas->resetZoom();
+    }
 
     MeetingTableDialog meetDlg(assistWin.bridge(), &assistWin);
     QApplication::processEvents();

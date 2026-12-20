@@ -584,6 +584,10 @@ void MainWindow::setupCentralWorkspace() {
                     openTimetableEditorForTrain(QtSessionBridge::fromQString(trainId),
                                                 QtSessionBridge::fromQString(occId));
                 });
+        connect(schedulingWorkbench_, &SchedulingWorkbench::diagramToolHintChanged, this,
+                [this](const QString& text) {
+                    if (workspaceMode() == WorkspaceMode::Scheduling) lblToolHint_->setText(text);
+                });
         connect(schedulingWorkbench_, &SchedulingWorkbench::statusHintChanged, this,
                 [this](const QString& text, bool isError) {
                     lblMessage_->setText(text);
@@ -686,6 +690,9 @@ void MainWindow::setWorkspaceMode(WorkspaceMode mode) {
         workspaceStack_->setCurrentIndex(static_cast<int>(mode));
     }
     const bool isNet = (mode == WorkspaceMode::Network);
+    lblCoords_->setVisible(isNet);
+    lblZoom_->setVisible(isNet);
+    lblLayout_->setVisible(isNet);
     if (leftRail_) {
         leftRail_->setVisible(isNet);
     }
@@ -702,8 +709,7 @@ void MainWindow::setWorkspaceMode(WorkspaceMode mode) {
     }
     if (!isNet && schedulingWorkbench_) {
         schedulingWorkbench_->refreshAll();
-        lblToolHint_->setText(QStringLiteral(
-            "列车排图工作台：支持按线路/车次/自定义起终点绘运行图、单站停站定制与倒置线路"));
+        lblToolHint_->setText(schedulingWorkbench_->diagramToolHint());
     } else if (isNet && scene_) {
         lblToolHint_->setText(toolHintText(scene_->toolMode()));
     }

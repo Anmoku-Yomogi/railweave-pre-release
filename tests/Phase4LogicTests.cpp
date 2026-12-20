@@ -509,6 +509,24 @@ void testValidateTrainTimetable() {
     assert(hasValidationCode(res, ValidationSeverity::BusinessWarning, "MISSING_REQUIRED_TIME"));
     assert(hasValidationCode(res, ValidationSeverity::BusinessWarning, "DUPLICATE_TRAIN_NUMBER"));
 
+    // 通过站可以不记录时刻。用于插值的两端仍须有到发时刻。
+    Train express = t1;
+    express.schedule.records = {
+        {"occ1", "sA", std::nullopt, ServiceTime{36000}, StopType::Stop, ""},
+        {"occ2", "sB", std::nullopt, std::nullopt, StopType::Pass, ""},
+        {"occ3", "sC", std::nullopt, std::nullopt, StopType::Pass, ""},
+        {"occ4", "sD", ServiceTime{37200}, std::nullopt, StopType::Stop, ""},
+    };
+    assert(TimetableService::computeSummary(express.schedule).completeness ==
+           TimetableCompleteness::Complete);
+    const auto passIssues = TimetableService::validateTrainTimetable(doc, express, Duration{1800});
+    assert(!hasValidationCode(passIssues, ValidationSeverity::BusinessWarning, "MISSING_REQUIRED_TIME"));
+    express.schedule.records[1].stopType = StopType::Stop;
+    const auto missingStop = TimetableService::validateTrainTimetable(doc, express, Duration{1800});
+    assert(hasValidationCode(missingStop, ValidationSeverity::BusinessWarning, "MISSING_REQUIRED_TIME"));
+    assert(TimetableService::computeSummary(express.schedule).completeness ==
+           TimetableCompleteness::Partial);
+
     // Long dwell & >24h journey warnings
     Train tLong;
     tLong.id = "tLong";

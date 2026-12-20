@@ -18,6 +18,9 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
+#include <QShortcut>
+#include <QTimer>
 #include <QSettings>
 #include <QComboBox>
 #include <QListWidget>
@@ -358,6 +361,39 @@ int main(int argc, char* argv[]) {
     assert(afterQuick[3].stopType == StopType::Stop);
     assert(afterQuick[1].stopType == StopType::Pass);
     assert(afterQuick[1].departureTime == ServiceTime{8 * 3600 + 10 * 60});
+
+    // 仅看停车站时，复制和粘贴的两行仍对应原始第 1、4 站。
+    {
+        auto* check = quickDlg.findChild<QCheckBox*>("stopsOnlyCheck");
+        assert(check);
+        check->click();
+        auto* table = quickDlg.scheduleTable();
+        assert(!table->isRowHidden(0) && table->isRowHidden(1) &&
+               table->isRowHidden(2) && !table->isRowHidden(3));
+        table->setCurrentCell(0, 1);
+        table->selectAll();
+        auto* copy = table->findChild<QShortcut*>();
+        assert(copy && copy->key() == QKeySequence(QKeySequence::Copy));
+        copy->activated();
+        assert(QApplication::clipboard()->text() ==
+               QStringLiteral("\t08:00:00\t停车\n08:30:00\t\t停车"));
+        QApplication::clipboard()->setText(QStringLiteral("\t08:01\t停车\n08:32\t\t停车"));
+        QTimer::singleShot(0, &quickDlg, [] {
+            auto* preview = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            assert(preview && preview->findChild<QTableWidget*>() &&
+                   preview->findChild<QTableWidget*>()->rowCount() == 2);
+            preview->accept();
+        });
+        assert(QMetaObject::invokeMethod(&quickDlg, "onPasteTsv", Qt::DirectConnection));
+        const auto& draft = quickDlg.draftSchedule().records;
+        assert(draft[0].departureTime == ServiceTime{8 * 3600 + 60});
+        assert(draft[1].departureTime == afterQuick[1].departureTime);
+        assert(draft[2].stopType == StopType::Pass && !draft[2].departureTime);
+        assert(draft[3].arrivalTime == ServiceTime{8 * 3600 + 32 * 60});
+        quickDlg.focusOccurrence(route.occurrences[1].occurrenceId);
+        assert(!check->isChecked() && !table->isRowHidden(1) && table->currentRow() == 1);
+        quickDlg.discardUnsavedChanges();
+    }
 
     // 8. Stage 7A-4 选路面板与时刻表编辑器信号场联动检查
     {

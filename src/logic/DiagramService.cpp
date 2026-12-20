@@ -875,7 +875,8 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
                 data.stationRows[stToAxis].yNormalized,
                 recTo ? recTo->stopType : StopType::None,
                 occTo,
-                (recTo && recTo->stopType == StopType::Stop)});
+                (recTo && recTo->stopType == StopType::Stop),
+                tr->route.sectionIds[mh.trainHopIdx]});
 
             segLastMatchIdx = mi;
             prevMatchedTrainHop = mh.trainHopIdx;

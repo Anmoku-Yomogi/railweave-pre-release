@@ -23,6 +23,21 @@
 
 namespace railweave::gui {
 
+namespace {
+
+QString conflictWindow(const logic::GlobalConflict& conflict) {
+    const bool seconds = conflict.startSeconds % 60 || conflict.endSeconds % 60;
+    const auto format = [seconds](int64_t time) {
+        return QtSessionBridge::toQString(
+            logic::TimeFormatter::formatServiceTime(core::ServiceTime{time}, seconds));
+    };
+    const auto start = format(conflict.startSeconds);
+    return conflict.startSeconds == conflict.endSeconds
+        ? start : start + QStringLiteral(" – ") + format(conflict.endSeconds);
+}
+
+}  // namespace
+
 // ============================================================================
 // GlobalConflictPanel
 // ============================================================================
@@ -31,7 +46,6 @@ GlobalConflictPanel::GlobalConflictPanel(QtSessionBridge* bridge, QWidget* paren
     : QWidget(parent), bridge_(bridge) {
     buildUi();
     connectSignals();
-    repopulateFilterCombos();
     refreshAll();
 }
 
@@ -100,11 +114,21 @@ void GlobalConflictPanel::buildUi() {
     hdr->setSectionResizeMode(5, QHeaderView::Stretch);
     root->addWidget(table_, 1);
 
+    detailLabel_ = new QLabel(this);
+    detailLabel_->setObjectName(QStringLiteral("conflictDetailLabel"));
+    detailLabel_->setTextFormat(Qt::PlainText);
+    detailLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    detailLabel_->setWordWrap(true);
+    detailLabel_->setStyleSheet(QStringLiteral(
+        "color: #7F1D1D; background: #FFF1F2; border-left: 3px solid #DC2626; padding: 4px 7px;"));
+    root->addWidget(detailLabel_);
+
     auto* actionBar = new QHBoxLayout();
     summaryLabel_ = new QLabel(this);
     summaryLabel_->setStyleSheet(QStringLiteral("color: #334155; font-size: 12px;"));
     toggleIgnoreBtn_ = new QPushButton(QStringLiteral("忽略/恢复选中冲突"), this);
     assistFixBtn_ = new QPushButton(QStringLiteral("智能消解..."), this);
+    assistFixBtn_->setObjectName(QStringLiteral("assistFixBtn"));
     clearIgnoredBtn_ = new QPushButton(QStringLiteral("清空已忽略"), this);
 
     actionBar->addWidget(summaryLabel_, 1);
@@ -247,6 +271,8 @@ QString GlobalConflictPanel::formatTrainName(const core::TrainID& trainId) const
 }
 
 void GlobalConflictPanel::applyFilterAndPopulateTable() {
+    const auto previous = selectedConflict();
+    QSignalBlocker blocker(table_);
     filteredConflicts_.clear();
     table_->setRowCount(0);
 
@@ -315,9 +341,10 @@ void GlobalConflictPanel::applyFilterAndPopulateTable() {
         auto* locItem = new QTableWidgetItem(formatLocationLabel(c));
         auto* trAItem = new QTableWidgetItem(formatTrainName(c.trainA));
         auto* trBItem = new QTableWidgetItem(formatTrainName(c.trainB));
-        auto* timeItem = new QTableWidgetItem(formatTimeWindow(c.startSeconds, c.endSeconds));
+        auto* timeItem = new QTableWidgetItem(conflictWindow(c));
         timeItem->setTextAlignment(Qt::AlignCenter);
         auto* descItem = new QTableWidgetItem(QtSessionBridge::toQString(c.description));
+        descItem->setToolTip(descItem->text());
 
         if (isIgnored) {
             const QBrush muted(QColor(QStringLiteral("#64748B")));
@@ -342,7 +369,21 @@ void GlobalConflictPanel::applyFilterAndPopulateTable() {
             .arg(activeTotal)
             .arg(ignoredTotal));
     clearIgnoredBtn_->setEnabled(!AppSettings::instance().ignoredConflictKeys().isEmpty());
-    updateButtonStates();
+    blocker.unblock();
+    if (!previous || !selectConflictByKey(QtSessionBridge::toQString(previous->conflictKey)))
+        updateButtonStates();
+    emit filteredConflictsChanged();
+}
+
+bool GlobalConflictPanel::selectConflictByKey(const QString& conflictKey) {
+    const auto key = QtSessionBridge::fromQString(conflictKey);
+    const auto it = std::find_if(filteredConflicts_.begin(), filteredConflicts_.end(),
+                                 [&key](const auto& c) { return c.conflictKey == key; });
+    if (it == filteredConflicts_.end()) return false;
+    const int row = static_cast<int>(it - filteredConflicts_.begin());
+    table_->setCurrentCell(row, 0, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    table_->scrollToItem(table_->item(row, 0), QAbstractItemView::PositionAtCenter);
+    return true;
 }
 
 void GlobalConflictPanel::updateButtonStates() {
@@ -350,18 +391,31 @@ void GlobalConflictPanel::updateButtonStates() {
     const bool hasSel = sel.has_value();
     toggleIgnoreBtn_->setEnabled(hasSel);
     assistFixBtn_->setEnabled(hasSel);
+    detailLabel_->setVisible(hasSel);
     if (hasSel) {
+        QString detail = QtSessionBridge::toQString(sel->description);
+        if (sel->type == logic::GlobalConflictType::SingleTrackHeadOn) {
+            detail = QStringLiteral("%1  ·  单线对向冲突，%2 与 %3 在 %4 的占用时间重叠 %5 秒")
+                .arg(conflictWindow(*sel), formatTrainName(sel->trainA), formatTrainName(sel->trainB),
+                     formatLocationLabel(*sel)).arg(sel->endSeconds - sel->startSeconds);
+        } else if (sel->type != logic::GlobalConflictType::PlatformOverlap) {
+            detail.prepend(conflictWindow(*sel) + QStringLiteral("  ·  "));
+        }
+        detailLabel_->setText(detail);
         const QString keyQ = QtSessionBridge::toQString(sel->conflictKey);
         const bool isIgnored = AppSettings::instance().ignoredConflictKeys().contains(keyQ);
         toggleIgnoreBtn_->setText(isIgnored ? QStringLiteral("恢复选中冲突")
                                             : QStringLiteral("忽略选中冲突"));
     } else {
+        detailLabel_->clear();
         toggleIgnoreBtn_->setText(QStringLiteral("忽略/恢复选中冲突"));
     }
 }
 
 std::optional<logic::GlobalConflict> GlobalConflictPanel::selectedConflict() const {
-    const int row = table_->currentRow();
+    const auto selected = table_->selectionModel()->selectedRows();
+    if (selected.isEmpty()) return std::nullopt;
+    const int row = selected.front().row();
     if (row < 0 || row >= static_cast<int>(filteredConflicts_.size())) {
         return std::nullopt;
     }
@@ -553,6 +607,7 @@ void GlobalConflictPanel::onDataChanged(const std::vector<core::DataChangedEvent
 }
 
 void GlobalConflictPanel::onDocumentReset() {
+    table_->clearSelection();
     refreshAll();
 }
 

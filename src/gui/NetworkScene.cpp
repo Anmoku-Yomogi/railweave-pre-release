@@ -7,6 +7,7 @@
 
 #include <QGraphicsView>
 #include <QTimer>
+#include <QStyleOptionGraphicsItem>
 #include <algorithm>
 #include <deque>
 #include <unordered_set>
@@ -17,32 +18,70 @@ class CrossingOverpassOverlayItem final : public QGraphicsItem {
 public:
     explicit CrossingOverpassOverlayItem(NetworkScene& scene) : owner_(scene) {
         setZValue(2.2);
+        setFlag(QGraphicsItem::ItemUsesExtendedStyleOption, true);
         setAcceptedMouseButtons(Qt::NoButton);
         setFlag(ItemIsSelectable, false);
         setAcceptHoverEvents(false);
     }
 
-    void sync(const std::vector<CrossingOverpassPatch>& patches) {
+    void sync(const RenderFilterCache& filter) {
+        const auto& patches = filter.crossingOverpasses;
         QRectF bounds;
-        for (const auto& patch : patches) bounds |= patch.sceneBounds;
+        patchesBySection_.clear();
+        boxes_.clear();
+        caches_.clear();
+        caches_.resize(patches.size());
+        visible_.reserve(patches.size());
+        for (std::size_t i = 0; i < patches.size(); ++i) {
+            const auto& patch = patches[i];
+            bounds |= patch.sceneBounds;
+            boxes_.push_back(patch.sceneBounds);
+            patchesBySection_[patch.upperSectionId].push_back(i);
+            auto meta = filter.sectionRenderMeta.find(patch.upperSectionId);
+            if (meta != filter.sectionRenderMeta.end() && !meta->second.mergedMateId.empty())
+                patchesBySection_[meta->second.mergedMateId].push_back(i);
+        }
         if (bounds != bounds_) prepareGeometryChange();
         bounds_ = bounds;
         patches_ = patches;
         update();
     }
 
+    void updateSection(const core::SectionID& id) {
+        const auto it = patchesBySection_.find(id);
+        if (it == patchesBySection_.end()) return;
+        for (auto i : it->second) update(boxes_[i].adjusted(-16., -16., 16., 16.));
+    }
+
+    int pathBuildCount() const { return pathBuildCount_; }
     QRectF boundingRect() const override { return bounds_; }
     QPainterPath shape() const override { return {}; }
     void paint(QPainter* painter, const QStyleOptionGraphicsItem* option, QWidget*) override {
+        const QRectF exposed = option ? option->exposedRect : bounds_;
+        const bool reuse = owner_.isInteractiveZooming() &&
+            QStyleOptionGraphicsItem::levelOfDetailFromTransform(painter->worldTransform()) < 1.0 - 1e-4;
+        visible_.clear();
+        for (std::size_t i = 0; i < boxes_.size(); ++i) {
+            if (reuse && caches_[i].cachedTrimmedPath.isEmpty()) continue;
+            if (boxes_[i].intersects(exposed)) visible_.push_back(i);
+        }
+        // Each snippet saves and restores the painter, including the casing pass.
         for (bool casing : {true, false}) {
-            for (const auto& patch : patches_) {
+            for (auto i : visible_) {
+                const auto& patch = patches_[i];
                 if (auto* item = owner_.findSectionItem(patch.upperSectionId))
-                    item->paintPathSnippet(painter, option, patch.startFraction, patch.endFraction, casing);
+                    pathBuildCount_ += item->paintPathSnippet(painter, option, patch.startFraction,
+                                                              patch.endFraction, casing, caches_[i], reuse);
             }
         }
     }
 
 private:
+    int pathBuildCount_ = 0;
+    std::vector<QRectF> boxes_;
+    std::vector<std::size_t> visible_;
+    std::vector<SectionGraphicsItem::SnippetCache> caches_;
+    std::unordered_map<core::SectionID, std::vector<std::size_t>> patchesBySection_;
     NetworkScene& owner_;
     QRectF bounds_;
     std::vector<CrossingOverpassPatch> patches_;
@@ -156,7 +195,14 @@ void NetworkScene::refreshStationReach() {
     }
     stationReachHops_ = std::move(hops);
     stationReachMaxHops_ = limit;
-    if (crossingOverlay_) crossingOverlay_->update();
+}
+
+void NetworkScene::updateCrossingOverpassForSection(const core::SectionID& sectionId) {
+    if (crossingOverlay_) crossingOverlay_->updateSection(sectionId);
+}
+
+int NetworkScene::crossingPathBuildCount() const {
+    return crossingOverlay_ ? crossingOverlay_->pathBuildCount() : 0;
 }
 
 NetworkScene::NetworkScene(QtSessionBridge* bridge, QObject* parent)
@@ -171,7 +217,7 @@ NetworkScene::NetworkScene(QtSessionBridge* bridge, QObject* parent)
     renderOptions_.lodConfig.normalize();
     lodRefreshTimer_ = new QTimer(this);
     lodRefreshTimer_->setSingleShot(true);
-    lodRefreshTimer_->setInterval(16);
+    lodRefreshTimer_->setTimerType(Qt::PreciseTimer);
     connect(lodRefreshTimer_, &QTimer::timeout, this, &NetworkScene::refreshAdaptiveLodNow);
 
     connect(this, &QGraphicsScene::selectionChanged, this, &NetworkScene::onSceneSelectionChanged);
@@ -216,7 +262,7 @@ const RenderFilterCache& NetworkScene::ensureFilterCache() const {
             filterCache_ = RenderFilterCache{};
         }
         filterCacheDirty_ = false;
-        if (crossingOverlay_) crossingOverlay_->sync(filterCache_.crossingOverpasses);
+        if (crossingOverlay_) crossingOverlay_->sync(filterCache_);
     }
     return filterCache_;
 }
@@ -226,10 +272,17 @@ void NetworkScene::invalidateFilterCache() {
 }
 
 void NetworkScene::setRenderOptions(const RenderOptions& opts) {
+    positionedLineBadgeZoom_.clear();
     if (opts == renderOptions_) {
         return;
     }
+    lodFullSyncDirty_ = true;
     const RenderOptions oldOpts = renderOptions_;
+    if (opts.adaptiveLod != oldOpts.adaptiveLod || !(opts.lodConfig == oldOpts.lodConfig) ||
+        opts.scaleStationByLevel != oldOpts.scaleStationByLevel ||
+        opts.showSignalBoxes != oldOpts.showSignalBoxes || opts.hiddenLines != oldOpts.hiddenLines ||
+        opts.hiddenNets != oldOpts.hiddenNets || opts.coloringMode != oldOpts.coloringMode)
+        transfersDirty_ = true;
     renderOptions_ = opts;
     invalidateFilterCache();
 
@@ -372,6 +425,8 @@ void NetworkScene::selectEntities(const std::vector<core::StationID>& stationIds
 }
 
 void NetworkScene::rebuildFromActiveLayout() {
+    positionedLineBadgeZoom_.clear();
+    lodFullSyncDirty_ = transfersDirty_ = true;
     ++fullRebuildCount_;
     stationReachHops_.clear();
     stationReachMaxHops_ = 0;
@@ -436,6 +491,7 @@ void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events
     if (!bridge_) return;
     const core::LayoutID activeId = bridge_->activeLayoutId();
 
+    lodFullSyncDirty_ = true;
     bool defaultsChanged = false;
     bool layoutModified = false;
     bool overlayDirty = false;
@@ -499,6 +555,10 @@ void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events
         }
     }
 
+    if (layoutModified || !dirtyStations.empty() || !dirtySections.empty()) {
+        transfersDirty_ = true;
+        positionedLineBadgeZoom_.clear();
+    }
     if (layoutModified) {
         // 布局增删与区间命令会一同到达。原位同步并保留未删除图元及选区。
         const auto* layout = bridge_->activeLayout();
@@ -735,6 +795,7 @@ void NetworkScene::ensureSceneCoversRect(const QRectF& target, double margin) {
 }
 
 void NetworkScene::onSceneSelectionChanged() {
+    lodFullSyncDirty_ = true;
     refreshStationReach();
     refreshControlPointHandles();
     const auto selSt = selectedStationIds();

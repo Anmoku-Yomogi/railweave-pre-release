@@ -34,10 +34,13 @@ public:
     QCheckBox* platformOverlapCheck() const { return platformOverlapCheck_; }
     QCheckBox* showIgnoredCheck() const { return showIgnoredCheck_; }
     std::optional<logic::GlobalConflict> selectedConflict() const;
+    const std::vector<logic::GlobalConflict>& filteredConflicts() const { return filteredConflicts_; }
+    bool selectConflictByKey(const QString& conflictKey);
     bool toggleIgnoreSelected();
     bool openAssistFixForSelected();
 
 signals:
+    void filteredConflictsChanged();
     void jumpToConflictRequested(const QString& trainId,
                                  const QString& sectionId,
                                  const QString& occurrenceId);
@@ -79,6 +82,7 @@ private:
 
     QTableWidget* table_ = nullptr;
     QLabel* summaryLabel_ = nullptr;
+    QLabel* detailLabel_ = nullptr;
     QPushButton* toggleIgnoreBtn_ = nullptr;
     QPushButton* assistFixBtn_ = nullptr;
     QPushButton* clearIgnoredBtn_ = nullptr;

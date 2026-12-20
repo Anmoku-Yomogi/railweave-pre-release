@@ -93,6 +93,8 @@ public:
     QToolButton* capsuleZoomButton() const { return btnCapsuleZoomPct_; }
     QToolButton* capsuleMinimapButton() const { return btnCapsuleMinimap_; }
     MinimapWidget* minimap() const { return minimap_; }
+    QComboBox* buildLineNetCombo() const { return cmbBuildLineNet_; }
+    QComboBox* extendLineNetCombo() const { return cmbExtendLineNet_; }
     QWidget* extendLineBar() const { return extendLineBar_; }
     QAction* importNimbyStationsAction() const { return actImportNimbyStations_; }
     QAction* bindNimbySaveAction() const { return actBindNimbySave_; }
@@ -241,6 +243,8 @@ private:
     QPushButton* btnQuickApplySelected_ = nullptr;
     QLabel* lblQuickSecHint_ = nullptr;
 
+    QComboBox* cmbBuildLineNet_ = nullptr;
+    QComboBox* cmbExtendLineNet_ = nullptr;
     QWidget* buildLineBar_ = nullptr;
     QToolButton* btnBuildAutoRoute_ = nullptr;
     QToolButton* btnBuildStepByStep_ = nullptr;
