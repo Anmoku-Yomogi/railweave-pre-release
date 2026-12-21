@@ -1235,7 +1235,115 @@ void testAutoLayoutLabelsLargeNetworkBenchmarkAndBounds() {
 
 }  // namespace
 
+static void testStationYardCommand() {
+    ProjectSession session;
+    auto& doc = session.mutableDocumentUnchecked();
+    Station hub{"H", "枢纽", "", 1, ""};
+    hub.yard.layers = {{"L", "地面", 0, ""}};
+    hub.yard.tracks = {{"A", "L", "1", "旧", 0, {}}, {"B", "L", "2", "新", 1, {}}};
+    assert(doc.railwayNetwork.addStation(hub).success);
+    for (auto id : {"K1", "K2"}) {
+        auto& train = doc.trains[id];
+        train.id = train.trainNumber = id;
+        train.schedule = {id, {{"a", "H", {}, {}, StopType::Stop, "原文", "A"},
+                               {"b", "H", {}, {}, StopType::Pass, "其他", "B"}}};
+    }
+    const auto refs = collectStationTrackUsages(doc, "H", "A");
+    assert(refs.size() == 2 && refs[0].occurrenceId == "a" && refs[0].stopType == StopType::Stop);
+    const auto original = hub.yard;
+    hub.yard.tracks.erase(hub.yard.tracks.begin());
+    assert(!session.execute(std::make_unique<UpdateStationYardCommand>(hub, TrackReassignments{})).success);
+    assert(doc.railwayNetwork.getStation("H")->yard == original);
+    for (bool clear : {false, true}) {
+        TrackReassignments mapping{{"A", clear ? std::nullopt : std::optional<StationTrackID>("B")}};
+        assert(session.execute(std::make_unique<UpdateStationYardCommand>(hub, mapping)).success);
+        auto verify = [&] {
+            assert(doc.railwayNetwork.getStation("H")->yard == hub.yard);
+            for (const auto& pair : doc.trains) {
+                const auto& r = pair.second.schedule.records;
+                assert(r[0].trackId == mapping.at("A"));
+                assert(r[0].platform == (clear ? "原文" : hub.yard.tracks.front().displayLabel()));
+                assert(r[1].trackId == "B" && r[1].platform == "其他");
+            }
+        };
+        verify();
+        assert(session.undo().success);
+        assert(doc.railwayNetwork.getStation("H")->yard == original);
+        assert(collectStationTrackUsages(doc, "H", "A").size() == 2);
+        for (const auto& pair : doc.trains) assert(pair.second.schedule.records.front().platform == "原文");
+        assert(session.redo().success);
+        verify();
+        assert(session.undo().success);
+    }
+}
+
+void testStationYardSplitRemapping() {
+    for (bool signalBox : {false, true}) {
+        ProjectSession session;
+        const auto layout = session.activeLayoutId();
+        const auto& doc = session.document();
+        const auto& net = doc.railwayNetwork;
+        assert(session.execute(std::make_unique<CreateStationCommand>(
+            Station{"A", "A", "", 5, ""}, layout, Point2D{0, 0})).success);
+        assert(session.execute(std::make_unique<CreateStationCommand>(
+            Station{"B", "B", "", 5, ""}, layout, Point2D{300, 0})).success);
+        assert(session.execute(buildCreateDoubleTrackCommand(
+            doc, "A", "B", RailwayNetwork::kDefaultNetId, "f", "b", "AB",
+            Duration(600), layout), false).success);
+
+        auto yard = [](StationThroatSide side, SectionID f, SectionID b) {
+            StationYardLayout result;
+            result.layers = {{"L", "地面", 0, ""}};
+            result.tracks = {{"T", "L", "1", "正线", 0, {}}};
+            result.tracks.front().capabilities.canTurnback = true;
+            result.attachments = {{f, "L", side, 0}, {b, "L", side, 1}};
+            result.links = {{f, "T", side}, {b, "T", side}};
+            return result;
+        };
+        const auto right = StationThroatSide::Right;
+        const auto left = StationThroatSide::Left;
+        for (const StationID id : {"A", "B"}) {
+            Station st = *net.getStation(id);
+            st.yard = yard(id == "A" ? right : left, "f", "b");
+            assert(session.execute(std::make_unique<ModifyStationCommand>(st), false).success);
+        }
+        auto check = [&](bool split) {
+            const SectionID af = split ? "af" : "f", bf = split ? "fb" : "f";
+            const SectionID ab = split && signalBox ? "ab" : "b";
+            const SectionID bb = split && signalBox ? "bb" : "b";
+            assert(net.getStation("A")->yard == yard(right, af, ab));
+            assert(net.getStation("B")->yard == yard(left, bf, bb));
+            const bool sameNeighbor = !split || signalBox;
+            assert(net.isNodeTransitionAllowed("A", ab, af, true));
+            assert(net.isNodeTransitionAllowed("B", bf, bb, true));
+            assert(net.isNodeTransitionAllowed("A", ab, af, false) == sameNeighbor);
+            assert(net.isNodeTransitionAllowed("B", bf, bb, false) == sameNeighbor);
+            assert((net.getStation("M") != nullptr) == split);
+            assert((net.getSection("f") == nullptr) == split);
+            assert((net.getSection("b") == nullptr) == (split && signalBox));
+            assert(!ProjectValidator::hasBlockingErrors(ProjectValidator::validateAll(doc, false)));
+        };
+        check(false);
+        if (signalBox) {
+            auto cmd = buildSplitSectionsWithSignalBoxCommand(
+                doc, {{"f", "af", "fb"}, {"b", "ab", "bb"}}, "M", "信号场", std::nullopt, layout);
+            assert(cmd.success);
+            assert(session.execute(std::move(cmd.value), false).success);
+        } else {
+            assert(session.execute(buildSplitSectionWithStationCommand(
+                doc, "f", "M", "中间站", Point2D{150, 0}, "af", "fb", layout), false).success);
+        }
+        check(true);
+        assert(session.undo().success);
+        check(false);
+        assert(session.redo().success);
+        check(true);
+    }
+}
+
 int main() {
+    testStationYardSplitRemapping();
+    testStationYardCommand();
     testStationAndMergeCommands();
     testDoubleTrackSplitAndCascadeDelete();
     testMultiLayoutIndependence();

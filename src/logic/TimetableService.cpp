@@ -1,3 +1,5 @@
+#include "logic/StationTrackQuery.h"
+#include <algorithm>
 #include "logic/TimetableService.h"
 
 #include <algorithm>
@@ -1129,6 +1131,33 @@ std::vector<core::ValidationResult> TimetableService::validateTrainTimetable(
         const auto& rec = records[i];
         const bool isFirst = (i == 0);
         const bool isLast = (i + 1 == n);
+
+        if (rec.trackId && !rec.trackId->empty()) {
+            using Severity = core::ValidationSeverity;
+            auto report = [&](Severity severity, const char* code, const char* message) {
+                results.push_back(makeValidation(severity, code, message,
+                    {train.id, rec.occurrenceId, rec.stationId, *rec.trackId}));
+            };
+            const auto* st = doc.railwayNetwork.getStation(rec.stationId);
+            const auto* track = st ? st->yard.findTrack(*rec.trackId) : nullptr;
+            if (!track) {
+                report(Severity::Structural, "SCHEDULE_UNKNOWN_TRACK", "指定股道不存在");
+            } else {
+                if (rec.stopType == core::StopType::Stop && !track->capabilities.canStopPassenger)
+                    report(Severity::Structural, "TRACK_CAPABILITY_NO_STOP", "停站车次不可使用无办客能力的股道");
+                if (rec.stopType == core::StopType::Pass && !track->capabilities.canPassThrough)
+                    report(Severity::BusinessWarning, "TRACK_CAPABILITY_NO_PASS", "股道未启用正线通过能力");
+                if (st->hasStationYard()) {
+                    const auto [in, out] = StationTrackQuery::findAdjacentSectionsForOccurrence(
+                        train.route, rec.occurrenceId);
+                    const auto ids = doc.railwayNetwork.getReachableTracks(
+                        rec.stationId, in, out, false, false, false);
+                    if (std::find(ids.begin(), ids.end(), *rec.trackId) == ids.end())
+                        report(Severity::Structural, "TRACK_UNREACHABLE_FROM_ROUTE",
+                               "股道与进出站区间不连通或违反方向、折返限制");
+                }
+            }
+        }
 
         if (rec.arrivalTime.has_value() && !rec.arrivalTime->isValid()) {
             results.push_back(makeValidation(

@@ -41,6 +41,7 @@ public:
     QSpinBox* lodNearMaxZoomSpin() const { return lodNearMaxZoomSpin_; }
     QSpinBox* lodSignalBoxMinZoomSpin() const { return lodSignalBoxMinZoomSpin_; }
     QCheckBox* lodAutoPromoteJunctionsCheck() const { return lodAutoPromoteJunctionsCheck_; }
+    QTableWidget* nimbyTagRulesTable() const { return nimbyTagRulesTable_; }
     QTableWidget* shortcutTable() const { return shortcutTable_; }
 
 private slots:
@@ -77,6 +78,7 @@ private:
     QSpinBox* lodSignalBoxMinZoomSpin_ = nullptr;
     QCheckBox* lodAutoPromoteJunctionsCheck_ = nullptr;
 
+    QTableWidget* nimbyTagRulesTable_ = nullptr;
     QTableWidget* shortcutTable_ = nullptr;
 };
 

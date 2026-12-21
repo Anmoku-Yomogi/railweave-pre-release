@@ -1,4 +1,7 @@
 #include "app/Commands.h"
+#include "core/Persistence.h"
+#include "gui/StationTrackEditorDialog.h"
+#include "support/gui/StationPlatformAppearanceDialog.h"
 #include "app/TrainCommands.h"
 #include "core/Data.h"
 #include "gui/AppSettings.h"
@@ -32,8 +35,50 @@ using namespace railweave::core;
 using namespace railweave::gui;
 using namespace railweave::logic;
 
+static void testPlatformAppearanceEditor() {
+    using namespace railweave::persistence;
+    QtSessionBridge bridge;
+    Station station{"H", "枢纽", "", 3, ""};
+    station.yard.layers = {{"G", "地面", 0, ""}, {"U", "高架", 1, ""}};
+    station.yard.tracks = {{"1", "G", "1", "到发", 0, {}}, {"2", "G", "2", "到发", 1, {}},
+                           {"3", "U", "3", "正线", 0, {}}};
+    assert(bridge.session().mutableDocumentUnchecked().railwayNetwork.addStation(station).success);
+    StationTrackEditorDialog editor(&bridge, "H");
+    editor.show();
+    assert(editor.platformAppearanceButton()->isVisible());
+    StationPlatformAppearanceDialog dialog(editor.draftStation(), {});
+    assert(dialog.addPlatform({"island", "1/2", "G", StationPlatformKind::Island, {"1","2"}, 0}));
+    assert(!dialog.addPlatform({"wrong", "跨层", "U", StationPlatformKind::Island, {"2","3"}, 1}));
+    assert(dialog.addPlatform({"side", "3", "U", StationPlatformKind::Side, {"3"}, 1}));
+    assert(dialog.movePlatform(-1));
+    assert(dialog.editPlatform("island", {"island", "1/2 站台", "G", StationPlatformKind::Island, {"1","2"}, 1}));
+    assert(dialog.addPlatform({"bay", "港湾", "G", StationPlatformKind::Bay, {"1"}, 2}));
+    assert(dialog.removePlatform("bay"));
+    dialog.accept();
+    assert(dialog.result() == QDialog::Accepted);
+    const auto groups = dialog.appearances();
+    assert(groups.size() == 2 && groups[0].id == "side" && groups[1].name == "1/2 站台");
+    editor.setPlatformAppearances(groups);
+    QApplication::processEvents();
+    assert(editor.localUndo() && editor.draftStation().platformAppearances.empty());
+    assert(editor.localRedo() && editor.draftStation().platformAppearances == groups);
+    assert(editor.commitChanges());
+    const auto& net = bridge.document().railwayNetwork;
+    assert(net.getStation("H")->yard == station.yard);
+    assert(net.getStation("H")->platformAppearances == groups);
+    const auto serialized = ProjectWriter::serializeToString(bridge.document(), 2);
+    assert(serialized.success);
+    const auto loaded = ProjectParser::parseFromString(serialized.value);
+    assert(loaded.success);
+    const auto* restored = loaded.value.document.railwayNetwork.getStation("H");
+    assert(restored && restored->platformAppearances == groups && restored->yard == station.yard);
+    assert(bridge.undo().success && net.getStation("H")->platformAppearances.empty());
+    assert(bridge.redo().success && net.getStation("H")->platformAppearances == groups);
+}
+
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
+    testPlatformAppearanceEditor();
 
     QTemporaryDir settingsDir;
     assert(settingsDir.isValid());
@@ -264,6 +309,23 @@ int main(int argc, char* argv[]) {
         assert(canvas->zoomY() > 2.0 && canvas->zoomX() == 2.0);
         wheel(canvas->width()/2, -120, Qt::ControlModifier);
         assert(canvas->zoomX() < 2.0);
+        for (int page : {0, 2}) {
+            wb->showBottomPage(page);
+            QApplication::processEvents();
+            canvas->setZoomFactors(2.0, 2.0);
+            canvas->setHorizontalScrollOffset(100.0);
+            canvas->setVerticalScrollOffset(80.0);
+            const auto x = canvas->horizontalScrollOffset(), y = canvas->verticalScrollOffset();
+            wheel(canvas->width()/2, 120, Qt::NoModifier);
+            assert(canvas->verticalScrollOffset() < y && canvas->horizontalScrollOffset() == x);
+            wheel(canvas->width()/2, 120, Qt::ShiftModifier);
+            assert(canvas->horizontalScrollOffset() < x);
+            wheel(canvas->width()/2, 120, Qt::AltModifier);
+            assert(canvas->zoomY() > 2.0 && canvas->zoomX() == 2.0);
+            wheel(canvas->width()/2, -120, Qt::ControlModifier);
+            assert(canvas->zoomX() < 2.0);
+        }
+        wb->findChild<QToolButton*>("bottomCollapseBtn")->click();
         canvas->resetZoom();
     }
 

@@ -8,6 +8,10 @@ class SupportExtensionImpl final : public SupportExtension {
 public:
     bool enableTemplateTrainManualUi() const override { return true; }
 
+    bool openStationPlatformAppearanceDialog(
+        const core::Station& station, std::vector<core::StationPlatformAppearance>& appearances,
+        QWidget* parent) override;
+
     void openMeetingAnalysisDialog(
         QtSessionBridge* bridge,
         QWidget* parent,

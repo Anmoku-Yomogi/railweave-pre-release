@@ -34,7 +34,7 @@ QString conflictTypeDisplay(logic::GlobalConflictType type) {
         case logic::GlobalConflictType::IllegalOvertake:
             return QStringLiteral("区间越行");
         case logic::GlobalConflictType::PlatformOverlap:
-            return QStringLiteral("同站台冲突");
+            return QStringLiteral("同股道/站台冲突");
     }
     return QStringLiteral("未知冲突");
 }
@@ -137,7 +137,7 @@ void GlobalConflictPanel::buildUi() {
                               static_cast<int>(logic::GlobalConflictType::HeadwayViolation));
     typeFilterCombo_->addItem(QStringLiteral("区间越行"),
                               static_cast<int>(logic::GlobalConflictType::IllegalOvertake));
-    typeFilterCombo_->addItem(QStringLiteral("同站台冲突"),
+    typeFilterCombo_->addItem(QStringLiteral("同股道/站台冲突"),
                               static_cast<int>(logic::GlobalConflictType::PlatformOverlap));
 
     lineFilterCombo_ = new QComboBox(this);
@@ -146,7 +146,7 @@ void GlobalConflictPanel::buildUi() {
     trainFilterCombo_ = new QComboBox(this);
     trainFilterCombo_->addItem(QStringLiteral("全部车次"), QString());
 
-    platformOverlapCheck_ = new QCheckBox(QStringLiteral("检测站台重叠"), this);
+    platformOverlapCheck_ = new QCheckBox(QStringLiteral("检测股道/站台重叠"), this);
     showIgnoredCheck_ = new QCheckBox(QStringLiteral("显示已忽略"), this);
     scanNowBtn_ = new QPushButton(QStringLiteral("立即全网扫描"), this);
 

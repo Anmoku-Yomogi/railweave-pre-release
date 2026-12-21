@@ -387,6 +387,83 @@ OperationResult<void> writeAtomicFile(const std::string& targetPath,
     return OperationResult<void>::ok();
 }
 
+// 向量保留原始顺序（含 order 相同的项），避免 Free 版重排站台分组。
+void writeStationYard(JsonObject& obj, const Station& st) {
+    const auto& y = st.yard;
+    if (y.isConfigured() || !y.layers.empty() || !y.attachments.empty() || !y.links.empty()) {
+        JsonArray layers, tracks, attachments, links;
+        for (const auto& l : y.layers)
+            layers.emplace_back(JsonObject{{"id", l.id}, {"name", l.name}, {"order", l.order}, {"notes", l.notes}});
+        for (const auto& t : y.tracks) {
+            const auto& c = t.capabilities;
+            JsonObject caps{{"canStopPassenger", c.canStopPassenger}, {"canPassThrough", c.canPassThrough},
+                            {"canTurnback", c.canTurnback}, {"canStoreTrain", c.canStoreTrain}};
+            tracks.emplace_back(JsonObject{{"id", t.id}, {"layerId", t.layerId}, {"code", t.code},
+                {"name", t.name}, {"order", t.order}, {"capabilities", std::move(caps)},
+                {"direction", static_cast<int>(t.direction)}, {"endKind", static_cast<int>(t.endKind)}});
+        }
+        for (const auto& a : y.attachments)
+            attachments.emplace_back(JsonObject{{"sectionId", a.sectionId}, {"layerId", a.layerId},
+                {"side", static_cast<int>(a.side)}, {"order", a.order}});
+        for (const auto& l : y.links)
+            links.emplace_back(JsonObject{{"sectionId", l.sectionId}, {"trackId", l.trackId},
+                {"side", static_cast<int>(l.side)}});
+        obj["yard"] = JsonObject{{"layers", std::move(layers)}, {"tracks", std::move(tracks)},
+            {"attachments", std::move(attachments)}, {"links", std::move(links)}};
+    }
+    if (!st.platformAppearances.empty()) {
+        JsonArray platforms;
+        for (const auto& p : st.platformAppearances)
+            platforms.emplace_back(JsonObject{{"id", p.id}, {"name", p.name}, {"layerId", p.layerId},
+                {"kind", static_cast<int>(p.kind)}, {"trackIds", stringVecToJson(p.trackIds)}, {"order", p.order}});
+        obj["platformAppearances"] = std::move(platforms);
+    }
+}
+
+void readStationYard(const JsonValue& obj, Station& st) {
+    auto array = [](const JsonValue& parent, const char* key) -> const JsonArray& {
+        static const JsonArray empty;
+        auto* v = parent.find(key);
+        return v && v->isArray() ? v->asArray() : empty;
+    };
+    auto number = [](const JsonValue& item, const char* key, int fallback = 0) {
+        auto* v = item.find(key);
+        return v && v->isInt() ? static_cast<int>(v->asInt()) : fallback;
+    };
+    if (const auto* y = obj.find("yard"); y && y->isObject()) {
+        for (const auto& l : array(*y, "layers"))
+            st.yard.layers.push_back({getString(l, "id"), getString(l, "name"), number(l, "order"), getString(l, "notes")});
+        for (const auto& t : array(*y, "tracks")) {
+            StationTrack track;
+            track.id = getString(t, "id");
+            track.layerId = getString(t, "layerId");
+            track.code = getString(t, "code");
+            track.name = getString(t, "name");
+            track.order = number(t, "order");
+            track.direction = static_cast<StationTrackDirection>(number(t, "direction"));
+            track.endKind = static_cast<StationTrackEndKind>(number(t, "endKind"));
+            if (auto* c = t.find("capabilities"); c && c->isObject()) {
+                auto flag = [&](const char* key, bool fallback = false) {
+                    auto* v = c->find(key);
+                    return v && v->isBool() ? v->asBool() : fallback;
+                };
+                track.capabilities = {flag("canStopPassenger", true), flag("canPassThrough"),
+                                      flag("canTurnback"), flag("canStoreTrain")};
+            }
+            st.yard.tracks.push_back(std::move(track));
+        }
+        for (const auto& a : array(*y, "attachments"))
+            st.yard.attachments.push_back({getString(a, "sectionId"), getString(a, "layerId"),
+                static_cast<StationThroatSide>(number(a, "side")), number(a, "order")});
+        for (const auto& l : array(*y, "links"))
+            st.yard.links.push_back({getString(l, "sectionId"), getString(l, "trackId"),
+                static_cast<StationThroatSide>(number(l, "side"))});
+    }
+    for (const auto& p : array(obj, "platformAppearances"))
+        st.platformAppearances.push_back({getString(p, "id"), getString(p, "name"), getString(p, "layerId"),
+            static_cast<StationPlatformKind>(number(p, "kind", 1)), jsonToStringVec(p.find("trackIds")), number(p, "order")});
+}
+
 }  // namespace
 
 // ============================================================================
@@ -429,6 +506,7 @@ JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
         o["level"] = JsonValue(static_cast<int64_t>(st.level));
         o["notes"] = JsonValue(st.notes);
         o["kind"] = JsonValue(stationKindToString(st.kind));
+        writeStationYard(o, st);
         if (!st.forbiddenTransitions.empty()) {
             std::vector<SectionTransition> sortedTrans = st.forbiddenTransitions;
             std::sort(sortedTrans.begin(), sortedTrans.end(),
@@ -599,6 +677,7 @@ JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
                 rec.departureTime ? JsonValue(rec.departureTime->seconds) : JsonValue(nullptr);
             ro["stopType"] = JsonValue(stopTypeToString(rec.stopType));
             ro["platform"] = JsonValue(rec.platform);
+            if (rec.trackId && !rec.trackId->empty()) ro["trackId"] = *rec.trackId;
             recsArr.push_back(JsonValue(std::move(ro)));
         }
         schedObj["records"] = JsonValue(std::move(recsArr));
@@ -910,6 +989,7 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
                 st.level = static_cast<int>(lvl->asInt());
             }
             st.notes = getString(item, "notes");
+            readStationYard(item, st);
             if (const auto* kVal = item.find("kind"); kVal && kVal->isString()) {
                 StationKind kind = StationKind::Station;
                 if (!stringToStationKind(kVal->asString(), kind)) {
@@ -1120,6 +1200,7 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
                         }
                         rec.stopType = st;
                         rec.platform = getString(rItem, "platform");
+                        if (auto id = getString(rItem, "trackId"); !id.empty()) rec.trackId = id;
                         tr.schedule.records.push_back(std::move(rec));
                     }
                 }

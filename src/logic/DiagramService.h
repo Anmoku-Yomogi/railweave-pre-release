@@ -115,6 +115,7 @@ struct AxisTimetableCell {
     core::StopType stopType = core::StopType::None;
     std::string platform;
     core::OccurrenceID occurrenceId;
+    std::optional<core::StationTrackID> trackId;
 };
 
 /// 列车连续在轴区段及进/出轴外线起终点摘要（支持环线/折返多次进出纵轴）。
@@ -166,6 +167,7 @@ struct StationStopRule {
     std::optional<int64_t> overrideRunTimeSeconds;  ///< 行 i(>=1) 覆盖第 i-1 跳（上一站->本站）运行时分（秒）
     std::string platform;
     bool lockExistingTimes = false;                 ///< true 时保留该站已有时刻，不被重算覆盖
+    std::optional<core::StationTrackID> trackId = std::nullopt;
 };
 
 /// 列车自定义排图参数计划。

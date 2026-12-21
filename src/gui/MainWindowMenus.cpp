@@ -1,4 +1,5 @@
 #include "gui/MainWindow.h"
+#include "gui/TrainNumberRangeDialog.h"
 
 #include "app/Commands.h"
 #include "app/LayoutFormatter.h"
@@ -17,6 +18,8 @@
 #include <QContextMenuEvent>
 #include <QFrame>
 #include <QGraphicsItem>
+#include <QInputDialog>
+#include <QMessageBox>
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
@@ -297,6 +300,30 @@ void MainWindow::setupActionsMenusAndBars() {
     QMenu* manageMenu = menuBar()->addMenu(QStringLiteral("管理(&M)"));
     manageMenu->addAction(IconFactory::make(IconId::DrawerStations), QStringLiteral("车站管理"),
                           this, [this]() { openSecondaryDrawer(DrawerPage::Stations); });
+    manageMenu->addAction(tr("站内股道管理..."), this, [this]() {
+        const auto& network = bridge_->document().railwayNetwork;
+        const auto selected = scene_->selectedStationIds();
+        if (selected.size() == 1) {
+            const auto* station = network.getStation(selected.front());
+            if (station && !station->isSignalBox()) {
+                openSignalBoxEditor(station->id);
+                return;
+            }
+        }
+        QMap<QString, core::StationID> choices;
+        for (const auto& [id, station] : network.stations()) {
+            if (!station.isSignalBox())
+                choices.insert(QString::fromStdString(station.name + "  [" + id + "]"), id);
+        }
+        if (choices.isEmpty()) {
+            QMessageBox::information(this, tr("站内股道管理"), tr("请先创建普通车站。"));
+            return;
+        }
+        bool ok = false;
+        const auto choice = QInputDialog::getItem(this, tr("站内股道管理"), tr("选择车站"),
+                                                   choices.keys(), 0, false, &ok);
+        if (ok) openSignalBoxEditor(choices.value(choice));
+    });
     manageMenu->addAction(IconFactory::make(IconId::DrawerSections), QStringLiteral("区间管理"),
                           this, [this]() { openSecondaryDrawer(DrawerPage::Sections); });
     manageMenu->addAction(IconFactory::make(IconId::DrawerLines), QStringLiteral("逻辑线路管理"),
@@ -331,6 +358,10 @@ void MainWindow::setupActionsMenusAndBars() {
     manageMenu->addAction(IconFactory::make(IconId::DrawerTrainTypes),
                           QStringLiteral("列车种别管理"), this,
                           [this]() { openSecondaryDrawer(DrawerPage::TrainTypes); });
+    manageMenu->addAction(QStringLiteral("车次号段管理..."), this, [this] {
+        TrainNumberRangeDialog dialog(bridge_, this);
+        dialog.exec();
+    });
     manageMenu->addAction(IconFactory::make(IconId::DrawerTrains),
                           QStringLiteral("列车与时刻表管理"), this,
                           [this]() { openSecondaryDrawer(DrawerPage::Trains); });

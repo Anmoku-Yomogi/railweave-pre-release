@@ -700,9 +700,24 @@ void NimbySaveTimetableImporter::appendImportCommands(
             typeId = doc.trainTypes.begin()->first;
         }
 
-        appendPlannedLineTrainCommands(
-            item, typeId, options, trainAlloc, macro, &createdTemplates, &createdDispatched,
-            {}, numberingPlan);
+        std::vector<Train> templates, runs;
+        buildPlannedLineTrains(item, typeId, options, trainAlloc, templates, runs,
+                               {}, {}, {}, numberingPlan);
+        // 排班展开保留模板的记录顺序和站台文本，首次导入还需继承真实股道引用。
+        std::unordered_map<TrainID, const Schedule*> schedules;
+        for (const auto& tpl : templates) schedules.emplace(tpl.id, &tpl.schedule);
+        for (auto& run : runs) {
+            if (!run.baseTrainId) continue;
+            const auto& source = schedules.at(*run.baseTrainId)->records;
+            for (std::size_t i = 0; i < run.schedule.records.size(); ++i)
+                run.schedule.records[i].trackId = source.at(i).trackId;
+        }
+        createdTemplates += static_cast<int>(templates.size());
+        createdDispatched += static_cast<int>(runs.size());
+        for (auto& tpl : templates)
+            macro.addCommand(std::make_unique<CreateTrainCommand>(std::move(tpl)));
+        for (auto& run : runs)
+            macro.addCommand(std::make_unique<CreateTrainCommand>(std::move(run)));
     }
 
     if (outTrainTypesCreated) *outTrainTypesCreated = createdTypes;

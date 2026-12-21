@@ -2238,6 +2238,242 @@ void indexPhysicalSegments(const TrackCsrGraph& g,
     }
 }
 
+using YardSide = StationThroatSide;
+using YardBoundary = std::map<std::pair<int, SectionNetID>, std::vector<int>>;
+
+void planStationYard(int owner, NimbyPlannedStation& station,
+                     const TrackCsrGraph& g, const std::vector<NimbyRawTrackNode>& tracks,
+                     const std::vector<int>& cells, const YardBoundary& boundary,
+                     const std::map<std::pair<int, SectionNetID>, std::size_t>& legs,
+                     NimbyImportPlan& plan) {
+    auto node = [&](int u) -> const auto& { return tracks[g.filteredToOrig[u]]; };
+    struct Platform {
+        std::vector<int> nodes;
+        std::string code;
+        int left = -1, right = -1;
+    };
+    std::map<int, std::map<int, std::vector<int>>> rawLevels;
+    for (int u : g.stationPlatNodes[owner]) {
+        if (g.isTruePlatform[u])
+            rawLevels[node(u).levelCode][node(u).platformIndex].push_back(u);
+    }
+    if (rawLevels.empty()) return;
+    std::map<int, std::vector<Platform>> levels;
+    for (const auto& [level, buckets] : rawLevels) {
+        auto& out = levels[level];
+        std::set<int> usedCodes;
+        for (const auto& [index, _] : buckets) usedCodes.insert(index + 1);
+        int nextFree = 1;
+        auto allocCode = [&]() {
+            while (usedCodes.count(nextFree)) ++nextFree;
+            usedCodes.insert(nextFree);
+            return std::to_string(nextFree++);
+        };
+        for (const auto& [index, nodes] : buckets) {
+            std::unordered_set<int> nodeSet(nodes.begin(), nodes.end());
+            std::unordered_set<int> seen;
+            int compIdx = 0;
+            for (int start : nodes) {
+                if (!seen.insert(start).second) continue;
+                Platform p;
+                p.code = compIdx++ == 0 ? std::to_string(index + 1) : allocCode();
+                std::deque<int> q{start};
+                while (!q.empty()) {
+                    const int u = q.front();
+                    q.pop_front();
+                    p.nodes.push_back(u);
+                    for (int s = u * 2; s < u * 2 + 2; ++s) {
+                        for (int i = g.portHead[s]; i < g.portHead[s + 1]; ++i) {
+                            const int v = g.portCsr[i].toState / 2;
+                            if (nodeSet.count(v) && seen.insert(v).second) q.push_back(v);
+                        }
+                    }
+                }
+                out.push_back(std::move(p));
+            }
+        }
+    }
+    auto& yard = station.yard;
+    const auto elevated = std::count_if(levels.begin(), levels.end(),
+        [](const auto& l) { return l.first > 0 && l.first < 200; });
+    const auto underground = std::distance(levels.lower_bound(200), levels.end());
+    std::map<int, Point2D> axes;
+    std::map<int, StationLayerID> layerIds;
+    // 每个出站端口对应股道的一端。倒向追踪各走廊边界，与从站台向外搜索等价。
+    using End = std::pair<std::size_t, YardSide>;
+    std::map<int, End> ports;
+    auto delta = [&](int a, int b) {
+        return Point2D{node(b).mercatorX - node(a).mercatorX,
+                       node(b).mercatorY - node(a).mercatorY};
+    };
+    auto dot = [](Point2D a, Point2D b) { return a.x * b.x + a.y * b.y; };
+    for (auto& [level, platforms] : levels) {
+        const auto layerId = "nimby_layer_" + std::to_string(level);
+        std::string name = "地面层";
+        if (level >= 200)
+            name = underground == 1 ? "地下层" : "地下 B" + std::to_string(level - 199);
+        else if (level > 0)
+            name = elevated == 1 ? "高架层" : "高架 L" + std::to_string(level);
+        layerIds[level] = layerId;
+        yard.layers.push_back({layerId, name, static_cast<int>(yard.layers.size()), {}});
+
+        // 用二倍角平均无向轴，避免接近竖直的平行股道因端点编号相反而抵消。
+        double xx = 0, xy = 0;
+        for (auto& p : platforms) {
+            double longest = -1;
+            for (int a : p.nodes) for (int b : p.nodes) {
+                const auto d = delta(a, b);
+                const auto length2 = dot(d, d);
+                if (length2 > longest) {
+                    longest = length2;
+                    p.left = a;
+                    p.right = b;
+                }
+            }
+            if (longest > 0) {
+                const auto d = delta(p.left, p.right);
+                xx += (d.x * d.x - d.y * d.y) / longest;
+                xy += 2 * d.x * d.y / longest;
+            } else if (p.nodes.size() == 1) {
+                const int u = p.nodes.front();
+                for (int s = u * 2; s < u * 2 + 2; ++s) {
+                    for (int i = g.portHead[s]; i < g.portHead[s + 1]; ++i) {
+                        if (g.portCsr[i].isBranch) continue;
+                        const auto d = delta(u, g.portCsr[i].toState / 2);
+                        const auto len2 = dot(d, d);
+                        if (len2 > 0) {
+                            xx += (d.x * d.x - d.y * d.y) / len2;
+                            xy += 2 * d.x * d.y / len2;
+                        }
+                    }
+                }
+            }
+        }
+        const auto angle = std::atan2(xy, xx) / 2;
+        Point2D axis{std::cos(angle), std::sin(angle)};
+        if (std::abs(axis.x) <= 1e-6 && axis.y < 0) axis = {-axis.x, -axis.y};
+        axes[level] = axis;
+        for (auto& p : platforms) {
+            if (dot(delta(p.left, p.right), axis) < 0) std::swap(p.left, p.right);
+            StationTrack track;
+            track.order = static_cast<int>(yard.tracks.size());
+            track.layerId = layerId;
+            track.code = p.code;
+            track.id = "nimby_trk_" + std::to_string(level) + "_" + track.code;
+            track.name = track.code + "号股道";
+            bool left = false, right = false;
+            for (int u : p.nodes) {
+                plan.corridorIndex.stationRawTrackToYardTrackId[
+                    NimbyTrackCorridorIndex::yardTrackKey(station.targetStationId, node(u).trackId)] =
+                        track.id;
+                for (int s = u * 2; s < u * 2 + 2; ++s) {
+                    bool internal = false;
+                    Point2D direction{};
+                    for (int i = g.portHead[s]; i < g.portHead[s+1]; ++i) {
+                        const int v = g.portCsr[i].toState / 2;
+                        if (std::find(p.nodes.begin(), p.nodes.end(), v) != p.nodes.end())
+                            internal = true;
+                        else if (!g.portCsr[i].isBranch || dot(direction, direction) == 0)
+                            direction = delta(u, v);
+                    }
+                    if (internal || g.portHead[s] == g.portHead[s+1]) continue;
+                    const bool isLeft = p.left != p.right && (u == p.left || u == p.right)
+                        ? u == p.left : dot(direction, axis) < 0;
+                    ports[s] = {yard.tracks.size(), isLeft ? YardSide::Left : YardSide::Right};
+                    if (isLeft) left = true;
+                    else right = true;
+                }
+            }
+            if (left != right)
+                track.endKind = left ? StationTrackEndKind::DeadEndRight : StationTrackEndKind::DeadEndLeft;
+            track.capabilities.canTurnback = true;
+            track.capabilities.canPassThrough = left && right;
+            yard.tracks.push_back(std::move(track));
+        }
+    }
+
+    // 只沿相对端口前进，遇到本站真实站台就停止。未经过站台即抵达另一边界的是通过线。
+    std::map<int, std::set<std::size_t>> exits;
+    for (const auto& [leg, states] : boundary) {
+        const auto it = legs.find(leg);
+        if (it != legs.end())
+            for (int s : states) exits[s].insert(it->second);
+    }
+    // 每个入口状态只访问一次，分别从两端统计不经站台能到达的独立出口数。
+    std::map<std::pair<std::size_t, std::size_t>, int> bypassExits;
+    for (const auto& [leg, edgeIndex] : legs) {
+        const auto& edge = plan.plannedSections[edgeIndex];
+        std::set<End> ends;
+        std::deque<int> queue;
+        if (auto b = boundary.find(leg); b != boundary.end())
+            queue.assign(b->second.begin(), b->second.end());
+        std::unordered_set<int> visited;
+        while (!queue.empty()) {
+            const int s = queue.front();
+            queue.pop_front();
+            if (!visited.insert(s).second) continue;
+            if (g.isTruePlatform[s/2]) {
+                if (auto it = ports.find(s); it != ports.end()) ends.insert(it->second);
+                continue;
+            }
+            const int out = s ^ 1;
+            if (auto it = exits.find(out); it != exits.end())
+                for (auto other : it->second)
+                    if (edgeIndex != other) ++bypassExits[{edgeIndex, other}];
+            for (int i = g.portHead[out]; i < g.portHead[out+1]; ++i) {
+                const int next = g.portCsr[i].toState;
+                if (cells[next/2] == owner) queue.push_back(next);
+            }
+        }
+
+        auto& throat = yard.throats[edgeIndex];
+        int level = levels.begin()->first;
+        int best = std::numeric_limits<int>::max();
+        for (const auto& [code, id] : layerIds) {
+            if (!ends.empty() && std::none_of(ends.begin(), ends.end(),
+                [&](const End& e) { return yard.tracks[e.first].layerId == id; })) continue;
+            const int distance = std::abs(code - edge.representativeLevelCode);
+            if (distance < best) { best = distance; level = code; }
+        }
+        throat.layerId = layerIds.at(level);
+        int votes = 0;
+        for (const auto& end : ends)
+            votes += end.second == YardSide::Left ? -1 : 1;
+        if (ends.empty()) {
+            if (auto b = boundary.find(leg); b != boundary.end() && !b->second.empty()) {
+                const int state = b->second.front();
+                const auto& n = node(state / 2);
+                Point2D direction{n.mercatorX - g.stCenterMx[owner], n.mercatorY - g.stCenterMy[owner]};
+                for (int i = g.portHead[state]; i < g.portHead[state+1]; ++i) {
+                    const int v = g.portCsr[i].toState / 2;
+                    if (cells[v] == leg.first) {
+                        direction = delta(state / 2, v);
+                        break;
+                    }
+                }
+                votes = dot(direction, axes.at(level)) < 0 ? -1 : 1;
+            }
+        }
+        throat.side = votes < 0 ? YardSide::Left : YardSide::Right;
+        for (const auto& [idx, side] : ends) {
+            const auto& track = yard.tracks[idx];
+            if (side == throat.side)
+                throat.trackIds.push_back(track.id);
+            else
+                throat.oppositeTrackIds.push_back(track.id);
+        }
+    }
+    for (const auto& [pair, count] : bypassExits) {
+        const auto [a, b] = pair;
+        if (a >= b) continue;
+        const auto reverse = bypassExits.find({b, a});
+        const int tracks = std::min({count, reverse == bypassExits.end() ? 1 : reverse->second,
+                                     plan.plannedSections[a].physicalTrackCount,
+                                     plan.plannedSections[b].physicalTrackCount});
+        yard.bypasses.push_back({a, b, tracks});
+    }
+}
+
 void buildPlannedSectionEdgesAndInterlocking(
     const ProjectDocument& doc,
     const std::vector<NimbyRawTrackNode>& trackNodes,
@@ -2902,13 +3138,41 @@ void buildPlannedSectionEdgesAndInterlocking(
         }
         for (int owner = 0; owner < static_cast<int>(nStations); ++owner) {
             auto it = ownerLegNets.find(owner);
-            if (it == ownerLegNets.end() || it->second.size() < 3) continue;
+            if (it == ownerLegNets.end()) continue;
             auto station = stationById.find(activeEntities[static_cast<std::size_t>(owner)].targetId);
             if (station == stationById.end()) continue;
             std::vector<int> legs;
-            for (const auto& [leg, _] : it->second) legs.push_back(leg);
+            std::size_t totalNetLegs = 0;
+            for (const auto& [leg, nets] : it->second) {
+                legs.push_back(leg);
+                totalNetLegs += std::set<SectionNetID>(nets.begin(), nets.end()).size();
+            }
+            if (totalNetLegs < 3) continue;
             std::sort(legs.begin(), legs.end());
             infer(owner, legs, *station->second);
+        }
+
+        if (options.importStationYards) {
+            using Leg = std::pair<int, SectionNetID>;
+            std::vector<std::map<Leg, std::size_t>> legs(nStations);
+            std::unordered_map<StationID, int> owners;
+            for (std::size_t i = 0; i < nStations; ++i)
+                owners[activeEntities[i].targetId] = static_cast<int>(i);
+            for (const auto& sb : pass2.rawSbList)
+                owners[activeEntities[sb.entityIdx].targetId] = sb.sbOwner;
+            for (std::size_t i = 0; i < plan.plannedSections.size(); ++i) {
+                const auto& edge = plan.plannedSections[i];
+                const auto a = owners.at(edge.stationAId), b = owners.at(edge.stationBId);
+                if (a < static_cast<int>(nStations)) legs[a][{b, edge.targetNetId}] = i;
+                if (b < static_cast<int>(nStations)) legs[b][{a, edge.targetNetId}] = i;
+            }
+            for (std::size_t i = 0; i < nStations; ++i) {
+                auto& station = *stationById.at(activeEntities[i].targetId);
+                if (station.targetKind == StationKind::SignalBox) continue;
+                planStationYard(static_cast<int>(i), station, g, trackNodes, pass2.cellOwner,
+                                nodeNetBoundaryEntries[static_cast<int>(i)], legs[i], plan);
+                if (station.alreadyExists) station.yard = {};
+            }
         }
 
         plan.plannedSignalBoxes.reserve(pass2.rawSbList.size());
@@ -3001,6 +3265,7 @@ void NimbyTrackVoronoiBuilder::rebuildPlannedSections(
     plan.plannedSignalBoxCount = 0;
     plan.plannedForbiddenTransitionPairCount = 0;
     for (auto& item : plan.items) {
+        item.yard = {};
         item.forbiddenLegPairs.clear();
         item.forbiddenNetLegTransitions.clear();
     }
@@ -3054,7 +3319,7 @@ void NimbyTrackVoronoiBuilder::rebuildPlannedSections(
     }
 
     const std::size_t nStations = activeEntities.size();
-    if (nStations < 2) {
+    if (nStations == 0 || (nStations < 2 && !options.importStationYards)) {
         return;
     }
 

@@ -1,3 +1,5 @@
+#include "gui/TrackPickerDialog.h"
+#include <QMenu>
 #include "gui/SchedulingWorkbench.h"
 
 #include "app/TrainCommands.h"
@@ -261,7 +263,7 @@ void SchedulingWorkbench::onCanvasStationClicked(const QString& stationId) {
     }
     if (stationTimetablePage_ && !sid.empty()) {
         stationTimetablePage_->selectStation(sid);
-        showBottomPage(1);
+        showEditorPage(2);
         emit statusHintChanged(
             QStringLiteral("已切换至车站 %1 的单站时刻表").arg(stationDisplayName(sid)),
             false);
@@ -359,7 +361,65 @@ void SchedulingWorkbench::onCanvasNodeTimeDragged(const QString& trainIdQ,
         false);
 }
 
+bool SchedulingWorkbench::assignAxisCellTrack(const core::TrainID& tid, const core::OccurrenceID& occ,
+                                               std::optional<core::StationTrackID> id) {
+    return commitAxisTrack(tid, occ, id, {});
+}
+
+bool SchedulingWorkbench::commitAxisTrack(const core::TrainID& tid, const core::OccurrenceID& occ,
+                                          std::optional<core::StationTrackID> id, const std::string& legacy) {
+    if (!bridge_) return false;
+    const auto& doc = bridge_->document();
+    const auto it = doc.trains.find(tid);
+    if (it == doc.trains.end()) return false;
+    if (it->second.syncWithBase) {
+        emit statusHintChanged(QStringLiteral("此车次随基底同步，请编辑基底车次"), true);
+        return false;
+    }
+    auto schedule = it->second.schedule;
+    for (auto& rec : schedule.records) {
+        if (rec.occurrenceId != occ) continue;
+        if (!TrackPickerDialog::assign(doc, tid, rec, id)) return false;
+        if (!id && !doc.railwayNetwork.getStation(rec.stationId)->hasStationYard()) rec.platform = legacy;
+        const auto result = bridge_->execute(std::make_unique<app::ModifyScheduleCommand>(
+            tid, std::move(schedule), "编辑线路时刻表股道"), false);
+        if (!result.success) emit statusHintChanged(QtSessionBridge::toQString(result.errorMessage), true);
+        return result.success;
+    }
+    return false;
+}
+
+void SchedulingWorkbench::onAxisTrackMenu(const QPoint& pos) {
+    const auto index = axisTimetableTable_->indexAt(pos);
+    if (!bridge_ || !index.isValid() || index.data(Qt::UserRole + 2).toBool()) return;
+    const auto trainText = index.data(Qt::UserRole).toString();
+    const auto occText = index.data(Qt::UserRole + 1).toString();
+    if (occText.isEmpty()) return;
+    const auto tid = trainText.toStdString();
+    const auto& doc = bridge_->document();
+    const auto it = doc.trains.find(tid);
+    if (it == doc.trains.end()) return;
+    for (auto rec : it->second.schedule.records) {
+        if (rec.occurrenceId != occText.toStdString() || rec.stopType == core::StopType::None) continue;
+        const bool synced = it->second.syncWithBase;
+        QMenu menu(axisTimetableTable_);
+        auto* pick = menu.addAction(QStringLiteral("选择停靠股道..."));
+        auto* open = menu.addAction(QStringLiteral("打开完整时刻表编辑器..."));
+        auto* chosen = menu.exec(axisTimetableTable_->viewport()->mapToGlobal(pos));
+        if (chosen == open) emit openTimetableDialogRequested(trainText, occText);
+        if (chosen == pick) {
+            if (synced) emit statusHintChanged(QStringLiteral("此车次随基底同步，请编辑基底车次"), true);
+            else if (TrackPickerDialog::pick(doc, tid, rec, this))
+                commitAxisTrack(tid, rec.occurrenceId, rec.trackId, rec.platform);
+        }
+        return;
+    }
+}
+
 void SchedulingWorkbench::populateAxisTimetableTable() {
+    axisTimetableTable_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(axisTimetableTable_, &QTableWidget::customContextMenuRequested, this,
+            &SchedulingWorkbench::onAxisTrackMenu, Qt::UniqueConnection);
     ScopedBoolGuard guard(populating_);
     const auto& rows = displayData_.stationRows;
     const auto& cols = displayData_.timetableColumns;
@@ -603,6 +663,15 @@ void SchedulingWorkbench::populateAxisTimetableTable() {
                 item->setToolTip(r < col.cells.size() && col.cells[r].stopType == core::StopType::Stop
                                      ? fullTip + QStringLiteral("\n双击编辑到发时刻")
                                      : fullTip);
+                if (bridge_ && r < col.cells.size() && col.cells[r].stopType != core::StopType::None) {
+                    const auto* st = bridge_->document().railwayNetwork.getStation(stRow.stationId);
+                    core::ScheduleRecord rec;
+                    rec.platform = col.cells[r].platform;
+                    rec.trackId = col.cells[r].trackId;
+                    auto label = logic::StationTrackQuery::resolveTrackDisplayLabel(st, rec);
+                    item->setToolTip(item->toolTip() + QStringLiteral("\n股道：%1\n右键选择停靠股道")
+                        .arg(label.empty() ? QStringLiteral("未指定") : QString::fromStdString(label)));
+                }
             }
             item->setFont(current ? activeTimeFont : timeFont);
             axisTimetableTable_->setItem(vr, static_cast<int>(c), item);

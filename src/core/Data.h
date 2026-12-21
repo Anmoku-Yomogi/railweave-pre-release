@@ -15,6 +15,9 @@ namespace railweave::core {
 // ============================================================================
 
 using StationID = std::string;
+using StationLayerID = std::string;
+using StationTrackID = std::string;
+using StationPlatformID = std::string;
 using SectionID = std::string;
 using SectionNetID = std::string;
 using LineID = std::string;
@@ -165,6 +168,132 @@ struct SectionTransition {
 // 三、路网拓扑域
 // ============================================================================
 
+enum class StationTrackDirection { Bidirectional = 0, LeftToRight = 1, RightToLeft = 2 };
+enum class StationTrackEndKind { Through = 0, DeadEndLeft = 1, DeadEndRight = 2 };
+enum class StationThroatSide { Left = 0, Right = 1 };
+enum class StationPlatformKind { Side = 0, Island = 1, Bay = 2 };
+
+struct StationTrackCapabilities {
+    bool canStopPassenger = true;
+    bool canPassThrough = false;
+    bool canTurnback = false;
+    bool canStoreTrain = false;
+
+    bool operator==(const StationTrackCapabilities& other) const {
+        return canStopPassenger == other.canStopPassenger &&
+               canPassThrough == other.canPassThrough &&
+               canTurnback == other.canTurnback &&
+               canStoreTrain == other.canStoreTrain;
+    }
+    bool operator!=(const StationTrackCapabilities& other) const { return !(*this == other); }
+};
+
+struct StationTrackLayer {
+    StationLayerID id;
+    std::string name;
+    int order = 0;
+    std::string notes;
+
+    bool operator==(const StationTrackLayer& other) const {
+        return id == other.id &&
+               name == other.name &&
+               order == other.order &&
+               notes == other.notes;
+    }
+    bool operator!=(const StationTrackLayer& other) const { return !(*this == other); }
+};
+
+struct StationTrack {
+    StationTrackID id;
+    StationLayerID layerId;
+    std::string code;
+    std::string name;
+    int order = 0;
+    StationTrackCapabilities capabilities;
+    StationTrackDirection direction = StationTrackDirection::Bidirectional;
+    StationTrackEndKind endKind = StationTrackEndKind::Through;
+
+    bool supportsSide(StationThroatSide side) const;
+    std::string displayLabel() const;
+    bool operator==(const StationTrack& other) const {
+        return id == other.id &&
+               layerId == other.layerId &&
+               code == other.code &&
+               name == other.name &&
+               order == other.order &&
+               capabilities == other.capabilities &&
+               direction == other.direction &&
+               endKind == other.endKind;
+    }
+    bool operator!=(const StationTrack& other) const { return !(*this == other); }
+};
+
+struct StationThroatAttachment {
+    SectionID sectionId;
+    StationLayerID layerId;
+    StationThroatSide side = StationThroatSide::Left;
+    int order = 0;
+
+    bool operator==(const StationThroatAttachment& other) const {
+        return sectionId == other.sectionId &&
+               layerId == other.layerId &&
+               side == other.side &&
+               order == other.order;
+    }
+    bool operator!=(const StationThroatAttachment& other) const { return !(*this == other); }
+};
+
+struct StationThroatLink {
+    SectionID sectionId;
+    StationTrackID trackId;
+    StationThroatSide side = StationThroatSide::Left;
+
+    bool operator==(const StationThroatLink& other) const {
+        return sectionId == other.sectionId &&
+               trackId == other.trackId &&
+               side == other.side;
+    }
+    bool operator!=(const StationThroatLink& other) const { return !(*this == other); }
+};
+
+struct StationYardLayout {
+    std::vector<StationTrackLayer> layers;
+    std::vector<StationTrack> tracks;
+    std::vector<StationThroatAttachment> attachments;
+    std::vector<StationThroatLink> links;
+
+    bool isConfigured() const { return !tracks.empty(); }
+    const StationTrackLayer* findLayer(const StationLayerID& id) const;
+    const StationTrack* findTrack(const StationTrackID& id) const;
+    std::optional<StationTrackID> suggestUniqueTrackMatch(const std::string& legacyPlatformText) const;
+    bool operator==(const StationYardLayout& other) const {
+        return layers == other.layers &&
+               tracks == other.tracks &&
+               attachments == other.attachments &&
+               links == other.links;
+    }
+    bool operator!=(const StationYardLayout& other) const { return !(*this == other); }
+};
+
+struct StationPlatformAppearance {
+    StationPlatformID id;
+    std::string name;
+    StationLayerID layerId;
+    StationPlatformKind kind = StationPlatformKind::Island;
+    std::vector<StationTrackID> trackIds;
+    int order = 0;
+
+    bool operator==(const StationPlatformAppearance& other) const {
+        return id == other.id &&
+               name == other.name &&
+               layerId == other.layerId &&
+               kind == other.kind &&
+               trackIds == other.trackIds &&
+               order == other.order;
+    }
+    bool operator!=(const StationPlatformAppearance& other) const { return !(*this == other); }
+};
+
 /// 车站实体（仅描述自身属性，不保存坐标与全局线路顺序；同时作为独立信号场与站内信号场容器）。
 struct Station {
     StationID id;
@@ -174,9 +303,12 @@ struct Station {
     std::string notes;
     StationKind kind = StationKind::Station;
     std::vector<SectionTransition> forbiddenTransitions = {};
+    StationYardLayout yard = {};
+    std::vector<StationPlatformAppearance> platformAppearances = {}; // 仅用于展示
 
     bool isSignalBox() const { return kind == StationKind::SignalBox; }
-    bool hasInterlockingRules() const { return !forbiddenTransitions.empty(); }
+    bool hasStationYard() const { return !isSignalBox() && yard.isConfigured(); }
+    bool hasInterlockingRules() const { return !forbiddenTransitions.empty() || hasStationYard(); }
 };
 
 /// 项目级车站等级名称配置（索引 0–10 对应各等级规模名称）。
@@ -295,7 +427,14 @@ public:
     bool allowSignalBoxTurnback() const { return allowSignalBoxTurnback_; }
     void setAllowSignalBoxTurnback(bool allow) { allowSignalBoxTurnback_ = allow; }
 
-    /// 统一节点进路判定（兼顾独立信号场与普通车站站内信号场黑名单及折返语义）。
+    /// 显式选股道允许同侧跨邻站折返，直通寻路关闭该选项。
+    std::vector<StationTrackID> getReachableTracks(
+        const StationID& nodeId, const std::optional<SectionID>& inSecId,
+        const std::optional<SectionID>& outSecId, bool requirePassengerStop = false,
+        bool requirePassThrough = false, bool ignoreDirection = false,
+        bool allowCrossNeighborTurnback = true) const;
+
+    /// 配置站场的普通站按股道判定，其余节点沿用进路黑名单。
     bool isNodeTransitionAllowed(const StationID& nodeId,
                                  const SectionID& inSecId,
                                  const SectionID& outSecId,
@@ -363,7 +502,8 @@ struct ScheduleRecord {
     std::optional<ServiceTime> arrivalTime;
     std::optional<ServiceTime> departureTime;
     StopType stopType = StopType::None;
-    std::string platform;       // 停靠站台/股道文本（纯展示预留）
+    std::string platform;       // 兼容原有自由文本
+    std::optional<StationTrackID> trackId = std::nullopt;
 };
 
 /// 整趟列车时刻表。

@@ -729,6 +729,18 @@ bool NimbyRouteRemapper::buildLegRouteAndSchedule(const RailwayNetwork& net,
         if (occToStopIdx[i] >= 0) {
             rec.stopType = StopType::Stop;
             const auto& stInfo = legStops[static_cast<std::size_t>(occToStopIdx[i])];
+            if (corridorIndex && stInfo.primaryPlatformTrackId) {
+                const auto* station = net.getStation(rec.stationId);
+                const auto& index = corridorIndex->stationRawTrackToYardTrackId;
+                const auto it = index.find(NimbyTrackCorridorIndex::yardTrackKey(
+                    rec.stationId, stInfo.primaryPlatformTrackId));
+                if (station && station->hasStationYard() && it != index.end()) {
+                    if (const auto* track = station->yard.findTrack(it->second)) {
+                        rec.trackId = track->id;
+                        if (rec.platform.empty()) rec.platform = track->displayLabel();
+                    }
+                }
+            }
             anchorRawStopIndices.push_back(stInfo.rawStopIndex);
             if (isFirst) {
                 rec.arrivalTime = std::nullopt;

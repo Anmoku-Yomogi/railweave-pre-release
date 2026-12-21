@@ -130,6 +130,7 @@ protected:
     void dropEvent(QDropEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
 
+    QString yardAndTagSummary() const;
     import::NimbyStationImportOptions currentOptions() const;
     import::NimbyTimetableImportOptions currentTimetableOptions() const;
     void showLoadError(const QString& filePath, const QString& errorMessage);
@@ -264,6 +265,8 @@ protected:
     QCheckBox* chkAutoAlignExisting_ = nullptr;
     QCheckBox* chkSkipUnnamed_ = nullptr;
     QCheckBox* chkAutoInferLevel_ = nullptr;
+    QCheckBox* chkImportStationYards_ = nullptr;
+    QCheckBox* chkApplyNetDiaTags_ = nullptr;
     QCheckBox* chkImportTrackSections_ = nullptr;
     QCheckBox* chkIncludePlannedTracks_ = nullptr;
     QCheckBox* chkImportTrackWaypoints_ = nullptr;

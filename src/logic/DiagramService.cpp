@@ -678,6 +678,7 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
                 cell.departure = rec->departureTime;
                 cell.stopType = rec->stopType;
                 cell.platform = rec->platform;
+                cell.trackId = rec->trackId;
                 cell.occurrenceId = occId;
                 cellPopulated[axisStIdx] = true;
             }
@@ -1019,6 +1020,7 @@ TrainSchedulePlan DiagramService::buildDefaultSchedulePlan(const ProjectDocument
         } else if (it != recByOcc.end()) {
             const ScheduleRecord* r = it->second;
             rule.platform = r->platform;
+            rule.trackId = r->trackId;
             if (i == 0 || i + 1 == n) {
                 rule.stopType = StopType::Stop;
             } else {
@@ -1124,6 +1126,7 @@ OperationResult<Schedule> DiagramService::generateScheduleFromPlan(const Project
             }
             rules[i].customDwellSeconds.reset();
             rules[i].platform.clear();
+            rules[i].trackId.reset();
         } else if (i == 0 || i + 1 == n) {
             // 首末站强制按 Stop 处理（除非用户设为 None）
             if (rules[i].stopType == StopType::Pass) {
@@ -1175,6 +1178,7 @@ OperationResult<Schedule> DiagramService::generateScheduleFromPlan(const Project
             rec.stationId = train.route.occurrences[i].stationId;
             rec.stopType = rules[i].stopType;
             rec.platform = rules[i].platform;
+            rec.trackId = rules[i].trackId;
 
             if (rec.stopType == StopType::None) {
                 TimetableService::normalizeRecord(rec, i == 0, i + 1 == n);
@@ -1232,6 +1236,7 @@ OperationResult<Schedule> DiagramService::generateScheduleFromPlan(const Project
             rec.stationId = train.route.occurrences[i].stationId;
             rec.stopType = rules[i].stopType;
             rec.platform = rules[i].platform;
+            rec.trackId = rules[i].trackId;
 
             if (rec.stopType == StopType::None) {
                 TimetableService::normalizeRecord(rec, i == 0, i + 1 == n);

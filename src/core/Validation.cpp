@@ -337,6 +337,34 @@ std::vector<ValidationResult> ProjectValidator::validateStructural(const Project
     std::vector<ValidationResult> results;
     const auto& net = doc.railwayNetwork;
 
+    for (const auto& [id, station] : net.stations()) {
+        const auto& yard = station.yard;
+        std::unordered_set<StationLayerID> layers;
+        std::unordered_set<StationTrackID> tracks;
+        auto issue = [&](const char* code, const char* detail, const std::string& ref) {
+            results.push_back(makeResult(ValidationSeverity::Structural, code, detail, {id, ref}));
+        };
+        for (const auto& layer : yard.layers) {
+            if (!layers.insert(layer.id).second)
+                issue("STATION_YARD_DUPLICATE_LAYER_ID", "Duplicate station layer.", layer.id);
+        }
+        auto checkLayer = [&](const StationLayerID& layer) {
+            if (!layers.count(layer))
+                issue("STATION_YARD_UNKNOWN_LAYER", "Unknown station layer.", layer);
+        };
+        for (const auto& track : yard.tracks) {
+            if (!tracks.insert(track.id).second)
+                issue("STATION_YARD_DUPLICATE_TRACK_ID", "Duplicate station track.", track.id);
+            checkLayer(track.layerId);
+        }
+        for (const auto& attachment : yard.attachments) checkLayer(attachment.layerId);
+        for (const auto& link : yard.links) {
+            const auto* track = yard.findTrack(link.trackId);
+            if (!track || !track->supportsSide(link.side))
+                issue("STATION_YARD_INVALID_LINK", "Missing track or blocked track end.", link.trackId);
+        }
+    }
+
     // 1. Section 端点及 SectionNet 单/复线物理方向合法组合
     for (const auto& [secId, sec] : net.sections()) {
         if (!net.getStation(sec.startStationId) || !net.getStation(sec.endStationId)) {
@@ -569,6 +597,12 @@ std::vector<ValidationResult> ProjectValidator::validateStructural(const Project
         const std::size_t nRecs = train.schedule.records.size();
         for (std::size_t idx = 0; idx < nRecs; ++idx) {
             const auto& rec = train.schedule.records[idx];
+            if (rec.trackId && !rec.trackId->empty()) {
+                auto* station = net.getStation(rec.stationId);
+                if (!station || !station->yard.findTrack(*rec.trackId))
+                    results.push_back(makeResult(ValidationSeverity::Structural, "SCHEDULE_UNKNOWN_TRACK",
+                        "Schedule references an unknown station track.", {trainId, rec.occurrenceId, *rec.trackId}));
+            }
             auto occIt = occStationMap.find(rec.occurrenceId);
             if (occIt == occStationMap.end()) {
                 results.push_back(makeResult(ValidationSeverity::Structural,
@@ -652,6 +686,14 @@ std::vector<ValidationResult> ProjectValidator::validateGlobal(const ProjectDocu
             results.push_back(makeResult(ValidationSeverity::Global, "ISOLATED_STATION",
                                          "Station has no connected sections: " + st.name, {stId}));
         }
+        auto checkSection = [&](const SectionID& id) {
+            const auto* sec = net.getSection(id);
+            if (!sec || (sec->startStationId != stId && sec->endStationId != stId))
+                results.push_back(makeResult(ValidationSeverity::Global, "STATION_YARD_STALE_SECTION",
+                    "Station yard references a missing or disconnected section.", {stId, id}));
+        };
+        for (const auto& a : st.yard.attachments) checkSection(a.sectionId);
+        for (const auto& l : st.yard.links) checkSection(l.sectionId);
         for (const auto& t : st.forbiddenTransitions) {
             const Section* inSec = net.getSection(t.fromSectionId);
             const Section* outSec = net.getSection(t.toSectionId);

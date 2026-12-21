@@ -42,6 +42,8 @@ railweave_apply_warnings(railweave_core)
 
 # 1b. Logic Layer（纯 C++17：PathFinder 寻路、RouteService、时间解析、TimetableService、DiagramService，零 Qt 依赖）
 add_library(railweave_logic STATIC
+    src/logic/StationTrackQuery.cpp
+    src/logic/StationTrackQuery.h
     src/logic/ConflictChecker.cpp
     src/logic/ConflictChecker.h
     src/logic/DiagramService.cpp
@@ -82,6 +84,8 @@ add_library(railweave_import STATIC
     src/import/NimbyBinaryUtils.h
     src/import/NimbyImportCommon.cpp
     src/import/NimbyImportCommon.h
+    src/import/NimbyNetDiaTagRules.cpp
+    src/import/NimbyNetDiaTagRules.h
     src/import/NimbyRouteRemapper.cpp
     src/import/NimbyRouteRemapper.h
     src/import/NimbySaveRawParser.cpp
@@ -175,6 +179,10 @@ add_library(railweave_gui STATIC
     src/gui/SignalBoxCanvasWidget.h
     src/gui/SignalBoxEditorDialog.cpp
     src/gui/SignalBoxEditorDialog.h
+    src/gui/StationTrackEditorDialog.cpp
+    src/gui/StationTrackEditorDialog.h
+    src/gui/StationTrackCanvasWidget.cpp
+    src/gui/StationTrackCanvasWidget.h
     src/gui/StationGraphicsItem.cpp
     src/gui/StationGraphicsItem.h
     src/gui/StationSearchUtils.cpp
@@ -183,6 +191,8 @@ add_library(railweave_gui STATIC
     src/gui/StationTimetablePage.h
     src/gui/SupportExtension.cpp
     src/gui/SupportExtension.h
+    src/gui/TrackPickerDialog.cpp
+    src/gui/TrackPickerDialog.h
     src/gui/TimetableEditorDialog.cpp
     src/gui/TimetableEditorDialog.h
     src/gui/TrainFilterIndex.cpp

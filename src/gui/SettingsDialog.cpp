@@ -1,4 +1,7 @@
 #include "gui/SettingsDialog.h"
+#include "import/NimbyNetDiaTagRules.h"
+
+#include <QGroupBox>
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -286,6 +289,49 @@ void SettingsDialog::buildUi() {
     scLayout->addWidget(shortcutTable_, 1);
 
     tabs->addTab(shortcutTab, QStringLiteral("快捷键"));
+    auto* nimbyTagTab = new QWidget(tabs);
+    nimbyTagTab->setObjectName(QStringLiteral("nimbyTagRulesTab"));
+    auto* tagLayout = new QVBoxLayout(nimbyTagTab);
+    auto* intro = new QLabel(QStringLiteral(
+        "导入时只识别根标签 netdia 下的子标签。路径关键字不区分英文大小写，其他标签不受影响。"),
+        nimbyTagTab);
+    intro->setWordWrap(true);
+    tagLayout->addWidget(intro);
+
+    const auto& docs = import::builtInNetDiaTagRuleDocs();
+    nimbyTagRulesTable_ = new QTableWidget(static_cast<int>(docs.size()), 4, nimbyTagTab);
+    auto* rules = nimbyTagRulesTable_;
+    rules->setObjectName(QStringLiteral("nimbyTagRulesTable"));
+    rules->setHorizontalHeaderLabels({QStringLiteral("作用对象"), QStringLiteral("标签路径"),
+                                     QStringLiteral("导入效果"), QStringLiteral("说明/状态")});
+    rules->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    rules->setWordWrap(true);
+    rules->setTextElideMode(Qt::ElideNone);
+    rules->setAlternatingRowColors(true);
+    rules->verticalHeader()->hide();
+    rules->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    rules->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    for (int i = 0; i < rules->rowCount(); ++i) {
+        const auto& doc = docs[static_cast<std::size_t>(i)];
+        int col = 0;
+        for (const auto* field : {&doc.scope, &doc.tagPath, &doc.effect, &doc.status})
+            rules->setItem(i, col++, new QTableWidgetItem(QString::fromStdString(*field)));
+    }
+    connect(rules->horizontalHeader(), &QHeaderView::sectionResized,
+            rules, &QTableWidget::resizeRowsToContents);
+    rules->resizeRowsToContents();
+    tagLayout->addWidget(rules, 1);
+
+    auto* examples = new QGroupBox(QStringLiteral("快速上手示例"), nimbyTagTab);
+    auto* exampleLayout = new QVBoxLayout(examples);
+    auto* help = new QLabel(QStringLiteral(
+        "在 NIMBY Rails 中新建根标签 netdia，在其下新建 station，再添加 signalbox、depot 或 level。"
+        "例如，在 level 下新建 8，把这个子标签分配给车站，即可按 8 级导入。\n"
+        "Free 版使用内置固定规则。后续版本将在 Support 版开放自定义标签映射。"), examples);
+    help->setWordWrap(true);
+    exampleLayout->addWidget(help);
+    tagLayout->addWidget(examples);
+    tabs->addTab(nimbyTagTab, QStringLiteral("NIMBY 标签规则"));
     root->addWidget(tabs, 1);
 
     // --- 底部按钮 ---

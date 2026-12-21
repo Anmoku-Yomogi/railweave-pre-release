@@ -71,6 +71,11 @@ class SupportExtension {
 public:
     virtual ~SupportExtension() = default;
 
+    virtual bool openStationPlatformAppearanceDialog(
+        const core::Station&, std::vector<core::StationPlatformAppearance>&, QWidget*) {
+        return false;
+    }
+
     virtual bool enableTemplateTrainManualUi() const { return true; }
 
     virtual void openMeetingAnalysisDialog(

@@ -72,6 +72,15 @@ public:
     static AppSettings& instance();
     static const std::vector<ShortcutSpec>& defaultShortcutSpecs();
 
+    struct WorkbenchLayout {
+        int editorWidth = 0;
+        int editorPage = 0;
+        int bottomHeight = 300;
+        int bottomPage = 0;
+    };
+    const WorkbenchLayout& workbenchLayout() const { return workbench_; }
+    void setWorkbenchLayout(const WorkbenchLayout& layout);
+
     int defaultDwellSeconds() const { return defaultDwellSeconds_; }
     void setDefaultDwellSeconds(int seconds);
 
@@ -135,6 +144,7 @@ signals:
 private:
     explicit AppSettings(QObject* parent = nullptr);
 
+    WorkbenchLayout workbench_;
     int defaultDwellSeconds_ = 60;
     logic::CrossMidnightStyle defaultCrossMidnightStyle_ = logic::CrossMidnightStyle::Extended24;
     bool defaultShowSeconds_ = false;

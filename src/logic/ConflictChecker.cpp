@@ -1,3 +1,4 @@
+#include "logic/StationTrackQuery.h"
 #include "logic/ConflictChecker.h"
 #include "logic/TimeUtils.h"
 
@@ -56,16 +57,7 @@ std::string formatStationLabel(const ProjectDocument& doc, const StationID& stat
 }
 
 bool dwellIntervalsOverlap(int64_t s1, int64_t e1, int64_t s2, int64_t e2) {
-    if (s1 < e1 && s2 < e2) {
-        return s1 < e2 && s2 < e1;
-    }
-    if (s1 == e1 && s2 < e2) {
-        return s2 < s1 && s1 < e2;
-    }
-    if (s2 == e2 && s1 < e1) {
-        return s1 < s2 && s2 < e1;
-    }
-    return s1 == s2;
+    return e1 > s2 || (s1 == s2 && (s1 == e1 || s2 == e2));
 }
 
 void maybeEmitConflict(std::vector<GlobalConflict>& out,
@@ -110,7 +102,8 @@ void maybeEmitConflict(std::vector<GlobalConflict>& out,
 
 struct DwellOccupancy {
     StationID stationId;
-    std::string platform;
+    bool byTrackId = false;
+    std::string displayLabel;
     TrainID trainId;
     OccurrenceID occId;
     int64_t startSeconds = 0;
@@ -148,25 +141,18 @@ std::vector<GlobalConflict> runCheckImpl(const ProjectDocument& doc,
 
         if (opts.checkPlatformOverlap && (!stationFilter || !stationFilter->empty())) {
             for (const auto& rec : tr.schedule.records) {
-                if (rec.stopType != StopType::Stop || rec.platform.empty()) {
-                    continue;
-                }
-                if (stationFilter && stationFilter->count(rec.stationId) == 0) {
-                    continue;
-                }
-                if (!rec.arrivalTime.has_value() && !rec.departureTime.has_value()) {
-                    continue;
-                }
-                const int64_t s = rec.arrivalTime ? rec.arrivalTime->seconds
-                                                  : rec.departureTime->seconds;
-                const int64_t e = rec.departureTime ? rec.departureTime->seconds
-                                                    : rec.arrivalTime->seconds;
-                if (e < s) {
-                    continue;
-                }
-                const std::string groupKey = rec.stationId + "\x1f" + rec.platform;
-                byStationPlatform[groupKey].push_back(DwellOccupancy{
-                    rec.stationId, rec.platform, tr.id, rec.occurrenceId, s, e});
+                if (stationFilter && !stationFilter->count(rec.stationId)) continue;
+                const auto window = StationTrackQuery::recordOccupancyWindow(rec);
+                if (!window) continue;
+                const auto* st = doc.railwayNetwork.getStation(rec.stationId);
+                const auto* track = st && rec.trackId && !rec.trackId->empty()
+                    ? st->yard.findTrack(*rec.trackId) : nullptr;
+                if (!track && (rec.stopType != StopType::Stop || rec.platform.empty())) continue;
+                const auto key = (track ? "T\x1f" : "P\x1f") + rec.stationId + "\x1f" +
+                                 (track ? track->id : rec.platform);
+                byStationPlatform[key].push_back({rec.stationId, track != nullptr,
+                    track ? track->displayLabel() : rec.platform, tr.id, rec.occurrenceId,
+                    window->first, window->second});
             }
         }
     }
@@ -371,11 +357,12 @@ std::vector<GlobalConflict> runCheckImpl(const ProjectDocument& doc,
                         const int64_t s = std::max(prev.startSeconds, curr.startSeconds);
                         const int64_t e = std::min(prev.endSeconds, curr.endSeconds);
                         const std::string desc =
-                            "车站 " + stLabel + " 站台/股道 [" + curr.platform + "] 占用冲突: " +
+                            "车站 " + stLabel + (curr.byTrackId ? " 独立股道 [" : " 站台文本 [") + curr.displayLabel + "] 占用冲突: " +
                             formatTrainLabel(doc, prev.trainId) + " 与 " +
                             formatTrainLabel(doc, curr.trainId) + " (" +
                             TimeFormatter::formatServiceTime(ServiceTime{s}) + "-" +
-                            TimeFormatter::formatServiceTime(ServiceTime{e}) + ")";
+                            TimeFormatter::formatServiceTime(ServiceTime{e}) +
+                            (curr.byTrackId ? ") [依据: 股道ID]" : ") [依据: 旧文本兼容]");
                         maybeEmitConflict(conflicts, opts, GlobalConflictType::PlatformOverlap,
                                           "", curr.stationId,
                                           prev.trainId, prev.occId,

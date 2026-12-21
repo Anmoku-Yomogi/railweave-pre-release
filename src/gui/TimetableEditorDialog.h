@@ -1,4 +1,5 @@
 #pragma once
+#include "logic/StationTrackQuery.h"
 
 #include "core/Data.h"
 #include "logic/TimeUtils.h"
@@ -23,6 +24,9 @@ class TimetableEditorDialog : public QDialog {
     Q_OBJECT
 
 public:
+    std::vector<logic::ReachableTrackOption> availableTracksForRow(int row) const;
+    bool selectTrackForRow(int row, std::optional<core::StationTrackID> id);
+
     TimetableEditorDialog(QtSessionBridge* bridge,
                           const core::TrainID& trainId,
                           QWidget* parent = nullptr);
@@ -63,6 +67,7 @@ private slots:
     void onExportCsv();
 
 private:
+    void pickTrack(int row);
     void buildUi();
     void applyStopFilter();
     std::vector<std::size_t> selectedVisibleRows() const;

@@ -94,6 +94,8 @@ struct NimbyStationImportOptions {
     bool splitMultiTrackCorridors = true;     ///< 是否将真多复复线走廊拆分至多个平行复线 SectionNet
     int maxParallelCorridorPairs = 3;         ///< 单站对最多拆分的平行复线组数（默认 3 组 = 6 线）
     bool autoLayoutLabels = true;
+    bool importStationYards = true;
+    bool applyNetDiaTags = true;
 };
 
 /// 按平行复线网细分的禁行进路项。
@@ -102,6 +104,26 @@ struct NimbyForbiddenNetLegTransition {
     core::SectionNetID fromNetId;
     core::StationID toStationId;
     core::SectionNetID toNetId;
+};
+
+// 区间 ID 在创建命令时分配，规划阶段按 plannedSections 下标保存咽喉。
+struct NimbyPlannedThroat {
+    core::StationLayerID layerId;
+    core::StationThroatSide side = core::StationThroatSide::Left;
+    std::vector<core::StationTrackID> trackIds;
+    // 保留另一侧的物理端点。单一区间只能绑定一侧，不可将这些端点反接。
+    std::vector<core::StationTrackID> oppositeTrackIds;
+};
+
+struct NimbyPlannedStationYard {
+    std::vector<core::StationTrackLayer> layers;
+    std::vector<core::StationTrack> tracks;
+    std::map<std::size_t, NimbyPlannedThroat> throats;
+    struct Bypass {
+        std::size_t a, b;
+        int physicalTrackCount = 1;
+    };
+    std::vector<Bypass> bypasses;
 };
 
 /// 单个待评估车站的增量匹配与坐标落点计划。
@@ -123,6 +145,11 @@ struct NimbyPlannedStation {
     std::vector<uint64_t> tagIds;
     std::vector<std::pair<core::StationID, core::StationID>> forbiddenLegPairs;
     std::vector<NimbyForbiddenNetLegTransition> forbiddenNetLegTransitions;
+    core::StationKind targetKind = core::StationKind::Station;
+    bool isDepotCandidate = false;
+    bool hasTagLevel = false;
+    std::string netDiaTagSummary;
+    NimbyPlannedStationYard yard;
 };
 
 /// 方案 A 轨道图 Voronoi 归约得到的站间区间建线计划。
@@ -154,6 +181,10 @@ struct NimbyTrackCorridorIndex {
         return makeStationPairKey(a, b) + "|" + std::to_string(platformTrackId);
     }
 
+    static std::string yardTrackKey(const core::StationID& id, uint64_t node) {
+        return id + "|" + std::to_string(node);
+    }
+    std::unordered_map<std::string, core::StationTrackID> stationRawTrackToYardTrackId;
     std::unordered_map<uint64_t, core::SectionNetID> trackIdToNetId;
     std::unordered_map<std::string, std::vector<core::SectionNetID>> stationPairNets;
     std::unordered_map<std::string, core::SectionNetID> pairPlatformToNetId;
@@ -186,6 +217,9 @@ class NimbyTransitionIndex {
 public:
     explicit NimbyTransitionIndex(core::SectionNetID netId) : defaultNet_(std::move(netId)) {}
     void record(const core::Section& sec);
+    void resolveRules(core::Station& station,
+                      const std::vector<std::pair<core::StationID, core::StationID>>& pairs,
+                      const std::vector<NimbyForbiddenNetLegTransition>& fine) const;
     void appendRules(app::MacroCommand& macro, core::Station station,
                      const std::vector<std::pair<core::StationID, core::StationID>>& pairs,
                      const std::vector<NimbyForbiddenNetLegTransition>& fine) const;
@@ -277,7 +311,8 @@ public:
         const core::ProjectDocument& doc,
         const core::LayoutID& activeLayoutId,
         const std::vector<NimbyRawStation>& rawStations,
-        const NimbyStationImportOptions& options = {});
+        const NimbyStationImportOptions& options = {},
+        const std::vector<NimbyRawTag>& tags = {});
 
     /// 基于完整解析结果（含轨道图）构建车站与方案 A 区间联合导入计划。
     static NimbyImportPlan buildImportPlan(

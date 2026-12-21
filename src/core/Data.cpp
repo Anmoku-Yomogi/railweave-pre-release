@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cctype>
+#include <tuple>
 #include <unordered_set>
 
 namespace railweave::core {
@@ -316,6 +318,103 @@ bool RailwayNetwork::canSectionLeaveStation(const Section& sec, const StationID&
     return false;
 }
 
+bool StationTrack::supportsSide(StationThroatSide side) const {
+    return (side == StationThroatSide::Left && endKind != StationTrackEndKind::DeadEndLeft) ||
+           (side == StationThroatSide::Right && endKind != StationTrackEndKind::DeadEndRight);
+}
+
+std::string StationTrack::displayLabel() const {
+    if (code.empty()) return name;
+    return name.empty() || name == code ? code : code + " · " + name;
+}
+
+const StationTrackLayer* StationYardLayout::findLayer(const StationLayerID& id) const {
+    for (const auto& layer : layers) if (layer.id == id) return &layer;
+    return nullptr;
+}
+
+const StationTrack* StationYardLayout::findTrack(const StationTrackID& id) const {
+    for (const auto& track : tracks) if (track.id == id) return &track;
+    return nullptr;
+}
+
+std::optional<StationTrackID> StationYardLayout::suggestUniqueTrackMatch(
+    const std::string& legacyPlatformText) const {
+    auto normalize = [](const std::string& text) {
+        constexpr auto spaces = " \t\n\r\f\v";
+        auto start = text.find_first_not_of(spaces);
+        if (start == std::string::npos) return std::string{};
+        auto s = text.substr(start, text.find_last_not_of(spaces) - start + 1);
+        for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    auto key = normalize(legacyPlatformText);
+    if (key.empty()) return std::nullopt;
+    std::optional<StationTrackID> match;
+    for (const auto& track : tracks) {
+        if (normalize(track.code) != key && normalize(track.name) != key) continue;
+        if (match) return std::nullopt;
+        match = track.id;
+    }
+    return match;
+}
+
+std::vector<StationTrackID> RailwayNetwork::getReachableTracks(
+    const StationID& nodeId, const std::optional<SectionID>& inSecId,
+    const std::optional<SectionID>& outSecId, bool requirePassengerStop,
+    bool requirePassThrough, bool ignoreDirection, bool allowCrossNeighborTurnback) const {
+    const auto* st = getStation(nodeId);
+    if (!st || !st->hasStationYard()) return {};
+    auto valid = [&](const std::optional<SectionID>& id, bool incoming) {
+        if (!id) return true;
+        const auto* sec = getSection(*id);
+        if (!sec) return false;
+        bool enter = canSectionEnterStation(*sec, nodeId);
+        bool leave = canSectionLeaveStation(*sec, nodeId);
+        return ignoreDirection ? enter || leave : (incoming ? enter : leave);
+    };
+    if (!valid(inSecId, true) || !valid(outSecId, false)) return {};
+
+    auto neighbor = [&](const SectionID& id) -> const StationID& {
+        const auto& sec = *getSection(id);
+        return sec.startStationId == nodeId ? sec.endStationId : sec.startStationId;
+    };
+    const bool sameNeighbor = inSecId && outSecId && neighbor(*inSecId) == neighbor(*outSecId);
+    struct Sides { bool in[2]{}; bool out[2]{}; };
+    std::unordered_map<StationTrackID, Sides> connections;
+    for (const auto& link : st->yard.links) {
+        if (link.side != StationThroatSide::Left && link.side != StationThroatSide::Right) continue;
+        int i = static_cast<int>(link.side);
+        if (inSecId == link.sectionId) connections[link.trackId].in[i] = true;
+        if (outSecId == link.sectionId) connections[link.trackId].out[i] = true;
+    }
+    std::vector<std::tuple<int, int, StationTrackID>> ordered;
+    for (const auto& t : st->yard.tracks) {
+        if ((requirePassengerStop && !t.capabilities.canStopPassenger) ||
+            (requirePassThrough && !t.capabilities.canPassThrough)) continue;
+        const auto& sides = connections[t.id];
+        bool reachable = !inSecId && !outSecId;
+        for (int i = 0; i < 2 && !reachable; ++i) {
+            if (inSecId && !t.supportsSide(static_cast<StationThroatSide>(i))) continue;
+            if (sides.in[i] && sides.out[i] && t.capabilities.canTurnback &&
+                (allowCrossNeighborTurnback || sameNeighbor)) reachable = true;
+            if (!ignoreDirection && t.direction == (i == 0 ? StationTrackDirection::RightToLeft
+                                                            : StationTrackDirection::LeftToRight)) continue;
+            // 沿 i → 1-i 行驶，始发和终到只需检查实际使用的那一端。
+            if ((!inSecId || sides.in[i]) &&
+                (!outSecId || (sides.out[1-i] && t.supportsSide(static_cast<StationThroatSide>(1-i)))))
+                reachable = true;
+        }
+        if (!reachable) continue;
+        const auto* layer = st->yard.findLayer(t.layerId);
+        ordered.emplace_back(layer ? layer->order : 0, t.order, t.id);
+    }
+    std::sort(ordered.begin(), ordered.end());
+    std::vector<StationTrackID> result;
+    for (auto& item : ordered) result.push_back(std::move(std::get<2>(item)));
+    return result;
+}
+
 bool RailwayNetwork::isNodeTransitionAllowed(const StationID& nodeId,
                                              const SectionID& inSecId,
                                              const SectionID& outSecId,
@@ -342,6 +441,9 @@ bool RailwayNetwork::isNodeTransitionAllowed(const StationID& nodeId,
         };
         if (neighbor(*inSec) == neighbor(*outSec)) return false;
     }
+    if (st->hasStationYard())
+        return !getReachableTracks(nodeId, inSecId, outSecId, false, false, ignoreDirection,
+                                   allowSameSectionTurnback).empty();
     for (const auto& t : st->forbiddenTransitions) {
         if (t.fromSectionId == inSecId && t.toSectionId == outSecId) {
             return false;
@@ -436,6 +538,19 @@ OperationResult<void> RailwayNetwork::removeSection(const SectionID& id) {
         }
     }
 
+    for (const auto& endpoint : {it->second.startStationId, it->second.endStationId}) {
+        auto& station = stations_.at(endpoint);
+        auto prune = [&](auto& entries) {
+            entries.erase(std::remove_if(entries.begin(), entries.end(),
+                [&](const auto& entry) { return entry.sectionId == id; }), entries.end());
+        };
+        prune(station.yard.attachments);
+        prune(station.yard.links);
+        auto& rules = station.forbiddenTransitions;
+        rules.erase(std::remove_if(rules.begin(), rules.end(), [&](const auto& rule) {
+            return rule.fromSectionId == id || rule.toSectionId == id;
+        }), rules.end());
+    }
     eraseId(stationAdjacency_[it->second.startStationId], id);
     eraseId(stationAdjacency_[it->second.endStationId], id);
     eraseId(netSectionsIndex_[it->second.sectionNetId], id);

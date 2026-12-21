@@ -44,6 +44,8 @@ add_library(netdia_support_gui STATIC
     gui/NimbySaveWatcher.h
     gui/SupportExtensionImpl.cpp
     gui/SupportExtensionImpl.h
+    gui/StationPlatformAppearanceDialog.cpp
+    gui/StationPlatformAppearanceDialog.h
 )
 
 set_target_properties(netdia_support_gui PROPERTIES AUTOMOC ON)

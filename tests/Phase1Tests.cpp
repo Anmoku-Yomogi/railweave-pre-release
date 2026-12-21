@@ -791,7 +791,117 @@ void testNimbyMetadataPersistenceAndValidation() {
 
 }  // namespace
 
+static void testStationYard() {
+    using Side = StationThroatSide;
+    ProjectDocument doc;
+    auto& net = doc.railwayNetwork;
+    Station hub{"H", "枢纽", "", 5, ""};
+    assert(net.addStation(hub).success);
+    auto& y = hub.yard;
+    y.layers = {{"ground", "地面", 1, "正线"}, {"upper", "高架", 0, ""}};
+    for (int i = 1; i <= 8; ++i) {
+        const auto id = std::to_string(i);
+        y.tracks.push_back({id, "ground", "T" + id, "到发", i, {true, i == 4, false, true}});
+    }
+    y.tracks.push_back({"9", "upper", "T9", "Bay", 0, {false, false, true, true},
+                        StationTrackDirection::Bidirectional, StationTrackEndKind::DeadEndLeft});
+    assert(y.suggestUniqueTrackMatch(" t4 ") == "4");
+    assert(y.suggestUniqueTrackMatch("BAY") == "9");
+    assert(!y.suggestUniqueTrackMatch("到发") && !y.suggestUniqueTrackMatch("unknown"));
+    for (auto side : {Side::Left, Side::Right}) {
+        for (int i = 1; i <= 4; ++i) {
+            auto id = (side == Side::Left ? "L" : "R") + std::to_string(i);
+            assert(net.addStation({id, id, "", 1, ""}).success);
+            assert(net.addSection({id, id, id, "H", Duration(60), SectionDirection::Bidirectional,
+                                   RailwayNetwork::kDefaultNetId, std::nullopt}).success);
+            y.attachments.push_back({id, "ground", side, i});
+            for (int j = i <= 2 ? 1 : 4; j <= (i <= 2 ? 5 : 8); ++j)
+                y.links.push_back({id, std::to_string(j), side});
+        }
+    }
+    hub.forbiddenTransitions = {{"L1", "R3"}};
+    hub.platformAppearances = {{"P", "4/5 站台", "ground", StationPlatformKind::Island, {"4", "5"}, 2}};
+    assert(net.updateStation(hub).success);
+    assert(net.isNodeTransitionAllowed("H", "L1", "R3"));
+    assert(net.getReachableTracks("H", "L2", "R1") == std::vector<StationTrackID>({"1","2","3","4","5"}));
+    assert(net.getReachableTracks("H", "L3", "R4") == std::vector<StationTrackID>({"4","5","6","7","8"}));
+    assert(net.getReachableTracks("H", "L1", "R4") == std::vector<StationTrackID>({"4","5"}));
+    assert(net.getReachableTracks("H", "L4", "R2", true, true) == std::vector<StationTrackID>({"4"}));
+    assert(net.getReachableTracks("H", {}, {}).front() == "9");
+    assert(net.getReachableTracks("H", {}, {}, true).size() == 8);
+    assert(!net.isNodeTransitionAllowed("H", "L1", "L2", true));
+    y.tracks[3].capabilities.canTurnback = true;
+    for (auto& t : y.tracks) if (t.layerId == "ground") t.direction = StationTrackDirection::LeftToRight;
+    assert(net.updateStation(hub).success);
+    assert(!net.isNodeTransitionAllowed("H", "L1", "L2"));
+    assert(net.isNodeTransitionAllowed("H", "L1", "L2", true));
+    assert(net.getReachableTracks("H", "L1", "L2") == std::vector<StationTrackID>{"4"});
+    assert(net.getReachableTracks("H", "L1", "L2", false, false, true, false).empty());
+    assert(!net.isNodeTransitionAllowed("H", "L1", "L1"));
+    assert(net.isNodeTransitionAllowed("H", "L1", "L1", true));
+    assert(!net.isNodeTransitionAllowed("H", "R1", "L1"));
+    assert(net.isNodeTransitionAllowed("H", "R1", "L1", false, true));
+    assert(net.getReachableTracks("H", "R1", {}).empty());
+    assert(net.getReachableTracks("H", {}, "L1").empty());
+
+    assert(net.addStation({"A", "A", "", 1, ""}).success);
+    for (const auto& id : {"A_in", "A_out"}) {
+        const auto dir = std::string(id) == "A_in" ? SectionDirection::ForwardOnly
+                                                   : SectionDirection::BackwardOnly;
+        assert(net.addSection({id, id, "A", "H", Duration(60), dir,
+                               RailwayNetwork::kDefaultNetId, std::nullopt}).success);
+        y.attachments.push_back({id, "ground", Side::Left, static_cast<int>(y.attachments.size())});
+        y.links.push_back({id, "4", Side::Left});
+    }
+    assert(net.updateStation(hub).success);
+    assert(net.isNodeTransitionAllowed("H", "A_in", "A_out", false));
+    assert(net.isNodeTransitionAllowed("H", "A_in", "A_out", true));
+
+    Train train;
+    train.id = "K";
+    train.trainNumber = "K1";
+    train.trainTypeId = "TT";
+    doc.trainTypes["TT"] = {"TT", "普通", "普", std::nullopt, 0, 0, 1.0, "#000000", LineStyleEnum::Solid};
+    train.route = {{{"a", "L1"}, {"b", "H"}}, {"L1"}, {TraversalDirection::StartToEnd}, {}};
+    train.schedule = {"sc", {{"a", "L1", {}, ServiceTime(100), StopType::Stop, "旧文本"},
+                             {"b", "H", ServiceTime(200), {}, StopType::Stop, "旧四道", "4"}}};
+    doc.trains[train.id] = train;
+    const auto json = ProjectWriter::serializeToString(doc, 2);
+    assert(json.success);
+    const auto roundTrip = ProjectParser::parseFromString(json.value);
+    assert(roundTrip.success);
+    const auto& restored = roundTrip.value.document;
+    const auto* station = restored.railwayNetwork.getStation("H");
+    assert(station && station->yard == y && station->platformAppearances == hub.platformAppearances);
+    const auto& records = restored.trains.at("K").schedule.records;
+    assert(records[0].platform == "旧文本" && !records[0].trackId);
+    assert(records[1].platform == "旧四道" && records[1].trackId == "4");
+
+    y.links = {{"L1", "9", Side::Left}, {"R1", "9", Side::Right}};
+    assert(net.updateStation(hub).success);
+    assert(!net.isNodeTransitionAllowed("H", "L1", "R1", true, true));
+    assert(net.isNodeTransitionAllowed("H", "R1", "R1", true));
+    y.layers.push_back(y.layers.front());
+    y.tracks.push_back(y.tracks.front());
+    y.attachments.push_back({"missing", "missing", Side::Left, 0});
+    assert(net.updateStation(hub).success);
+    doc.trains.at("K").schedule.records.back().trackId = "unknown";
+    auto errors = ProjectValidator::validateAll(doc, false);
+    for (auto code : {"STATION_YARD_INVALID_LINK", "STATION_YARD_DUPLICATE_LAYER_ID",
+                      "STATION_YARD_DUPLICATE_TRACK_ID", "STATION_YARD_UNKNOWN_LAYER",
+                      "STATION_YARD_STALE_SECTION", "SCHEDULE_UNKNOWN_TRACK"}) {
+        bool found = false;
+        for (const auto& e : errors) if (e.errorCode == code) found = true;
+        assert(found);
+    }
+    assert(net.removeSection("R1").success);
+    const auto& cleaned = net.getStation("H")->yard;
+    for (const auto& a : cleaned.attachments) assert(a.sectionId != "R1");
+    for (const auto& l : cleaned.links) assert(l.sectionId != "R1");
+}
+
 int main() {
+    testStationYard();
     testTimeAndLevelConfig();
     testNetworkAndSectionNetRules();
     testValidationAndInheritance();

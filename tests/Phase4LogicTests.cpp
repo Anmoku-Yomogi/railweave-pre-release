@@ -1,3 +1,5 @@
+#include "logic/StationTrackQuery.h"
+#include "logic/ConflictChecker.h"
 #include "core/Data.h"
 #include "logic/TimeUtils.h"
 #include "logic/TimetableService.h"
@@ -773,7 +775,117 @@ void testSignalBoxTimetableGuards() {
 
 }  // namespace
 
+static void testTrackQueryAndConflicts() {
+    auto doc = makeSampleDoc();
+    auto& net = doc.railwayNetwork;
+    auto station = *net.getStation("sB");
+    auto& yard = station.yard;
+    yard.layers.push_back({"L", "Ground", 0, ""});
+    for (int i = 1; i <= 8; ++i) {
+        StationTrack track;
+        track.id = track.code = std::to_string(i);
+        track.layerId = "L";
+        track.order = i;
+        track.capabilities.canStopPassenger = i != 3;
+        track.capabilities.canPassThrough = i == 3;
+        yard.tracks.push_back(track);
+    }
+    for (int i = 1; i <= 4; ++i) {
+        if (i > 1) {
+            SectionNet sn{"net_" + std::to_string(i), "Net" + std::to_string(i), true, false};
+            assert(net.addSectionNet(sn).success);
+        }
+    }
+    for (bool left : {true, false}) {
+        auto side = left ? StationThroatSide::Left : StationThroatSide::Right;
+        for (int i = 1; i <= 4; ++i) {
+            Section sec;
+            sec.id = (left ? "L" : "R") + std::to_string(i);
+            sec.name = sec.id;
+            sec.sectionNetId = i == 1 ? RailwayNetwork::kDefaultNetId : ("net_" + std::to_string(i));
+            sec.startStationId = left ? "sA" : "sB";
+            sec.endStationId = left ? "sB" : "sC";
+            sec.direction = SectionDirection::ForwardOnly;
+            assert(net.addSection(sec).success);
+            yard.attachments.push_back({sec.id, "L", side, i});
+            for (int j = i <= 2 ? 1 : 4; j <= (i <= 2 ? 5 : 8); ++j)
+                yard.links.push_back({sec.id, std::to_string(j), side});
+        }
+    }
+    station.platformAppearances.push_back({"island", "Island", "L", StationPlatformKind::Island, {"4", "5"}});
+    assert(net.updateStation(station).success);
+    using Query = StationTrackQuery;
+    auto cross = Query::queryReachableTracks(doc, "sB", "L1", "R3", StopType::Stop, {});
+    assert(cross.size() == 2 && cross[0].trackId == "4" && cross[1].trackId == "5");
+    for (const std::string id : {"A", "B"}) {
+        auto& train = doc.trains[id];
+        train.id = id;
+        train.trainNumber = "K" + id;
+        train.trainTypeId = "tt_express";
+        train.route.occurrences = {{"a", "sA"}, {"b", "sB"}, {"c", "sC"}};
+        train.route.sectionIds = {"L1", "R1"};
+        train.route.directions.assign(2, TraversalDirection::StartToEnd);
+        const int offset = id == "A" ? 0 : 60;
+        train.schedule.records = {
+            {"a", "sA", {}, ServiceTime{0}, StopType::Stop, ""},
+            {"b", "sB", ServiceTime{600 + offset}, ServiceTime{720 + offset},
+             StopType::Stop, "Island", id == "A" ? "4" : "5"},
+            {"c", "sC", ServiceTime{1200}, {}, StopType::Stop, ""}};
+    }
+    auto overlaps = [&] {
+        ConflictCheckOptions opts;
+        opts.checkPlatformOverlap = true;
+        std::vector<GlobalConflict> result;
+        for (const auto& c : ConflictChecker::checkAll(doc, opts))
+            if (c.type == GlobalConflictType::PlatformOverlap) result.push_back(c);
+        return result;
+    };
+    auto& a = doc.trains.at("A").schedule.records[1];
+    auto& b = doc.trains.at("B").schedule.records[1];
+    assert(overlaps().empty());
+    b.trackId = "4";
+    const auto conflicts = overlaps();
+    assert(conflicts.size() == 1);
+    const auto& c = conflicts.front();
+    assert(c.startSeconds == 660 && c.endSeconds == 720);
+    for (const auto* token : {"KA", "KB", "[依据: 股道ID]", "00:11", "00:12"})
+        assert(c.description.find(token) != std::string::npos);
+    const auto options = Query::queryReachableTracks(doc, "sB", "L1", "R1", StopType::Stop,
+                                                      Query::recordOccupancyWindow(a), "A", "b");
+    assert(options.size() == 4 && options[2].trackId == "4");
+    for (const auto& opt : options) assert(opt.trackId != "3");
+    assert(options[2].overlappingOccupancies.size() == 1);
+    assert(options[2].overlappingOccupancies.front().trainNumber == "KB");
+    assert(options[2].releaseTimeSeconds == 780);
+    auto hasIssue = [&](const std::string& code, ValidationSeverity severity) {
+        for (const auto& v : TimetableService::validateTrainTimetable(doc, doc.trains.at("A")))
+            if (v.errorCode == code && v.severity == severity) return true;
+        return false;
+    };
+    a.trackId = "3";
+    assert(hasIssue("TRACK_CAPABILITY_NO_STOP", ValidationSeverity::Structural));
+    a.trackId = "8";
+    assert(hasIssue("TRACK_UNREACHABLE_FROM_ROUTE", ValidationSeverity::Structural));
+    a.trackId = "unknown";
+    assert(hasIssue("SCHEDULE_UNKNOWN_TRACK", ValidationSeverity::Structural));
+    a.trackId = "4";
+    a.stopType = StopType::Pass;
+    a.departureTime = b.arrivalTime;
+    assert(hasIssue("TRACK_CAPABILITY_NO_PASS", ValidationSeverity::BusinessWarning));
+    assert(overlaps().size() == 1);
+    a.stopType = StopType::Stop;
+    a.departureTime = ServiceTime{720};
+    a.trackId.reset();
+    b.trackId.reset();
+    assert(overlaps().size() == 1);
+    assert(overlaps().front().description.find("[依据: 旧文本兼容]") != std::string::npos);
+    a.platform.clear();
+    b.platform.clear();
+    assert(overlaps().empty());
+}
+
 int main() {
+    testTrackQueryAndConflicts();
     testTimeParserAndFormatter();
     testInitializeNormalizeAndSwitchStopType();
     testReconcileAndSummary();

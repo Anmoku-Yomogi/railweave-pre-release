@@ -302,7 +302,12 @@ void NimbySaveImportDialog::refreshTable() {
         } else {
             statusText = QStringLiteral("增量新增");
         }
+        if (!item.netDiaTagSummary.empty()) {
+            statusText = QtSessionBridge::toQString(item.netDiaTagSummary);
+            if (table_->columnWidth(1) < 230) table_->setColumnWidth(1, 230);
+        }
         auto* statusItem = new QTableWidgetItem(statusText);
+        statusItem->setToolTip(statusText);
         statusItem->setForeground(statusColor);
         table_->setItem(row, 1, statusItem);
 
@@ -314,7 +319,8 @@ void NimbySaveImportDialog::refreshTable() {
             usePlatText
                 ? QStringLiteral("Lv.%1 (%2轨)").arg(item.targetLevel).arg(item.platformCount)
                 : QStringLiteral("Lv.%1 (默认)").arg(item.targetLevel);
-        auto* levelItem = new QTableWidgetItem(levelText);
+        auto* levelItem = new QTableWidgetItem(item.hasTagLevel
+            ? QStringLiteral("Lv.%1 (标签)").arg(item.targetLevel) : levelText);
         auto* coordItem = new QTableWidgetItem(
             QStringLiteral("(%1, %2)")
                 .arg(item.finalPos.x, 0, 'f', 1)
@@ -890,11 +896,25 @@ void NimbySaveImportDialog::onUnselectDepotsImpl() {
     for (auto& item : plan_.items) {
         if (item.alreadyExists) continue;
         const QString rawNm = QtSessionBridge::toQString(item.rawName);
-        if (isDepotLikeStationName(rawNm)) {
+        if (item.isDepotCandidate || isDepotLikeStationName(rawNm)) {
             manualCheckOverrides_.insert(QtSessionBridge::toQString(item.nimbyId), false);
         }
     }
     rebuildPlan();
+}
+
+QString NimbySaveImportDialog::yardAndTagSummary() const {
+    int yards = 0, tags = 0, selected = 0;
+    for (const auto& item : plan_.items) {
+        if (item.alreadyExists) continue;
+        if (!item.netDiaTagSummary.empty()) {
+            ++tags;
+            if (item.selectedForImport) ++selected;
+        }
+        if (item.selectedForImport && !item.yard.tracks.empty()) ++yards;
+    }
+    return QStringLiteral("生成站内股道 %1 站 · netdia 标签命中 %2 站（选中 %3 站）")
+        .arg(yards).arg(tags).arg(selected);
 }
 
 void NimbySaveImportDialog::updateSummaryLabels() {
@@ -930,7 +950,7 @@ void NimbySaveImportDialog::updateSummaryLabels() {
             .arg(ttPlan_.routableLineCount)
             .arg(parseResult_.timetables.operatingGroups.size())
             .arg(alignText)
-            .arg(pxPerKm, 0, 'f', 1));
+            .arg(pxPerKm, 0, 'f', 1) + QStringLiteral(" · ") + yardAndTagSummary());
 
     const std::size_t plannedPairs =
         chkImportTrackSections_->isChecked() ? plan_.plannedNewSectionPairCount : 0;

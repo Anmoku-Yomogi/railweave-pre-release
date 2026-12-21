@@ -1,68 +1,65 @@
 # NetDia（原 RailWeave）核心架构与数据模型设计文档
 
-本文记录 `beta-1.1.0-pre5`（`develop`，`5a676627`，2026-12-20）的分层、数据模型、运行图绘制与持久化边界。公开测试版为 `beta-1.0.0`。版本差异见[开发记录](../version/version.md)。当前 `ScheduleRecord::platform` 仍是展示用文本，尚无独立的站台或股道资源模型。
+本文记录 `beta-1.1.0-pre7`（`develop`，2026-12-21）的双版本物理隔离分层、核心数据模型（含多层次站内股道与独立股道引用）、运行图绘制与持久化边界。公开测试版为 `beta-1.0.0`。版本差异见[开发记录](../version/version.md)，Free 与 Support 逐功能位置说明见[双版本差异说明](VersionDifferenceExplanation.md)。
 
 ---
 
 ## 一、总体分层架构
 
-系统采用严格的分层与关注点分离设计（见 [CMakeLists.txt](file:///d:/CODE/Project/RailWeave/CMakeLists.txt)），确保核心数据、业务逻辑、会话命令与 NIMBY Rails 存档导入栈均为零 Qt 依赖的纯 C++17 静态库，绘图布局不污染铁路拓扑，并通过 `Application Layer` 统一协调命令执行与数据变更通知：
+系统采用 **`src/`（Free 核心）+ `support/`（Support 扩展）** 单向物理隔离与严格分层设计（见 [CMakeLists.txt](file:///d:/CODE/Project/RailWeave/CMakeLists.txt) 与 [support/CMakeLists.txt](file:///d:/CODE/Project/RailWeave/support/CMakeLists.txt)）。核心数据、业务逻辑、会话命令与 NIMBY 存档导入/同步/写回层（含 `support/logic` 与 `support/import`）均为零 Qt 依赖的纯 C++17 静态库；`src/` 严禁反向依赖 `support/`，删掉 `support/` 或关闭 `-DNETDIA_ENABLE_SUPPORT=OFF` 仍可独立编译完整 Free 版：
 
 ```text
 +-----------------------------------------------------------------------------+
-|                         GUI / Editor Layer (railweave_gui)                  |
-|  Qt6 Widgets · 双独立工作台 (MainWindow / NetworkScene / SchedulingWorkbench)|
-|  QtSessionBridge · DiagramCanvasWidget · GraphicsItems · MinimapWidget      |
-|  SignalBoxEditorDialog · TrainPickerWidget · RouteOverlay                   |
-|  NimbySaveImportDialog · NimbySaveWatcher · NimbySaveExportDialog           |
+|  Free GUI Layer (railweave_gui)          |  Support GUI (netdia_support_gui)|
+|  Qt6 Widgets · 双工作台 · 站内股道平面图  |  单向注册 SupportExtension 插槽   |
+|  股道选择器 · 信号场编辑器 · 四步导入向导  |  站台外观 · 交会/消解/改号/同步写回|
 +-----------------------------------------------------------------------------+
-      |  触发 EditorCommand / MacroCommand
-      v
-+-----------------------------------------+
-|   Application Layer (railweave_app)     |
-|  纯 C++17（零 Qt 依赖）：                |
-|  ProjectSession (Undo/Redo 栈, mergeWith|
-|  BatchUpdateGuard, DataChangedEvent)    |
-|  Commands / TrainCommands / LayoutFmt   |
-+-----------------------------------------+
-      |                        |
-      |                        v
-      |         +-----------------------------------------+
-      |         |      Import Layer (railweave_import)    |
-      |         |  纯 C++17（零 Qt 依赖，链接 app）：      |
-      |         |  NimbyZstdCodec · NimbySaveSyncDiff     |
-      |         |  NimbySaveStationImporter               |
-      |         |  NimbySaveTimetableImporter             |
-      |         |  NimbySaveTimetableWriter               |
-      |         |  (运行时动态加载 libzstd.dll 解压/压缩)  |
-      |         +-----------------------------------------+
-      v                        |
+      |  触发 EditorCommand / MacroCommand                |
+      v                                                   v
++-----------------------------------------+   +-------------------------------+
+|   Application Layer (railweave_app)     |   | Support Import (零 Qt)        |
+|  纯 C++17（零 Qt）：                     |   | NimbySaveSyncDiff             |
+|  ProjectSession · Commands              |   | NimbySaveTimetableWriter      |
+|  TrainCommands · LayoutFormatter        |   +-------------------------------+
++-----------------------------------------+               |
+      |                       |                           |
+      |                       v                           v
+      |         +---------------------------------------------+
+      |         |    Free Import Layer (railweave_import)     |
+      |         |  纯 C++17（零 Qt，动态加载 libzstd.dll）：    |
+      |         |  NimbyZstdCodec · NimbyNetDiaTagRules       |
+      |         |  NimbySaveStationImporter (含真实站场构建)   |
+      |         |  NimbySaveTimetableImporter · RouteRemapper |
+      |         +---------------------------------------------+
+      v                       |
 +-----------------------------------------------------------------------------+
-|                        Business Logic Layer (railweave_logic)               |
-|  纯 C++17（零 Qt 依赖）：                                                    |
-|  PathFinder · RouteService · TimeUtils · TimetableService · DiagramService  |
-|  RunTimeCalibrator · ConflictChecker · MeetingAnalyzer · AssistScheduler    |
+|  Free Logic (railweave_logic, 零 Qt)     |  Support Logic (零 Qt)           |
+|  PathFinder · RouteService · TimeUtils   |  MeetingAnalyzer                 |
+|  TimetableService · StationTrackQuery    |  AssistScheduler                 |
+|  DiagramService · RunTimeCalibrator      |                                  |
+|  ConflictChecker (按独立股道判重)         |                                  |
 +-----------------------------------------------------------------------------+
                                        |
                                        v
 +-----------------------------------------------------------------------------+
 |                  Core Data / Validation / Persistence (railweave_core)      |
-|  纯 C++17（零 Qt 依赖，无外部三方库）：                                      |
-|  Data (RailwayNetwork, TrainType, Train, NetworkLayout, DiagramConfig, ...) |
+|  纯 C++17（零 Qt，无外部三方库）：                                           |
+|  Data (RailwayNetwork, Station::yard, platformAppearances, Train, ...)      |
 |  Validation (ProjectValidator 四级校验) · Json (railweave::json::JsonValue)  |
-|  Persistence (ProjectParser, ProjectWriter, 原子保存与恢复快照)              |
+|  Persistence (ProjectParser, ProjectWriter, 原子保存与双版本无损透传)        |
 +-----------------------------------------------------------------------------+
 ```
 
 ### 核心架构边界约束
-1. **Core / Logic / App / Import 全链路纯 C++17 且零 Qt 依赖**：`railweave_core` 不依赖任何外部库，使用自研轻量 [Json.h](file:///d:/CODE/Project/RailWeave/src/core/Json.h)（`railweave::json::JsonValue`，区分 `int64_t` 与 `double` 以保障时刻与 ID 精度），使核心模型、逻辑算法、命令事务与 13 项 CTest 中的纯核心测试可完全脱离 Qt 事件循环独立运行。
-2. **NIMBY 存档直读运行时隔离**：`railweave_import` 通过 `LoadLibraryW` / `dlopen` 按需动态加载 `libzstd.dll` 解压 `.nimbyrails5`，不引入构建期三方二进制库链接；后续 Stage 8B 安全写回模块同样复用此纯 C++17 零 Qt 边界。
-3. **拓扑与布局严格分离**：坐标、控制点、路径锚点、颜色、标签偏移与锁定状态等视觉信息保存在独立的多套 `NetworkLayout` 中，不写入 `Station` 或 `Section`。
-4. **单一权威来源**：
-   - `RailwayNetwork` 是拓扑连接关系的唯一权威（运行时邻接表仅为派生缓存）。
+1. **双线物理隔离与零 Qt 红线**：整个 `src/` 严禁 `#include "support/..."`，且 `src/{core,logic,app,import}` 与 `support/{logic,import}` 严禁 `#include <Q...>`；`railweave_core` 不依赖任何外部库，使用自研轻量 [Json.h](file:///d:/CODE/Project/RailWeave/src/core/Json.h)（`railweave::json::JsonValue`，区分 `int64_t` 与 `double`），使纯核心与导入测试脱离 Qt 独立运行。
+2. **双版本无损互通**：Free 版与 Support 版共享 `.ndproj` 格式，Support 扩展字段（如 `Station::platformAppearances`）由 `src/core/Persistence.cpp` 在 Free 版中无损透传写回；双模式构建支持 `NetDia.exe` 与 `NetDiaFree.exe` 并行产出。
+3. **NIMBY 存档直读运行时隔离**：`railweave_import` 通过 `LoadLibraryW` / `dlopen` 按需动态加载 `libzstd.dll` 解压 `.nimbyrails5`，不引入构建期三方二进制库链接；`support/import/` 同步与写回模块复用此零 Qt 边界。
+4. **拓扑与布局严格分离**：坐标、控制点、路径锚点、颜色、标签偏移与锁定状态等视觉信息保存在独立的多套 `NetworkLayout` 中，不写入 `Station` 或 `Section`。
+5. **单一权威来源**：
+   - `RailwayNetwork` 是拓扑连接关系的唯一权威（运行时邻接表仅为派生缓存）；配置了 `Station::yard` 的普通车站以站内股道与咽喉连线作为进路唯一权威。
    - `Section.sectionNetId` 是区间归属的唯一权威（不在 `SectionNet` 中持久化第二份成员列表）。
    - `QGraphicsItem` 仅持有对应实体的 ID 并反映 `NetworkLayout` / `ProjectDocument`，绝不将 `QGraphicsItem::pos()` 作为唯一数据源。
-5. **独立编辑上下文**：线路图编辑器（`NetworkScene` / `NetworkView`）与排图运行图工作台（`SchedulingWorkbench` / `DiagramCanvasWidget`）各自拥有独立的交互与坐标计算逻辑，仅共用 `QtSessionBridge`、`ProjectSession`、`EditorCommand` 与核心数据模型。
+6. **独立编辑上下文**：线路图编辑器（`NetworkScene` / `NetworkView`）与排图运行图工作台（`SchedulingWorkbench` / `DiagramCanvasWidget`）各自拥有独立的交互与坐标计算逻辑，仅共用 `QtSessionBridge`、`ProjectSession`、`EditorCommand` 与核心数据模型。
 6. **Free / Support 双版本物理隔离（`src/` 与 `support/`）**：
    - `src/` 仅承载 Free 核心与极简公共扩展接口，严禁反向 `#include "support/..."`；删掉 `support/` 目录或关闭 `NETDIA_ENABLE_SUPPORT` 仍可独立编译完整 Free 版。
    - `support/` 内部同样遵守 `support/logic/`、`support/import/` 零 Qt 依赖红线，仅 `support/gui/` 依赖 Qt6 Widgets，并通过统一扩展注册点接入主程序。
@@ -77,7 +74,7 @@
 
 | 约定项 | 设计方案 | 作用与原因 |
 | :--- | :--- | :--- |
-| **实体 ID** | 唯一标识符（`StationID` / `SectionID` / `SectionNetID` / `LineID` / `TrainTypeID` / `TrainID` / `OccurrenceID` / `ScheduleID` / `LayoutID` / `DiagramID` / `NumberRangeID`，均基于 `std::string`） | 所有实体通过 ID 建立关联，避免因创建顺序或数组下标变化导致引用失效，且便于工程合并与导入。 |
+| **实体 ID** | 唯一标识符（`StationID` / `StationLayerID` / `StationTrackID` / `StationPlatformID` / `SectionID` / `SectionNetID` / `LineID` / `TrainTypeID` / `TrainID` / `OccurrenceID` / `ScheduleID` / `LayoutID` / `DiagramID` / `NumberRangeID`，均基于 `std::string`） | 所有实体通过 ID 建立关联，避免因创建顺序或数组下标变化导致引用失效，且便于工程合并与导入。 |
 | **绝对时刻 (`ServiceTime`)** | **使用 `int64_t` 秒数**（以运营日 `00:00:00` 为基准，允许 `>= 86400` 即 `24:00` 之后） | 表示运营日内的时间点（如到达、出发、通过时刻）。避免使用会按 24 小时回绕的 `QTime`，原生支持跨午夜运行列车，显示时由 `TimeFormatter` 格式化为 `HH:mm` / `HH:mm:ss` 或 `HH:mm(+1)`。 |
 | **持续时间 (`Duration`)** | **使用 `int64_t` 非负秒数** | 表示时间长度（如 `Section.baseRunTime`、`Section.minHeadway`、停站时间）。与 `ServiceTime` 类型隔离，防止误将时间长度当作时钟时刻格式化或将两个时刻相加。 |
 | **空时间/缺失状态** | 使用 `std::optional<ServiceTime>` / `std::optional<Duration>` | 明确区分“始发无到达时间 / 终到无出发时间 / 未设置”与 `00:00:00` 或 `0` 秒。 |
@@ -97,7 +94,9 @@
 | `level` | `int` | `0` | **车站等级（范围 `0–10`）**。`0` 为最低等级，供渲染分级与 `ByStationLevel` 停站预设使用。 |
 | `notes` | `std::string` | `""` | 备注信息（可选）。 |
 | `kind` | `StationKind` | `Station` | `StationKind::Station`（普通车站，可停站/始发/终到/折返且可开站内进路）或 `StationKind::SignalBox`（独立信号场/线路所，禁止停站与作为列车首末站）。 |
-| `forbiddenTransitions` | `std::vector<SectionTransition>` | `{}` | 有向区间对 `(fromSectionId -> toSectionId)` 禁行黑名单（空表示全部合法区间对放行；由 `isSignalBox()`/`hasInterlockingRules()` 提供状态查询，同时管控独立信号场与普通车站站内咽喉）。 |
+| `forbiddenTransitions` | `std::vector<SectionTransition>` | `{}` | 有向区间对 `(fromSectionId -> toSectionId)` 禁行黑名单（空表示全部合法区间对放行；供独立信号场与未配置站内股道的轻量普通车站使用）。 |
+| `yard` | `StationYardLayout` | 空 | 普通车站多层次站内股道与咽喉连线模型（Free 核心）：包含 `layers`（`StationTrackLayer`）、`tracks`（`StationTrack`，含多用途复合能力 `canStopPassenger` / `canPassThrough` / `canTurnback` / `canStoreTrain`、方向限制 `StationTrackDirection` 与贯通/尽头形态 `StationTrackEndKind`）、`attachments`（外部区间归属层次与左右 A/B 咽喉侧）及 `links`（端口↔股道咽喉连线）。非空时作为该站进路连通性唯一权威；由 `hasStationYard()`/`hasInterlockingRules()` 统一暴露。 |
+| `platformAppearances` | `std::vector<StationPlatformAppearance>` | `{}` | 岛式/侧式/港湾式站台外观与编组展示数据（仅 Support GUI 编辑，Free 持久化无损透传，绝不参与路径寻路或股道占用算法）。 |
 
 ### 2. `StationLevelConfig`（车站等级名称配置）
 项目级配置对象（**不存储在单个 `Station` 内**），负责将 `0–10` 的数字等级映射为可读规模名称，确保全网展示统一。
@@ -171,7 +170,8 @@
   - `validateSectionPlacementInNet(const Section& candidate, const SectionID* excludeSectionId)`：基于局部邻接 `getSectionsBetween` 执行 `O(deg)` 单复线物理方向放置规则校验（避免全网扫描）
   - `canSectionEnterStation(const Section& sec, const StationID& stationId)` / `canSectionLeaveStation(const Section& sec, const StationID& stationId)`：校验区间的物理单/双向通行端点匹配
   - `allowSignalBoxTurnback()` / `setAllowSignalBoxTurnback(bool)`：控制独立信号场（`StationKind::SignalBox`）是否允许折返，由工程级 `ProjectEditorDefaults::allowSignalBoxTurnback`（默认 `false`）同步驱动。
-  - `isNodeTransitionAllowed(const StationID& nodeId, const SectionID& inSecId, const SectionID& outSecId, bool allowSameSectionTurnback, bool ignoreDirection)`：统一判定节点进路——校验入/出方向（可选忽略单向约束）、拦截同轨折返（需显式 `allowSameSectionTurnback`）、在 `allowSignalBoxTurnback == false` 时默认禁止独立信号场的同轨及复线同邻站原路折返（普通 `Station` 不受影响，复线异轨反向折返默认放行）以及拦截命中 `forbiddenTransitions` 的禁止区间对，供 `PathFinder`、NIMBY 时刻表路径重建、选站可达高亮与 `ProjectValidator` 共用。
+  - `getReachableTracks(const StationID& nodeId, const std::optional<SectionID>& inSecId, const std::optional<SectionID>& outSecId, bool requirePassengerStop, bool requirePassThrough, bool ignoreDirection, bool allowCrossNeighborTurnback = true)`：基于已配置站内股道与左右咽喉连线，综合方向限制、尽头封死端、同侧折返能力（区分同邻站折返与同侧不同邻站换端折返）与办客/正线能力过滤，按 `(layerOrder, trackOrder)` 返回合法可达股道列表。
+  - `isNodeTransitionAllowed(const StationID& nodeId, const SectionID& inSecId, const SectionID& outSecId, bool allowSameSectionTurnback, bool ignoreDirection)`：统一判定节点进路——校验入/出方向（可选忽略单向约束）、拦截同轨折返（需显式 `allowSameSectionTurnback`）、在 `allowSignalBoxTurnback == false` 时默认禁止独立信号场的同轨及复线同邻站原路折返；对已配置 `StationYardLayout` 的普通车站，直接以 `!getReachableTracks(..., allowSameSectionTurnback).empty()` 作为唯一真值源（直通寻路 `false` 拦截同侧不同邻站 V 型折返、放行同邻站双线折返；显式折返 `true` 允许在可折返站台进行同侧异邻站换端折返），未配置普通车站及独立信号场沿用 `forbiddenTransitions` 黑名单，供 `PathFinder`、NIMBY 时刻表路径重建、选站可达高亮与 `ProjectValidator` 共用。
 
 ---
 
@@ -221,7 +221,8 @@
 | `arrivalTime` | `std::optional<ServiceTime>` | 到达时刻（秒，可为空）。 |
 | `departureTime` | `std::optional<ServiceTime>` | 出发/通过时刻（秒，可为空）。 |
 | `stopType` | `StopType` | 停站状态枚举：`Stop`（停车）、`Pass`（通过）、`None`（无对应时刻）。 |
-| `platform` | `std::string` | 停靠站台/股道文本（可选，如 `"1"`、`"3B"`，用于车站时刻表与股道冲突检查）。 |
+| `platform` | `std::string` | 停靠站台/股道文本（可选，如 `"1"`、`"3B"`，兼容旧工程与纯文本展示）。 |
+| `trackId` | `std::optional<StationTrackID>` | 可选精确站内股道引用（绑定 `Station::yard.tracks`，与推算规则 `StationStopRule::trackId` 及 `UpdateStationYardCommand` 删除改派联动）。 |
 
 > **`StopType` 与到发时刻的明确语义约定**（已在 [Validation.cpp](file:///d:/CODE/Project/RailWeave/src/core/Validation.cpp) 与 [DiagramService.cpp](file:///d:/CODE/Project/RailWeave/src/logic/DiagramService.cpp) 中实现）：
 > - **始发站 (`Stop`)**：`arrivalTime` 为空，`departureTime` 有值。
@@ -404,6 +405,7 @@ struct DataChangedEvent {
 在 `Logic` 与 `GUI` 之间，画布与表格不直接拼接 `Train`、`TrainRoute`、`Schedule` 原始数据，而是由纯 C++17 服务预先整理派生投影后交由 Qt 视图渲染：
 - **`DiagramService` & `DiagramDisplayData`**：构建 `DiagramAxis`、运行线分段（自动完成未填时刻 `Pass` 站线性插值）、纵轴对齐时刻矩阵 `AxisTimetableColumn` 与区间冲突高亮，并自动过滤 `Train::isTemplateOnly == true` 的基底模板车次；配合 `TrainSchedulePlan` 与 `StationStopRule` 支持单站定制排图推算。
 - **`StationTimetableService`**：按车站查询停靠/通过列车列表，同样自动过滤 `isTemplateOnly` 车次。
+- **`StationTrackQuery` & 独立股道 `ConflictChecker`**：`StationTrackQuery`（纯 C++17，零 Qt）基于列车进出站区间求可达股道交集，返回方向限制、能力兼容状态及同时段占用车次与释放时刻，供独立时刻表、底部排图推算表与左侧线路时刻表共用；`ConflictChecker` 按独立股道 ID 判定占用重叠（忽略 `platformAppearances` 站台分组以避免岛式站台误报），无 `trackId` 时对旧文本 `platform` 走兼容分支并标明依据；`TimetableService::validateTrainTimetable` 校验股道办客/正线能力与进出站可达性。
 - **`ConflictChecker` / `MeetingAnalyzer` / `AssistScheduler` / `RunTimeCalibrator`**：提供全网/增量冲突扫描（`SingleTrackHeadOn`、`HeadwayViolation`、`IllegalOvertake`、`PlatformOverlap`）、单线会车与避让站推荐、沙箱冲突消解建议（`FixProposal` / `TimeWindowCandidate`，支持「NIMBY 写回兼容模式」按基底模板联动停站、按 `OperatingEntry` 分组联动平移并自动过滤不可写回的新增停站策略）及区间基准运行时间标定。
 - **按需/局部刷新**：`NetworkScene`、`SchedulingWorkbench`、`MainWindow` 监听 `QtSessionBridge::dataChanged` 与 `documentReset`，按事件类型与 `entityId` 局部更新图元或按需重建运行图投影，避免无关重算。
 
@@ -453,5 +455,7 @@ struct OperationResult {
    - `NimbyRouteRemapper` 优先沿该站序逐段检查区间方向、进站区间与站内进路，以上一段实际到达的区间约束下一段出站。没有可靠站序或无法合法通行时，沿用原有直连、搜索及可选方向回退规则。路径缓存区分站台和路径点顺序，避免相同站对的不同经由相互覆盖。
 6. **自动恢复（Auto-Recovery）**：`QtSessionBridge` 启动 3 分钟周期定时器，在工程已绑定文件路径且 `isDirty()` 时调用 `ProjectWriter::saveRecoverySnapshot` 写出 `<项目名>.ndrecovery`（底层同样走 `writeAtomicFile`，已移除旧 `.rwrecovery` 兼容）；正常退出或手动保存后由 `removeRecoverySnapshot` 清理；启动打开文件发现残留恢复文件时提示用户恢复或丢弃。
 7. **存档同步与扩展边界**
+   - **Free / Support 扩展挂钩与无损互通**：`SupportExtension`（`src/gui/SupportExtension.h`）统一承载 Support GUI 扩展入口（含单线交会分析、冲突智能消解、批量改号、NIMBY 同步/写回以及普通车站「站台外观设定」`openStationPlatformAppearanceDialog`）；`Station::platformAppearances` 与 `Station::yard`、`ScheduleRecord::trackId` 均在 `src/core/Persistence.cpp` 保持向后兼容与 Free/Support 无损透传；站内股道删除改派通过 `UpdateStationYardCommand`、区间拆分/合并迁移通过 `RemapStationSectionRefsCommand` 纳入工程撤销栈。
+   - **NIMBY 真实站内股道导入与 `netdia` 内置分层标签体系（Free）**：`NimbyTrackVoronoiBuilder` 与 `NimbySaveStationImporter` 在单向导入时依据站台高程、连通分量、物理朝向与 2-Port 轨道/道岔图自动构建普通车站的 `Station::yard`（覆盖 2 邻站多平行复线物理隔离、跨高程层真实站台保留合层、真实站台默认可折返且不捏造同侧假折返线、复线旁路按 2 条单向通过线还原、单线旁路还原 1 条双向通过线与尽头车挡识别），`NimbyRouteRemapper` 依据停站主站台轨道 ID 自动绑定 `ScheduleRecord::trackId`；`NimbyNetDiaTagRules` 仅扫描不区分大小写的 `netdia` 根标签子树执行内置固定规则（`station/signalbox`、`station/depot`、`station/level/0..10`、`station/ignore`），并通过唯一规则说明表同步渲染于 `SettingsDialog` 的「NIMBY 标签规则」标签页。
    - **NIMBY 同步与受限写回**　`NimbySaveWatcher` 监听存档目录，`NimbySaveSyncDiff` 负责差异预览与同步。写回由 `NimbySaveTimetableWriter` 输出新副本，限已验证的 `1.19.10` 格式。停站时长仅支持模板级调整，单趟偏离时提供副线路引导，区间行驶时分由游戏重新计算。自动化测试已覆盖写回和复读，游戏内实机联测仍待确认。
    - **大工程分片存储预留**：当前使用单一 JSON 文件存储整个 `ProjectDocument`；未来如工程规模扩展至数百车站、上千列车，可在 `migrateJsonIfNeeded` 迁移框架下扩展主文件引用相对路径子文件。

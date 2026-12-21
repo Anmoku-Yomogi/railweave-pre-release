@@ -1,4 +1,5 @@
 #include "support/gui/SupportExtensionImpl.h"
+#include "support/gui/StationPlatformAppearanceDialog.h"
 
 #include "app/Commands.h"
 #include "gui/GuiUtils.h"
@@ -20,6 +21,15 @@
 #include <QMessageBox>
 
 namespace railweave::gui {
+
+bool SupportExtensionImpl::openStationPlatformAppearanceDialog(
+    const core::Station& station, std::vector<core::StationPlatformAppearance>& appearances,
+    QWidget* parent) {
+    StationPlatformAppearanceDialog dialog(station, appearances, parent);
+    if (dialog.exec() != QDialog::Accepted) return false;
+    appearances = dialog.appearances();
+    return true;
+}
 
 namespace {
 

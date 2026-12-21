@@ -77,6 +77,35 @@ private:
     std::vector<core::LayoutID> modifiedLayoutIds_;
 };
 
+struct StationTrackUsageRef {
+    core::TrainID trainId;
+    std::string trainNumber;
+    core::OccurrenceID occurrenceId;
+    core::StopType stopType = core::StopType::None;
+};
+
+std::vector<StationTrackUsageRef> collectStationTrackUsages(
+    const core::ProjectDocument& doc, const core::StationID& stationId,
+    const core::StationTrackID& trackId);
+
+using TrackReassignments = std::unordered_map<core::StationTrackID, std::optional<core::StationTrackID>>;
+
+class UpdateStationYardCommand : public EditorCommand {
+public:
+    UpdateStationYardCommand(core::Station updatedStation, TrackReassignments deletedTrackReassignments,
+                             bool syncPlatformTextOnReassign = true);
+    std::string description() const override { return "编辑站内股道"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::Station updated_;
+    TrackReassignments reassignments_;
+    bool syncText_;
+    std::optional<core::Station> previous_;
+    std::unordered_map<core::TrainID, core::Schedule> previousSchedules_;
+};
+
 class ModifyStationCommand : public EditorCommand {
 public:
     explicit ModifyStationCommand(core::Station updated);
@@ -90,6 +119,25 @@ public:
 private:
     core::Station updated_;
     std::optional<core::Station> previous_;
+};
+
+class RemapStationSectionRefsCommand : public EditorCommand {
+public:
+    RemapStationSectionRefsCommand(core::StationID stationId,
+                                   std::unordered_map<core::SectionID, core::SectionID> sectionMap,
+                                   std::string customDesc = {});
+    RemapStationSectionRefsCommand(core::StationID stationId, core::SectionID oldSectionId,
+                                   core::SectionID newSectionId, std::string customDesc = {});
+    std::string description() const override { return description_; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    core::StationID stationId_;
+    std::unordered_map<core::SectionID, core::SectionID> sectionMap_;
+    std::string description_;
+    std::optional<core::Station> previous_;
+    bool applied_ = false;
 };
 
 class MoveStationCommand : public EditorCommand {
@@ -301,8 +349,7 @@ private:
     core::SectionID sectionId_;
     std::optional<core::Section> previous_;
     std::unordered_map<core::LayoutID, core::SectionLayout> previousLayouts_;
-    std::vector<std::pair<core::StationID, std::vector<core::SectionTransition>>>
-        prevStationTransitions_;
+    std::vector<core::Station> prevStationTransitions_;
 };
 
 class ModifySectionCommand : public EditorCommand {
@@ -318,8 +365,7 @@ public:
 private:
     core::Section updated_;
     std::optional<core::Section> previous_;
-    std::vector<std::pair<core::StationID, std::vector<core::SectionTransition>>>
-        prevStationTransitions_;
+    std::vector<core::Station> prevStationTransitions_;
 };
 
 class ChangeSectionNetCommand : public EditorCommand {
@@ -347,8 +393,7 @@ public:
 private:
     core::SectionID sectionId_;
     core::SectionDirection oldDir_ = core::SectionDirection::Bidirectional;
-    std::vector<std::pair<core::StationID, std::vector<core::SectionTransition>>>
-        prevStationTransitions_;
+    std::vector<core::Station> prevStationTransitions_;
 };
 
 class ModifySectionLayoutCommand : public EditorCommand {

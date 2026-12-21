@@ -343,6 +343,10 @@ void appendSectionSplitWithShadowLines(
             tid, insertedStationId, splitMap, StopType::None));
     }
 
+    macro.addCommand(std::make_unique<RemapStationSectionRefsCommand>(
+        oldSec.startStationId, oldSec.id, leftSectionId));
+    macro.addCommand(std::make_unique<RemapStationSectionRefsCommand>(
+        oldSec.endStationId, oldSec.id, rightSectionId));
     macro.addCommand(std::make_unique<DeleteSectionRawCommand>(oldSec.id));
 }
 
@@ -859,8 +863,10 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
     }
 
     // 3. 运行线时刻表四态差异比对（若存在即将执行的区间拆分建议，在预览路网中同步移除旧直连边，确保越站车次按拆分后拓扑寻路）
+    NimbyStationImportOptions previewStationOpts = stationOpts;
+    previewStationOpts.importStationYards = false;
     RailwayNetwork previewNet = NimbySaveStationImporter::buildEffectiveNetworkPreview(
-        doc, activeLayoutId, plan.stationPlan, stationOpts);
+        doc, activeLayoutId, plan.stationPlan, previewStationOpts);
     if (!plan.splitProposals.empty()) {
         std::vector<LineID> previewLineIds;
         previewLineIds.reserve(previewNet.lines().size());

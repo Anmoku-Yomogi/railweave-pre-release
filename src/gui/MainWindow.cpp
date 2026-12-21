@@ -12,6 +12,7 @@
 #include "gui/RunTimeCalibrationDialog.h"
 #include "gui/SchedulingWorkbench.h"
 #include "gui/SignalBoxEditorDialog.h"
+#include "gui/StationTrackEditorDialog.h"
 #include "gui/SupportExtension.h"
 #include "gui/TimetableEditorDialog.h"
 #include "gui/TrainPanels.h"
@@ -969,9 +970,12 @@ void MainWindow::openTimetableEditorForTrain(const core::TrainID& trainId,
 
 void MainWindow::openSignalBoxEditor(const core::StationID& stationId) {
     if (!bridge_ || stationId.empty()) return;
-    if (!bridge_->document().railwayNetwork.getStation(stationId)) return;
-    SignalBoxEditorDialog dlg(bridge_, stationId, this);
-    dlg.exec();
+    const auto* station = bridge_->document().railwayNetwork.getStation(stationId);
+    if (!station) return;
+    if (station->isSignalBox())
+        SignalBoxEditorDialog(bridge_, stationId, this).exec();
+    else
+        StationTrackEditorDialog(bridge_, stationId, this).exec();
 }
 
 }  // namespace railweave::gui

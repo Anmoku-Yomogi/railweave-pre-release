@@ -1,4 +1,5 @@
 #pragma once
+#include "logic/StationTrackQuery.h"
 
 #include "core/Data.h"
 #include "gui/TrainFilterIndex.h"
@@ -45,6 +46,11 @@ class SchedulingWorkbench : public QWidget {
     Q_OBJECT
 
 public:
+    std::vector<logic::ReachableTrackOption> availablePlanTracksForRow(std::size_t row) const;
+    bool selectPlanTrackForRow(std::size_t row, std::optional<core::StationTrackID> id);
+    bool assignAxisCellTrack(const core::TrainID&, const core::OccurrenceID&,
+                             std::optional<core::StationTrackID>);
+
     explicit SchedulingWorkbench(QtSessionBridge* bridge, QWidget* parent = nullptr);
     ~SchedulingWorkbench() override = default;
 
@@ -81,6 +87,8 @@ public:
     DiagramCanvasWidget* diagramCanvas() const { return diagramCanvas_; }
     QTableWidget* axisTimetableTable() const { return axisTimetableTable_; }
     QTableWidget* planTable() const { return planTable_; }
+    QTabWidget* leftTabs() const { return leftTabs_; }
+    QStackedWidget* timetableViewStack() const { return timetableViewStack_; }
     QTabWidget* bottomTabs() const { return bottomTabs_; }
     void showEditorPage(int index);
     void showBottomPage(int index);
@@ -174,6 +182,11 @@ private slots:
                                  bool cascadeFollowing);
 
 private:
+    void pickPlanTrack(int row, int col);
+    void onAxisTrackMenu(const QPoint& pos);
+    bool commitAxisTrack(const core::TrainID&, const core::OccurrenceID&,
+                         std::optional<core::StationTrackID>, const std::string& legacy);
+    std::optional<core::ScheduleRecord> planTrackRecord(std::size_t row) const;
     enum PlanColumn {
         PlanSequence, PlanStation, PlanStopType, PlanDwell, PlanRunTime, PlanNet,
         PlanPlatform, PlanLock, PlanArrival, PlanDeparture, PlanColumnCount
@@ -202,7 +215,8 @@ private:
         QString stationSearch;
         int stopFilter;
         int editorTab, bottomTab, editorWidth, bottomHeight;
-        bool editorVisible, bottomVisible, maximized;
+        bool editorVisible, bottomVisible, maximized, editorMaximized;
+        int timetableView;
         QList<int> horizontalSizes, verticalSizes;
     };
     std::optional<FocusSnapshot> focusSnapshot_;
@@ -311,8 +325,22 @@ private:
     std::vector<QToolButton*> editorButtons_;
     std::vector<QToolButton*> bottomButtons_;
     QToolButton* bottomMaximizeBtn_ = nullptr;
-    int editorWidth_ = 0;  // 用户拖动分隔条前，按当前页的最小宽度分配。
-    int bottomHeight_ = 240;
+    void rememberLayout();
+    void setEditorMaximized(bool maximized);
+    void refreshTrainDetails();
+    void saveTrainProperties();
+    QWidget* upperPane_ = nullptr;
+    QToolButton* editorMaximizeBtn_ = nullptr;
+    QStackedWidget* timetableViewStack_ = nullptr;
+    QLabel* trainSummary_ = nullptr;
+    QTableWidget* singleTrainTable_ = nullptr;
+    QLineEdit *numberEdit_, *nameEdit_, *formationEdit_, *directionEdit_;
+    QComboBox* typeEdit_ = nullptr;
+    QPushButton* savePropertiesBtn_ = nullptr;
+    TrainPickerWidget* batchPicker_ = nullptr;
+    bool editorMaximized_ = false;
+    int editorWidth_ = 0;
+    int bottomHeight_ = 300;
 
     QSplitter* mainSplitter_ = nullptr;
     QTabWidget* leftTabs_ = nullptr;
@@ -350,13 +378,12 @@ private:
 
     // 其余嵌入面板
     TrainsPage* trainsPage_ = nullptr;
-    TrainTypesPage* trainTypesPage_ = nullptr;
     QWidget* routeTabWidget_ = nullptr;
     QPushButton* pickRouteOnNetworkBtn_ = nullptr;
     RoutePanel* routePanel_ = nullptr;
 
     // 右侧运行图画布与底部时刻表选项卡
-    QSplitter* rightSplitter_ = nullptr;
+    QSplitter* verticalSplitter_ = nullptr;
     DiagramCanvasWidget* diagramCanvas_ = nullptr;
     QTabWidget* bottomTabs_ = nullptr;
     QTableWidget* axisTimetableTable_ = nullptr;

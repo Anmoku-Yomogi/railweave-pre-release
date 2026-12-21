@@ -1,4 +1,6 @@
 #include "app/Commands.h"
+#include "gui/StationTrackEditorDialog.h"
+#include "gui/StationTrackCanvasWidget.h"
 #include "app/LayoutFormatter.h"
 #include "core/Persistence.h"
 #include "core/Validation.h"
@@ -51,6 +53,7 @@
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QWheelEvent>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSpinBox>
@@ -1590,8 +1593,216 @@ static void testParallelLineSelection() {
     assert(net.getLine("head")->sectionIds == built.sectionIds);
 }
 
+static void testStationTrackGeometryAndThroats() {
+    using Side = StationThroatSide;
+    using End = StationTrackEndKind;
+    using Dir = StationTrackDirection;
+    QtSessionBridge bridge;
+    const auto layout = bridge.activeLayoutId();
+    auto add = [&](const std::string& id, double x, double y) {
+        Station station{id, id, "", 1, ""};
+        assert(bridge.execute(std::make_unique<CreateStationCommand>(
+            station, layout, Point2D{x, y}), false).success);
+    };
+    add("H", 0, 0);
+    add("NW", -200, -120);
+    add("SW", -200, 120);
+    add("NE", 200, -120);
+    add("SE", 200, 120);
+    auto& net = bridge.session().mutableDocumentUnchecked().railwayNetwork;
+    for (auto id : {"SE", "SW", "NE", "NW"})
+        assert(net.addSection({id, id, id, "H", Duration(60), SectionDirection::Bidirectional,
+                               RailwayNetwork::kDefaultNetId, std::nullopt}).success);
+    StationTrackEditorDialog dialog(&bridge, "H");
+    const auto& yard = dialog.draftStation().yard;
+    auto side = [&](const SectionID& id) {
+        auto it = std::find_if(yard.attachments.begin(), yard.attachments.end(),
+                               [&](const auto& a) { return a.sectionId == id; });
+        assert(it != yard.attachments.end());
+        return it->side;
+    };
+    assert(side("NW") == Side::Left && side("SW") == Side::Left);
+    assert(side("NE") == Side::Right && side("SE") == Side::Right);
+    assert(dialog.throatDirectionSummary(Side::Left).contains("西北"));
+    assert(dialog.throatDirectionSummary(Side::Right).contains("东南"));
+    assert(dialog.addTrack({"main", {}, "1", "", 0, {true, true, false, false}, Dir::LeftToRight}));
+    assert(dialog.addTrack({"stub", {}, "2", "", 1, {}, Dir::Bidirectional, End::DeadEndRight}));
+    assert(dialog.setLink("NW", "stub", Side::Left, true));
+    assert(dialog.setLink("NE", "main", Side::Right, true));
+    dialog.show();
+    dialog.resize(960, 560);
+    QApplication::processEvents();
+    auto* canvas = dialog.canvas();
+    const auto box = canvas->yardBoxRect();
+    assert(box.isValid());
+    for (const auto& t : yard.tracks) {
+        auto line = canvas->trackLineSegment(t.id);
+        assert(line.x1() < line.x2() && line.y1() == line.y2());
+        assert(box.contains(line.p1().toPoint(), true) && box.contains(line.p2().toPoint(), true));
+    }
+    for (const auto& a : yard.attachments) {
+        auto point = canvas->portAnchorPoint(a.sectionId);
+        assert(!point.isNull());
+        assert(a.side == Side::Left ? point.x() < box.left() : point.x() > box.right());
+    }
+    assert(canvas->portAnchorPoint("NW").y() < canvas->portAnchorPoint("SW").y());
+    assert(canvas->portAnchorPoint("NE").y() < canvas->portAnchorPoint("SE").y());
+    const auto original = yard;
+    assert(dialog.flipCurrentLayerThroats());
+    assert(side("NW") == Side::Right && side("SW") == Side::Right);
+    assert(side("NE") == Side::Left && side("SE") == Side::Left);
+    assert(yard.findTrack("stub")->endKind == End::DeadEndLeft);
+    assert(yard.findTrack("main")->direction == Dir::RightToLeft);
+    assert(yard.links.size() == 2);
+    for (const auto& link : yard.links) assert(link.side == side(link.sectionId));
+    const auto flipped = yard;
+    assert(dialog.localUndo() && yard == original);
+    assert(dialog.localRedo() && yard == flipped);
+    assert(dialog.flipSectionSide("NW") && side("NW") == Side::Left);
+    assert(yard.links.size() == 1 && yard.links.front().sectionId == "NE");
+    assert(dialog.clearSectionLinks("NE") && yard.links.empty());
+    assert(dialog.localUndo() && yard.links.size() == 1);
+
+    StationTrackEditorDialog large(&bridge, "H");
+    auto* view = large.canvas();
+    auto* toggle = large.findChild<QPushButton*>("btnYardStyleToggle");
+    auto* fit = large.findChild<QPushButton*>("btnFitYardView");
+    auto* tabs = large.findChild<QTabWidget*>("yardSideTabs");
+    assert(toggle && fit && tabs && tabs->count() == 3);
+    assert(view->visualStyle() == StationYardVisualStyle::DarkInterlocking);
+    toggle->click();
+    assert(view->visualStyle() == StationYardVisualStyle::LightBlueprint);
+    toggle->click();
+    assert(view->visualStyle() == StationYardVisualStyle::DarkInterlocking);
+    for (int i = 1; i <= 6; ++i) {
+        const auto id = std::to_string(i);
+        assert(large.addTrack({id, {}, id, "", i, {true, true, false, false}}));
+        assert(large.setLink("NW", id, Side::Left, true));
+        if (i > 1) assert(view->ladderBusCount(Side::Left) == 2);
+        assert(large.setLink("SW", id, Side::Left, true));
+    }
+    assert(large.draftStation().yard.links.size() == 12);
+    assert(view->ladderBusCount(Side::Left) == 1);
+    assert(view->ladderBusCount(Side::Right) == 0);
+    large.show();
+    QApplication::processEvents();
+    auto checkGeometry = [&] {
+        const auto bounds = view->yardBoxRect();
+        assert(bounds.isValid());
+        for (const auto& track : large.draftStation().yard.tracks) {
+            const auto line = view->trackLineSegment(track.id);
+            assert(line.x1() < line.x2() && line.y1() == line.y2());
+            assert(bounds.contains(line.p1().toPoint(), true) && bounds.contains(line.p2().toPoint(), true));
+        }
+        for (const auto& port : large.draftStation().yard.attachments) {
+            const auto point = view->portAnchorPoint(port.sectionId);
+            assert(!point.isNull());
+            assert(port.side == Side::Left ? point.x() < bounds.left() : point.x() > bounds.right());
+        }
+        assert(view->portAnchorPoint("NW").y() < view->portAnchorPoint("SW").y());
+        assert(view->portAnchorPoint("NE").y() < view->portAnchorPoint("SE").y());
+    };
+    view->setZoomFactor(1.);
+    checkGeometry();
+    const auto cursor = view->portAnchorPoint("NW");
+    QWheelEvent wheel(cursor, view->mapToGlobal(cursor), {}, QPoint(0, 120),
+                      Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(view, &wheel);
+    assert(std::abs(view->zoomFactor() - 1.15) < 1e-6);
+    assert(QLineF(cursor, view->portAnchorPoint("NW")).length() < 1e-6);
+    checkGeometry();
+    view->setZoomFactor(4.);
+    assert(view->zoomFactor() == 3.);
+    checkGeometry();
+    view->setZoomFactor(.1);
+    assert(view->zoomFactor() == .35);
+    checkGeometry();
+    for (int i = 7; i <= 18; ++i) {
+        const auto id = std::to_string(i);
+        assert(large.addTrack({id, {}, id, "", i, {true, true, false, false}}));
+    }
+    fit->click();
+    checkGeometry();
+    assert(view->rect().contains(view->yardBoxRect()));
+}
+
+static void testStationTrackEditor() {
+    using Side = StationThroatSide;
+    QtSessionBridge bridge;
+    auto& doc = bridge.session().mutableDocumentUnchecked();
+    auto& net = doc.railwayNetwork;
+    Station station{"H", "枢纽", "", 3, ""};
+    station.yard.layers = {{"base", "地面", 0, ""}};
+    station.yard.tracks = {{"old", "base", "1", "旧股道", 0, {}}};
+    assert(net.addStation(station).success);
+    for (const auto id : {"A", "B", "C"}) {
+        assert(net.addStation({id, id, "", 1, ""}).success);
+        assert(net.addSection({id, id, id, "H", Duration(60), SectionDirection::Bidirectional,
+                               RailwayNetwork::kDefaultNetId, std::nullopt}).success);
+    }
+    auto& train = doc.trains["K1"];
+    train.id = train.trainNumber = "K1";
+    train.schedule.records = {{"occ", "H", {}, {}, StopType::Stop, "旧文本", "old"},
+                              {"legacy", "H", {}, {}, StopType::Stop, "新股道"}};
+    StationTrackEditorDialog dialog(&bridge, "H");
+    dialog.show();
+    QApplication::processEvents();
+    assert(dialog.platformAppearanceButton()->objectName() == "btnPlatformAppearance");
+#if defined(NETDIA_ENABLE_SUPPORT) || defined(NETDIA_SUPPORT_ENABLED)
+    assert(dialog.platformAppearanceButton()->isVisible());
+#else
+    assert(dialog.platformAppearanceButton()->isHidden());
+#endif
+    auto upper = dialog.addLayer("高架");
+    assert(!upper.empty() && dialog.currentLayerId() == upper);
+    assert(dialog.setSectionAttachment("A", upper, Side::Left));
+    assert(dialog.setSectionAttachment("B", upper, Side::Left));
+    assert(dialog.setSectionAttachment("C", upper, Side::Right));
+    assert(dialog.applyStandardDoubleTrack4Preset());
+    assert(dialog.draftStation().yard.tracks.size() == 5);
+    assert(dialog.clearLayerLinks());
+    assert(dialog.applyStraightPreset() && dialog.draftStation().yard.links.size() == 3);
+    assert(dialog.applyConnectAllInLayerPreset() && dialog.draftStation().yard.links.size() == 12);
+    assert(dialog.localUndo() && dialog.draftStation().yard.links.size() == 3);
+    assert(dialog.localUndo() && dialog.draftStation().yard.links.empty());
+    assert(dialog.localUndo() && dialog.localUndo());
+    assert(dialog.draftStation().yard.tracks.size() == 1);
+    assert(dialog.addTrack({"new", upper, "2", "新股道", 0, {true, true, true, true}}));
+    assert(dialog.addTrack({"bay", upper, "3", "尽头", 1, {true, false, true, true},
+                            StationTrackDirection::Bidirectional, StationTrackEndKind::DeadEndRight}));
+    assert(!dialog.removeLayer(upper));
+    assert(dialog.batchConnectRange({"A", "B"}, Side::Left, 0, 1, true));
+    assert(dialog.batchConnectRange({"C"}, Side::Right, 0, 1, true));
+    assert(!dialog.setLink("C", "bay", Side::Right, true));
+    assert(dialog.draftStation().yard.links.size() == 5);
+    assert(dialog.batchConnectRange({"B"}, Side::Left, 1, 1, false));
+    assert(dialog.localUndo() && dialog.draftStation().yard.links.size() == 5);
+    QApplication::processEvents();
+    assert(dialog.selectLayer("base"));
+    assert(dialog.removeTrack("old", "new"));
+    assert(dialog.localUndo() && dialog.draftStation().yard.findTrack("old"));
+    assert(dialog.localRedo() && !dialog.draftStation().yard.findTrack("old"));
+    assert(train.schedule.records.front().trackId == "old");
+    assert(dialog.commitChanges());
+    const auto saved = net.getStation("H")->yard;
+    assert(saved.layers.size() == 2 && saved.links.size() == 5);
+    assert(net.isNodeTransitionAllowed("H", "A", "C"));
+    assert(train.schedule.records.front().trackId == "new");
+    assert(train.schedule.records.front().platform == saved.findTrack("new")->displayLabel());
+    assert(!train.schedule.records.back().trackId);
+    assert(bridge.undo().success && net.getStation("H")->yard == station.yard);
+    assert(train.schedule.records.front().trackId == "old");
+    assert(bridge.redo().success && net.getStation("H")->yard == saved);
+    assert(train.schedule.records.front().trackId == "new");
+    StationTrackEditorDialog lightweight(&bridge, "A");
+    assert(lightweight.commitChanges());
+    assert(net.getStation("A")->yard.layers.empty());
+}
+
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
+    testStationTrackGeometryAndThroats();
+    testStationTrackEditor();
     testParallelLineSelection();
     testCrossingOverpassCasing();
     testSignalBoxSeamlessJunction();
@@ -2259,6 +2470,14 @@ int main(int argc, char* argv[]) {
         const auto origHandedness = cfg.defaultDoubleTrackHandedness();
 
         SettingsDialog dlg(&win);
+        auto* rules = dlg.nimbyTagRulesTable();
+        assert(rules && rules->columnCount() == 4 && rules->rowCount() >= 5);
+        assert(rules->editTriggers() == QAbstractItemView::NoEditTriggers);
+        QStringList paths;
+        for (int row = 0; row < rules->rowCount(); ++row)
+            paths << rules->item(row, 1)->text();
+        assert(paths.contains(QStringLiteral("netdia / station / signalbox")));
+        assert(paths.contains(QStringLiteral("netdia / station / depot")));
         assert(dlg.doubleTrackHandednessCombo() != nullptr);
         assert(dlg.doubleTrackHandednessCombo()->count() == 2);
         assert(dlg.doubleTrackHandednessCombo()->findData(

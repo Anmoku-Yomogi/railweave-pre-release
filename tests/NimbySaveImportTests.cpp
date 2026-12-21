@@ -4,6 +4,7 @@
 #include "core/Persistence.h"
 #include "core/Validation.h"
 #include "import/NimbyRouteRemapper.h"
+#include "import/NimbyNetDiaTagRules.h"
 #include "import/NimbySaveStationImporter.h"
 #ifdef NETDIA_SUPPORT_ENABLED
 #include "support/import/NimbySaveSyncDiff.h"
@@ -29,6 +30,223 @@ using namespace railweave::import;
 using namespace railweave::validation;
 
 namespace {
+
+void testNetDiaTagRules() {
+    NimbySaveParseResult save;
+    save.tags = {{1, 0, " NetDia "}, {2, 1, "STATION"}, {3, 2, "SignalBox"},
+                 {4, 2, "depot"}, {5, 2, "level"}, {6, 5, "7"}, {7, 2, "ignore"},
+                 {8, 0, "我的标签"}, {9, 8, "station"}, {10, 9, "signalbox"}, {11, 0, "depot"},
+                 {12, 5, "11"}, {13, 5, "8x"}, {14, 15, "netdia"}, {15, 14, "station"},
+                 {16, 1, "Train"}, {17, 16, "Type"}, {18, 17, "  JR快车 "}, {19, 5, "0"},
+                 {20, 99, "netdia"}, {21, 8, "netdia"}, {22, 21, "station"}, {23, 22, "depot"}};
+    const auto rules = evaluateStationNetDiaTags(save.tags, {3, 4, 6, 7});
+    assert(rules.asSignalBox && rules.asDepotCandidate && rules.defaultIgnore);
+    assert(rules.overrideLevel == 7 && rules.matchedPaths.size() == 4);
+    assert(evaluateStationNetDiaTags(save.tags, {19}).overrideLevel == 0);
+    assert(evaluateStationNetDiaTags(save.tags, {10, 11, 12, 13, 23}).matchedPaths.empty());
+    assert(extractNetDiaTagSegments(save.tags, {10, 11, 14, 15, 20, 23, 999}).empty());
+    assert(evaluateTrainNetDiaTags(save.tags, {18}).overrideTrainTypeName == "JR快车");
+    save.stations = {
+        {"0x2000000010001", "信号站", "信号站", "", false, 0, 0, 0, 0, 2, 1, 0, {3, 6}},
+        {"0x2000000020001", "列车所", "列车所", "", false, 1000, 0, 0, 0, 2, 1, 0, {4, 7}}
+    };
+    ProjectSession session;
+    const auto lid = session.activeLayoutId();
+    const auto plan = NimbySaveStationImporter::buildImportPlan(session.document(), lid, save);
+    assert(plan.selectedImportCount == 1 && plan.items[0].targetLevel == 7);
+    assert(plan.items[0].targetKind == StationKind::SignalBox);
+    assert(plan.items[1].isDepotCandidate && !plan.items[1].selectedForImport);
+    assert(!plan.items[1].netDiaTagSummary.empty());
+    const auto preview = NimbySaveStationImporter::buildEffectiveNetworkPreview(session.document(), lid, plan);
+    assert(preview.getStation(plan.items[0].targetStationId)->isSignalBox());
+    NimbyStationImportOptions opts;
+    opts.applyNetDiaTags = false;
+    const auto plain = NimbySaveStationImporter::buildImportPlan(session.document(), lid, save, opts);
+    assert(plain.selectedImportCount == 2 && plain.items[0].targetKind == StationKind::Station);
+}
+
+void checkYardTransitions(const RailwayNetwork& net, const Station& st) {
+    auto neighbor = [&](const Section& sec) {
+        return sec.startStationId == st.id ? sec.endStationId : sec.startStationId;
+    };
+    for (const auto& a : st.yard.attachments) {
+        const auto& in = *net.getSection(a.sectionId);
+        if (!net.canSectionEnterStation(in, st.id)) continue;
+        for (const auto& b : st.yard.attachments) {
+            const auto& out = *net.getSection(b.sectionId);
+            if (!net.canSectionLeaveStation(out, st.id)) continue;
+            if (a.side == b.side) {
+                bool shared = false;
+                for (const auto& x : st.yard.links) {
+                    if (x.sectionId != in.id || !st.yard.findTrack(x.trackId)->capabilities.canTurnback)
+                        continue;
+                    for (const auto& y : st.yard.links)
+                        if (y.sectionId == out.id && x.trackId == y.trackId) shared = true;
+                }
+                assert(net.isNodeTransitionAllowed(st.id, in.id, out.id, true) == shared);
+                assert(net.isNodeTransitionAllowed(st.id, in.id, out.id, false) ==
+                       (shared && in.id != out.id && neighbor(in) == neighbor(out)));
+                continue;
+            }
+            const auto& rules = st.forbiddenTransitions;
+            const bool allowed = std::find(rules.begin(), rules.end(),
+                SectionTransition{a.sectionId, b.sectionId}) == rules.end();
+            assert(net.isNodeTransitionAllowed(st.id, in.id, out.id, false) == allowed);
+            assert(net.isNodeTransitionAllowed(st.id, in.id, out.id, true) == allowed);
+        }
+    }
+}
+
+void checkBypassTracks(const RailwayNetwork& net, const Station& st, int pairs, int singles) {
+    using Direction = StationTrackDirection;
+    std::map<Direction, int> counts;
+    for (const auto& t : st.yard.tracks) {
+        assert(t.id.find("nimby_aux_R") != 0);
+        if (t.id.find("nimby_aux_P") != 0) continue;
+        assert((t.capabilities == StationTrackCapabilities{false, true, false, false}));
+        ++counts[t.direction];
+        std::set<StationThroatSide> sides;
+        for (const auto& link : st.yard.links) {
+            if (link.trackId != t.id) continue;
+            sides.insert(link.side);
+            if (t.direction == Direction::Bidirectional) continue;
+            const auto& sec = *net.getSection(link.sectionId);
+            const bool incoming = (link.side == StationThroatSide::Left) ==
+                                  (t.direction == Direction::LeftToRight);
+            assert(net.canSectionEnterStation(sec, st.id) == incoming);
+            assert(net.canSectionLeaveStation(sec, st.id) != incoming);
+        }
+        assert(sides.size() == 2);
+    }
+    assert(counts[Direction::LeftToRight] == pairs && counts[Direction::RightToLeft] == pairs);
+    assert(counts[Direction::Bidirectional] == singles);
+}
+
+void testLayeredStationYards() {
+    NimbySaveParseResult save;
+    save.stations = {
+        {"0x2000000010001", "甲站", "甲站", "", false, 14500000, 3900000, 130.25, 33, 8, 4, 3, {}},
+        {"0x2000000020001", "乙站", "乙站", "", false, 14504000, 3900000, 130.29, 33, 10, 5, 4, {}},
+        {"0x2000000030001", "丙站", "丙站", "", false, 14508000, 3900000, 130.33, 33, 8, 4, 3, {}},
+        {"0x2000000040001", "丁站", "丁站", "", false, 14508000, 3902000, 130.33, 33.02, 2, 1, 0, {}}
+    };
+    constexpr uint64_t a = 0x2000000010001ULL, b = 0x2000000020001ULL;
+    constexpr uint64_t c = 0x2000000030001ULL, d = 0x2000000040001ULL;
+    auto add = [&](uint64_t id, int lane, int x, uint64_t prev, uint64_t next, uint64_t st) {
+        NimbyRawTrackNode n;
+        n.trackId = id;
+        n.stationId = st;
+        n.mercatorX = 14500000 + x;
+        n.mercatorY = 3900000 + lane * 6;
+        n.connA = prev;
+        n.connB = next;
+        n.levelCode = lane == 4 ? 200 : 0;
+        n.platformIndex = lane;
+        save.trackNodes.push_back(n);
+    };
+    for (int lane = 0; lane < 4; ++lane) {
+        const uint64_t base = 100 * (lane + 1);
+        add(base, lane, 0, 0, base+1, a);
+        add(base+1, lane, 2000, base, base+2, 0);
+        add(base+2, lane, 3900, base+1, base+3, b);
+        add(base+3, lane, 4100, base+2, base+4, b);
+        if (lane % 2) std::iter_swap(save.trackNodes.end()-2, save.trackNodes.end()-1);
+        add(base+4, lane, 6000, base+3, base+5, 0);
+        add(base+5, lane, 8000, base+4, 0, c);
+    }
+    add(500, 4, 3900, 0, 501, b);
+    add(501, 4, 4100, 500, 502, b);
+    add(502, 4, 8000, 501, 0, d);
+    save.builtTrackNodeCount = save.trackNodes.size();
+
+    ProjectSession session;
+    const auto lid = session.activeLayoutId();
+    const auto plan = NimbySaveStationImporter::buildImportPlan(session.document(), lid, save);
+    const auto hub = NimbySaveStationImporter::makeStableStationId(save.stations[1].nimbyId);
+    assert(plan.plannedMultiTrackCorridorCount == 2);
+    assert(session.execute(NimbySaveStationImporter::buildImportCommand(
+        session.document(), lid, plan), false).success);
+    const auto& net = session.document().railwayNetwork;
+    const auto* station = net.getStation(hub);
+    assert(station && station->hasStationYard());
+    const auto& yard = station->yard;
+    const auto baselineTrackCount = yard.tracks.size();
+    assert(baselineTrackCount == 5);
+    checkBypassTracks(net, *station, 0, 0);
+    assert(yard.layers.size() == 2 && yard.layers[0].name == "地面层" && yard.layers[1].name == "地下层");
+    const auto& index = plan.corridorIndex.stationRawTrackToYardTrackId;
+    auto track = [&](uint64_t raw) { return index.at(NimbyTrackCorridorIndex::yardTrackKey(hub, raw)); };
+    assert(track(102) == track(103) && track(202) == track(203));
+    const auto* dead = yard.findTrack(track(500));
+    assert(dead && dead->endKind == StationTrackEndKind::DeadEndLeft && dead->capabilities.canTurnback);
+    assert(yard.attachments.size() == 9);
+    std::map<std::pair<StationThroatSide, SectionNetID>, SectionID> in, out;
+    for (const auto& port : yard.attachments) {
+        const auto* sec = net.getSection(port.sectionId);
+        std::set<StationTrackID> passenger;
+        for (const auto& link : yard.links) {
+            if (link.sectionId != port.sectionId) continue;
+            const auto* t = yard.findTrack(link.trackId);
+            assert(t && t->layerId == port.layerId && link.side == port.side);
+            if (t->capabilities.canStopPassenger) passenger.insert(t->id);
+        }
+        if (port.layerId == dead->layerId) {
+            assert(port.side == StationThroatSide::Right && passenger == std::set<StationTrackID>{dead->id});
+            continue;
+        }
+        const auto n = sec->sectionNetId;
+        const std::set<StationTrackID> expected = n == RailwayNetwork::kDefaultNetId
+            ? std::set<StationTrackID>{track(102), track(202)}
+            : std::set<StationTrackID>{track(302), track(402)};
+        assert(passenger == expected);
+        if (net.canSectionEnterStation(*sec, hub)) in[{port.side, n}] = sec->id;
+        if (net.canSectionLeaveStation(*sec, hub)) out[{port.side, n}] = sec->id;
+    }
+    const auto& entry = in.at({StationThroatSide::Left, RailwayNetwork::kDefaultNetId});
+    assert(net.isNodeTransitionAllowed(hub, entry, out.at({StationThroatSide::Right, RailwayNetwork::kDefaultNetId})));
+    assert(!net.isNodeTransitionAllowed(hub, entry, out.at({StationThroatSide::Right, "nimby_net_2"})));
+    assert(ProjectValidator::validateAll(session.document(), false).empty());
+
+    NimbyRawLineTimetable line;
+    line.name = "直通";
+    line.scheduleId = "0x6000000010001";
+    line.stops = {{save.stations[0].nimbyId, 0, 0, 100},
+                  {save.stations[1].nimbyId, 300, 360, 103},
+                  {save.stations[2].nimbyId, 660, 660, 105}};
+    save.timetables.lineTimetables.push_back(line);
+    const auto tt = NimbySaveTimetableImporter::buildTimetablePlan(
+        session.document(), net, save.timetables, {}, {}, {}, &plan.corridorIndex);
+    assert(tt.routableLineCount == 1);
+    const auto& rec = tt.items.at(0).legs.at(0).baseSchedule.records.at(1);
+    assert(rec.trackId == track(102) && rec.platform == yard.findTrack(track(102))->displayLabel());
+    assert(session.undo().success);
+    NimbyStationImportOptions opts;
+    opts.importStationYards = false;
+    const auto disabled = NimbySaveStationImporter::buildImportPlan(session.document(), lid, save, opts);
+    assert(disabled.corridorIndex.stationRawTrackToYardTrackId.empty());
+    const auto plain = NimbySaveStationImporter::buildEffectiveNetworkPreview(session.document(), lid, disabled, opts);
+    assert(!plain.getStation(hub)->hasStationYard());
+
+    // 同一束中的第二条站台股道下沉，边界仍在地面。丁站方向仍须隔离。
+    for (auto& n : save.trackNodes)
+        if (n.trackId == 202 || n.trackId == 203) n.levelCode = 200;
+    const auto cross = NimbySaveStationImporter::buildImportPlan(session.document(), lid, save);
+    const auto joined = NimbySaveStationImporter::buildEffectiveNetworkPreview(
+        session.document(), lid, cross, {});
+    const auto& middle = *joined.getStation(hub);
+    assert(middle.yard.layers.size() == 1 && middle.yard.tracks.size() == baselineTrackCount);
+    checkBypassTracks(joined, middle, 0, 0);
+    assert(std::count_if(middle.yard.tracks.begin(), middle.yard.tracks.end(),
+        [](const auto& t) { return t.capabilities.canStopPassenger; }) == 5);
+    assert(std::none_of(middle.yard.tracks.begin(), middle.yard.tracks.end(),
+        [](const auto& t) { return t.id.find("nimby_aux_P") == 0; }));
+    assert(!middle.forbiddenTransitions.empty());
+    const auto& lower = cross.corridorIndex.stationRawTrackToYardTrackId.at(
+        NimbyTrackCorridorIndex::yardTrackKey(hub, 202));
+    assert(std::count_if(middle.yard.links.begin(), middle.yard.links.end(),
+        [&](const auto& link) { return link.trackId == lower; }) == 4);
+    checkYardTransitions(joined, middle);
+}
 
 void testNameAliasSplitting() {
     {
@@ -632,28 +850,111 @@ void testRealNimbySaveFileIfPresent() {
             }
             return StationID{};
         };
+        // 当前 1.19.10 样本中该枢纽的原始站名为「福岡/Fukuoka」。
+        for (const auto* name : {"小倉", "福岡", "熊本"}) {
+            const auto* major = physicalNet.getStation(stationNamed(name));
+            assert(major && major->hasStationYard());
+            assert(std::count_if(major->yard.tracks.begin(), major->yard.tracks.end(),
+                [](const auto& t) { return t.capabilities.canStopPassenger; }) >= 2);
+            assert(major->yard.attachments.size() >= 2 && major->yard.links.size() >= 2);
+        }
+        const auto* akasaka = physicalNet.getStation(stationNamed("赤坂"));
+        const auto* mojiStation = physicalNet.getStation(stationNamed("門司"));
+        assert(akasaka && mojiStation);
+        for (const auto* station : {akasaka, mojiStation}) {
+            const bool isolated = station == akasaka;
+            const auto planned = std::find_if(fullPlan.items.begin(), fullPlan.items.end(),
+                [&](const auto& item) { return item.targetStationId == station->id; });
+            assert(planned != fullPlan.items.end());
+            assert(planned->forbiddenNetLegTransitions.size() == 4);
+            assert(planned->yard.bypasses.size() == (isolated ? 2u : 0u));
+            for (const auto& bypass : planned->yard.bypasses) {
+                assert(bypass.physicalTrackCount == 2);
+                assert(fullPlan.plannedSections[bypass.a].targetNetId ==
+                       fullPlan.plannedSections[bypass.b].targetNetId);
+            }
+            const auto& yard = station->yard;
+            assert(yard.tracks.size() == 8);
+            checkBypassTracks(physicalNet, *station, isolated ? 2 : 0, 0);
+            checkYardTransitions(physicalNet, *station);
+            std::set<std::string> codes;
+            for (const auto& t : yard.tracks) {
+                if (t.id.find("nimby_aux_P") == 0) continue;
+                assert(t.capabilities.canStopPassenger && t.capabilities.canPassThrough &&
+                       t.capabilities.canTurnback);
+                codes.insert(t.code);
+            }
+            assert(codes.size() == (isolated ? 4u : 8u));
+            for (std::size_t i = 1; i <= codes.size(); ++i) assert(codes.count(std::to_string(i)));
+            std::cout << "[RealSave Yard] " << station->name << " platforms=" << codes.size()
+                      << " P=" << yard.tracks.size() - codes.size() << " R=0 fine="
+                      << planned->forbiddenNetLegTransitions.size() << std::endl;
+        }
+        assert(akasaka->yard.attachments.size() == 8);
+        for (const auto& a : akasaka->yard.attachments) {
+            const auto& in = *physicalNet.getSection(a.sectionId);
+            if (!physicalNet.canSectionEnterStation(in, akasaka->id)) continue;
+            for (const auto& b : akasaka->yard.attachments) {
+                const auto& out = *physicalNet.getSection(b.sectionId);
+                if (!physicalNet.canSectionLeaveStation(out, akasaka->id)) continue;
+                for (bool turnback : {false, true})
+                    assert(physicalNet.isNodeTransitionAllowed(akasaka->id, in.id, out.id, turnback)
+                           == (in.sectionNetId == out.sectionNetId));
+                if (a.side != b.side && in.sectionNetId == out.sectionNetId) {
+                    const auto tracks = physicalNet.getReachableTracks(akasaka->id, in.id, out.id);
+                    assert(tracks.size() == 3);
+                    assert(std::count_if(tracks.begin(), tracks.end(),
+                        [](const auto& id) { return id.find("nimby_aux_P") == 0; }) == 1);
+                }
+            }
+        }
+        const auto* orio = physicalNet.getStation(stationNamed("折尾"));
+        assert(orio && orio->yard.tracks.size() == 10 && orio->yard.layers.size() == 1);
+        assert(orio->yard.attachments.size() == 10 && !orio->forbiddenTransitions.empty());
+        checkYardTransitions(physicalNet, *orio);
+        checkBypassTracks(physicalNet, *orio, 0, 0);
+        assert(std::all_of(orio->yard.tracks.begin(), orio->yard.tracks.end(),
+            [](const auto& t) { return t.capabilities.canStopPassenger; }));
         const auto hub = stationNamed("愛野中前");
         const auto trunk = stationNamed("愛野");
         const auto branchA = stationNamed("唐比");
         const auto branchB = stationNamed("愛野展望台前");
         assert(!hub.empty() && !physicalNet.getStation(hub)->isSignalBox());
-        auto checkRoute = [&](const StationID& from, const StationID& to, bool allowed) {
+        const auto& aino = *physicalNet.getStation(hub);
+        assert(std::none_of(aino.yard.tracks.begin(), aino.yard.tracks.end(),
+            [](const auto& t) { return t.id.find("nimby_aux_R") == 0; }));
+        auto checkRoute = [&](const StationID& via, const StationID& from, const StationID& to,
+                              bool allowed, bool turnback = false) {
             int checked = 0;
-            for (const auto* in : physicalNet.getSectionsBetween(from, hub)) {
-                if (!physicalNet.canSectionEnterStation(*in, hub)) continue;
-                for (const auto* out : physicalNet.getSectionsBetween(hub, to)) {
-                    if (!physicalNet.canSectionLeaveStation(*out, hub)) continue;
-                    assert(physicalNet.isNodeTransitionAllowed(hub, in->id, out->id) == allowed);
+            for (const auto* in : physicalNet.getSectionsBetween(from, via)) {
+                if (!physicalNet.canSectionEnterStation(*in, via)) continue;
+                for (const auto* out : physicalNet.getSectionsBetween(via, to)) {
+                    if (!physicalNet.canSectionLeaveStation(*out, via)) continue;
+                    assert(physicalNet.isNodeTransitionAllowed(via, in->id, out->id, turnback) == allowed);
+                    if (via == mojiStation->id && allowed)
+                        assert(physicalNet.getReachableTracks(via, in->id, out->id, true).size() == 8);
                     ++checked;
                 }
             }
             assert(checked > 0);
         };
-        checkRoute(branchA, branchB, false);
-        checkRoute(branchB, branchA, false);
+        const auto depot = stationNamed("門司列車基地"), komorie = stationNamed("小森江");
+        for (const auto& branch : {akasaka->id, depot}) {
+            checkRoute(mojiStation->id, branch, komorie, true);
+            checkRoute(mojiStation->id, komorie, branch, true);
+        }
+        const auto mizumaki = stationNamed("水巻"), honjo = stationNamed("本城");
+        for (bool turnback : {false, true}) {
+            checkRoute(mojiStation->id, akasaka->id, depot, turnback, turnback);
+            checkRoute(mojiStation->id, depot, akasaka->id, turnback, turnback);
+            checkRoute(orio->id, mizumaki, honjo, false, turnback);
+            checkRoute(orio->id, honjo, mizumaki, false, turnback);
+        }
+        checkRoute(hub, branchA, branchB, false);
+        checkRoute(hub, branchB, branchA, false);
         for (const auto& branch : {branchA, branchB}) {
-            checkRoute(trunk, branch, true);
-            checkRoute(branch, trunk, true);
+            checkRoute(hub, trunk, branch, true);
+            checkRoute(hub, branch, trunk, true);
         }
         std::cout << "[RealSave Interlocking] 愛野中前 rules="
                   << physicalNet.getStation(hub)->forbiddenTransitions.size() << std::endl;
@@ -881,6 +1182,22 @@ void testRealNimbySaveFileIfPresent() {
         assert(trackSession.document().trains.size() ==
                static_cast<std::size_t>(outTpls + outRuns));
         const auto validation = ProjectValidator::validateAll(trackSession.document(), false);
+        assert(std::none_of(validation.begin(), validation.end(), [](const auto& v) {
+            return v.errorCode.find("STATION_YARD_") == 0;
+        }));
+        int bound = 0, dispatchedBound = 0;
+        for (const auto& [_, train] : trackSession.document().trains) {
+            for (const auto& rec : train.schedule.records) {
+                if (!rec.trackId) continue;
+                const auto* st = trackSession.document().railwayNetwork.getStation(rec.stationId);
+                assert(st && st->yard.findTrack(*rec.trackId) && !rec.platform.empty());
+                ++bound;
+                if (!train.isTemplateOnly) ++dispatchedBound;
+            }
+        }
+        std::cout << "[RealSave Yard] bound records=" << bound << std::endl;
+        assert(bound > 0);
+        assert(dispatchedBound > 0 && dispatchedBound < bound);
         const auto forbidden = std::count_if(validation.begin(), validation.end(),
             [](const auto& issue) { return issue.errorCode == "NODE_TRANSITION_FORBIDDEN"; });
         std::cout << "[RealSave Validation] trains=" << trackSession.document().trains.size()
@@ -1501,6 +1818,55 @@ void testLongExpressPassingTrackEdgeAbsorbed() {
     assert(plan.plannedNewSectionPairCount == 2);
     assert(plan.plannedDoubleTrackPairs == 2);
     assert(plan.plannedSingleTrackPairs == 0);
+    const auto net = NimbySaveStationImporter::buildEffectiveNetworkPreview(
+        session.document(), session.activeLayoutId(), plan, opts);
+    const auto mid = NimbySaveStationImporter::makeStableStationId(parsed.stations[1].nimbyId);
+    const auto& yard = net.getStation(mid)->yard;
+    const auto pass = std::find_if(yard.tracks.begin(), yard.tracks.end(), [](const auto& t) {
+        return !t.capabilities.canStopPassenger && t.capabilities.canPassThrough &&
+               !t.capabilities.canTurnback;
+    });
+    assert(pass != yard.tracks.end());
+    std::set<StationThroatSide> sides;
+    for (const auto& link : yard.links)
+        if (link.trackId == pass->id) sides.insert(link.side);
+    assert(sides.size() == 2);
+
+    // 只保留旁路端点，在一侧复制一个复线束。三个束均不挂站台。
+    auto bypass = plan;
+    auto& center = *std::find_if(bypass.items.begin(), bypass.items.end(),
+        [&](const auto& item) { return item.targetStationId == mid; });
+    auto& y = center.yard;
+    assert(y.throats.size() == 2);
+    assert(y.bypasses.size() == 1 && y.bypasses.front().physicalTrackCount == 2);
+    checkBypassTracks(net, *net.getStation(mid), 1, 0);
+    const auto a = y.throats.begin()->first, b = y.throats.rbegin()->first;
+    const auto extra = bypass.plannedSections.size();
+    auto edge = bypass.plannedSections.at(a);
+    edge.corridorBundleIndex = 1;
+    edge.targetNetId = "nimby_net_2";
+    bypass.plannedSections.push_back(edge);
+    for (auto& [_, throat] : y.throats) throat.trackIds.clear();
+    y.throats.emplace(extra, y.throats.at(a));
+    for (auto& item : bypass.items)
+        if (item.targetStationId != mid && item.yard.throats.count(a))
+            item.yard.throats.emplace(extra, item.yard.throats.at(a));
+    auto checkBypasses = [&](int width, int count, int pairs, int singles, int ports) {
+        y.bypasses = {{a, b, width}, {extra, b, width}};
+        y.bypasses.resize(count);
+        const auto result = NimbySaveStationImporter::buildEffectiveNetworkPreview(
+            session.document(), session.activeLayoutId(), bypass, opts);
+        const auto& station = *result.getStation(mid);
+        assert(station.yard.attachments.size() == ports);
+        checkBypassTracks(result, station, pairs, singles);
+        assert(std::count_if(station.yard.links.begin(), station.yard.links.end(),
+            [](const auto& l) { return l.trackId.find("nimby_aux_P") == 0; }) == ports);
+        checkYardTransitions(result, station);
+    };
+    for (int count : {2, 1, 0}) checkBypasses(2, count, 1, 0, 6);
+    for (int count : {2, 1}) checkBypasses(1, count, 0, 1, 6);
+    bypass.plannedSections[b].physicalTrackCount = 1;
+    for (int count : {2, 1, 0}) checkBypasses(2, count, 0, 1, 5);
 }
 
 void testStaggeredShinkansenFlyingJunctionMergesToDoubleTrack() {
@@ -3686,6 +4052,8 @@ void testStationTagParsingAndReadOnlySave() {
 }  // namespace
 
 int main() {
+    testNetDiaTagRules();
+    testLayeredStationYards();
     testNumberingPlan();
     testNameAliasSplitting();
     testUniformScalingSpacingAndIncrementalImport();

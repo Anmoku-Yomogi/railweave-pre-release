@@ -1,3 +1,5 @@
+#include "gui/TimetableEditorDialog.h"
+#include "gui/TrackPickerDialog.h"
 #include "app/Commands.h"
 #include "app/ProjectSession.h"
 #include "app/TrainCommands.h"
@@ -26,6 +28,11 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include "gui/AppSettings.h"
+#include <QSettings>
+#include <QTemporaryDir>
+#include <QStackedWidget>
+#include <QSplitter>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -54,6 +61,10 @@ int main(int argc, char* argv[]) {
     qputenv("QT_QPA_PLATFORM", QByteArray("offscreen"));
     QApplication app(argc, argv);
 
+    QTemporaryDir settingsDir;
+    assert(settingsDir.isValid());
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
     MainWindow win;
     win.show();
     QApplication::processEvents();
@@ -160,6 +171,71 @@ int main(int argc, char* argv[]) {
                      {TraversalDirection::EndToStart, TraversalDirection::StartToEnd},
                      8 * 3600 + 60);
 
+    // 同一份时刻表在三个入口间切换，验证股道选择、文本兼容与命令栈。
+    {
+        auto doc = win.bridge()->document();
+        auto st = *doc.railwayNetwork.getStation("st_B");
+        st.yard.layers.push_back({"L", "地面", 0, ""});
+        for (const std::string id : {"1", "2", "3"}) {
+            StationTrack t;
+            t.id = t.code = id;
+            t.layerId = "L";
+            t.capabilities.canStopPassenger = id != "3";
+            t.capabilities.canPassThrough = id == "3";
+            st.yard.tracks.push_back(t);
+        }
+        for (const std::string sec : {"sec_AB_fwd", "sec_BA_bwd", "sec_BC_bi"}) {
+            const auto side = sec == "sec_BC_bi" ? StationThroatSide::Right : StationThroatSide::Left;
+            st.yard.attachments.push_back({sec, "L", side, int(st.yard.attachments.size())});
+            for (const auto& t : st.yard.tracks) st.yard.links.push_back({sec, t.id, side});
+        }
+        assert(doc.railwayNetwork.updateStation(st).success);
+        QtSessionBridge bridge;
+        bridge.session().loadDocument(std::move(doc), false);
+        const TrainID tid = "tr_fwd";
+        auto middle = [&] { return bridge.document().trains.at(tid).schedule.records[1]; };
+        const auto occ = middle().occurrenceId;
+        {
+            TimetableEditorDialog dlg(&bridge, tid);
+            assert(dlg.availableTracksForRow(1).size() == 2);
+            assert(!dlg.selectTrackForRow(1, "3"));
+            assert(dlg.selectTrackForRow(1, "2"));
+            assert(dlg.selectTrackForRow(1, std::nullopt));
+            assert(dlg.scheduleTable()->item(1, 8)->text() == QStringLiteral("未指定"));
+            assert(dlg.draftSchedule().records[1].platform.empty());
+            dlg.scheduleTable()->item(0, 8)->setText(QStringLiteral("旧站台"));
+            assert(dlg.selectTrackForRow(1, "1"));
+            assert(dlg.saveChanges());
+        }
+        assert(middle().trackId == "1" && middle().platform == "1");
+        assert(bridge.undo().success && !middle().trackId);
+        assert(bridge.redo().success && middle().trackId == "1");
+        TrackPickerDialog picker(bridge.document(), "st_B", "sec_AB_fwd", "sec_BC_bi",
+            StopType::Stop, StationTrackQuery::recordOccupancyWindow(middle()), tid, occ, "1", "1");
+        assert(picker.options().size() == 2 && picker.selectedTrackId() == "1");
+        TrackPickerDialog legacy(bridge.document(), "st_A", {}, "sec_AB_fwd", StopType::Stop,
+                                 {}, tid, {}, {}, "旧站台");
+        assert(!legacy.selectedTrackId() && legacy.selectedPlatformText() == "旧站台");
+        SchedulingWorkbench panel(&bridge);
+        panel.selectTrainForScheduling(tid);
+        assert(panel.availablePlanTracksForRow(1).size() == 2);
+        assert(!panel.selectPlanTrackForRow(1, "3"));
+        assert(panel.selectPlanTrackForRow(1, std::nullopt));
+        assert(panel.planTable()->item(1, 6)->text() == QStringLiteral("未指定"));
+        assert(panel.selectPlanTrackForRow(1, "2") && panel.hasUnsavedPlanChanges());
+        assert(panel.applyCurrentSchedulePlan() && middle().trackId == "2");
+        assert(bridge.undo().success && middle().trackId == "1");
+        assert(bridge.redo().success && middle().trackId == "2");
+        assert(!panel.assignAxisCellTrack(tid, occ, "3"));
+        assert(panel.assignAxisCellTrack(tid, occ, "1") && middle().trackId == "1");
+        assert(panel.assignAxisCellTrack(tid, occ, std::nullopt));
+        assert(!middle().trackId && middle().platform.empty());
+        assert(bridge.undo().success && middle().trackId == "1");
+        assert(bridge.redo().success && !middle().trackId);
+        const auto& first = bridge.document().trains.at(tid).schedule.records.front();
+        assert(!first.trackId && first.platform == "旧站台");
+    }
+
     // 仅导入车次、没有逻辑线路时，也能自动显示跨午夜的运行线。
     {
         auto doc = win.bridge()->document();
@@ -227,7 +303,7 @@ int main(int argc, char* argv[]) {
         labels->setCurrentIndex(2);
         external->setCurrentIndex(1);
         stopNodes->setCurrentIndex(2);
-        panel.showBottomPage(0);
+        panel.showEditorPage(0);
         focus->click();
         QApplication::processEvents();
         assert(focus->text() == QStringLiteral("聚焦车次"));
@@ -240,7 +316,7 @@ int main(int argc, char* argv[]) {
 
         // 跨午夜中间站原位改点。第一次 Esc 只关闭编辑器，第二次退出聚焦。
         focus->click();
-        panel.showBottomPage(0);
+        panel.showEditorPage(0);
         panel.activateWindow();
         QApplication::processEvents();
         const auto key = [](QWidget* target, int k) {
@@ -280,6 +356,63 @@ int main(int argc, char* argv[]) {
         assert(fittedZoom >= 24.9);
         canvas->zoomXBy(1.25);
         assert(canvas->zoomX() > fittedZoom);
+
+        for (const QSize size : {QSize(1280, 800), QSize(1920, 1080)}) {
+            panel.resize(size);
+            QApplication::processEvents();
+            panel.showEditorPage(0);
+            QApplication::processEvents();
+            auto* left = panel.findChild<QWidget*>("editorPane");
+            assert(left->width() >= size.width() * .28 && left->width() <= size.width() * .32);
+            assert(panel.leftTabs()->count() == 5 && panel.timetableViewStack()->count() == 3);
+            for (int i = 0; i < 3; ++i) {
+                panel.timetableViewStack()->setCurrentIndex(i);
+                assert(panel.timetableViewStack()->widget(i)->isVisible());
+            }
+            for (int i = 1; i < 5; ++i) {
+                panel.showEditorPage(i);
+                assert(panel.leftTabs()->currentIndex() == i && panel.leftTabs()->widget(i)->isVisible());
+            }
+            auto* maximize = panel.findChild<QToolButton*>("editorMaximizeBtn");
+            maximize->click();
+            assert(canvas->isHidden());
+            maximize->click();
+            assert(canvas->isVisible());
+            panel.showEditorPage(0);
+            panel.showBottomPage(1);
+            QApplication::processEvents();
+            auto* bottom = panel.findChild<QWidget*>("bottomPane");
+            assert(bottom->width() >= left->width() + canvas->width());
+            const auto width = left->width(), height = bottom->height();
+            focus->click();
+            panel.timetableViewStack()->setCurrentIndex(0);
+            panel.showEditorPage(3);
+            panel.showBottomPage(0);
+            panel.findChild<QToolButton*>("bottomMaximizeBtn")->click();
+            assert(canvas->isHidden() && bottom->isVisible());
+            focus->click();
+            QApplication::processEvents();
+            assert(canvas->isVisible() && left->width() == width && bottom->height() == height);
+            assert(panel.leftTabs()->currentIndex() == 0 && panel.timetableViewStack()->currentIndex() == 2);
+            assert(panel.bottomTabs()->currentIndex() == 1);
+            panel.findChild<QToolButton*>("bottomCollapseBtn")->click();
+            panel.findChild<QToolButton*>("editorCollapseBtn")->click();
+            assert(left->isHidden() && bottom->isHidden());
+        }
+        auto& settings = AppSettings::instance();
+        settings.setWorkbenchLayout({390, 4, 250, 1});
+        settings.resetToDefaults();
+        assert(settings.workbenchLayout().editorWidth == 0 && settings.workbenchLayout().bottomPage == 0);
+        settings.load();
+        SchedulingWorkbench restored(&bridge);
+        restored.resize(1280, 800);
+        restored.show();
+        assert(restored.leftTabs()->currentIndex() == 4 && restored.bottomTabs()->currentIndex() == 1);
+        restored.showEditorPage(4);
+        restored.showBottomPage(1);
+        QApplication::processEvents();
+        assert(restored.findChild<QWidget*>("editorPane")->width() == 390);
+        assert(restored.findChild<QWidget*>("bottomPane")->height() == 250);
     }
 
     // 切换到独立排图工作台
@@ -311,7 +444,16 @@ int main(int argc, char* argv[]) {
             loop.exec();
         };
         waitForSingleClick();
-        assert(editor->isHidden());
+        assert(editor->isHidden() && bottom->isHidden());
+        bool foundRange = false;
+        for (auto* menu : win.findChildren<QMenu*>())
+            if (menu->title() == QStringLiteral("管理(&M)"))
+                for (auto* action : menu->actions())
+                    foundRange |= action->text() == QStringLiteral("车次号段管理...");
+        assert(foundRange);
+        auto* meeting = wb->findChild<QToolButton*>("bottomPage3Btn");
+        assert((meeting && meeting->isVisible()) == isSupportEditionEnabled());
+        assert(wb->bottomTabs()->count() == (isSupportEditionEnabled() ? 4 : 3));
         assert(canvas->visibleTimeStart() == beforeWheel && canvas->zoomX() == beforeZoom);
         const auto clickTool = [wb](const char* name) {
             auto* button = wb->findChild<QToolButton*>(name);
@@ -320,19 +462,19 @@ int main(int argc, char* argv[]) {
             QApplication::processEvents();
         };
         clickTool("editorPage0Btn");
-        assert(wb->planTable()->isVisible());
+        assert(wb->axisTimetableTable()->isVisible());
         clickTool("editorPage1Btn");
-        assert(editor->isVisible() && !wb->planTable()->isVisible());
+        assert(editor->isVisible() && !wb->axisTimetableTable()->isVisible());
         canvas->trainClicked(QStringLiteral("tr_rev"));
         waitForSingleClick();
-        assert(editor->isVisible() && !wb->planTable()->isVisible());
+        assert(editor->isVisible() && !wb->axisTimetableTable()->isVisible());
         clickTool("editorPage1Btn");
         assert(editor->isHidden());
         clickTool("editorPage0Btn");
         clickTool("editorCollapseBtn");
         assert(editor->isHidden());
         clickTool("bottomPage0Btn");
-        assert(wb->axisTimetableTable()->isVisible());
+        assert(wb->planTable()->isVisible());
         clickTool("bottomMaximizeBtn");
         assert(canvas->isHidden() && bottom->isVisible());
         clickTool("bottomMaximizeBtn");
@@ -341,9 +483,12 @@ int main(int argc, char* argv[]) {
         clickTool("bottomCollapseBtn");
         assert(bottom->isHidden() && canvas->isVisible());
         canvas->stationClicked(QStringLiteral("st_B"));
-        assert(bottom->isVisible() && wb->bottomTabs()->currentIndex() == 1);
+        assert(editor->isVisible() && wb->leftTabs()->currentIndex() == 2 && bottom->isHidden());
+        clickTool("editorPage2Btn");
         clickTool("bottomPage1Btn");
+        clickTool("bottomMaximizeBtn");
         wb->showGlobalConflictTab();
+        assert(canvas->isVisible());
         assert(bottom->isVisible() && wb->bottomTabs()->currentIndex() == 2);
         clickTool("bottomPage2Btn");
     }
@@ -406,6 +551,14 @@ int main(int argc, char* argv[]) {
     const auto savedDwell = wb->planTable()->item(1, 3)->text();
     wb->setStationStopTypeInPlan(1, StopType::Stop, 90);
     assert(wb->hasUnsavedPlanChanges());
+    const auto draftDwell = wb->planTable()->item(1, 3)->text();
+    wb->showBottomPage(0);
+    wb->showEditorPage(4);
+    wb->showBottomPage(1);
+    wb->showEditorPage(0);
+    assert(wb->hasUnsavedPlanChanges() && wb->planTable()->item(1, 3)->text() == draftDwell);
+    wb->findChild<QToolButton*>("bottomCollapseBtn")->click();
+    wb->findChild<QToolButton*>("editorCollapseBtn")->click();
     auto answer = [wb](QMessageBox::StandardButton choice) {
         QTimer::singleShot(0, wb, [choice] {
             auto* dialog = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
@@ -1355,7 +1508,7 @@ int main(int argc, char* argv[]) {
     QApplication::processEvents();
 
     // 模板车次被勾选为仅作模板，且不出现在运行图中，并在排图列表中显示车站等级
-    wb->showEditorPage(0);
+    wb->showEditorPage(4);
     QApplication::processEvents();
     wb->selectTrainForScheduling("tr_fwd");
     assert(wb->templateOnlyCheck() != nullptr && wb->templateOnlyCheck()->isChecked());

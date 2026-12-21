@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <limits>
 #include <map>
+#include <set>
 #include <unordered_set>
 #include <utility>
 
@@ -446,11 +447,45 @@ std::vector<SectionTransition> remapStationTransitionsMap(
     return out;
 }
 
+class SetStationForbiddenTransitionsCommand final : public EditorCommand {
+public:
+    SetStationForbiddenTransitionsCommand(StationID stationId,
+                                          std::vector<SectionTransition> transitions)
+        : stationId_(std::move(stationId)), transitions_(std::move(transitions)) {}
+    std::string description() const override { return "更新车站进路限制"; }
+    OperationResult<void> execute(ProjectDocument& doc) override {
+        const Station* st = doc.railwayNetwork.getStation(stationId_);
+        if (!st) return OperationResult<void>::ok();
+        previous_ = st->forbiddenTransitions;
+        Station updated = *st;
+        updated.forbiddenTransitions = transitions_;
+        auto res = doc.railwayNetwork.updateStation(updated);
+        if (res.success) {
+            events_ = {{DataChangedEvent::EntityType::Station,
+                        DataChangedEvent::ChangeType::Modified, stationId_}};
+            undoEvents_ = events_;
+        }
+        return res;
+    }
+    OperationResult<void> undo(ProjectDocument& doc) override {
+        if (!previous_) return OperationResult<void>::ok();
+        const Station* st = doc.railwayNetwork.getStation(stationId_);
+        if (!st) return OperationResult<void>::ok();
+        Station updated = *st;
+        updated.forbiddenTransitions = *previous_;
+        return doc.railwayNetwork.updateStation(updated);
+    }
+private:
+    StationID stationId_;
+    std::vector<SectionTransition> transitions_;
+    std::optional<std::vector<SectionTransition>> previous_;
+};
+
 void pruneEndpointTransitions(
     ProjectDocument& doc,
     const std::vector<StationID>& stationIds,
     const SectionID* deletedSecId,
-    std::vector<std::pair<StationID, std::vector<SectionTransition>>>& savedSnapshots,
+    std::vector<Station>& savedSnapshots,
     std::vector<DataChangedEvent>& outEvents,
     std::vector<DataChangedEvent>& outUndoEvents) {
     savedSnapshots.clear();
@@ -458,12 +493,21 @@ void pruneEndpointTransitions(
     for (const auto& stId : stationIds) {
         if (!seen.insert(stId).second) continue;
         const Station* st = doc.railwayNetwork.getStation(stId);
-        if (!st || st->forbiddenTransitions.empty()) continue;
+        if (!st) continue;
         std::vector<SectionTransition> filtered =
             filterValidTransitionsForStation(doc.railwayNetwork, *st, deletedSecId);
-        if (filtered != st->forbiddenTransitions) {
-            savedSnapshots.emplace_back(stId, st->forbiddenTransitions);
-            Station updated = *st;
+        Station updated = *st;
+        auto prune = [&](auto& items) {
+            items.erase(std::remove_if(items.begin(), items.end(), [&](const auto& item) {
+                const auto* sec = doc.railwayNetwork.getSection(item.sectionId);
+                return (deletedSecId && item.sectionId == *deletedSecId) ||
+                       !sec || (sec->startStationId != stId && sec->endStationId != stId);
+            }), items.end());
+        };
+        prune(updated.yard.attachments);
+        prune(updated.yard.links);
+        if (filtered != st->forbiddenTransitions || updated.yard != st->yard) {
+            savedSnapshots.push_back(*st);
             updated.forbiddenTransitions = std::move(filtered);
             doc.railwayNetwork.updateStation(updated);
             outEvents.push_back({DataChangedEvent::EntityType::Station,
@@ -476,11 +520,12 @@ void pruneEndpointTransitions(
 
 void restoreEndpointTransitions(
     ProjectDocument& doc,
-    const std::vector<std::pair<StationID, std::vector<SectionTransition>>>& savedSnapshots) {
-    for (const auto& [stId, oldTrans] : savedSnapshots) {
-        if (const Station* st = doc.railwayNetwork.getStation(stId)) {
+    const std::vector<Station>& savedSnapshots) {
+    for (const auto& old : savedSnapshots) {
+        if (const Station* st = doc.railwayNetwork.getStation(old.id)) {
             Station restored = *st;
-            restored.forbiddenTransitions = oldTrans;
+            restored.forbiddenTransitions = old.forbiddenTransitions;
+            restored.yard = old.yard;
             doc.railwayNetwork.updateStation(restored);
         }
     }
@@ -674,6 +719,125 @@ OperationResult<void> CreateStationCommand::undo(ProjectDocument& doc) {
         }
     }
     return doc.railwayNetwork.removeStation(station_.id);
+}
+
+std::vector<StationTrackUsageRef> collectStationTrackUsages(
+    const ProjectDocument& doc, const StationID& stationId, const StationTrackID& trackId) {
+    std::vector<StationTrackUsageRef> result;
+    for (const auto& [id, train] : doc.trains)
+        for (const auto& rec : train.schedule.records)
+            if (rec.stationId == stationId && rec.trackId == trackId)
+                result.push_back({id, train.trainNumber, rec.occurrenceId, rec.stopType});
+    return result;
+}
+
+UpdateStationYardCommand::UpdateStationYardCommand(Station station, TrackReassignments mapping, bool sync)
+    : updated_(std::move(station)), reassignments_(std::move(mapping)), syncText_(sync) {}
+
+OperationResult<void> UpdateStationYardCommand::execute(ProjectDocument& doc) {
+    const auto* original = doc.railwayNetwork.getStation(updated_.id);
+    if (!original || original->isSignalBox() || updated_.isSignalBox())
+        return OperationResult<void>::fail("INVALID_STATION", "需要选择普通车站。");
+    for (const auto& [from, to] : reassignments_) {
+        if (updated_.yard.findTrack(from) || (to && !updated_.yard.findTrack(*to)))
+            return OperationResult<void>::fail("INVALID_TRACK_REASSIGNMENT", "请检查股道改派目标。");
+    }
+
+    // 先准备全部修改，任何悬空引用都必须在写入前报错。
+    std::unordered_map<TrainID, Schedule> changes;
+    for (const auto& [id, train] : doc.trains) {
+        const auto& records = train.schedule.records;
+        for (std::size_t i = 0; i < records.size(); ++i) {
+            const auto& rec = records[i];
+            if (rec.stationId != updated_.id || !rec.trackId || rec.trackId->empty() ||
+                updated_.yard.findTrack(*rec.trackId)) continue;
+            auto it = reassignments_.find(*rec.trackId);
+            if (it == reassignments_.end())
+                return OperationResult<void>::fail("MISSING_TRACK_REASSIGNMENT", "请先处理被删除股道的车次引用。");
+            auto& changed = changes.try_emplace(id, train.schedule).first->second.records[i];
+            changed.trackId = it->second;
+            if (syncText_ && changed.trackId)
+                changed.platform = updated_.yard.findTrack(*changed.trackId)->displayLabel();
+        }
+    }
+    previous_ = *original;
+    auto result = doc.railwayNetwork.updateStation(updated_);
+    if (!result.success) return result;
+    events_ = {{DataChangedEvent::EntityType::Station, DataChangedEvent::ChangeType::Modified, updated_.id}};
+    for (auto& [id, schedule] : changes) {
+        std::swap(schedule, doc.trains.at(id).schedule);
+        events_.push_back({DataChangedEvent::EntityType::Schedule, DataChangedEvent::ChangeType::Modified, id});
+    }
+    previousSchedules_ = std::move(changes);
+    undoEvents_ = events_;
+    return result;
+}
+
+OperationResult<void> UpdateStationYardCommand::undo(ProjectDocument& doc) {
+    if (!previous_) return OperationResult<void>::fail("CANNOT_UNDO", "Missing station snapshot.");
+    for (const auto& entry : previousSchedules_)
+        if (!doc.trains.count(entry.first))
+            return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Missing train for schedule restore.");
+    auto result = doc.railwayNetwork.updateStation(*previous_);
+    if (result.success)
+        for (const auto& [id, schedule] : previousSchedules_) doc.trains.at(id).schedule = schedule;
+    return result;
+}
+
+RemapStationSectionRefsCommand::RemapStationSectionRefsCommand(
+    StationID stationId, std::unordered_map<SectionID, SectionID> sectionMap, std::string customDesc)
+    : stationId_(std::move(stationId)), sectionMap_(std::move(sectionMap)),
+      description_(customDesc.empty() ? "迁移车站区间引用" : std::move(customDesc)) {}
+
+RemapStationSectionRefsCommand::RemapStationSectionRefsCommand(
+    StationID stationId, SectionID oldSectionId, SectionID newSectionId, std::string customDesc)
+    : RemapStationSectionRefsCommand(std::move(stationId),
+          std::unordered_map<SectionID, SectionID>{{oldSectionId, newSectionId}},
+          std::move(customDesc)) {}
+
+OperationResult<void> RemapStationSectionRefsCommand::execute(ProjectDocument& doc) {
+    applied_ = false;
+    events_.clear();
+    undoEvents_.clear();
+    const Station* st = doc.railwayNetwork.getStation(stationId_);
+    if (!st) return OperationResult<void>::ok();
+
+    Station updated = *st;
+    if (!updated.forbiddenTransitions.empty()) {
+        updated.forbiddenTransitions = remapStationTransitionsMap(
+            updated.forbiddenTransitions, sectionMap_, updated.isSignalBox());
+    }
+    auto remap = [&](SectionID& id) {
+        if (auto it = sectionMap_.find(id); it != sectionMap_.end()) id = it->second;
+    };
+    auto& attachments = updated.yard.attachments;
+    auto& links = updated.yard.links;
+    for (auto& att : attachments) remap(att.sectionId);
+    for (auto& link : links) remap(link.sectionId);
+    std::unordered_set<SectionID> seenAttachments;
+    attachments.erase(std::remove_if(attachments.begin(), attachments.end(), [&](const auto& att) {
+        return !seenAttachments.insert(att.sectionId).second;
+    }), attachments.end());
+    std::set<std::tuple<SectionID, StationTrackID, StationThroatSide>> seenLinks;
+    links.erase(std::remove_if(links.begin(), links.end(), [&](const auto& link) {
+        return !seenLinks.emplace(link.sectionId, link.trackId, link.side).second;
+    }), links.end());
+
+    if (updated.forbiddenTransitions == st->forbiddenTransitions && updated.yard == st->yard)
+        return OperationResult<void>::ok();
+    previous_ = *st;
+    auto result = doc.railwayNetwork.updateStation(updated);
+    if (!result.success) return result;
+    applied_ = true;
+    events_ = {{DataChangedEvent::EntityType::Station,
+                DataChangedEvent::ChangeType::Modified, stationId_}};
+    undoEvents_ = events_;
+    return result;
+}
+
+OperationResult<void> RemapStationSectionRefsCommand::undo(ProjectDocument& doc) {
+    if (!applied_) return OperationResult<void>::ok();
+    return doc.railwayNetwork.updateStation(*previous_);
 }
 
 ModifyStationCommand::ModifyStationCommand(Station updated)
@@ -2647,28 +2811,10 @@ std::unique_ptr<MacroCommand> buildSplitSectionWithStationCommand(
             tid, newStationId, splitMap, StopType::None));
     }
 
-    if (const Station* startSt = doc.railwayNetwork.getStation(oldSec->startStationId);
-        startSt && !startSt->forbiddenTransitions.empty()) {
-        std::unordered_map<SectionID, SectionID> mapStart{{targetSectionId, leftSectionId}};
-        auto remapped = remapStationTransitionsMap(
-            startSt->forbiddenTransitions, mapStart, startSt->isSignalBox());
-        if (remapped != startSt->forbiddenTransitions) {
-            Station updatedSt = *startSt;
-            updatedSt.forbiddenTransitions = std::move(remapped);
-            macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updatedSt)));
-        }
-    }
-    if (const Station* endSt = doc.railwayNetwork.getStation(oldSec->endStationId);
-        endSt && !endSt->forbiddenTransitions.empty()) {
-        std::unordered_map<SectionID, SectionID> mapEnd{{targetSectionId, rightSectionId}};
-        auto remapped = remapStationTransitionsMap(
-            endSt->forbiddenTransitions, mapEnd, endSt->isSignalBox());
-        if (remapped != endSt->forbiddenTransitions) {
-            Station updatedSt = *endSt;
-            updatedSt.forbiddenTransitions = std::move(remapped);
-            macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updatedSt)));
-        }
-    }
+    macro->addCommand(std::make_unique<RemapStationSectionRefsCommand>(
+        oldSec->startStationId, targetSectionId, leftSectionId));
+    macro->addCommand(std::make_unique<RemapStationSectionRefsCommand>(
+        oldSec->endStationId, targetSectionId, rightSectionId));
 
     // 5. 删除原区间
     macro->addCommand(std::make_unique<DeleteSectionRawCommand>(targetSectionId));
@@ -2902,27 +3048,9 @@ OperationResult<std::unique_ptr<MacroCommand>> buildSplitSectionsWithSignalBoxCo
             tid, signalBoxId, splitMap, StopType::Pass));
     }
 
-    // 5. 重映射两端节点原有的 forbiddenTransitions 引用
-    if (const Station* stA = doc.railwayNetwork.getStation(canonA);
-        stA && !stA->forbiddenTransitions.empty()) {
-        auto remappedA = remapStationTransitionsMap(
-            stA->forbiddenTransitions, mapA, stA->isSignalBox());
-        if (remappedA != stA->forbiddenTransitions) {
-            Station updatedA = *stA;
-            updatedA.forbiddenTransitions = std::move(remappedA);
-            macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updatedA)));
-        }
-    }
-    if (const Station* stB = doc.railwayNetwork.getStation(canonB);
-        stB && !stB->forbiddenTransitions.empty()) {
-        auto remappedB = remapStationTransitionsMap(
-            stB->forbiddenTransitions, mapB, stB->isSignalBox());
-        if (remappedB != stB->forbiddenTransitions) {
-            Station updatedB = *stB;
-            updatedB.forbiddenTransitions = std::move(remappedB);
-            macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updatedB)));
-        }
-    }
+    // 5. 迁移两端节点的进路限制与咽喉连接
+    macro->addCommand(std::make_unique<RemapStationSectionRefsCommand>(canonA, mapA));
+    macro->addCommand(std::make_unique<RemapStationSectionRefsCommand>(canonB, mapB));
 
     // 6. 删除原区间并重排平行视觉偏移
     for (const auto& sp : specs) {
@@ -3192,20 +3320,23 @@ OperationResult<std::unique_ptr<MacroCommand>> buildConvertSectionGroupCommand(
                 }
             }
 
-            if (mode == TrackConvertMode::Bidirectional && !deletedExtras.empty()) {
+            if (!deletedExtras.empty()) {
                 std::unordered_map<SectionID, SectionID> mapToPrimary;
                 for (const auto& extraId : deletedExtras) {
                     mapToPrimary[extraId] = firstSec->id;
                 }
                 for (const StationID& stId : {fromId, toId}) {
-                    const Station* st = net.getStation(stId);
-                    if (!st) continue;
-                    const auto curTrans = currentTransitionsFor(stId);
-                    if (curTrans.empty()) continue;
-                    auto migrated = remapStationTransitionsMap(
-                        curTrans, mapToPrimary, st->isSignalBox());
-                    if (migrated != curTrans) {
-                        pendingStationTransitions[stId] = std::move(migrated);
+                    macro->addCommand(std::make_unique<RemapStationSectionRefsCommand>(
+                        stId, mapToPrimary));
+                    if (mode == TrackConvertMode::Bidirectional) {
+                        if (const Station* st = net.getStation(stId)) {
+                            const auto curTrans = currentTransitionsFor(stId);
+                            auto migrated = remapStationTransitionsMap(
+                                curTrans, mapToPrimary, st->isSignalBox());
+                            if (migrated != curTrans) {
+                                pendingStationTransitions[stId] = std::move(migrated);
+                            }
+                        }
                     }
                 }
             }
@@ -3241,11 +3372,8 @@ OperationResult<std::unique_ptr<MacroCommand>> buildConvertSectionGroupCommand(
     }
     std::sort(modifiedStIds.begin(), modifiedStIds.end());
     for (const auto& stId : modifiedStIds) {
-        if (const Station* st = net.getStation(stId)) {
-            Station updated = *st;
-            updated.forbiddenTransitions = pendingStationTransitions[stId];
-            macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updated)));
-        }
+        macro->addCommand(std::make_unique<SetStationForbiddenTransitionsCommand>(
+            stId, pendingStationTransitions[stId]));
     }
 
     return OperationResult<std::unique_ptr<MacroCommand>>::ok(std::move(macro));

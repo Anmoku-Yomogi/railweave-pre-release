@@ -1,3 +1,4 @@
+#include "gui/TrackPickerDialog.h"
 #include "gui/SchedulingWorkbench.h"
 
 #include "app/TrainCommands.h"
@@ -342,7 +343,69 @@ void SchedulingWorkbench::onSyncWithBaseToggled(bool checked) {
         false);
 }
 
+void SchedulingWorkbench::saveTrainProperties() {
+    if (!bridge_ || currentTrainId_.empty() || typeEdit_->currentIndex() < 0) return;
+    const auto value = [](QLineEdit* edit) { return QtSessionBridge::fromQString(edit->text().trimmed()); };
+    cacheCurrentPlan();
+    auto result = bridge_->execute(std::make_unique<app::ModifyTrainCommand>(
+        currentTrainId_, value(numberEdit_), value(nameEdit_),
+        QtSessionBridge::fromQString(typeEdit_->currentData().toString()),
+        value(formationEdit_), value(directionEdit_)), false);
+    if (!result.success)
+        QMessageBox::warning(this, QStringLiteral("保存失败"), QtSessionBridge::toQString(result.errorMessage));
+}
+
+void SchedulingWorkbench::refreshTrainDetails() {
+    batchPicker_->setCurrentTrainId(currentTrainId_, false);
+    typeEdit_->clear();
+    singleTrainTable_->setRowCount(0);
+    const bool valid = bridge_ && bridge_->document().trains.count(currentTrainId_);
+    savePropertiesBtn_->setEnabled(valid);
+    if (!valid) {
+        for (auto* edit : {numberEdit_, nameEdit_, formationEdit_, directionEdit_}) edit->clear();
+        trainSummary_->setText(QStringLiteral("请选择一趟列车。"));
+        return;
+    }
+    const auto& doc = bridge_->document();
+    const auto& train = doc.trains.at(currentTrainId_);
+    const auto q = [](const std::string& s) { return QtSessionBridge::toQString(s); };
+    numberEdit_->setText(q(train.trainNumber));
+    nameEdit_->setText(q(train.trainName));
+    formationEdit_->setText(q(train.formation));
+    directionEdit_->setText(q(train.directionLabel));
+    for (const auto& [id, type] : doc.trainTypes) typeEdit_->addItem(q(type.name), q(id));
+    typeEdit_->model()->sort(0);
+    typeEdit_->setCurrentIndex(typeEdit_->findData(q(train.trainTypeId)));
+
+    const auto& stations = train.route.occurrences;
+    const auto& records = train.schedule.records;
+    singleTrainTable_->setRowCount(static_cast<int>(stations.size()));
+    int stops = 0;
+    for (int row = 0; row < singleTrainTable_->rowCount(); ++row) {
+        singleTrainTable_->setItem(row, 0, new QTableWidgetItem(stationDisplayName(stations[row].stationId)));
+        if (static_cast<std::size_t>(row) >= records.size()) continue;
+        const auto& rec = records[row];
+        const bool stop = rec.stopType == core::StopType::Stop;
+        if (stop) ++stops;
+        singleTrainTable_->setItem(row, 1, new QTableWidgetItem(formatCompactTime(rec.arrivalTime)));
+        singleTrainTable_->setItem(row, 2, new QTableWidgetItem(formatCompactTime(rec.departureTime)));
+        singleTrainTable_->setItem(row, 3, new QTableWidgetItem(stop ? QStringLiteral("停站") :
+            rec.stopType == core::StopType::Pass ? QStringLiteral("通过") : QStringLiteral("—")));
+    }
+    QString duration = QStringLiteral("—");
+    if (!records.empty() && records.front().departureTime && records.back().arrivalTime) {
+        const auto seconds = records.back().arrivalTime->seconds - records.front().departureTime->seconds;
+        duration = QStringLiteral("%1分%2秒").arg(seconds / 60).arg(seconds % 60);
+    }
+    const QString endpoints = stations.empty() ? QStringLiteral("未配置路径") :
+        stationDisplayName(stations.front().stationId) + QStringLiteral(" → ") +
+        stationDisplayName(stations.back().stationId);
+    trainSummary_->setText(QStringLiteral("%1 %2\n%3\n历时 %4 · 停站 %5")
+        .arg(q(train.trainNumber), q(train.trainName), endpoints, duration).arg(stops));
+}
+
 void SchedulingWorkbench::syncTemplateControlsFromCurrentTrain() {
+    refreshTrainDetails();
     if (!templateOnlyCheck_ || !syncWithBaseCheck_) {
         return;
     }
@@ -458,6 +521,9 @@ void SchedulingWorkbench::onPlanTableItemChanged(QTableWidgetItem* item) {
             }
         }
     } else if (colInt == PlanPlatform) {
+        const auto* station = bridge_->document().railwayNetwork.getStation(rule.stationId);
+        if (station && station->hasStationYard()) return;
+        rule.trackId.reset();
         rule.platform = QtSessionBridge::fromQString(item->text().trimmed());
     } else if (colInt == PlanLock) {
         rule.lockExistingTimes = (item->checkState() == Qt::Checked);
@@ -560,8 +626,52 @@ void SchedulingWorkbench::onPlanTableItemChanged(QTableWidgetItem* item) {
     setPlanDirty(true);
 }
 
+std::optional<core::ScheduleRecord> SchedulingWorkbench::planTrackRecord(std::size_t row) const {
+    if (!bridge_ || row >= currentPlan_.stationRules.size()) return {};
+    const auto& doc = bridge_->document();
+    const auto it = doc.trains.find(currentTrainId_);
+    if (it == doc.trains.end()) return {};
+    const auto& rule = currentPlan_.stationRules[row];
+    const auto* st = doc.railwayNetwork.getStation(rule.stationId);
+    if (!st || !st->hasStationYard() || rule.stopType == core::StopType::None) return {};
+    auto preview = logic::DiagramService::generateScheduleFromPlan(doc, it->second, currentPlan_);
+    core::ScheduleRecord rec;
+    if (preview.success && row < preview.value.records.size()) rec = preview.value.records[row];
+    rec.stationId = rule.stationId;
+    rec.occurrenceId = rule.occurrenceId;
+    rec.stopType = rule.stopType;
+    rec.trackId = rule.trackId;
+    rec.platform = rule.platform;
+    return rec;
+}
+
+std::vector<logic::ReachableTrackOption> SchedulingWorkbench::availablePlanTracksForRow(std::size_t row) const {
+    auto rec = planTrackRecord(row);
+    if (!rec) return {};
+    return TrackPickerDialog::available(bridge_->document(), currentTrainId_, *rec);
+}
+
+bool SchedulingWorkbench::selectPlanTrackForRow(std::size_t row, std::optional<core::StationTrackID> id) {
+    auto rec = planTrackRecord(row);
+    if (!rec || !TrackPickerDialog::assign(bridge_->document(), currentTrainId_, *rec, id)) return false;
+    auto& rule = currentPlan_.stationRules[row];
+    rule.trackId = rec->trackId;
+    rule.platform = rec->platform;
+    cacheCurrentPlan();
+    setPlanDirty(true);
+    populatePlanTable();
+    return true;
+}
+
+void SchedulingWorkbench::pickPlanTrack(int row, int col) {
+    if (col != PlanPlatform || row < 0) return;
+    auto rec = planTrackRecord(row);
+    if (rec && TrackPickerDialog::pick(bridge_->document(), currentTrainId_, *rec, this))
+        selectPlanTrackForRow(row, rec->trackId);
+}
+
 void SchedulingWorkbench::onPlanTableContextMenu(const QPoint& pos) {
-    if (!planTable_ || currentPlan_.stationRules.size() < 3) {
+    if (!planTable_) {
         return;
     }
     const QModelIndex idx = planTable_->indexAt(pos);
@@ -570,6 +680,16 @@ void SchedulingWorkbench::onPlanTableContextMenu(const QPoint& pos) {
     }
     const int rowInt = idx.row();
     const std::size_t n = currentPlan_.stationRules.size();
+    if (idx.column() == PlanPlatform && bridge_ && static_cast<std::size_t>(rowInt) < n) {
+        const auto& rule = currentPlan_.stationRules[rowInt];
+        const auto* station = bridge_->document().railwayNetwork.getStation(rule.stationId);
+        if (station && station->hasStationYard() && rule.stopType != core::StopType::None) {
+            QMenu menu(planTable_);
+            auto* action = menu.addAction(QStringLiteral("选择可达股道..."));
+            if (menu.exec(planTable_->viewport()->mapToGlobal(pos)) == action) pickPlanTrack(rowInt, PlanPlatform);
+            return;
+        }
+    }
     if (rowInt <= 0 || static_cast<std::size_t>(rowInt) + 1 >= n) {
         return;
     }
@@ -689,6 +809,21 @@ void SchedulingWorkbench::repopulateSchedTrainCombo() {
     schedTrainPicker_->setCurrentTrainId(currentTrainId_, false);
 }
 
+// 已保存的计划跟随外部编辑和撤销，未提交的草稿保留自己的选择。
+static bool syncSavedTracks(logic::TrainSchedulePlan& plan, const core::Schedule& schedule) {
+    bool changed = false;
+    for (std::size_t i = 0; i < plan.stationRules.size() && i < schedule.records.size(); ++i) {
+        auto& rule = plan.stationRules[i];
+        const auto& rec = schedule.records[i];
+        if (rule.occurrenceId != rec.occurrenceId || rule.stationId != rec.stationId) continue;
+        if (rule.trackId == rec.trackId && rule.platform == rec.platform) continue;
+        rule.trackId = rec.trackId;
+        rule.platform = rec.platform;
+        changed = true;
+    }
+    return changed;
+}
+
 void SchedulingWorkbench::loadPlanForTrain(const core::TrainID& trainId) {
     if (!bridge_ || trainId.empty()) {
         currentPlan_ = logic::TrainSchedulePlan{};
@@ -725,6 +860,7 @@ void SchedulingWorkbench::loadPlanForTrain(const core::TrainID& trainId) {
         }
         if (routeMatches) {
             currentPlan_ = cached;
+            if (!planDirty_ && syncSavedTracks(currentPlan_, train.schedule)) cacheCurrentPlan();
             syncPlanUiFromCurrentPlan();
             populatePlanTable();
             return;
@@ -891,6 +1027,9 @@ void SchedulingWorkbench::populatePlanTable() {
     QSignalBlocker bTable(planTable_);
 
     const std::size_t n = currentPlan_.stationRules.size();
+    planTable_->horizontalHeaderItem(PlanPlatform)->setText(QStringLiteral("股道/站台"));
+    connect(planTable_, &QTableWidget::cellDoubleClicked, this, &SchedulingWorkbench::pickPlanTrack,
+            Qt::UniqueConnection);
     planTable_->clearContents();
     planTable_->setRowCount(static_cast<int>(n));
 
@@ -1013,7 +1152,12 @@ void SchedulingWorkbench::populatePlanTable() {
         populatePlanNetCell(r, trainPtr);
 
         // Col 6: 站台
-        auto* platItem = new QTableWidgetItem(QtSessionBridge::toQString(rule.platform));
+        auto* platItem = new QTableWidgetItem;
+        core::ScheduleRecord display;
+        display.stopType = rule.stopType;
+        display.trackId = rule.trackId;
+        display.platform = rule.platform;
+        TrackPickerDialog::formatItem(platItem, st, display);
         platItem->setTextAlignment(Qt::AlignCenter);
         planTable_->setItem(r, PlanPlatform, platItem);
 
@@ -1072,6 +1216,11 @@ void SchedulingWorkbench::refreshPlanTableTimesOnly() {
         return;
     }
     const core::Train& train = trIt->second;
+    if (!planDirty_ && syncSavedTracks(currentPlan_, train.schedule)) {
+        cacheCurrentPlan();
+        populatePlanTable();
+        return;
+    }
     const std::size_t n = currentPlan_.stationRules.size();
 
     ScopedBoolGuard guard(populating_);

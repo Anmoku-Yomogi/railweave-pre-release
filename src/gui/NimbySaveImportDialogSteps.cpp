@@ -350,7 +350,8 @@ void NimbySaveImportDialog::refreshConfirmDiffPage() {
             ++addStCnt;
             if (addStCnt <= kMaxTreeDetailRows) {
                 addConfirmTreeRow(addStNode, q(item.mainName),
-                                  QStringLiteral("Lv.%1 (%2轨)").arg(item.targetLevel).arg(item.platformCount),
+                                  QStringLiteral("Lv.%1 (%2轨) %3").arg(item.targetLevel)
+                                      .arg(item.platformCount).arg(q(item.netDiaTagSummary)),
                                   item.shortName.empty() ? QStringLiteral("坐标 (%1, %2)")
                                                                .arg(item.finalPos.x, 0, 'f', 0)
                                                                .arg(item.finalPos.y, 0, 'f', 0)
@@ -364,10 +365,13 @@ void NimbySaveImportDialog::refreshConfirmDiffPage() {
                         ? QStringLiteral("工程已存在（%1）").arg(q(item.matchReason))
                         : (item.isUnnamedPlaceholder ? QStringLiteral("未命名占位站（未勾选）")
                                                      : QStringLiteral("用户未勾选"));
-                addConfirmTreeRow(skipStNode, q(item.mainName), reason, q(item.rawName));
+                addConfirmTreeRow(skipStNode, q(item.mainName), reason,
+                                  item.netDiaTagSummary.empty() ? q(item.rawName) : q(item.netDiaTagSummary));
             }
         }
     }
+    grpAdded->setText(1, yardAndTagSummary());
+    grpAdded->setToolTip(1, yardAndTagSummary());
     if (addStCnt > kMaxTreeDetailRows) {
         addConfirmTreeRow(addStNode, QStringLiteral("... 其余 %1 座新增车站").arg(addStCnt - kMaxTreeDetailRows),
                           QString(), QString());

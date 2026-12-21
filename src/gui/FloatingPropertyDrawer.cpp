@@ -5,6 +5,7 @@
 #include "gui/GuiUtils.h"
 #include "gui/NetworkScene.h"
 #include "gui/QtSessionBridge.h"
+#include "gui/SupportExtension.h"
 
 #include <QCheckBox>
 #include <QColorDialog>
@@ -302,7 +303,7 @@ void FloatingPropertyDrawer::buildStationPage() {
     stInterlockingLabel_->setWordWrap(true);
     stInterlockingLabel_->setStyleSheet(QStringLiteral("color: #475569; font-size: 11px;"));
 
-    stEditInterlockingBtn_ = new QPushButton(QStringLiteral("编辑站内信号场…"), page);
+    stEditInterlockingBtn_ = new QPushButton(QStringLiteral("编辑站内股道…"), page);
     stEditInterlockingBtn_->setStyleSheet(QStringLiteral(
         "QPushButton { background: #0F766E; color: #FFFFFF; border-radius: 6px; padding: 6px 10px; font-weight: 600; }"
         "QPushButton:hover { background: #0D9488; }"
@@ -1130,7 +1131,6 @@ void FloatingPropertyDrawer::populateStationPage(const core::StationID& id) {
     const auto& net = bridge_->document().railwayNetwork;
     const std::size_t connCount = net.getConnectedSections(id).size();
     const bool isSb = st->isSignalBox();
-    const bool canInterlock = isSb || connCount >= 2 || st->hasInterlockingRules();
 
     if (stKindBadgeLabel_) {
         stKindBadgeLabel_->setVisible(isSb);
@@ -1141,7 +1141,15 @@ void FloatingPropertyDrawer::populateStationPage(const core::StationID& id) {
     }
     if (stInterlockingLabel_) {
         const std::size_t ruleCount = st->forbiddenTransitions.size();
-        if (ruleCount > 0) {
+        if (!isSb) {
+            QString summary = st->hasStationYard()
+                ? tr("已配置 %1 层 / %2 条股道 / %3 条咽喉进路")
+                      .arg(st->yard.layers.size()).arg(st->yard.tracks.size()).arg(st->yard.links.size())
+                : tr("轻量模式（未配置股道）");
+            if (isSupportEditionEnabled() && !st->platformAppearances.empty())
+                summary += tr(" / %1 座站台").arg(st->platformAppearances.size());
+            stInterlockingLabel_->setText(summary);
+        } else if (ruleCount > 0) {
             stInterlockingLabel_->setText(
                 QStringLiteral("连接 %1 条区间 · 已禁止 %2 条进路").arg(connCount).arg(ruleCount));
         } else {
@@ -1151,12 +1159,9 @@ void FloatingPropertyDrawer::populateStationPage(const core::StationID& id) {
     }
     if (stEditInterlockingBtn_) {
         stEditInterlockingBtn_->setText(
-            isSb ? QStringLiteral("编辑信号场进路…") : QStringLiteral("编辑站内信号场…"));
-        stEditInterlockingBtn_->setVisible(canInterlock || isSb);
-        stEditInterlockingBtn_->setEnabled(canInterlock);
-        stEditInterlockingBtn_->setToolTip(
-            canInterlock ? QStringLiteral("打开 TM:PE 风格咽喉进路画线编辑器")
-                         : QStringLiteral("连接至少 2 条区间后可配置站内进路"));
+            isSb ? QStringLiteral("编辑信号场进路…") : QStringLiteral("编辑站内股道…"));
+        stEditInterlockingBtn_->setToolTip(isSb ? tr("打开 TM:PE 风格咽喉进路画线编辑器")
+                                                : tr("配置站场层次、股道与两端咽喉连线"));
     }
     if (stConvertKindBtn_) {
         stConvertKindBtn_->setText(

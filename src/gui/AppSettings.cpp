@@ -222,8 +222,21 @@ void AppSettings::clearIgnoredConflictKeys() {
     emit settingsChanged();
 }
 
+void AppSettings::setWorkbenchLayout(const WorkbenchLayout& layout) {
+    workbench_ = layout;
+    QSettings qs = makeAppQSettings();
+    qs.setValue(QStringLiteral("workbench/editorWidth"), layout.editorWidth);
+    qs.setValue(QStringLiteral("workbench/editorPage"), layout.editorPage);
+    qs.setValue(QStringLiteral("workbench/bottomHeight"), layout.bottomHeight);
+    qs.setValue(QStringLiteral("workbench/bottomPage"), layout.bottomPage);
+}
+
 void AppSettings::load() {
     QSettings qs = makeAppQSettings();
+    workbench_.editorWidth = std::max(0, qs.value(QStringLiteral("workbench/editorWidth"), 0).toInt());
+    workbench_.editorPage = std::clamp(qs.value(QStringLiteral("workbench/editorPage"), 0).toInt(), 0, 4);
+    workbench_.bottomHeight = std::max(80, qs.value(QStringLiteral("workbench/bottomHeight"), 300).toInt());
+    workbench_.bottomPage = std::clamp(qs.value(QStringLiteral("workbench/bottomPage"), 0).toInt(), 0, 3);
     defaultDwellSeconds_ =
         std::clamp(qs.value(QStringLiteral("preferences/defaultDwellSeconds"), 60).toInt(), 0, 3600);
     const int cmInt = qs.value(QStringLiteral("preferences/defaultCrossMidnightStyle"),
@@ -311,6 +324,7 @@ void AppSettings::load() {
 }
 
 void AppSettings::save() {
+    setWorkbenchLayout(workbench_);
     QSettings qs = makeAppQSettings();
     qs.setValue(QStringLiteral("preferences/defaultDwellSeconds"), defaultDwellSeconds_);
     qs.setValue(QStringLiteral("preferences/defaultCrossMidnightStyle"),
@@ -350,6 +364,7 @@ void AppSettings::save() {
 }
 
 void AppSettings::resetToDefaults() {
+    workbench_ = {};
     defaultDwellSeconds_ = 60;
     defaultCrossMidnightStyle_ = logic::CrossMidnightStyle::Extended24;
     defaultShowSeconds_ = false;

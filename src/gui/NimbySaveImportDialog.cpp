@@ -4,6 +4,7 @@
 #include "gui/QtSessionBridge.h"
 #include "gui/SupportExtension.h"
 #include "import/NimbyZstdCodec.h"
+#include "import/NimbyNetDiaTagRules.h"
 
 #include <QAbstractItemView>
 #include <QApplication>
@@ -505,6 +506,18 @@ QWidget* NimbySaveImportDialog::buildStep2SelectPage() {
     optsGrid->addWidget(chkImportTrackWaypoints_, 2, 4, 1, 2);
     optsGrid->addWidget(chkAutoCreateSignalBoxes_, 3, 0, 1, 4);
     optsGrid->addWidget(chkSplitMultiTrack_, 3, 4, 1, 2);
+    chkImportStationYards_ = new QCheckBox(QStringLiteral("导入站内股道与咽喉"), netAdvancedPanel_);
+    chkImportStationYards_->setChecked(true);
+    chkImportStationYards_->setObjectName(QStringLiteral("importStationYards"));
+    chkApplyNetDiaTags_ = new QCheckBox(QStringLiteral("应用 netdia 标签规则"), netAdvancedPanel_);
+    chkApplyNetDiaTags_->setChecked(true);
+    chkApplyNetDiaTags_->setObjectName(QStringLiteral("applyNetDiaTags"));
+    QStringList ruleTips;
+    for (const auto& rule : import::builtInNetDiaTagRuleDocs())
+        ruleTips << QString::fromStdString(rule.tagPath + "  " + rule.effect + " " + rule.status);
+    chkApplyNetDiaTags_->setToolTip(ruleTips.join(QLatin1Char('\n')));
+    optsGrid->addWidget(chkImportStationYards_, 4, 0, 1, 2);
+    optsGrid->addWidget(chkApplyNetDiaTags_, 4, 2, 1, 4);
     optsGrid->setColumnStretch(6, 1);
     netAdvancedPanel_->setVisible(false);
     netScopeLay->addWidget(netAdvancedPanel_);
@@ -530,6 +543,7 @@ QWidget* NimbySaveImportDialog::buildStep2SelectPage() {
     connect(chkAutoInferLevel_, &QCheckBox::toggled, this,
             &NimbySaveImportDialog::onOptionsChanged);
     connect(chkImportTrackSections_, &QCheckBox::toggled, this, [this](bool enabled) {
+        chkImportStationYards_->setEnabled(enabled);
         chkIncludePlannedTracks_->setEnabled(enabled);
         chkImportTrackWaypoints_->setEnabled(enabled);
         chkAutoCreateSignalBoxes_->setEnabled(enabled);
@@ -537,6 +551,10 @@ QWidget* NimbySaveImportDialog::buildStep2SelectPage() {
         updateDisabledReasonHints();
         onTrackOptionsChanged();
     });
+    connect(chkImportStationYards_, &QCheckBox::toggled, this,
+            &NimbySaveImportDialog::onTrackOptionsChanged);
+    connect(chkApplyNetDiaTags_, &QCheckBox::toggled, this,
+            &NimbySaveImportDialog::onOptionsChanged);
     connect(chkIncludePlannedTracks_, &QCheckBox::toggled, this,
             &NimbySaveImportDialog::onTrackOptionsChanged);
     connect(chkImportTrackWaypoints_, &QCheckBox::toggled, this,
@@ -1132,6 +1150,8 @@ import::NimbyStationImportOptions NimbySaveImportDialog::currentOptions() const 
     opts.defaultStationLevel = defaultStationLevel_;
     opts.autoInferLevelFromPlatforms = !chkAutoInferLevel_ || chkAutoInferLevel_->isChecked();
     opts.importTrackSections = !chkImportTrackSections_ || chkImportTrackSections_->isChecked();
+    opts.importStationYards = chkImportStationYards_->isChecked();
+    opts.applyNetDiaTags = chkApplyNetDiaTags_->isChecked();
     opts.includePlannedTracks = chkIncludePlannedTracks_ && chkIncludePlannedTracks_->isChecked();
     opts.importTrackWaypoints = !chkImportTrackWaypoints_ || chkImportTrackWaypoints_->isChecked();
     opts.autoCreateSignalBoxes = !chkAutoCreateSignalBoxes_ || chkAutoCreateSignalBoxes_->isChecked();
@@ -1162,7 +1182,7 @@ void NimbySaveImportDialog::rebuildPlan() {
 
     const auto opts = currentOptions();
     plan_ = import::NimbySaveStationImporter::buildImportPlan(
-        bridge_->document(), bridge_->activeLayoutId(), parseResult_.stations, opts);
+        bridge_->document(), bridge_->activeLayoutId(), parseResult_.stations, opts, parseResult_.tags);
 
     std::size_t selectedCnt = 0;
     for (auto& item : plan_.items) {

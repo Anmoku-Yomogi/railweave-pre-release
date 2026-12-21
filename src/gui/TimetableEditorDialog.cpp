@@ -1,3 +1,4 @@
+#include "gui/TrackPickerDialog.h"
 #include "gui/TimetableEditorDialog.h"
 
 #include "gui/GuiUtils.h"
@@ -272,7 +273,7 @@ void TimetableEditorDialog::buildUi() {
         QStringLiteral("出发时刻"),
         QStringLiteral("停站时长"),
         QStringLiteral("区间运行时分"),
-        QStringLiteral("站台"),
+        QStringLiteral("股道/站台"),
     });
     table_->verticalHeader()->setVisible(false);
     table_->setAlternatingRowColors(false);
@@ -296,6 +297,9 @@ void TimetableEditorDialog::buildUi() {
             this, &TimetableEditorDialog::onTableItemChanged);
     connect(table_, &QTableWidget::cellClicked,
             this, &TimetableEditorDialog::onTableCellClicked);
+    connect(table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int col) {
+        if (col == 8) pickTrack(row);
+    });
     connect(table_, &QTableWidget::customContextMenuRequested,
             this, &TimetableEditorDialog::onTableContextMenuRequested);
 
@@ -754,6 +758,7 @@ void TimetableEditorDialog::refresh() {
         auto* platItem = new QTableWidgetItem(platText);
         platItem->setTextAlignment(Qt::AlignCenter);
         platItem->setData(Qt::UserRole, platText);
+        if (platEditable) TrackPickerDialog::formatItem(platItem, st, rec);
         if (!platEditable) {
             platItem->setFlags(platItem->flags() & ~Qt::ItemIsEditable);
             platItem->setBackground(lockedBg);
@@ -1160,10 +1165,34 @@ void TimetableEditorDialog::onTableItemChanged(QTableWidgetItem* item) {
 
     if (col == 8) {
         // 站台
+        const auto* station = bridge_->document().railwayNetwork.getStation(sched.records[idx].stationId);
+        if (station && station->hasStationYard()) return;
+        sched.records[idx].trackId.reset();
         sched.records[idx].platform = rawText;
         draftSchedule_ = std::move(sched);
         markDraftDirty();
     }
+}
+
+std::vector<logic::ReachableTrackOption> TimetableEditorDialog::availableTracksForRow(int row) const {
+    if (!bridge_ || row < 0 || static_cast<std::size_t>(row) >= draftSchedule_.records.size()) return {};
+    return TrackPickerDialog::available(bridge_->document(), trainId_, draftSchedule_.records[row]);
+}
+
+bool TimetableEditorDialog::selectTrackForRow(int row, std::optional<core::StationTrackID> id) {
+    if (!bridge_ || row < 0 || static_cast<std::size_t>(row) >= draftSchedule_.records.size()) return false;
+    if (!TrackPickerDialog::assign(bridge_->document(), trainId_, draftSchedule_.records[row], id)) return false;
+    markDraftDirty();
+    return true;
+}
+
+void TimetableEditorDialog::pickTrack(int row) {
+    if (!bridge_ || row < 0 || static_cast<std::size_t>(row) >= draftSchedule_.records.size()) return;
+    auto rec = draftSchedule_.records[row];
+    const auto& doc = bridge_->document();
+    const auto* st = doc.railwayNetwork.getStation(rec.stationId);
+    if (st && st->hasStationYard() && TrackPickerDialog::pick(doc, trainId_, rec, this))
+        selectTrackForRow(row, rec.trackId);
 }
 
 void TimetableEditorDialog::onTableContextMenuRequested(const QPoint& pos) {
@@ -1172,6 +1201,17 @@ void TimetableEditorDialog::onTableContextMenuRequested(const QPoint& pos) {
     }
     const int row = table_->rowAt(pos.y());
     if (row >= 0) {
+        if (table_->columnAt(pos.x()) == 8 && bridge_ &&
+            static_cast<std::size_t>(row) < draftSchedule_.records.size()) {
+            const auto& rec = draftSchedule_.records[row];
+            const auto* st = bridge_->document().railwayNetwork.getStation(rec.stationId);
+            if (st && st->hasStationYard() && rec.stopType != core::StopType::None) {
+                QMenu menu(table_);
+                auto* action = menu.addAction(QStringLiteral("选择可达股道..."));
+                if (menu.exec(table_->viewport()->mapToGlobal(pos)) == action) pickTrack(row);
+                return;
+            }
+        }
         rightClickToggleStopPass(row);
     }
 }
