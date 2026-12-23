@@ -222,8 +222,9 @@ void NimbySaveImportDialog::updateDisabledReasonHints() {
                 "前置说明：未勾选“导入列车种别与时刻表”，以下运行线筛选、排班展开规则与车次分号配置已禁用。"));
             lblTtDisabledHint_->setVisible(true);
         } else if (!expandEnabled) {
-            lblTtDisabledHint_->setText(QStringLiteral(
-                "前置说明：未勾选“按排班指令展开全天班次”，星期规则已禁用；本次仅导入运行模板，不生成正式班次。"));
+            lblTtDisabledHint_->setText(currentTimetableOptions().createTemplateTrains
+                ? QStringLiteral("前置说明：未勾选“按排班指令展开全天班次”，星期规则已禁用；本次仅导入运行模板，不生成正式班次。")
+                : QStringLiteral("未展开排班，星期规则已禁用。每个选中行程导入一趟独立完整车次。"));
             lblTtDisabledHint_->setVisible(true);
         } else {
             lblTtDisabledHint_->setVisible(false);
@@ -462,11 +463,13 @@ void NimbySaveImportDialog::refreshConfirmDiffPage() {
                     ++addTtCnt;
                     addConfirmTreeRow(addTtNode,
                                       QStringLiteral("%1 (%2)").arg(q(line.name), q(line.targetTrainTypeName)),
-                                      QStringLiteral("模板 %1 个 · 正式班次 %2 趟")
-                                          .arg(activeLegs)
-                                          .arg(legDispatches),
+                                      ttOpts.createTemplateTrains
+                                          ? QStringLiteral("模板 %1 个 · 正式班次 %2 趟")
+                                                .arg(activeLegs).arg(legDispatches)
+                                          : QStringLiteral("独立完整车次：%1 趟").arg(legDispatches),
                                       previewNums.isEmpty()
-                                          ? QStringLiteral("仅生成模板")
+                                          ? (ttOpts.createTemplateTrains ? QStringLiteral("仅生成模板")
+                                                                           : QStringLiteral("未分号"))
                                           : QStringLiteral("号段预览：%1%2")
                                                 .arg(previewNums.join(QStringLiteral(", ")),
                                                      excludedLegs > 0
@@ -675,18 +678,21 @@ void NimbySaveImportDialog::refreshResultPage() {
                     .arg(lastSkippedCount_)
                     .arg(bindStatus));
         } else {
+            const auto trainSummary = currentTimetableOptions().createTemplateTrains
+                ? QStringLiteral("运行模板 %1 个 · 正式班次 %2 趟")
+                      .arg(importedTemplateTrainCount_).arg(importedDispatchedTrainCount_)
+                : QStringLiteral("独立完整车次：%1 趟").arg(importedDispatchedTrainCount_);
             lblResultSummary_->setText(
                 QStringLiteral(
                     "导入结果汇总：\n"
                     "• 车站与拓扑：导入新车站 %1 座 · 野外分叉信号场 %2 座 · 新建区间 %3 条\n"
-                    "• 列车与时刻表：新建种别 %4 种 · 运行模板 %5 个 · 正式班次 %6 趟\n"
-                    "• 跳过条目：%7 项 · 监听状态：%8")
+                    "• 列车与时刻表：新建种别 %4 种 · %5\n"
+                    "• 跳过条目：%6 项 · 监听状态：%7")
                     .arg(importedStationCount_)
                     .arg(importedSignalBoxCount_)
                     .arg(importedSectionCount_)
                     .arg(importedTrainTypeCount_)
-                    .arg(importedTemplateTrainCount_)
-                    .arg(importedDispatchedTrainCount_)
+                    .arg(trainSummary)
                     .arg(lastSkippedCount_)
                     .arg(bindStatus));
         }

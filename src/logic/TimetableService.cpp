@@ -1378,8 +1378,28 @@ std::vector<StationTimetableEntry> StationTimetableService::queryStation(
             destName = (destSt != nullptr) ? destSt->name : destId;
         }
 
+        const auto& records = train.schedule.records;
+        auto neighbor = [&](std::size_t index, bool forward, core::StationID& id, std::string& name) {
+            const auto adjacent = index;
+            for (;;) {
+                const auto& candidate = records[index].stationId;
+                const auto* st = doc.railwayNetwork.getStation(candidate);
+                if (!st || !st->isSignalBox()) {
+                    id = candidate;
+                    name = st ? st->name : candidate;
+                    return;
+                }
+                if (forward ? index + 1 == records.size() : index == 0) break;
+                index = forward ? index + 1 : index - 1;
+            }
+            // Only signal boxes on this side. Keep the nearest one as the boundary.
+            id = records[adjacent].stationId;
+            name = doc.railwayNetwork.getStation(id)->name;
+        };
+
         int visitCount = 0;
-        for (const auto& rec : train.schedule.records) {
+        for (std::size_t i = 0; i < records.size(); ++i) {
+            const auto& rec = records[i];
             if (rec.stationId != stationId) {
                 continue;
             }
@@ -1398,6 +1418,8 @@ std::vector<StationTimetableEntry> StationTimetableService::queryStation(
             entry.platform = rec.platform;
             entry.destinationName = destName;
             entry.directionLabel = train.directionLabel;
+            if (i > 0) neighbor(i - 1, false, entry.prevStationId, entry.prevStationName);
+            if (i + 1 < records.size()) neighbor(i + 1, true, entry.nextStationId, entry.nextStationName);
 
             if (rec.arrivalTime.has_value()) {
                 entry.sortKey = *rec.arrivalTime;

@@ -11,6 +11,7 @@
 #include "gui/NetworkScene.h"
 #include "gui/NetworkView.h"
 #include "gui/QtSessionBridge.h"
+#include "gui/SchedulingWorkbench.h"
 #include "gui/SupportExtension.h"
 
 #include <QAction>
@@ -357,7 +358,12 @@ void MainWindow::setupActionsMenusAndBars() {
                           this, [this]() { openSecondaryDrawer(DrawerPage::Routes); });
     manageMenu->addAction(IconFactory::make(IconId::DrawerTrainTypes),
                           QStringLiteral("列车种别管理"), this,
-                          [this]() { openSecondaryDrawer(DrawerPage::TrainTypes); });
+                          [this]() {
+                              if (workspaceMode_ == WorkspaceMode::Scheduling && schedulingWorkbench_)
+                                  schedulingWorkbench_->showTrainTypesPage();
+                              else
+                                  openSecondaryDrawer(DrawerPage::TrainTypes);
+                          });
     manageMenu->addAction(QStringLiteral("车次号段管理..."), this, [this] {
         TrainNumberRangeDialog dialog(bridge_, this);
         dialog.exec();

@@ -167,6 +167,11 @@ add_library(railweave_gui STATIC
     src/gui/SchedulingWorkbench.cpp
     src/gui/SchedulingWorkbench.h
     src/gui/SchedulingWorkbenchAxisTable.cpp
+    src/gui/LineTimetableModel.cpp
+    src/gui/LineTimetableModel.h
+    src/gui/TimetableIssues.h
+    src/gui/LineTimetableWidget.cpp
+    src/gui/LineTimetableWidget.h
     src/gui/SchedulingWorkbenchDialogs.cpp
     src/gui/SchedulingWorkbenchPlanPanel.cpp
     src/gui/SecondaryManagerDrawer.cpp

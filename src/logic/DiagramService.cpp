@@ -1,9 +1,12 @@
 #include "logic/DiagramService.h"
+#include "logic/ConflictChecker.h"
 #include "logic/TimetableService.h"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <set>
+#include <tuple>
 #include <unordered_map>
 
 namespace railweave::logic {
@@ -945,36 +948,46 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
             if (a.trainId == b.trainId || a.sectionId != b.sectionId) {
                 continue;
             }
-            const bool overlap = (a.enterTime < b.leaveTime) && (b.enterTime < a.leaveTime);
-            if (overlap) {
-                const int64_t s = std::max(a.enterTime, b.enterTime);
-                const int64_t e = std::min(a.leaveTime, b.leaveTime);
-                data.conflicts.push_back(DiagramConflict{
-                    a.sectionId,
-                    a.hopIndex,
-                    a.trainId,
-                    b.trainId,
-                    s,
-                    std::max(s, e),
-                    (a.isReverse != b.isReverse)
-                        ? "同一物理区间对向占用冲突"
-                        : "同一物理区间同向占用重叠"});
-            } else if (a.minHeadway && a.isReverse == b.isReverse) {
-                const int64_t gap = (a.enterTime <= b.enterTime)
-                                        ? (b.enterTime - a.enterTime)
-                                        : (a.enterTime - b.enterTime);
-                if (gap < a.minHeadway->seconds) {
-                    const int64_t s = std::min(a.enterTime, b.enterTime);
-                    const int64_t e = std::max(a.enterTime, b.enterTime);
-                    data.conflicts.push_back(DiagramConflict{
-                        a.sectionId,
-                        a.hopIndex,
-                        a.trainId,
-                        b.trainId,
-                        s,
-                        e,
-                        "同向追踪间隔小于区间 minHeadway"});
-                }
+            auto addConflict = [&](int64_t start, int64_t end, const char* reason) {
+                data.conflicts.push_back({a.sectionId, a.hopIndex, a.trainId, b.trainId,
+                                          start, std::max(start, end), reason});
+            };
+            if (a.isReverse != b.isReverse) {
+                if (a.enterTime < b.leaveTime && b.enterTime < a.leaveTime)
+                    addConflict(std::max(a.enterTime, b.enterTime), std::min(a.leaveTime, b.leaveTime),
+                                "同一物理区间对向占用冲突");
+                continue;
+            }
+            const auto& first = a.enterTime <= b.enterTime ? a : b;
+            const auto& second = a.enterTime <= b.enterTime ? b : a;
+            const bool overtake = second.enterTime == first.enterTime
+                ? second.leaveTime != first.leaveTime : second.leaveTime < first.leaveTime;
+            if (overtake) {
+                addConflict(second.enterTime, std::min(first.leaveTime, second.leaveTime),
+                            "同一物理区间非法越行");
+            } else if (opts.checkHeadway) {
+                const auto required = std::max<int64_t>(
+                    opts.safetyHeadwaySeconds, a.minHeadway ? a.minHeadway->seconds : 0);
+                if (required > 0 && second.enterTime - first.enterTime < required)
+                    addConflict(first.enterTime, second.enterTime, "同向追踪间隔不足");
+                else if (required > 0 && std::abs(second.leaveTime - first.leaveTime) < required)
+                    addConflict(first.leaveTime, second.leaveTime, "同向追踪间隔不足");
+            }
+        }
+    }
+
+    if (opts.checkPlatformOverlap) {
+        std::unordered_set<StationID> stations;
+        for (const auto& row : data.stationRows) stations.insert(row.stationId);
+        ConflictCheckOptions platform;
+        platform.checkPlatformOverlap = true;
+        platform.checkHeadway = false;
+        for (const auto& c : ConflictChecker::checkSections(doc, {}, stations, platform)) {
+            if (c.type != GlobalConflictType::PlatformOverlap) continue;
+            for (std::size_t row = 0; row < data.stationRows.size(); ++row) {
+                if (data.stationRows[row].stationId == c.stationId)
+                    data.conflicts.push_back({{}, row, c.trainA, c.trainB, c.startSeconds,
+                                              std::max(c.startSeconds, c.endSeconds), c.description, true});
             }
         }
     }
@@ -1292,6 +1305,156 @@ OperationResult<Schedule> DiagramService::generateScheduleFromPlan(const Project
     }
 
     return OperationResult<Schedule>::ok(std::move(sched));
+}
+
+namespace {
+struct RelationVisit {
+    const ScheduleRecord* record;
+    int64_t arr, dep;
+    const Section* in;
+    const Section* out;
+};
+
+using Visits = std::unordered_map<StationID, std::vector<RelationVisit>>;
+Visits collectVisits(const RailwayNetwork& net, const Train& train,
+                     const std::unordered_map<StationID, std::string>& names) {
+    Visits visits;
+    const auto& route = train.route;
+    if (route.sectionIds.size() + 1 != route.occurrences.size()) return visits;
+    std::unordered_map<OccurrenceID, const ScheduleRecord*> records;
+    for (const auto& rec : train.schedule.records) records[rec.occurrenceId] = &rec;
+    for (std::size_t i = 0; i < route.occurrences.size(); ++i) {
+        const auto& occ = route.occurrences[i];
+        if (!names.count(occ.stationId)) continue;
+        const auto it = records.find(occ.occurrenceId);
+        if (it == records.end()) continue;
+        const auto* rec = it->second;
+        if (rec->stopType == StopType::None || (!rec->arrivalTime && !rec->departureTime)) continue;
+        const auto dep = (rec->departureTime ? rec->departureTime : rec->arrivalTime)->seconds;
+        const auto arr = rec->stopType == StopType::Pass || !rec->arrivalTime
+            ? dep : rec->arrivalTime->seconds;
+        visits[occ.stationId].push_back({rec, arr, dep,
+            i ? net.getSection(route.sectionIds[i - 1]) : nullptr,
+            i < route.sectionIds.size() ? net.getSection(route.sectionIds[i]) : nullptr});
+    }
+    return visits;
+}
+
+const StationID& otherEnd(const Section& sec, const StationID& station) {
+    return sec.startStationId == station ? sec.endStationId : sec.startStationId;
+}
+
+bool sameCorridorDirection(const RelationVisit& a, const RelationVisit& b, const StationID& station) {
+    if ((a.in && a.in == b.in) || (a.out && a.out == b.out)) return true;
+    const auto sameNet = [](const Section* x, const Section* y) {
+        return x && y && !x->sectionNetId.empty() && x->sectionNetId == y->sectionNetId;
+    };
+    const auto& track = a.record->trackId;
+    const bool sharedTrack = track && !track->empty() && track == b.record->trackId;
+    if (!sharedTrack && !(sameNet(a.in, b.in) && sameNet(a.out, b.out))) return false;
+    const auto sameSide = [&](const Section* x, const Section* y) {
+        return x && y && otherEnd(*x, station) == otherEnd(*y, station);
+    };
+    return sameSide(a.in, b.in) || sameSide(a.out, b.out);
+}
+
+bool nestedStop(const RelationVisit& slow, const RelationVisit& fast) {
+    return slow.record->stopType == StopType::Stop && slow.arr < slow.dep &&
+           (fast.record->stopType == StopType::Stop || fast.record->stopType == StopType::Pass) &&
+           slow.arr <= fast.arr && fast.dep <= slow.dep &&
+           (slow.arr < fast.arr || fast.dep < slow.dep);
+}
+}  // namespace
+
+std::vector<TrainRelationSummary> DiagramService::analyzeRelatedTrains(
+    const ProjectDocument& doc, const DiagramDisplayData& data, const TrainID& target) {
+    if (target.empty() || !doc.trains.count(target)) return {};
+    std::set<TrainID> visible;
+    for (const auto& run : data.trainRuns) visible.insert(run.trainId);
+    if (!visible.erase(target)) return {};
+
+    std::unordered_map<StationID, std::string> names;
+    std::set<std::pair<StationID, StationID>> adjacent;
+    const auto& rows = data.stationRows;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        names[rows[i].stationId] = rows[i].stationName;
+        if (i) adjacent.insert(std::minmax(rows[i - 1].stationId, rows[i].stationId));
+    }
+    std::unordered_map<TrainID, std::vector<const DiagramConflict*>> conflicts;
+    for (const auto& c : data.conflicts) {
+        if (c.trainA == target) conflicts[c.trainB].push_back(&c);
+        else if (c.trainB == target) conflicts[c.trainA].push_back(&c);
+    }
+
+    using Kind = TrainRelationKind;
+    const auto own = collectVisits(doc.railwayNetwork, doc.trains.at(target), names);
+    std::vector<TrainRelationSummary> result;
+    for (const auto& id : visible) {
+        TrainRelationSummary summary;
+        summary.relatedTrainId = id;
+        auto& events = summary.events;
+        std::unordered_set<SectionID> blocked;
+        std::set<std::tuple<StationID, int64_t, int64_t>> platformWindows;
+        if (const auto it = conflicts.find(id); it != conflicts.end()) {
+            for (const auto* c : it->second) {
+                const auto i = c->hopIndex;
+                if (i >= rows.size()) continue;
+                auto location = rows[i].stationName;
+                StationID station;
+                if (c->isStationConflict) {
+                    station = rows[i].stationId;
+                    platformWindows.emplace(station, c->startSeconds, c->endSeconds);
+                } else {
+                    blocked.insert(c->sectionId);
+                    if (i + 1 < rows.size()) location += " → " + rows[i + 1].stationName;
+                }
+                events.push_back({id, Kind::Conflict, location, c->startSeconds,
+                    c->reason.empty() ? "运行冲突" : c->reason, station, c->sectionId});
+                summary.primaryKind = Kind::Conflict;
+            }
+        }
+        const auto train = doc.trains.find(id);
+        if (train != doc.trains.end()) {
+            const auto visits = collectVisits(doc.railwayNetwork, train->second, names);
+            for (const auto& [station, stops] : visits) {
+                const auto found = own.find(station);
+                if (found == own.end()) continue;
+                const auto& name = names.at(station);
+                // 到达与反向发车共用同一区间，才可能在该端点交会。
+                auto meeting = [&](const RelationVisit& arriving, const RelationVisit& leaving) {
+                    const auto* sec = arriving.in;
+                    if (!sec || sec != leaving.out || sec->direction != SectionDirection::Bidirectional ||
+                        blocked.count(sec->id) || !adjacent.count(std::minmax(station, otherEnd(*sec, station)))) return;
+                    const auto start = std::max(arriving.arr, leaving.arr);
+                    const auto gap = leaving.dep - arriving.arr;
+                    const bool overlap = start <= std::min(arriving.dep, leaving.dep);
+                    if (!overlap && (gap < 0 || gap > 600)) return;
+                    events.push_back({id, Kind::NormalMeeting, name, overlap ? start : leaving.dep,
+                                      "单线正常交会", station, sec->id});
+                };
+                for (const auto& a : found->second) {
+                    for (const auto& b : stops) {
+                        meeting(a, b);
+                        meeting(b, a);
+                        const auto* fast = nestedStop(a, b) ? &b : nestedStop(b, a) ? &a : nullptr;
+                        if (!fast || !sameCorridorDirection(a, b, station) ||
+                            platformWindows.count({station, fast->arr, fast->dep})) continue;
+                        events.push_back({id, Kind::Overtake, name, fast->arr, "站内待避越行", station, {}});
+                        if (summary.primaryKind != Kind::Conflict) summary.primaryKind = Kind::Overtake;
+                    }
+                }
+            }
+        }
+        if (events.empty()) continue;
+        auto key = [](const TrainRelationEvent& ev) {
+            return std::tie(ev.timeSeconds, ev.kind, ev.stationId, ev.sectionId);
+        };
+        std::sort(events.begin(), events.end(), [&](const auto& a, const auto& b) { return key(a) < key(b); });
+        events.erase(std::unique(events.begin(), events.end(),
+            [&](const auto& a, const auto& b) { return key(a) == key(b); }), events.end());
+        result.push_back(std::move(summary));
+    }
+    return result;
 }
 
 }  // namespace railweave::logic

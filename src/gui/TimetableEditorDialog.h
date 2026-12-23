@@ -7,6 +7,8 @@
 #include <QDialog>
 #include <QString>
 
+#include <set>
+class QTreeWidget;
 class QCheckBox;
 class QComboBox;
 class QLabel;
@@ -51,6 +53,7 @@ protected:
     void closeEvent(QCloseEvent* event) override;
 
 signals:
+    void openTrainTimetableRequested(QString baseTrainId, QString focusOccId);
     void stationFocusRequested(const QString& stationId);
 
 private slots:
@@ -67,6 +70,9 @@ private slots:
     void onExportCsv();
 
 private:
+    void focusField(const core::OccurrenceID&, int column);
+    void updateConflict();
+    QString impact(const core::Schedule& next) const;
     void pickTrack(int row);
     void buildUi();
     void applyStopFilter();
@@ -101,11 +107,16 @@ private:
     QToolButton* initSkeletonBtn_ = nullptr;
 
     QCheckBox* cascadeCheck_ = nullptr;
-    QPushButton* shiftBtn_ = nullptr;
-    QPushButton* uniformDwellBtn_ = nullptr;
-    QPushButton* interpolateBtn_ = nullptr;
-    QPushButton* pasteTsvBtn_ = nullptr;
-    QPushButton* exportCsvBtn_ = nullptr;
+    QAction* pasteTsvAction_ = nullptr;
+    QPushButton* viewBase_ = nullptr;
+    QTreeWidget* issueTree_ = nullptr;
+    QWidget* revealBar_ = nullptr;
+    std::set<core::OccurrenceID> tempRevealedOccurrences_;
+    core::Schedule baseDocumentSchedule_;
+    bool savingSelf_ = false;
+    bool hasExternalConflict_ = false;
+    QWidget* conflictBanner_ = nullptr;
+    QLabel* conflictText_ = nullptr;
 
     QTableWidget* table_ = nullptr;
     QLabel* statusLabel_ = nullptr;

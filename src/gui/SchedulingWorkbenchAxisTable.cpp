@@ -1,3 +1,4 @@
+#include "gui/LineTimetableWidget.h"
 #include "gui/TrackPickerDialog.h"
 #include <QMenu>
 #include "gui/SchedulingWorkbench.h"
@@ -5,9 +6,11 @@
 #include "app/TrainCommands.h"
 #include "gui/GuiUtils.h"
 #include "gui/QtSessionBridge.h"
+#include "gui/SupportExtension.h"
 #include "gui/TrainPanels.h"
 #include "logic/TimetableService.h"
 
+#include <QApplication>
 #include <QBrush>
 #include <QCheckBox>
 #include <QColor>
@@ -16,13 +19,16 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPersistentModelIndex>
+#include <QPushButton>
 #include <QScrollBar>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QTimer>
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -34,7 +40,7 @@ QString formatCompactTime(const std::optional<core::ServiceTime>& t) {
     if (!t.has_value()) {
         return QString();
     }
-    const bool needSec = (t->seconds % 60 != 0);
+    const bool needSec = true;
     return QtSessionBridge::toQString(
         logic::TimeFormatter::formatServiceTime(*t, needSec, logic::CrossMidnightStyle::Extended24));
 }
@@ -53,6 +59,19 @@ public:
 
 protected:
     bool event(QEvent* event) override {
+        if (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) {
+            auto* key = static_cast<QKeyEvent*>(event);
+            if (key->key() == Qt::Key_Tab || key->key() == Qt::Key_Backtab) {
+                event->accept();
+                if (event->type() == QEvent::KeyPress) {
+                    setProperty("tabStep", key->key() == Qt::Key_Backtab ||
+                                key->modifiers().testFlag(Qt::ShiftModifier) ? -1 : 1);
+                    emit returnPressed();
+                    setProperty("tabStep", 0);
+                }
+                return true;
+            }
+        }
         if (event->type() == QEvent::ShortcutOverride &&
             static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape) {
             event->accept();
@@ -66,6 +85,9 @@ protected:
             return;
         }
         QLineEdit::keyPressEvent(event);
+        // 提交时编辑器可能已关闭，避免同一次回车传给表格再次打开编辑器。
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter)
+            event->accept();
     }
     void focusOutEvent(QFocusEvent* event) override {
         QLineEdit::focusOutEvent(event);
@@ -110,33 +132,212 @@ QString adjacentTimeWarning(const core::Schedule& schedule, std::size_t index) {
     return {};
 }
 
+struct SyncedBaseInfo {
+    const core::Train* baseTrain = nullptr;
+    QString baseTrainId;
+    QString baseTrainNumber;
+    QString baseOccId;
+};
+
+SyncedBaseInfo findSyncedBaseInfo(const core::ProjectDocument& doc,
+                                  const core::Train& train,
+                                  const core::OccurrenceID& occ) {
+    SyncedBaseInfo info;
+    if (!train.baseTrainId.has_value() || train.baseTrainId->empty()) {
+        return info;
+    }
+    const auto baseIt = doc.trains.find(*train.baseTrainId);
+    if (baseIt == doc.trains.end()) {
+        return info;
+    }
+    info.baseTrain = &baseIt->second;
+    info.baseTrainId = QtSessionBridge::toQString(baseIt->second.id);
+    info.baseTrainNumber = QtSessionBridge::toQString(baseIt->second.trainNumber);
+
+    const auto& childRecs = train.schedule.records;
+    const auto& baseRecs = baseIt->second.schedule.records;
+    for (std::size_t i = 0; i < childRecs.size(); ++i) {
+        if (childRecs[i].occurrenceId != occ) continue;
+        if (i < baseRecs.size() && baseRecs[i].stationId == childRecs[i].stationId) {
+            info.baseOccId = QtSessionBridge::toQString(baseRecs[i].occurrenceId);
+        } else {
+            const auto stIt = std::find_if(baseRecs.begin(), baseRecs.end(), [&](const auto& rec) {
+                return rec.occurrenceId == occ && rec.stationId == childRecs[i].stationId;
+            });
+            if (stIt != baseRecs.end()) {
+                info.baseOccId = QtSessionBridge::toQString(stIt->occurrenceId);
+            }
+        }
+        break;
+    }
+    return info;
+}
+
+bool resolveSyncedBaseEditAction(
+    QWidget* parent,
+    QtSessionBridge* bridge,
+    const core::Train& train,
+    const core::OccurrenceID& occ,
+    const std::function<void(const QString&, const QString&)>& openBase,
+    const std::function<void(const QString&, bool)>& reportHint) {
+    if (!bridge) return false;
+    const auto& doc = bridge->document();
+    const auto base = findSyncedBaseInfo(doc, train, occ);
+    const QString childNumber = QtSessionBridge::toQString(train.trainNumber);
+    const bool allowBaseUi = isTemplateTrainManualUiEnabled() && base.baseTrain != nullptr;
+
+    QMessageBox box(parent);
+    box.setObjectName(QStringLiteral("syncedTrainActionDialog"));
+    box.setIcon(QMessageBox::Question);
+    box.setWindowTitle(QStringLiteral("随基底同步车次"));
+    if (base.baseTrain != nullptr) {
+        box.setText(QStringLiteral("车次 %1 随基底车次 %2 同步，无法直接单独修改。")
+                        .arg(childNumber, base.baseTrainNumber));
+    } else {
+        box.setText(QStringLiteral("车次 %1 随基底车次同步，无法直接单独修改。")
+                        .arg(childNumber));
+    }
+    box.setInformativeText(allowBaseUi
+        ? QStringLiteral("请选择前往编辑基底车次，或解除同步后单独修改当前车次。")
+        : QStringLiteral("可解除同步后单独修改当前车次。"));
+
+    QPushButton* editBaseBtn = nullptr;
+    if (allowBaseUi) {
+        editBaseBtn = box.addButton(
+            QStringLiteral("编辑基底车次 (%1)…").arg(base.baseTrainNumber),
+            QMessageBox::ActionRole);
+    }
+    QPushButton* detachBtn = box.addButton(
+        QStringLiteral("解除同步并继续编辑"),
+        QMessageBox::AcceptRole);
+    QPushButton* cancelBtn = box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+    box.setDefaultButton(cancelBtn);
+    box.exec();
+
+    auto* clicked = box.clickedButton();
+    if (editBaseBtn && clicked == editBaseBtn) {
+        openBase(base.baseTrainId, base.baseOccId);
+        return false;
+    }
+    if (clicked == detachBtn) {
+        const auto res = bridge->execute(
+            std::make_unique<app::SetTrainTemplateOptionsCommand>(
+                train.id,
+                train.isTemplateOnly,
+                train.baseTrainId,
+                false,
+                train.baseTimeOffsetSeconds),
+            false);
+        if (!res.success) {
+            reportHint(QtSessionBridge::toQString(res.errorMessage), true);
+            return false;
+        }
+        reportHint(QStringLiteral("已解除车次 %1 的随基底同步").arg(childNumber), false);
+        return true;
+    }
+    return false;
+}
+
+QModelIndex findAxisCellIndex(const QAbstractItemModel* model,
+                              const QString& tidQ,
+                              const QString& occQ,
+                              int fieldType) {
+    if (!model) return {};
+    const int cols = model->columnCount();
+    const int rows = model->rowCount();
+    for (int c = 0; c < cols; ++c) {
+        if (model->headerData(c, Qt::Horizontal, Qt::UserRole).toString() != tidQ) continue;
+        for (int r = 0; r < rows; ++r) {
+            const auto idx = model->index(r, c);
+            if (idx.data(Qt::UserRole + 1).toString() == occQ &&
+                idx.data(LineTimetableModel::FieldType).toInt() == fieldType) {
+                return idx;
+            }
+        }
+    }
+    return {};
+}
+
 }  // namespace
 
-void SchedulingWorkbench::onAxisTimetableCellDoubleClicked(int row, int col) {
+void SchedulingWorkbench::onAxisTimetableCellDoubleClicked(int row, int col, bool track) {
     auto* table = axisTimetableTable_;
     if (!bridge_ || populating_ || !table->isVisible() || row < 0 || col < 0) return;
-    const QPersistentModelIndex cell(table->model()->index(row, col));
+    QPersistentModelIndex cell(table->model()->index(row, col));
     if (!cell.isValid() || cell.data(Qt::UserRole + 2).toBool()) return;
-    const auto tid = QtSessionBridge::fromQString(cell.data(Qt::UserRole).toString());
-    const auto occ = QtSessionBridge::fromQString(cell.data(Qt::UserRole + 1).toString());
+    const QString tidQ = cell.data(Qt::UserRole).toString();
+    const QString occQ = cell.data(Qt::UserRole + 1).toString();
+    const auto tid = QtSessionBridge::fromQString(tidQ);
+    const auto occ = QtSessionBridge::fromQString(occQ);
     if (tid.empty() || occ.empty()) return;
-    const auto& doc = bridge_->document();
-    const auto trainIt = doc.trains.find(tid);
-    if (trainIt == doc.trains.end()) return;
-    const auto& train = trainIt->second;
-    const auto* stop = findStop(doc, train, occ);
+    const auto* docPtr = &bridge_->document();
+    auto trainIt = docPtr->trains.find(tid);
+    if (trainIt == docPtr->trains.end()) return;
+    const int fieldType = cell.data(LineTimetableModel::FieldType).toInt();
+    if (track) {
+        const auto& train = trainIt->second;
+        bool hasStop = false;
+        for (const auto& rec : train.schedule.records) {
+            if (rec.occurrenceId == occ && rec.stopType != core::StopType::None) {
+                hasStop = true;
+                break;
+            }
+        }
+        if (!hasStop) return;
+        if (train.syncWithBase) {
+            if (!resolveSyncedBaseEditAction(
+                    this, bridge_, train, occ,
+                    [this](const QString& baseTid, const QString& baseOcc) {
+                        emit openTimetableDialogRequested(baseTid, baseOcc);
+                    },
+                    [this](const QString& text, bool isError) {
+                        emit statusHintChanged(text, isError);
+                    })) {
+                return;
+            }
+            docPtr = &bridge_->document();
+            trainIt = docPtr->trains.find(tid);
+            if (trainIt == docPtr->trains.end()) return;
+        }
+        for (auto rec : trainIt->second.schedule.records) {
+            if (rec.occurrenceId != occ || rec.stopType == core::StopType::None) continue;
+            if (TrackPickerDialog::pick(*docPtr, tid, rec, this))
+                commitAxisTrack(tid, occ, rec.trackId, rec.platform);
+            return;
+        }
+        return;
+    }
+    const auto* stop = findStop(*docPtr, trainIt->second, occ);
     if (!stop) {
         emit statusHintChanged(QStringLiteral("仅可编辑停车站的到发时刻"), true);
         return;
     }
-    if (train.baseTrainId && train.syncWithBase) {
-        emit statusHintChanged(QStringLiteral("此车次随基底同步，请编辑基底车次或先取消同步"), true);
-        return;
+    if (trainIt->second.syncWithBase) {
+        if (!resolveSyncedBaseEditAction(
+                this, bridge_, trainIt->second, occ,
+                [this](const QString& baseTid, const QString& baseOcc) {
+                    emit openTimetableDialogRequested(baseTid, baseOcc);
+                },
+                [this](const QString& text, bool isError) {
+                    emit statusHintChanged(text, isError);
+                })) {
+            return;
+        }
+        docPtr = &bridge_->document();
+        trainIt = docPtr->trains.find(tid);
+        if (trainIt == docPtr->trains.end()) return;
+        stop = findStop(*docPtr, trainIt->second, occ);
+        if (!stop) return;
+        if (!cell.isValid()) {
+            cell = QPersistentModelIndex(findAxisCellIndex(table->model(), tidQ, occQ, fieldType));
+            if (!cell.isValid()) return;
+        }
     }
+    const auto& train = trainIt->second;
 
     const auto& records = train.schedule.records;
-    const bool arrival = stop != &records.front();
-    const bool departure = stop != &records.back();
+    const bool arrival = fieldType != LineTimetableModel::Departure && stop != &records.front();
+    const bool departure = fieldType != LineTimetableModel::Arrival && stop != &records.back();
     if (!arrival && !departure) return;
     const QString format = arrival && departure ? QStringLiteral("到达 / 出发")
                            : arrival ? QStringLiteral("到达") : QStringLiteral("出发");
@@ -172,7 +373,7 @@ void SchedulingWorkbench::onAxisTimetableCellDoubleClicked(int row, int col) {
         connect(header, &QHeaderView::sectionMoved, edit, &QWidget::close);
     }
     connect(edit, &QLineEdit::returnPressed, this,
-            [this, edit, cell, tid, occ, original = *stop, arrival, departure, format] {
+            [this, edit, cell, tid, occ, original = *stop, first = stop == &records.front(), last = stop == &records.back(), arrival, departure, format] {
         if (!edit->isVisible() || !cell.isValid()) return;
         const auto fields = edit->text().split(QLatin1Char('/'));
         auto invalid = [this, edit](const QString& reason) {
@@ -196,15 +397,21 @@ void SchedulingWorkbench::onAxisTimetableCellDoubleClicked(int row, int col) {
             }
             *value = parsed.value;
         }
-        if (arrival && departure && *changed.departureTime < *changed.arrivalTime) {
+        if (changed.arrivalTime && changed.departureTime && *changed.departureTime < *changed.arrivalTime) {
             invalid(QStringLiteral("出发不能早于到达，跨日可用 25:00 表示次日 01:00"));
             return;
         }
+        auto moveColumn = [this, step = edit->property("tabStep").toInt()] {
+            if (!step) return;
+            QKeyEvent tab(QEvent::KeyPress, step > 0 ? Qt::Key_Tab : Qt::Key_Backtab, Qt::NoModifier);
+            QApplication::sendEvent(axisTimetableTable_, &tab);
+        };
         edit->close();
-        if (changed.arrivalTime == original.arrivalTime && changed.departureTime == original.departureTime) return;
+        if (changed.arrivalTime == original.arrivalTime && changed.departureTime == original.departureTime)
+            return moveColumn();
 
         // 在编辑事件返回后重查稳定 ID，拒绝覆盖刷新、切换工程或其他命令产生的新数据。
-        QTimer::singleShot(0, this, [this, cell, tid, occ, original, changed, arrival, departure] {
+        QTimer::singleShot(0, this, [this, cell, tid, occ, original, changed, first, last, moveColumn] {
             if (!bridge_ || !cell.isValid() || !axisTimetableTable_->isVisible()
                 || QtSessionBridge::fromQString(cell.data(Qt::UserRole).toString()) != tid
                 || QtSessionBridge::fromQString(cell.data(Qt::UserRole + 1).toString()) != occ) {
@@ -216,9 +423,9 @@ void SchedulingWorkbench::onAxisTimetableCellDoubleClicked(int row, int col) {
             const auto* record = it == latest.trains.end() ? nullptr : findStop(latest, it->second, occ);
             if (!record || record->stationId != original.stationId ||
                 record->arrivalTime != original.arrivalTime || record->departureTime != original.departureTime ||
-                (record != &it->second.schedule.records.front()) != arrival ||
-                (record != &it->second.schedule.records.back()) != departure ||
-                (it->second.baseTrainId && it->second.syncWithBase)) {
+                (record == &it->second.schedule.records.front()) != first ||
+                (record == &it->second.schedule.records.back()) != last ||
+                it->second.syncWithBase) {
                 emit statusHintChanged(QStringLiteral("车次或停站已变更，请重新编辑时刻"), true);
                 return;
             }
@@ -230,8 +437,9 @@ void SchedulingWorkbench::onAxisTimetableCellDoubleClicked(int row, int col) {
             const QString warning = adjacentTimeWarning(schedule, index);
             const auto result = bridge_->execute(std::make_unique<app::ModifyScheduleCommand>(
                 tid, std::move(schedule), "编辑线路时刻表到发时刻"), false);
-            if (!result.success) emit statusHintChanged(QtSessionBridge::toQString(result.errorMessage), true);
-            else if (!warning.isEmpty()) emit statusHintChanged(QStringLiteral("已更新时刻，") + warning, true);
+            if (!result.success) return emit statusHintChanged(QtSessionBridge::toQString(result.errorMessage), true);
+            moveColumn();
+            if (!warning.isEmpty()) emit statusHintChanged(QStringLiteral("已更新时刻，") + warning, true);
             else emit statusHintChanged(QStringLiteral("已更新线路时刻表"), false);
         });
     });
@@ -242,7 +450,14 @@ void SchedulingWorkbench::onAxisTimetableCellDoubleClicked(int row, int col) {
 }
 
 void SchedulingWorkbench::onCanvasTrainClicked(const QString& trainId) {
-    switchEditingTrain(QtSessionBridge::fromQString(trainId));
+    if (syncingTrainSelection_) return;
+    ScopedBoolGuard guard(syncingTrainSelection_);
+    const auto tid = QtSessionBridge::fromQString(trainId);
+    if (!switchEditingTrain(tid) || !lineTable_->syncWithDiagramEnabled() || lineTable_->isEditing()) return;
+    if (!lineTable_->scrollToTrain(tid) &&
+        std::any_of(displayData_.timetableColumns.begin(), displayData_.timetableColumns.end(),
+                    [&](const auto& column) { return column.trainId == tid; }))
+        emit statusHintChanged(QStringLiteral("该车次已被当前线路表筛选隐藏"), false);
 }
 
 void SchedulingWorkbench::onCanvasTrainDoubleClicked(const QString& trainId) {
@@ -263,7 +478,7 @@ void SchedulingWorkbench::onCanvasStationClicked(const QString& stationId) {
     }
     if (stationTimetablePage_ && !sid.empty()) {
         stationTimetablePage_->selectStation(sid);
-        showEditorPage(2);
+        showEditorPage(leftTabs_->indexOf(stationTabWidget_));
         emit statusHintChanged(
             QStringLiteral("已切换至车站 %1 的单站时刻表").arg(stationDisplayName(sid)),
             false);
@@ -275,7 +490,13 @@ void SchedulingWorkbench::onCanvasNodeTimeDragged(const QString& trainIdQ,
                                                   bool isArrival,
                                                   qint64 deltaSeconds,
                                                   bool cascadeFollowing) {
+    applyCanvasDrag(trainIdQ, occIdQ, isArrival, deltaSeconds, cascadeFollowing, false);
+}
+
+void SchedulingWorkbench::applyCanvasDrag(const QString& trainIdQ, const QString& occIdQ, bool isArrival,
+                                          qint64 deltaSeconds, bool cascadeFollowing, bool preview) {
     if (!bridge_ || deltaSeconds == 0) {
+        if (preview) lineTable_->clearDragPreview();
         return;
     }
     const core::TrainID trainId = QtSessionBridge::fromQString(trainIdQ);
@@ -283,6 +504,7 @@ void SchedulingWorkbench::onCanvasNodeTimeDragged(const QString& trainIdQ,
     const auto& doc = bridge_->document();
     auto trIt = doc.trains.find(trainId);
     if (trIt == doc.trains.end()) {
+        if (preview) lineTable_->clearDragPreview();
         return;
     }
     const core::Train& train = trIt->second;
@@ -296,6 +518,7 @@ void SchedulingWorkbench::onCanvasNodeTimeDragged(const QString& trainIdQ,
         }
     }
     if (!recIdxOpt.has_value()) {
+        if (preview) lineTable_->clearDragPreview();
         return;
     }
     const std::size_t recIdx = *recIdxOpt;
@@ -304,6 +527,7 @@ void SchedulingWorkbench::onCanvasNodeTimeDragged(const QString& trainIdQ,
         auto shiftRes = logic::TimetableService::shiftSchedule(
             sched, static_cast<int64_t>(deltaSeconds), recIdx, sched.records.size() - 1);
         if (!shiftRes.success) {
+            if (preview) return lineTable_->clearDragPreview();
             emit statusHintChanged(QtSessionBridge::toQString(shiftRes.errorMessage), true);
             return;
         }
@@ -342,6 +566,16 @@ void SchedulingWorkbench::onCanvasNodeTimeDragged(const QString& trainIdQ,
         logic::TimetableService::normalizeRecord(rec, isFirst, isLast);
     }
 
+    if (preview) {
+        LineTimetableModel::PreviewMap overrides;
+        const auto end = cascadeFollowing ? sched.records.size() : recIdx + 1;
+        for (auto i = recIdx; i < end; ++i) {
+            const auto& rec = sched.records[i];
+            overrides[rec.occurrenceId] = {rec.arrivalTime, rec.departureTime};
+        }
+        lineTable_->setDragPreview(trainId, overrides);
+        return;
+    }
     auto cmd = std::make_unique<app::ModifyScheduleCommand>(
         trainId,
         std::move(sched),
@@ -401,351 +635,85 @@ void SchedulingWorkbench::onAxisTrackMenu(const QPoint& pos) {
     if (it == doc.trains.end()) return;
     for (auto rec : it->second.schedule.records) {
         if (rec.occurrenceId != occText.toStdString() || rec.stopType == core::StopType::None) continue;
-        const bool synced = it->second.syncWithBase;
+        const auto& train = it->second;
+        const bool synced = train.syncWithBase;
+        const auto base = synced ? findSyncedBaseInfo(doc, train, rec.occurrenceId) : SyncedBaseInfo{};
         QMenu menu(axisTimetableTable_);
+    auto* compare = menu.addAction(isTrainPinnedForCompare(tid) ? QStringLiteral("取消图上高亮")
+                                                              : QStringLiteral("加入图上高亮"));
         auto* pick = menu.addAction(QStringLiteral("选择停靠股道..."));
         auto* open = menu.addAction(QStringLiteral("打开完整时刻表编辑器..."));
+        QAction* editBase = nullptr;
+        QAction* detachSync = nullptr;
+        if (synced) {
+            menu.addSeparator();
+            if (isTemplateTrainManualUiEnabled() && base.baseTrain != nullptr) {
+                editBase = menu.addAction(
+                    QStringLiteral("编辑基底模板车次 (%1)…").arg(base.baseTrainNumber));
+            }
+            detachSync = menu.addAction(QStringLiteral("解除随基底同步"));
+        }
         auto* chosen = menu.exec(axisTimetableTable_->viewport()->mapToGlobal(pos));
-        if (chosen == open) emit openTimetableDialogRequested(trainText, occText);
-        if (chosen == pick) {
-            if (synced) emit statusHintChanged(QStringLiteral("此车次随基底同步，请编辑基底车次"), true);
-            else if (TrackPickerDialog::pick(doc, tid, rec, this))
+        if (chosen == compare) {
+            toggleTrainComparePin(tid);
+        } else if (chosen == open) {
+            emit openTimetableDialogRequested(trainText, occText);
+        } else if (editBase && chosen == editBase) {
+            emit openTimetableDialogRequested(base.baseTrainId, base.baseOccId);
+        } else if (detachSync && chosen == detachSync) {
+            const auto res = bridge_->execute(
+                std::make_unique<app::SetTrainTemplateOptionsCommand>(
+                    train.id,
+                    train.isTemplateOnly,
+                    train.baseTrainId,
+                    false,
+                    train.baseTimeOffsetSeconds),
+                false);
+            if (!res.success) {
+                emit statusHintChanged(QtSessionBridge::toQString(res.errorMessage), true);
+            } else {
+                emit statusHintChanged(
+                    QStringLiteral("已解除车次 %1 的随基底同步")
+                        .arg(QtSessionBridge::toQString(train.trainNumber)),
+                    false);
+            }
+        } else if (chosen == pick) {
+            if (synced) {
+                if (!resolveSyncedBaseEditAction(
+                        this, bridge_, train, rec.occurrenceId,
+                        [this](const QString& baseTid, const QString& baseOcc) {
+                            emit openTimetableDialogRequested(baseTid, baseOcc);
+                        },
+                        [this](const QString& text, bool isError) {
+                            emit statusHintChanged(text, isError);
+                        })) {
+                    return;
+                }
+                const auto& latestDoc = bridge_->document();
+                const auto latestIt = latestDoc.trains.find(tid);
+                if (latestIt == latestDoc.trains.end()) return;
+                for (auto latestRec : latestIt->second.schedule.records) {
+                    if (latestRec.occurrenceId != rec.occurrenceId ||
+                        latestRec.stopType == core::StopType::None) {
+                        continue;
+                    }
+                    if (TrackPickerDialog::pick(latestDoc, tid, latestRec, this))
+                        commitAxisTrack(tid, latestRec.occurrenceId, latestRec.trackId, latestRec.platform);
+                    return;
+                }
+            } else if (TrackPickerDialog::pick(doc, tid, rec, this)) {
                 commitAxisTrack(tid, rec.occurrenceId, rec.trackId, rec.platform);
+            }
         }
         return;
     }
 }
 
 void SchedulingWorkbench::populateAxisTimetableTable() {
-    axisTimetableTable_->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(axisTimetableTable_, &QTableWidget::customContextMenuRequested, this,
-            &SchedulingWorkbench::onAxisTrackMenu, Qt::UniqueConnection);
+    if (!bridge_) return;
     ScopedBoolGuard guard(populating_);
-    const auto& rows = displayData_.stationRows;
-    const auto& cols = displayData_.timetableColumns;
-    const bool showSb = !showSignalBoxesCheck_ || showSignalBoxesCheck_->isChecked();
-
-    bool hasTopOriginRow = false;
-    bool hasBottomDestRow = false;
-    for (const auto& col : cols) {
-        for (const auto& sp : col.spans) {
-            if (sp.startsOutsideAxis && sp.enterAxisRow == 0) {
-                hasTopOriginRow = true;
-            }
-            if (sp.endsOutsideAxis && !rows.empty() && sp.exitAxisRow + 1 == rows.size()) {
-                hasBottomDestRow = true;
-            }
-        }
-    }
-
-    const int rowOffset = hasTopOriginRow ? 1 : 0;
-    const int totalRows =
-        static_cast<int>(rows.size()) + rowOffset + (hasBottomDestRow ? 1 : 0);
-
-    axisTimetableTable_->clear();
-    axisTimetableTable_->setRowCount(totalRows);
-    axisTimetableTable_->setColumnCount(static_cast<int>(cols.size()));
-
-    if (hasTopOriginRow) {
-        auto* topHdr = new QTableWidgetItem(QStringLiteral("始发站 (轴外)"));
-        QFont f = topHdr->font();
-        f.setItalic(true);
-        topHdr->setFont(f);
-        topHdr->setForeground(QColor(QStringLiteral("#475569")));
-        axisTimetableTable_->setVerticalHeaderItem(0, topHdr);
-        axisTimetableTable_->setRowHidden(0, false);
-    }
-    if (hasBottomDestRow) {
-        auto* botHdr = new QTableWidgetItem(QStringLiteral("终到站 (轴外)"));
-        QFont f = botHdr->font();
-        f.setItalic(true);
-        botHdr->setFont(f);
-        botHdr->setForeground(QColor(QStringLiteral("#475569")));
-        axisTimetableTable_->setVerticalHeaderItem(totalRows - 1, botHdr);
-        axisTimetableTable_->setRowHidden(totalRows - 1, false);
-    }
-
-    for (std::size_t r = 0; r < rows.size(); ++r) {
-        const auto& stRow = rows[r];
-        const int vr = static_cast<int>(r) + rowOffset;
-        QString label = QtSessionBridge::toQString(stRow.stationName);
-        if (stRow.isSignalBox) {
-            label = QStringLiteral("[信] ") + label;
-        }
-        if (stRow.nextHopBidirectionalSingle) {
-            label += QStringLiteral(" [单]");
-        }
-        auto* vHeader = new QTableWidgetItem(label);
-        vHeader->setData(Qt::UserRole, QtSessionBridge::toQString(stRow.stationId));
-        if (stRow.isSignalBox) {
-            vHeader->setForeground(QColor(QStringLiteral("#0F766E")));
-            vHeader->setToolTip(
-                QStringLiteral("[信] %1（独立信号场 · 禁止停站）")
-                    .arg(QtSessionBridge::toQString(stRow.stationName)));
-        } else {
-            vHeader->setToolTip(
-                stRow.nextHopBidirectionalSingle
-                    ? QStringLiteral("%1（下一区间为双向单线）")
-                          .arg(QtSessionBridge::toQString(stRow.stationName))
-                    : QtSessionBridge::toQString(stRow.stationName));
-        }
-        if (!stRow.nextHopSectionNetName.empty()) {
-            vHeader->setToolTip(vHeader->toolTip() + QStringLiteral("\n下一区间线网: ") +
-                                QtSessionBridge::toQString(stRow.nextHopSectionNetName));
-        }
-        axisTimetableTable_->setVerticalHeaderItem(vr, vHeader);
-        axisTimetableTable_->setRowHidden(vr, stRow.isSignalBox && !showSb);
-    }
-
-    const QBrush signalBoxStripeBrush(QColor(QStringLiteral("#EDF2F7")), Qt::BDiagPattern);
-    QFont timeFont = axisTimetableTable_->font();
-    timeFont.setFamilies({QStringLiteral("Consolas"), QStringLiteral("Menlo"),
-                          QStringLiteral("DejaVu Sans Mono"), timeFont.family()});
-    QFont activeTimeFont = timeFont;
-    activeTimeFont.setBold(true);
-    QFont headerFont = axisTimetableTable_->font();
-    headerFont.setWeight(QFont::DemiBold);
-    const QColor emptyColor(QStringLiteral("#94A3B8"));
-    const QColor passingColor(QStringLiteral("#64748B"));
-
-    for (std::size_t c = 0; c < cols.size(); ++c) {
-        const auto& col = cols[c];
-        const QString trainNumQ = QtSessionBridge::toQString(col.trainNumber);
-        const QString diaNameQ = col.trainTypeDiaName.empty()
-                                     ? QStringLiteral("车")
-                                     : QtSessionBridge::toQString(col.trainTypeDiaName);
-        const QString origNameQ = QtSessionBridge::toQString(col.originStationName);
-        const QString destNameQ = QtSessionBridge::toQString(col.destinationStationName);
-
-        QString headerText =
-            trainNumQ + (col.isOppositeDirection ? QStringLiteral(" ↓") : QStringLiteral(" ↑"));
-        if (!col.trainTypeDiaName.empty()) {
-            headerText += QStringLiteral("\n[%1]").arg(QtSessionBridge::toQString(col.trainTypeDiaName));
-        }
-
-        QString spanSummary;
-        if (!col.spans.empty() && !rows.empty()) {
-            const auto& firstSp = col.spans.front();
-            const auto& lastSp = col.spans.back();
-            const QString enterName =
-                firstSp.enterAxisRow < rows.size()
-                    ? QtSessionBridge::toQString(rows[firstSp.enterAxisRow].stationName)
-                    : origNameQ;
-            const QString exitName =
-                lastSp.exitAxisRow < rows.size()
-                    ? QtSessionBridge::toQString(rows[lastSp.exitAxisRow].stationName)
-                    : destNameQ;
-            spanSummary = QStringLiteral(" · 本表区段：%1 → %2").arg(enterName, exitName);
-        }
-        const QString fullTip = QStringLiteral("%1 [%2] · 全程：%3 → %4%5")
-                                    .arg(trainNumQ, diaNameQ, origNameQ, destNameQ, spanSummary);
-
-        auto* hHeader = new QTableWidgetItem(headerText);
-        hHeader->setData(Qt::UserRole, QtSessionBridge::toQString(col.trainId));
-        hHeader->setToolTip(fullTip + QStringLiteral("\n双击车次号打开详细时刻表"));
-        const QColor typeColor(QtSessionBridge::toQString(col.colorHex));
-        const bool current = !currentTrainId_.empty() && col.trainId == currentTrainId_;
-        hHeader->setFont(headerFont);
-        // 种别色只用于列头，浅色降低亮度以保持文字清晰。
-        QColor ink = typeColor.isValid() ? typeColor : QColor(QStringLiteral("#334155"));
-        ink.setAlpha(255);
-        const int gray = qGray(ink.rgb());
-        if (gray > 102) ink = ink.darker(gray * 100 / 102);
-        hHeader->setForeground(ink);
-        axisTimetableTable_->setHorizontalHeaderItem(static_cast<int>(c), hHeader);
-
-        if (hasTopOriginRow) {
-            QString topText = QStringLiteral("—");
-            for (const auto& sp : col.spans) {
-                if (sp.startsOutsideAxis && sp.enterAxisRow == 0) {
-                    topText = QStringLiteral("自 %1发").arg(
-                        QtSessionBridge::toQString(sp.originStationName));
-                    break;
-                }
-            }
-            auto* topItem = new QTableWidgetItem(topText);
-            topItem->setTextAlignment(Qt::AlignCenter);
-            topItem->setData(Qt::UserRole, QtSessionBridge::toQString(col.trainId));
-            topItem->setData(Qt::UserRole + 1, QString());
-            topItem->setData(Qt::UserRole + 2, false);
-            topItem->setBackground(QColor(QStringLiteral("#F8FAFC")));
-            if (topText != QStringLiteral("—")) {
-                QFont f = topItem->font();
-                f.setItalic(true);
-                f.setPointSizeF(std::max(7.5, f.pointSizeF() - 1.0));
-                topItem->setFont(f);
-                topItem->setForeground(QColor(QStringLiteral("#0F766E")));
-                topItem->setToolTip(fullTip);
-            } else {
-                topItem->setForeground(QColor(QStringLiteral("#94A3B8")));
-            }
-            axisTimetableTable_->setItem(0, static_cast<int>(c), topItem);
-        }
-
-        if (hasBottomDestRow) {
-            QString botText = QStringLiteral("—");
-            for (const auto& sp : col.spans) {
-                if (sp.endsOutsideAxis && !rows.empty() && sp.exitAxisRow + 1 == rows.size()) {
-                    botText = QStringLiteral("往 %1行").arg(
-                        QtSessionBridge::toQString(sp.destinationStationName));
-                    break;
-                }
-            }
-            auto* botItem = new QTableWidgetItem(botText);
-            botItem->setTextAlignment(Qt::AlignCenter);
-            botItem->setData(Qt::UserRole, QtSessionBridge::toQString(col.trainId));
-            botItem->setData(Qt::UserRole + 1, QString());
-            botItem->setData(Qt::UserRole + 2, false);
-            botItem->setBackground(QColor(QStringLiteral("#F8FAFC")));
-            if (botText != QStringLiteral("—")) {
-                QFont f = botItem->font();
-                f.setItalic(true);
-                f.setPointSizeF(std::max(7.5, f.pointSizeF() - 1.0));
-                botItem->setFont(f);
-                botItem->setForeground(QColor(QStringLiteral("#0F766E")));
-                botItem->setToolTip(fullTip);
-            } else {
-                botItem->setForeground(QColor(QStringLiteral("#94A3B8")));
-            }
-            axisTimetableTable_->setItem(totalRows - 1, static_cast<int>(c), botItem);
-        }
-
-        for (std::size_t r = 0; r < rows.size(); ++r) {
-            const auto& stRow = rows[r];
-            const int vr = static_cast<int>(r) + rowOffset;
-            QString text = QStringLiteral("—");
-            QString occIdQ;
-            if (r < col.cells.size()) {
-                const auto& cell = col.cells[r];
-                occIdQ = QtSessionBridge::toQString(cell.occurrenceId);
-                if (stRow.isSignalBox) {
-                    if (cell.stopType == core::StopType::Pass ||
-                        cell.stopType == core::StopType::Stop) {
-                        const QString tStr = formatCompactTime(
-                            cell.departure.has_value() ? cell.departure : cell.arrival);
-                        text = tStr.isEmpty() ? QStringLiteral("通") : (QStringLiteral("通 ") + tStr);
-                    }
-                } else if (cell.stopType == core::StopType::Pass) {
-                    const QString tStr = formatCompactTime(
-                        cell.departure.has_value() ? cell.departure : cell.arrival);
-                    text = tStr.isEmpty() ? QStringLiteral("通") : (QStringLiteral("通 ") + tStr);
-                } else if (cell.stopType == core::StopType::Stop) {
-                    const QString arrStr = formatCompactTime(cell.arrival);
-                    const QString depStr = formatCompactTime(cell.departure);
-                    if (!arrStr.isEmpty() && !depStr.isEmpty()) {
-                        text = (arrStr == depStr)
-                                   ? arrStr
-                                   : QStringLiteral("%1 / %2").arg(arrStr, depStr);
-                    } else if (!depStr.isEmpty()) {
-                        text = depStr;
-                    } else if (!arrStr.isEmpty()) {
-                        text = arrStr;
-                    } else {
-                        text = QStringLiteral("停");
-                    }
-                }
-            }
-
-            auto* item = new QTableWidgetItem(text);
-            item->setTextAlignment(Qt::AlignCenter);
-            item->setData(Qt::UserRole, QtSessionBridge::toQString(col.trainId));
-            item->setData(Qt::UserRole + 1, occIdQ);
-            item->setData(Qt::UserRole + 2, stRow.isSignalBox);
-            if (stRow.isSignalBox) {
-                item->setBackground(signalBoxStripeBrush);
-                item->setForeground(QColor(QStringLiteral("#0F766E")));
-                item->setToolTip(
-                    QStringLiteral("[信] %1（独立信号场 · 仅通过）\n%2")
-                        .arg(QtSessionBridge::toQString(stRow.stationName), fullTip));
-            } else {
-                if (text == QStringLiteral("—")) item->setForeground(emptyColor);
-                else if (text.startsWith(QStringLiteral("通"))) item->setForeground(passingColor);
-                item->setToolTip(r < col.cells.size() && col.cells[r].stopType == core::StopType::Stop
-                                     ? fullTip + QStringLiteral("\n双击编辑到发时刻")
-                                     : fullTip);
-                if (bridge_ && r < col.cells.size() && col.cells[r].stopType != core::StopType::None) {
-                    const auto* st = bridge_->document().railwayNetwork.getStation(stRow.stationId);
-                    core::ScheduleRecord rec;
-                    rec.platform = col.cells[r].platform;
-                    rec.trackId = col.cells[r].trackId;
-                    auto label = logic::StationTrackQuery::resolveTrackDisplayLabel(st, rec);
-                    item->setToolTip(item->toolTip() + QStringLiteral("\n股道：%1\n右键选择停靠股道")
-                        .arg(label.empty() ? QStringLiteral("未指定") : QString::fromStdString(label)));
-                }
-            }
-            item->setFont(current ? activeTimeFont : timeFont);
-            axisTimetableTable_->setItem(vr, static_cast<int>(c), item);
-        }
-
-        // 轴内分支切入/分出徽章标注（↘ / ↗）
-        auto findVisibleNeighbor = [&](std::size_t baseIdx, int step) -> std::optional<std::size_t> {
-            int cur = static_cast<int>(baseIdx) + step;
-            while (cur >= 0 && cur < static_cast<int>(rows.size())) {
-                const std::size_t u = static_cast<std::size_t>(cur);
-                if (showSb || !rows[u].isSignalBox) {
-                    return u;
-                }
-                cur += step;
-            }
-            return std::nullopt;
-        };
-
-        auto applyBadgeToNeighborOrCell = [&](std::size_t anchorRow,
-                                              int neighborStep,
-                                              const QString& badgeText,
-                                              bool prependOnAnchor) {
-            if (auto nbrOpt = findVisibleNeighbor(anchorRow, neighborStep)) {
-                const std::size_t nbr = *nbrOpt;
-                if (nbr < col.cells.size() && col.cells[nbr].stopType == core::StopType::None) {
-                    if (auto* nbrItem = axisTimetableTable_->item(
-                            static_cast<int>(nbr) + rowOffset, static_cast<int>(c))) {
-                        if (nbrItem->text() == QStringLiteral("—")) {
-                            nbrItem->setText(badgeText);
-                            QFont f = nbrItem->font();
-                            f.setItalic(true);
-                            f.setPointSizeF(std::max(7.5, f.pointSizeF() - 1.0));
-                            nbrItem->setFont(f);
-                            nbrItem->setForeground(QColor(QStringLiteral("#0F766E")));
-                            nbrItem->setToolTip(fullTip);
-                            return;
-                        }
-                    }
-                }
-            }
-            if (auto* anchorItem = axisTimetableTable_->item(
-                    static_cast<int>(anchorRow) + rowOffset, static_cast<int>(c))) {
-                const QString curText = anchorItem->text();
-                anchorItem->setText(prependOnAnchor ? (badgeText + QStringLiteral("\n") + curText)
-                                                    : (curText + QStringLiteral("\n") + badgeText));
-            }
-        };
-
-        for (const auto& sp : col.spans) {
-            if (sp.startsOutsideAxis && sp.enterAxisRow > 0 && sp.enterAxisRow < rows.size()) {
-                const bool goingDown = (sp.exitAxisRow >= sp.enterAxisRow) && !col.isOppositeDirection;
-                const int preStep = goingDown ? -1 : 1;
-                const QString arrow = goingDown ? QStringLiteral("↘") : QStringLiteral("↗");
-                applyBadgeToNeighborOrCell(
-                    sp.enterAxisRow, preStep,
-                    QStringLiteral("%1 %2发").arg(
-                        arrow, QtSessionBridge::toQString(sp.originStationName)),
-                    true);
-            }
-            if (sp.endsOutsideAxis && !rows.empty() && sp.exitAxisRow + 1 < rows.size()) {
-                const bool goingDown = (sp.exitAxisRow >= sp.enterAxisRow) && !col.isOppositeDirection;
-                const int postStep = goingDown ? 1 : -1;
-                const QString arrow = goingDown ? QStringLiteral("↘") : QStringLiteral("↗");
-                applyBadgeToNeighborOrCell(
-                    sp.exitAxisRow, postStep,
-                    QStringLiteral("%1 往%2").arg(
-                        arrow, QtSessionBridge::toQString(sp.destinationStationName)),
-                    false);
-            }
-        }
-    }
-
-    axisTimetableTable_->resizeColumnsToContents();
-    axisTimetableTable_->resizeRowsToContents();
+    lineTable_->refresh(bridge_->document(), currentAxis_, displayData_,
+                        !showSignalBoxesCheck_ || showSignalBoxesCheck_->isChecked());
 }
 
 }  // namespace railweave::gui

@@ -1,3 +1,4 @@
+#include "gui/LineTimetableWidget.h"
 #include "gui/SchedulingWorkbench.h"
 
 #include "gui/AppSettings.h"
@@ -25,13 +26,14 @@
 #include <QMenu>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSignalBlocker>
-#include <QTabBar>
 #include <QWidgetAction>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStyle>
+#include <QTimer>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QToolButton>
@@ -186,6 +188,11 @@ void SchedulingWorkbench::buildUi() {
     focusTrainBtn_ = new QPushButton(QStringLiteral("聚焦车次"), topBarFrame);
     focusTrainBtn_->setObjectName(QStringLiteral("focusTrainBtn"));
     axisRow->addWidget(focusTrainBtn_);
+    focusModeCombo_ = new QComboBox(topBarFrame);
+    focusModeCombo_->setObjectName(QStringLiteral("focusModeCombo"));
+    focusModeCombo_->addItems({QStringLiteral("仅突出本车"), QStringLiteral("同时突出相关车次")});
+    axisRow->addWidget(focusModeCombo_);
+    connect(focusModeCombo_, &QComboBox::currentIndexChanged, this, &SchedulingWorkbench::syncFocusRelatedTrains);
 
     // QWidgetAction 保留已有控件及其信号，缩放与显示开关可连续操作。
     auto popup = [topBarFrame, axisRow](const QString& name, const QString& text, const QString& tip = {}) {
@@ -726,23 +733,21 @@ void SchedulingWorkbench::buildUi() {
     connect(reverse, &QPushButton::clicked, this, &SchedulingWorkbench::onReverseReturnDialog);
     bottomTabs_->addTab(batch, QStringLiteral("批量排图"));
 
-    auto* timetable = new QWidget(leftTabs_);
-    auto* timetableLayout = new QVBoxLayout(timetable);
-    timetableLayout->setContentsMargins(0, 0, 0, 0);
-    auto* viewsBar = new QTabBar(timetable);
-    viewsBar->addTab(QStringLiteral("线路"));
-    viewsBar->addTab(QStringLiteral("单车"));
-    viewsBar->addTab(QStringLiteral("对照"));
-    timetableLayout->addWidget(viewsBar);
-    timetableViewStack_ = new QStackedWidget(timetable);
-    timetableLayout->addWidget(timetableViewStack_, 1);
-    connect(viewsBar, &QTabBar::currentChanged, timetableViewStack_, &QStackedWidget::setCurrentIndex);
-    connect(timetableViewStack_, &QStackedWidget::currentChanged, viewsBar, &QTabBar::setCurrentIndex);
-    addEditor(timetable, QStringLiteral("时刻表"));
+    diagramCanvas_ = new DiagramCanvasWidget(mainSplitter_);
+    diagramCanvas_->setMinimumSize(180, 140);
+    mainSplitter_->addWidget(diagramCanvas_);
+
+    lineTable_ = new LineTimetableWidget(diagramCanvas_, leftTabs_);
+    axisTimetableTable_ = lineTable_->view();
+    lineTabWidget_ = addEditor(lineTable_, QStringLiteral("时刻表"));
+    connect(lineTable_, &LineTimetableWidget::clearPinnedRequested,
+            this, &SchedulingWorkbench::clearCompareTrains);
     trainsPage_ = new TrainsPage(bridge_, leftTabs_);
     addEditor(trainsPage_, QStringLiteral("车次"));
+    trainTypesPage_ = new TrainTypesPage(bridge_, leftTabs_);
+    trainTypesTabWidget_ = addEditor(trainTypesPage_, QStringLiteral("种别"));
     stationTimetablePage_ = new StationTimetablePage(bridge_, leftTabs_);
-    addEditor(stationTimetablePage_, QStringLiteral("单站"));
+    stationTabWidget_ = addEditor(stationTimetablePage_, QStringLiteral("单站"));
 
     auto* routePage = new QWidget(leftTabs_);
     auto* routeTabLayout = new QVBoxLayout(routePage);
@@ -777,56 +782,6 @@ void SchedulingWorkbench::buildUi() {
     templateOnlyCheck_->setVisible(showTemplateUi);
     syncWithBaseCheck_->setVisible(showTemplateUi);
     addEditor(properties, QStringLiteral("属性"));
-
-    diagramCanvas_ = new DiagramCanvasWidget(mainSplitter_);
-    diagramCanvas_->setMinimumSize(180, 140);
-    mainSplitter_->addWidget(diagramCanvas_);
-
-    axisTimetableTable_ = new QTableWidget(timetableViewStack_);
-    axisTimetableTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    axisTimetableTable_->horizontalHeader()->setSectionsClickable(true);
-    axisTimetableTable_->horizontalHeader()->setToolTip(QStringLiteral("双击车次号打开详细时刻表"));
-    axisTimetableTable_->setSelectionBehavior(QAbstractItemView::SelectItems);
-    axisTimetableTable_->setSelectionMode(QAbstractItemView::SingleSelection);
-    axisTimetableTable_->setAlternatingRowColors(true);
-    axisTimetableTable_->setObjectName(QStringLiteral("axisTimetable"));
-    axisTimetableTable_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
-    axisTimetableTable_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
-    axisTimetableTable_->setStyleSheet(QStringLiteral(
-        "QTableWidget#axisTimetable { background: white; alternate-background-color: #F8FAFC;"
-        " color: #1E293B; border: none; gridline-color: #E2E8F0;"
-        " selection-background-color: #FDE6EB; selection-color: #9F1239; }"
-        "QTableWidget#axisTimetable::item { padding: 3px 7px; }"
-        "QTableWidget#axisTimetable::item:selected { border: 1px solid #E60033; }"
-        "QHeaderView::section, QTableCornerButton::section { background: #F1F5F9;"
-        " border: none; border-right: 1px solid #DCE3EB; border-bottom: 1px solid #DCE3EB;"
-        " padding: 4px 8px; }"
-        "QHeaderView::section:checked { background: #FDE6EB; }"));
-    axisTimetableTable_->verticalHeader()->setMinimumSectionSize(25);
-    axisTimetableTable_->horizontalHeader()->setMinimumSectionSize(84);
-    axisTimetableTable_->horizontalHeader()->setDefaultAlignment(Qt::AlignCenter);
-    axisTimetableTable_->verticalHeader()->setDefaultAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    timetableViewStack_->addWidget(axisTimetableTable_);
-    auto* single = new QWidget(timetableViewStack_);
-    auto* singleLayout = new QVBoxLayout(single);
-    trainSummary_ = new QLabel(single);
-    trainSummary_->setTextFormat(Qt::PlainText);
-    trainSummary_->setWordWrap(true);
-    singleLayout->addWidget(trainSummary_);
-    singleTrainTable_ = new QTableWidget(0, 4, single);
-    singleTrainTable_->setHorizontalHeaderLabels({QStringLiteral("站名"), QStringLiteral("到达"),
-                                                 QStringLiteral("出发"), QStringLiteral("停站/通过")});
-    singleTrainTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    singleTrainTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    singleLayout->addWidget(singleTrainTable_, 1);
-    auto* open = new QPushButton(QStringLiteral("打开完整时刻表编辑器..."), single);
-    auto* plan = new QPushButton(QStringLiteral("切到底部排图推算"), single);
-    singleLayout->addWidget(open);
-    singleLayout->addWidget(plan);
-    connect(open, &QPushButton::clicked, this, &SchedulingWorkbench::onOpenCurrentTimetable);
-    connect(plan, &QPushButton::clicked, this, [this] { showBottomPage(0); });
-    timetableViewStack_->addWidget(single);
-    timetableViewStack_->addWidget(new QLabel(QStringLiteral("阶段 4 将提供多车时刻对照。"), timetableViewStack_));
 
     globalConflictPanel_ = new GlobalConflictPanel(bridge_, bottomTabs_);
     bottomTabs_->addTab(globalConflictPanel_, QStringLiteral("全网冲突"));
@@ -877,7 +832,8 @@ void SchedulingWorkbench::buildUi() {
         "QToolButton:checked { border-top-color: #E60033; }"));
 
     constexpr IconId editorIcons[]{IconId::WorkspaceScheduling, IconId::DrawerTrains,
-                                   IconId::DrawerStationTimetable, IconId::DrawerRoutes, IconId::DrawerTrainTypes};
+                                   IconId::DrawerTrainTypes, IconId::DrawerStationTimetable,
+                                   IconId::DrawerRoutes, IconId::Rename};
     for (int i = 0; i < leftTabs_->count(); ++i) {
         auto* button = new QToolButton(rail);
         button->setObjectName(QStringLiteral("editorPage%1Btn").arg(i));
@@ -936,13 +892,15 @@ void SchedulingWorkbench::buildUi() {
     const auto& layout = AppSettings::instance().workbenchLayout();
     editorWidth_ = layout.editorWidth;
     bottomHeight_ = layout.bottomHeight;
-    leftTabs_->setCurrentIndex(layout.editorPage);
+    leftTabs_->setCurrentIndex(std::clamp(layout.editorPage, 0, leftTabs_->count() - 1));
     bottomTabs_->setCurrentIndex(layout.bottomPage < bottomTabs_->count() ? layout.bottomPage : 0);
     connect(mainSplitter_, &QSplitter::splitterMoved, this, [this] {
+        updateStationAlignmentAvailability();
         editorWidth_ = editorPane_->width();
         rememberLayout();
     });
     connect(verticalSplitter_, &QSplitter::splitterMoved, this, [this] {
+        updateStationAlignmentAvailability();
         bottomHeight_ = bottomPane_->height();
         rememberLayout();
     });
@@ -957,15 +915,96 @@ void SchedulingWorkbench::buildUi() {
 }
 
 void SchedulingWorkbench::rememberLayout() {
-    if (!focusSnapshot_)
+    if (!focusSnapshot_ && !stationFullscreen_)
         AppSettings::instance().setWorkbenchLayout(
             {editorWidth_, leftTabs_->currentIndex(), bottomHeight_, bottomTabs_->currentIndex()});
 }
 
+void SchedulingWorkbench::updateStationAlignmentAvailability() {
+    if (!lineTable_->stationAlignEnabled()) return;
+    if (editorPane_->isHidden() || editorMaximized_ || leftTabs_->currentWidget() != lineTabWidget_ ||
+        diagramCanvas_->isHidden() || stationFullscreen_ || upperPane_->isHidden()) {
+        lineTable_->setStationAlignEnabled(false);
+        return;
+    }
+    lineTable_->syncStationAlignment();
+    QTimer::singleShot(0, lineTable_, [line = lineTable_] {
+        if (line->stationAlignEnabled()) line->syncStationAlignment();
+    });
+}
+
+void SchedulingWorkbench::enterStationFullscreen(const core::StationID& stationId) {
+    if (stationFullscreen_) {
+        if (!stationId.empty()) stationTimetablePage_->selectStation(stationId);
+        return;
+    }
+    diagramCanvas_->cancelActiveDrag();
+    lineTable_->setStationAlignEnabled(false);
+    stationFullscreen_ = StationFullscreenSnapshot{
+        !editorPane_->isHidden(), editorMaximized_, !bottomPane_->isHidden(), upperPane_->isHidden(),
+        editorWidth_, leftTabs_->currentIndex(), bottomHeight_, bottomTabs_->currentIndex(),
+        mainSplitter_->sizes(), verticalSplitter_->sizes(),
+        diagramCanvas_->horizontalScrollOffset(), diagramCanvas_->verticalScrollOffset(),
+        axisTimetableTable_->currentIndex(), axisTimetableTable_->horizontalScrollBar()->value(),
+        axisTimetableTable_->verticalScrollBar()->value(), stationTimetablePage_->viewState()};
+    if (!stationId.empty()) stationTimetablePage_->selectStation(stationId);
+    diagramCanvas_->hide();
+    bottomPane_->hide();
+    editorButtons_.front()->parentWidget()->hide();
+    bottomButtons_.front()->parentWidget()->hide();
+    editorTitle_->parentWidget()->hide();
+    leftTabs_->setCurrentWidget(stationTabWidget_);
+    editorPane_->show();
+    upperPane_->show();
+    stationTimetablePage_->setFullscreenMode(true);
+    exitFocusShortcut_->setEnabled(true);
+    stationTimetablePage_->fullscreenButton()->setFocus();
+    updateStationAlignmentAvailability();
+}
+
+void SchedulingWorkbench::leaveStationFullscreen() {
+    finishStationFullscreen(true);
+    updateStationAlignmentAvailability();
+}
+
+void SchedulingWorkbench::finishStationFullscreen(bool restoreContent) {
+    if (!stationFullscreen_) return;
+    auto view = std::move(*stationFullscreen_);
+    stationFullscreen_.reset();
+    exitFocusShortcut_->setEnabled(focusSnapshot_.has_value());
+    stationTimetablePage_->setFullscreenMode(false);
+    editorButtons_.front()->parentWidget()->show();
+    bottomButtons_.front()->parentWidget()->show();
+    editorTitle_->parentWidget()->show();
+    editorWidth_ = view.editorWidth;
+    bottomHeight_ = view.bottomHeight;
+    editorMaximized_ = view.editorMaximized;
+    leftTabs_->setCurrentIndex(view.editorTab);
+    bottomTabs_->setCurrentIndex(view.bottomTab);
+    upperPane_->setVisible(!view.bottomMaximized);
+    bottomPane_->setVisible(view.bottomVisible);
+    editorPane_->setVisible(view.editorVisible);
+    diagramCanvas_->setVisible(!view.editorMaximized && !view.bottomMaximized);
+    layout()->activate();
+    upperPane_->layout()->activate();
+    verticalSplitter_->setSizes(view.verticalSizes);
+    mainSplitter_->setSizes(view.horizontalSizes);
+    if (!restoreContent) return;
+    stationTimetablePage_->restoreViewState(view.station);
+    if (axisTimetableTable_->currentIndex() != view.currentIndex)
+        axisTimetableTable_->setCurrentIndex(view.currentIndex);
+    axisTimetableTable_->horizontalScrollBar()->setValue(view.scrollX);
+    axisTimetableTable_->verticalScrollBar()->setValue(view.scrollY);
+    diagramCanvas_->setHorizontalScrollOffset(view.panX);
+    diagramCanvas_->setVerticalScrollOffset(view.panY);
+}
+
 void SchedulingWorkbench::setEditorMaximized(bool maximized) {
+    if (maximized) lineTable_->setStationAlignEnabled(false);
     const double savedPanX = diagramCanvas_->horizontalScrollOffset();
     const double savedPanY = diagramCanvas_->verticalScrollOffset();
     editorMaximized_ = maximized;
+    lineTable_->setMaximized(maximized);
     diagramCanvas_->setVisible(!maximized && !upperPane_->isHidden());
     editorMaximizeBtn_->setText(maximized ? QStringLiteral("还原") : QStringLiteral("最大化"));
     if (!maximized && !editorPane_->isHidden()) {
@@ -975,6 +1014,7 @@ void SchedulingWorkbench::setEditorMaximized(bool maximized) {
         diagramCanvas_->setHorizontalScrollOffset(savedPanX);
         diagramCanvas_->setVerticalScrollOffset(savedPanY);
     }
+    updateStationAlignmentAvailability();
 }
 
 void SchedulingWorkbench::collapseEditor() {
@@ -983,6 +1023,7 @@ void SchedulingWorkbench::collapseEditor() {
     button->setChecked(false);
     editorPane_->hide();
     button->setFocus();
+    updateStationAlignmentAvailability();
 }
 
 void SchedulingWorkbench::collapseBottom() {
@@ -993,6 +1034,11 @@ void SchedulingWorkbench::collapseBottom() {
     syncConflictAnalysis();
     bottomCollapseBtn_->setEnabled(false);
     button->setFocus();
+}
+
+void SchedulingWorkbench::showTrainTypesPage() {
+    if (isStationFullscreenActive()) leaveStationFullscreen();
+    showEditorPage(leftTabs_->indexOf(trainTypesTabWidget_));
 }
 
 void SchedulingWorkbench::showEditorPage(int index) {
@@ -1006,6 +1052,7 @@ void SchedulingWorkbench::showEditorPage(int index) {
         setEditorMaximized(false);
     }
     rememberLayout();
+    updateStationAlignmentAvailability();
 }
 
 void SchedulingWorkbench::showBottomPage(int index) {
@@ -1023,6 +1070,7 @@ void SchedulingWorkbench::showBottomPage(int index) {
 }
 
 void SchedulingWorkbench::setBottomMaximized(bool maximized) {
+    if (maximized) lineTable_->setStationAlignEnabled(false);
     const double savedPanX = diagramCanvas_->horizontalScrollOffset();
     const double savedPanY = diagramCanvas_->verticalScrollOffset();
     if (maximized) {
@@ -1053,6 +1101,7 @@ void SchedulingWorkbench::setBottomMaximized(bool maximized) {
             diagramCanvas_->setVerticalScrollOffset(savedPanY);
         }
     }
+    updateStationAlignmentAvailability();
 }
 
 void SchedulingWorkbench::connectSignals() {
@@ -1096,7 +1145,15 @@ void SchedulingWorkbench::connectSignals() {
             this, &SchedulingWorkbench::onInvertAxisClicked);
     exitFocusShortcut_ = new QShortcut(QKeySequence(Qt::Key_Escape), this);
     exitFocusShortcut_->setContext(Qt::WindowShortcut);
-    connect(exitFocusShortcut_, &QShortcut::activated, this, [this]() { leaveTrainFocus(true); });
+    connect(exitFocusShortcut_, &QShortcut::activated, this, [this]() {
+        if (diagramCanvas_->isDraggingNode()) return diagramCanvas_->cancelActiveDrag();
+        if (lineTable_ && lineTable_->isEditing()) {
+            if (auto* editor = lineTable_->view()->findChild<QLineEdit*>("axisTimeEditor")) editor->close();
+            return;
+        }
+        if (stationFullscreen_) return leaveStationFullscreen();
+        leaveTrainFocus(true);
+    });
     connect(focusTrainBtn_, &QPushButton::clicked, this, [this]() {
         if (focusSnapshot_) leaveTrainFocus(true);
         else focusCurrentTrain(false);
@@ -1256,10 +1313,62 @@ void SchedulingWorkbench::connectSignals() {
             });
 
     // 运行图画布与时刻表联动
+    connect(diagramCanvas_, &DiagramCanvasWidget::trainCompareToggleRequested, this,
+            [this](const QString& id) { toggleTrainComparePin(id.toStdString()); });
+    connect(globalConflictPanel_, &GlobalConflictPanel::addTrainsToCompareRequested, this,
+            [this](const QStringList& list) {
+        std::vector<core::TrainID> ids;
+        for (const auto& id : list) ids.push_back(id.toStdString());
+        pinTrainsForCompare(ids);
+    });
     connect(diagramCanvas_, &DiagramCanvasWidget::trainClicked,
             this, &SchedulingWorkbench::onCanvasTrainClicked);
+    connect(diagramCanvas_, &DiagramCanvasWidget::trainLocationClicked, this,
+            [this](const QString& train, const QString& occ, const QString& station, int field) {
+        if (QtSessionBridge::fromQString(train) != currentTrainId_) return;
+        if (syncingTrainSelection_ || !lineTable_->syncWithDiagramEnabled() || lineTable_->isEditing()) return;
+        ScopedBoolGuard guard(syncingTrainSelection_);
+        const auto tid = QtSessionBridge::fromQString(train);
+        if (!lineTable_->scrollToCell(tid, QtSessionBridge::fromQString(occ),
+                                      QtSessionBridge::fromQString(station), field) &&
+            std::any_of(displayData_.timetableColumns.begin(), displayData_.timetableColumns.end(),
+                        [&](const auto& column) { return column.trainId == tid; }))
+            emit statusHintChanged(QStringLiteral("该车次已被当前线路表筛选隐藏"), false);
+    });
     connect(diagramCanvas_, &DiagramCanvasWidget::trainDoubleClicked,
             this, &SchedulingWorkbench::onCanvasTrainDoubleClicked);
+    connect(stationTimetablePage_, &StationTimetablePage::fullscreenToggleRequested, this,
+            [this](bool enabled) {
+        if (enabled) enterStationFullscreen();
+        else leaveStationFullscreen();
+    });
+    connect(diagramCanvas_, &DiagramCanvasWidget::stationContextMenuRequested, this,
+            [this](const QString& id, const QPoint& pos) {
+        auto* menu = new QMenu(this);
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+        menu->addAction(QStringLiteral("单站全屏时刻表…"), this, [this, id] {
+            enterStationFullscreen(QtSessionBridge::fromQString(id));
+        });
+        menu->addAction(QStringLiteral("在左侧查看单站时刻表"), this, [this, id] {
+            onCanvasStationClicked(id);
+        });
+        menu->popup(pos);
+    });
+    connect(diagramCanvas_, &DiagramCanvasWidget::trainNodeDragPreviewChanged, this,
+            [this](const QString& id, const QString& occ, bool arrival, qint64 delta, bool cascade) {
+        applyCanvasDrag(id, occ, arrival, delta, cascade, true);
+    });
+    connect(diagramCanvas_, &DiagramCanvasWidget::trainNodeDragPreviewEnded,
+            lineTable_, &LineTimetableWidget::clearDragPreview);
+    connect(lineTable_, &LineTimetableWidget::cellLocationSelected, this,
+            [this](const core::TrainID& id, const core::OccurrenceID& occ, const core::StationID&, int field) {
+        if (!lineTable_->syncWithDiagramEnabled()) return;
+        if (occ.empty()) diagramCanvas_->clearHighlightedOccurrence();
+        else diagramCanvas_->setHighlightedOccurrence(id, occ, field);
+    });
+    connect(lineTable_, &LineTimetableWidget::syncWithDiagramToggled, this, [this](bool enabled) {
+        if (!enabled) diagramCanvas_->clearHighlightedOccurrence();
+    });
     connect(diagramCanvas_, &DiagramCanvasWidget::stationClicked,
             this, &SchedulingWorkbench::onCanvasStationClicked);
     connect(diagramCanvas_, &DiagramCanvasWidget::axisHopNetClicked,
@@ -1269,20 +1378,47 @@ void SchedulingWorkbench::connectSignals() {
     connect(diagramCanvas_, &DiagramCanvasWidget::trainNodeTimeDragged,
             this, &SchedulingWorkbench::onCanvasNodeTimeDragged);
 
-    connect(axisTimetableTable_, &QTableWidget::cellDoubleClicked,
-            this, &SchedulingWorkbench::onAxisTimetableCellDoubleClicked);
-    connect(axisTimetableTable_, &QTableWidget::cellClicked, this, [this](int row, int col) {
-        if (const auto* item = axisTimetableTable_->item(row, col)) {
-            const auto id = QtSessionBridge::fromQString(item->data(Qt::UserRole).toString());
-            if (!id.empty()) diagramCanvas_->setSelectedTrainId(id);
-        }
+    auto& settings = AppSettings::instance();
+    connect(&settings, &AppSettings::settingsChanged, this,
+            [this, level = settings.effectiveConflictLevel(),
+             seconds = settings.conflictSafetyHeadwaySeconds()]() mutable {
+        const auto& current = AppSettings::instance();
+        if (level == current.effectiveConflictLevel() &&
+            seconds == current.conflictSafetyHeadwaySeconds()) return;
+        level = current.effectiveConflictLevel();
+        seconds = current.conflictSafetyHeadwaySeconds();
+        rebuildDisplayData(false);
     });
+    connect(lineTable_, &LineTimetableWidget::trainSelectedInTable, this,
+            [this](const core::TrainID& tid) {
+        if (populating_ || syncingTrainSelection_ || !lineTable_->syncWithDiagramEnabled()) return;
+        ScopedBoolGuard guard(syncingTrainSelection_);
+        diagramCanvas_->setSelectedTrainId(tid);
+    });
+    connect(leftTabs_, &QTabWidget::currentChanged, this, &SchedulingWorkbench::updateStationAlignmentAvailability);
+    connect(lineTable_, &LineTimetableWidget::stationAlignToggled, this, [this](bool enabled) {
+        if (!enabled) {
+            emit statusHintChanged(QStringLiteral("已关闭站序对齐，恢复比例纵轴"), false);
+            return;
+        }
+        updateStationAlignmentAvailability();
+        if (!lineTable_->stationAlignEnabled())
+            emit statusHintChanged(QStringLiteral("请并排显示时刻表和运行图后再开启站序对齐"), false);
+    });
+    connect(lineTable_, &LineTimetableWidget::hint, this, &SchedulingWorkbench::statusHintChanged);
+    connect(lineTable_, &LineTimetableWidget::editRequested, this,
+            &SchedulingWorkbench::onAxisTimetableCellDoubleClicked);
+    connect(axisTimetableTable_, &QTableView::clicked, this, [this](const QModelIndex& x) {
+        const auto id = QtSessionBridge::fromQString(x.data(Qt::UserRole).toString());
+        if (!id.empty()) diagramCanvas_->setSelectedTrainId(id);
+    });
+    axisTimetableTable_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(axisTimetableTable_, &QTableView::customContextMenuRequested, this,
+            &SchedulingWorkbench::onAxisTrackMenu);
     connect(axisTimetableTable_->horizontalHeader(), &QHeaderView::sectionDoubleClicked,
             this, [this](int col) {
-        if (const auto* header = axisTimetableTable_->horizontalHeaderItem(col)) {
-            const QString id = header->data(Qt::UserRole).toString();
-            if (!id.isEmpty()) emit openTimetableDialogRequested(id, QString());
-        }
+        const auto id = lineTable_->model()->headerData(col, Qt::Horizontal, Qt::UserRole).toString();
+        if (!id.isEmpty()) emit openTimetableDialogRequested(id, QString());
     });
     connect(stationTimetablePage_, &StationTimetablePage::openTrainTimetableRequested,
             this, &SchedulingWorkbench::openTimetableDialogRequested);
@@ -1381,10 +1517,23 @@ bool SchedulingWorkbench::initializeDiagramAxis() {
     return false;
 }
 
+void SchedulingWorkbench::syncFocusRelatedTrains() {
+    if (!focusSnapshot_ || !focusModeCombo_ || focusModeCombo_->currentIndex() != 1 ||
+        !bridge_ || currentTrainId_.empty()) {
+        diagramCanvas_->clearRelatedTrains();
+        return;
+    }
+    diagramCanvas_->setRelatedTrains(logic::DiagramService::analyzeRelatedTrains(
+        bridge_->document(), displayData_, currentTrainId_));
+}
+
 void SchedulingWorkbench::updateTrainFocusControls() {
     const bool active = focusSnapshot_.has_value();
-    exitFocusShortcut_->setEnabled(active);
+    exitFocusShortcut_->setEnabled(active || isStationFullscreenActive());
     diagramCanvas_->setTrainFocusActive(active);
+    focusModeCombo_->setVisible(active);
+    if (!active) focusModeCombo_->setCurrentIndex(0);
+    syncFocusRelatedTrains();
     focusTrainBtn_->setText(active ? QStringLiteral("退出聚焦") : QStringLiteral("聚焦车次"));
     focusTrainBtn_->setToolTip(active ? QStringLiteral("恢复聚焦前的视图 (Esc)")
                                       : QStringLiteral("显示当前车次的完整路径和运行时段"));
@@ -1433,7 +1582,6 @@ void SchedulingWorkbench::enterTrainFocus() {
     view.bottomVisible = !bottomPane_->isHidden();
     view.maximized = upperPane_->isHidden();
     view.editorMaximized = editorMaximized_;
-    view.timetableView = timetableViewStack_->currentIndex();
     view.editorWidth = editorWidth_;
     view.bottomHeight = bottomHeight_;
     view.horizontalSizes = mainSplitter_->sizes();
@@ -1502,7 +1650,6 @@ void SchedulingWorkbench::leaveTrainFocus(bool restore) {
         editorButtons_[i]->setChecked(view.editorVisible && i == view.editorTab);
     for (int i = 0; i < bottomTabs_->count(); ++i)
         bottomButtons_[i]->setChecked(view.bottomVisible && i == view.bottomTab);
-    timetableViewStack_->setCurrentIndex(view.timetableView);
     setEditorMaximized(view.editorMaximized);
     setBottomMaximized(view.maximized);
     if (view.editorVisible) mainSplitter_->setSizes(view.horizontalSizes);
@@ -1535,6 +1682,14 @@ void SchedulingWorkbench::leaveTrainFocus(bool restore) {
 
 void SchedulingWorkbench::focusCurrentTrain(bool onlyIfOutsideAxis) {
     if (!bridge_) return;
+    if (onlyIfOutsideAxis && lineTable_->syncWithDiagramEnabled()) {
+        if (focusSnapshot_) syncFocusRelatedTrains();
+        if (!syncingTrainSelection_) {
+            ScopedBoolGuard guard(syncingTrainSelection_);
+            diagramCanvas_->setSelectedTrainId(currentTrainId_);
+        }
+        return;
+    }
     const auto& columns = displayData_.timetableColumns;
     if (!focusSnapshot_ && onlyIfOutsideAxis && std::any_of(columns.begin(), columns.end(), [this](const auto& col) {
             return col.trainId == currentTrainId_;
@@ -1612,7 +1767,55 @@ void SchedulingWorkbench::refreshAll() {
     }
 }
 
+void SchedulingWorkbench::refreshCompare() {
+    if (!bridge_ || !lineTable_) return;
+    auto& ids = pinnedCompareTrains_;
+    const auto& trains = bridge_->document().trains;
+    ids.erase(std::remove_if(ids.begin(), ids.end(), [&](const auto& id) { return !trains.count(id); }), ids.end());
+    diagramCanvas_->setPinnedCompareTrains(ids);
+    lineTable_->setPinnedTrains(ids);
+}
+
+bool SchedulingWorkbench::isTrainPinnedForCompare(const core::TrainID& id) const {
+    const auto& ids = pinnedCompareTrains_;
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+}
+
+void SchedulingWorkbench::pinTrainForCompare(const core::TrainID& id) {
+    pinTrainsForCompare({id});
+}
+
+void SchedulingWorkbench::pinTrainsForCompare(const std::vector<core::TrainID>& ids) {
+    if (!bridge_) return;
+    for (const auto& id : ids)
+        if (bridge_->document().trains.count(id) && !isTrainPinnedForCompare(id)) pinnedCompareTrains_.push_back(id);
+    refreshCompare();
+}
+
+void SchedulingWorkbench::unpinTrainForCompare(const core::TrainID& id) {
+    auto& ids = pinnedCompareTrains_;
+    auto it = std::find(ids.begin(), ids.end(), id);
+    if (it != ids.end()) ids.erase(it);
+    refreshCompare();
+}
+
+void SchedulingWorkbench::toggleTrainComparePin(const core::TrainID& id) {
+    if (isTrainPinnedForCompare(id)) unpinTrainForCompare(id);
+    else pinTrainForCompare(id);
+}
+
+void SchedulingWorkbench::clearCompareTrains() {
+    pinnedCompareTrains_.clear();
+    refreshCompare();
+}
+
 void SchedulingWorkbench::onDocumentReset() {
+    lineTable_->setStationAlignEnabled(false);
+    updateStationAlignmentAvailability();
+    finishStationFullscreen(false);
+    diagramCanvas_->cancelActiveDrag();
+    diagramCanvas_->clearHighlightedOccurrence();
+    clearCompareTrains();
     leaveTrainFocus(false);
     planCache_.clear();
     customAxes_.clear();
@@ -2312,7 +2515,9 @@ void SchedulingWorkbench::rebuildDisplayData(bool fitTimeRangeIfAuto) {
 
     const bool showSb = !showSignalBoxesCheck_ || showSignalBoxesCheck_->isChecked();
     const bool showExt = !showExternalLabelsCheck_ || showExternalLabelsCheck_->isChecked();
+    refreshCompare();
     diagramCanvas_->setDisplayData(displayData_);
+    if (focusSnapshot_) syncFocusRelatedTrains();
     diagramCanvas_->setShowMinuteLabels(minuteLabelsCheck_->isChecked());
     diagramCanvas_->setShowConflicts(conflictCheck_->isChecked());
     diagramCanvas_->setShowSignalBoxes(showSb);
@@ -2342,6 +2547,10 @@ void SchedulingWorkbench::rebuildDisplayData(bool fitTimeRangeIfAuto) {
 
 logic::DiagramRenderOptions SchedulingWorkbench::buildRenderOptions() const {
     logic::DiagramRenderOptions opts;
+    const auto conflicts = AppSettings::instance().conflictOptions();
+    opts.checkHeadway = conflicts.checkHeadway;
+    opts.checkPlatformOverlap = conflicts.checkPlatformOverlap;
+    opts.safetyHeadwaySeconds = conflicts.defaultMinHeadwaySeconds;
     opts.includeOppositeTrack = oppositeTrackCheck_->isChecked();
     opts.includeOtherParallelNets = parallelNetsCheck_ && parallelNetsCheck_->isChecked();
     opts.proportionalY = proportionalYCheck_->isChecked();

@@ -27,6 +27,7 @@
 #include <QPushButton>
 #include <QTableWidget>
 #include <QTemporaryDir>
+#include <QToolButton>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
 #include <cassert>
@@ -200,7 +201,7 @@ int main(int argc, char* argv[]) {
     QApplication::processEvents();
     assert(!win.scene()->routeOverlay()->isEmpty());
 
-    // 窄面板下验证 TrainsPage 按钮不超出裁剪
+    // 同时保留嵌入抽屉时的文字宽度检查。
     trainsPage->resize(360, 480);
     QApplication::processEvents();
     for (QPushButton* btn : trainsPage->findChildren<QPushButton*>()) {
@@ -209,6 +210,29 @@ int main(int argc, char* argv[]) {
             assert(btn->width() >= textW + 8);
         }
     }
+
+    // 独立显示，避免抽屉父布局在事件循环中恢复面板宽度。
+    TrainsPage narrow(win.bridge());
+    narrow.resize(360, 480);
+    narrow.show();
+    QApplication::processEvents();
+    assert(narrow.size() == QSize(360, 480));
+    auto checkButton = [&narrow](QAbstractButton* btn) {
+        assert(btn && btn->isVisible());
+        assert(narrow.rect().contains(btn->geometry()));
+        const int textW = btn->fontMetrics().horizontalAdvance(btn->text());
+        assert(btn->width() >= textW + 8);
+        assert(btn->text() != QStringLiteral("路径") && btn->text() != QStringLiteral("时刻表") &&
+               btn->text() != QStringLiteral("信息"));
+    };
+    const auto buttons = narrow.findChildren<QPushButton*>(QString(), Qt::FindDirectChildrenOnly);
+    const auto tools = narrow.findChildren<QToolButton*>(QString(), Qt::FindDirectChildrenOnly);
+    assert(buttons.size() == 3 && tools.size() == 3);
+    for (auto* btn : buttons) checkButton(btn);
+    for (auto* btn : tools) checkButton(btn);
+    for (auto* combo : narrow.findChildren<QComboBox*>(QString(), Qt::FindDirectChildrenOnly))
+        assert(combo->isVisible() && narrow.rect().contains(combo->geometry()));
+    narrow.hide();
 
     // 打开时刻表编辑器初始化并插值时刻
     TimetableEditorDialog editor(win.bridge(), "tr_smoke", &win);
@@ -391,7 +415,10 @@ int main(int argc, char* argv[]) {
         assert(draft[2].stopType == StopType::Pass && !draft[2].departureTime);
         assert(draft[3].arrivalTime == ServiceTime{8 * 3600 + 32 * 60});
         quickDlg.focusOccurrence(route.occurrences[1].occurrenceId);
-        assert(!check->isChecked() && !table->isRowHidden(1) && table->currentRow() == 1);
+        assert(check->isChecked() && !table->isRowHidden(1) && table->currentRow() == 1);
+        assert(table->isRowHidden(2));
+        quickDlg.findChild<QPushButton*>("restoreFilterBtn")->click();
+        assert(check->isChecked() && table->isRowHidden(1));
         quickDlg.discardUnsavedChanges();
     }
 

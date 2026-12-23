@@ -469,7 +469,8 @@ core::OperationResult<std::unique_ptr<MacroCommand>> buildBatchGenerateByTimeRan
     int customStartSeq = 1,
     int seqStep = 1,
     bool markBaseAsTemplateOnly = false,
-    bool syncChildrenWithBase = true);
+    bool syncChildrenWithBase = true,
+    bool linkToBase = true);  ///< false 时独立复制，不标记原车，也不保留基底关系。
 
 /// 复制单趟列车（生成新 TrainID、新 occurrenceId 集合，可选平移 deltaSeconds）。
 core::OperationResult<core::Train> buildDuplicatedTrain(

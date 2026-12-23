@@ -263,7 +263,7 @@ std::vector<GlobalConflict> runCheckImpl(const ProjectDocument& doc,
                                       curr.enterSeconds, curr.leaveSeconds, desc);
                 }
 
-                if (minHeadway > 0) {
+                if (opts.checkHeadway && minHeadway > 0) {
                     const int64_t entryGap = curr.enterSeconds - prev.enterSeconds;
                     const int64_t exitGap = std::abs(curr.leaveSeconds - prev.leaveSeconds);
                     if (entryGap < minHeadway || exitGap < minHeadway) {
@@ -531,6 +531,17 @@ std::vector<TrainSectionTraversal> ConflictChecker::extractTrainTraversals(
     }
 
     return out;
+}
+
+ConflictCheckOptions ConflictChecker::optionsForLevel(
+    ConflictAnalysisLevel level, int64_t safetyHeadwaySeconds,
+    std::unordered_set<std::string> ignoredKeys) {
+    ConflictCheckOptions opts;
+    opts.checkHeadway = level >= ConflictAnalysisLevel::Medium;
+    opts.checkPlatformOverlap = level == ConflictAnalysisLevel::Heavy;
+    opts.defaultMinHeadwaySeconds = opts.checkHeadway ? std::max<int64_t>(0, safetyHeadwaySeconds) : 0;
+    opts.ignoredConflictKeys = std::move(ignoredKeys);
+    return opts;
 }
 
 std::vector<GlobalConflict> ConflictChecker::checkAll(const ProjectDocument& doc,

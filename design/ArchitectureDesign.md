@@ -1,6 +1,6 @@
 # NetDia（原 RailWeave）核心架构与数据模型设计文档
 
-本文记录 `beta-1.1.0-pre7`（`develop`，2026-12-21）的双版本物理隔离分层、核心数据模型（含多层次站内股道与独立股道引用）、运行图绘制与持久化边界。公开测试版为 `beta-1.0.0`。版本差异见[开发记录](../version/version.md)，Free 与 Support 逐功能位置说明见[双版本差异说明](VersionDifferenceExplanation.md)。
+本文记录 `beta-1.1.0-pre8`（`develop`，2026-12-23）的双版本物理隔离分层、核心数据模型（含多层次站内股道与独立股道引用）、紧凑线路时刻表与图表联动、运行图绘制与持久化边界。公开测试版为 `beta-1.0.0`。版本差异见[开发记录](../version/version.md)，Free 与 Support 逐功能位置说明见[双版本差异说明](VersionDifferenceExplanation.md)。
 
 ---
 
@@ -64,7 +64,7 @@
    - `src/` 仅承载 Free 核心与极简公共扩展接口，严禁反向 `#include "support/..."`；删掉 `support/` 目录或关闭 `NETDIA_ENABLE_SUPPORT` 仍可独立编译完整 Free 版。
    - `support/` 内部同样遵守 `support/logic/`、`support/import/` 零 Qt 依赖红线，仅 `support/gui/` 依赖 Qt6 Widgets，并通过统一扩展注册点接入主程序。
    - 双版本 `.ndproj` 保持 100% 格式互通（Free 版对 Support 扩展字段做到无损透传保存，不丢数据、不报错）。
-   - 模板车次（`Train::isTemplateOnly`）底层数据结构与导入创建能力保留在 `src/` 以支撑 NIMBY 单向导入，Free 版界面隐藏面向用户的手动模板车次入口（仅保留批量排图）。
+   - 模板车次与派生同步体系（`Train::isTemplateOnly` / `baseTrainId` / `syncWithBase`）完整归属 **Support 版**（含 NIMBY 导入生成模板与同步链、批量派生同步、车次面板「折派生」与模板管理 UI）；**Free 版** 在 NIMBY 单向导入与批量生成车次时均直接产出完全独立的完整车次，界面不暴露任何模板创建/管理入口，仅在 `src/core/` 持久化层对 Support 工程的模板字段做到无损透传读写。
 
 ---
 
@@ -323,18 +323,19 @@
 - 「聚焦车次」按当前列车路径建轴，使用运行图投影的首末时刻并在两端各留至少 10 分钟，按运营日秒数支持跨午夜。画布单击选车时保留侧栏显隐及当前页面，双击打开单车时刻表。侧栏与底栏的显隐、面板宽高和聚焦状态属于窗口临时状态。
 - 运行图区、顶部时间轴和站名列的普通滚轮均上下滚动，到达边界时保持原位。Ctrl + 滚轮以指针为中心缩放时间，Alt + 滚轮调整站距，Shift + 滚轮水平移动。底栏高度、纵向滚动范围及冲突模式不改变这些操作。
 - 「车次时段」只用于初始定位。首次按车次建轴、主动聚焦和冲突跳转都保留至少全天及本轴跨日列车所需的时间范围，通过水平缩放和滚动定位本车。缩小即可查看前后班次，手动选定「全天」或「运营日」时仍按对应边界显示。
-- 主动聚焦时保存进入前的轴、时段、缩放、滚动、筛选及面板布局。点「退出聚焦」或按 Esc 恢复视图，编辑对象和时刻表修改保留。左右工作区中的侧栏与底栏各有独立收起按钮。
+- 主动聚焦时保存进入前的轴、时段、缩放、滚动、筛选及面板布局。聚焦态下顶栏同步显示「仅突出本车 / 同时突出相关车次」两档选择（`focusModeCombo_`）：切到「同时突出相关车次」后，由纯 C++ `DiagramService::analyzeRelatedTrains` 按实际物理区间、车站、方向与时段识别单线正常交会、同向站内待避越行及当前冲突等级下的真实冲突（严格排除不同平行 `SectionNet` 上的纯图形交叉），画布保留本车与关联车次辨识度、降低其余无关车次透明度，并在悬停关联车次时于状态栏提示地点、时刻与原因；切车或点「退出聚焦」/按 Esc 恢复视图时自动清除关联结果，编辑对象和时刻表修改保留。左右工作区中的侧栏与底栏各有独立收起按钮。
 - 车次号支持自动、仅选中及悬停、隐藏三种模式。跨线发到文字默认只显示选中和悬停车次。通过站隐藏圆点，停车节点默认仅交互时显示，可切换为仅选中、全部或始终隐藏。常规视图只有主动聚焦时才弱化其他车次。
-- 线路时刻表双击停车格按 `trainId` 和 `occurrenceId` 原位编辑，到发两项用斜线分隔。Enter 通过 `ModifyScheduleCommand` 提交，Esc 先取消编辑。双击车次表头打开详情。随基底同步的派生班次需从基底修改或先解除同步。
-- 打开「全网冲突」后，画布按 `GlobalConflictPanel` 筛选后的记录绘制。区间冲突匹配车次、出发经停 ID 和下一点的 `incomingSectionId`，站台冲突标记对应站的重叠时段。单击红线通过 `conflictKey` 选中详情并提供智能消解入口。切页或收起时恢复正常绘制和拖动。
-- `TimetableEditorDialog` 的「仅看停车站」保留原始站序和 `occurrenceId`，复制、粘贴只处理可见行，区间插值和顺延仍按完整路径计算。中间通过站允许留空，由运行图按前后时刻插值，时刻表完整度与校验遵守同一规则。
+- 左侧「时刻表」页直接承载基于 `QAbstractTableModel`、`QTableView`、现代扁平自绘表头（`TrainHeaderView` / `StationHeaderView`）与 `QStyledItemDelegate` 的按需取数紧凑线路时刻表（`LineTimetableModel` / `LineTimetableWidget`，无冗余的嵌入式单车/对照子标签栏）：顶部固定粘顶两行车次头（完整车次号 + 种别简称与顶部种别色条），其下为视觉独立的可折叠车次信息区（号段、列车名、始发/终到，并预留 `RollingStock` 车底运用扩展槽，随滚动自然移出）；左侧现代扁平车站表头对多行到发站自动纵向合并站名并仅悬停显示极细展开箭头；站台/股道采用单元格左侧纵向合并竖条（勾选「显示股道/站台」时在运行中格子展开 18–22px 显示纯短编号并跨越到发两行，未运行格子不展开股道栏并居中显示符号，未勾选时收起不占列宽，绝不插平级股道横行；车次列间分隔线加深为 `#94A3B8` 以与格内淡色股道细分线拉开层次）；提供自动选择（支持自定义 0–10 级车站默认规则）/只到/只发/自定义四种全局行显示模式、紧凑（58px 基础宽度，四位时分与右上角小字非零秒数）/标准（74px）/详细（96px）三档密度（普通态与左栏最大化态保持同步）、矢量绘制的细长日式符号（淡灰 `‥` 表示未运行或不适用、仅中间经由他线绕行显示 `||`、`ㇾ` 表示通过、`…` 表示缺时刻、`〇` 表示终着）与文字切换及图例、方向/车种/站点/区段/时段独立筛选与同步运行图、冲突红角标，以及跨筛选/倒置/改点按 `(TrainID, OccurrenceID, FieldType)` 恢复阅读位置；双击左侧站台竖条调用 `TrackPickerDialog`，双击时间区按字段原位编辑（Enter 提交 `ModifyScheduleCommand`，Esc 先取消编辑，`Ctrl+C` 复制原始时刻与停站类型），双击车次表头打开独立时刻表编辑器。随基底同步的派生班次需从基底修改或先解除同步。
+- 多车高亮联动采用无子页签的轻量方案：支持运行图 `Ctrl + 单击`（含多候选浮层 Ctrl 模式）、线路表右键「加入/取消图上高亮」及底部 `GlobalConflictPanel`「高亮冲突双方」多入口固定高亮多趟车次，临时浏览其他车次时保留高亮集合，`DiagramCanvasWidget` 同步突出全部高亮车次、弱化其余无关运行线；当存在高亮车次时，左侧线路时刻表工具栏按需露出「仅看高亮 (N)」与「清除高亮」控件（勾选后表格仅展示这几趟高亮车次便于直接对比，无高亮车次时自动隐藏零占地）。
+- 打开「全网冲突」后，画布按 `GlobalConflictPanel` 筛选后的记录绘制。冲突分析提供 `ConflictAnalysisLevel` 三档（`Light` 仅单线相撞/区间越行，`Medium` 叠加可配置安全追踪间隔与区间 `minHeadway` 取较大值，`Heavy` 叠加独立股道/站台重叠），其中 Free 版界面锁定轻度、Support 版开放全三档及安全追踪间隔微调，且底部冲突表、运行图冲突提示框（含重度站台高亮框）与左侧线路表红角标三处严格统一口径；左侧线路表另提供可关闭的「与运行图同步」开关：开启时，点击右侧运行图运行线、停站线或车次号标签按点击位置精确跳转至左表对应车次、经停站与到/发格，在左表选格时也在运行图上醒目标出对应时刻节点与停站线（绝不抢镜头平移/缩放）；拖动运行图节点调时期间左表实时以浅蓝高亮预览受影响单元格时刻，支持 Esc/右键取消拖动不写入、松手单步提交；运行图左轴站名栏按本轴站名宽度动态收紧，且支持从左轴右键菜单或左侧「单站」页进入单站时刻表独立全屏查看（含方向/种别/时段切换），按 Esc 或点退出全屏精确还原进入前的工作台尺寸、页签、筛选与滚动位置。区间冲突匹配车次、出发经停 ID 和下一点的 `incomingSectionId`，站台冲突标记对应站的重叠时段。单击红线通过 `conflictKey` 选中详情并提供智能消解入口。切页或收起时恢复正常绘制和拖动。
+- 独立单车时刻表编辑器（`TimetableEditorDialog`）采用 `TimetableService::validateTrainTimetable` 校验引擎与 `TimetableIssues.h` 分组问题导航：顶部仅保留车次摘要、派生车次「查看基底」入口及高频选项（仅看停车站、联动后续、显示秒、跨日风格），把平移/统一停站/插值收拢到「批量调整」菜单、复制/粘贴 TSV/导出 CSV 收拢到「数据交换」菜单、危险初始化收拢至独立入口并在覆写前列出受影响站次清单；底部提供按「错误」「警告」分组的可点击问题树，点击按 `occurrenceId` 与目标字段精准定位，若目标行正被「仅看停车站」隐藏则临时露出该行（不取消筛选勾选），待问题修正或点击「恢复筛选」后自动恢复隐藏；批量调整与顺延前实时展示受影响站数、首末变更站与终到变化，基底车次保存前展示受影响同步派生班次数；`MainWindow::openTimetableEditorForTrain` 以独立非模态 `Qt::Window` 级联打开支持多窗口并排对照，当存在未提交草稿且其他窗口修改了同一车次时，内联弹出差异冲突条允许选择「保留当前草稿」或「放弃草稿并加载最新」，绝不静默覆盖草稿。中间通过站允许留空，由运行图按前后时刻插值，时刻表完整度与校验遵守同一规则。
 
 #### 运行线、车号与命中检测
 
 1. `DiagramCanvasWidget::State::paintTo` 按当前时间窗、站序、缩放与平移投影运行线。常规视图依次处理普通、悬停、选中车次。全网冲突使用独立绘制路径，按筛选结果生成红色区段和点击范围。
 2. `planNumberFans` 根据实际标注端点排序。同侧、同纵坐标且横向跨度在 18 个逻辑像素内的一组端点优先向左右分层展开。可达上下沿的车次放入标注带，每侧默认两行、可设一至四行，短视口自动减行。两端都在图内的车次可就近标注。
 3. `LabelObstacleIndex` 同时记录文字框和引线。候选位置须避开已占用区域，按引线长度、折点、交叉和重叠成本比较，提前跳过不可能更优的候选。选中和悬停车次优先。极密区域仍可能因空间不足省略部分车号。
-4. 屏幕绘制时重建运行线、车号和冲突的命中数据。运行线先按扩展后的线段包围盒排除无关区域，再计算指针到线段的距离，默认容差为 7 个逻辑像素。线段两端都在屏幕外时，仍需保留穿过视口的部分。导出 PNG 不改写屏幕命中数据。
+4. 屏幕绘制时重建运行线、车号和冲突的命中数据。运行线先按扩展后的线段包围盒排除无关区域，再计算指针到线段的距离，默认容差为 7 个逻辑像素。线段两端都在屏幕外时，仍需保留穿过视口的部分。导出 PNG 不改写屏幕命中数据。`DiagramCanvasWidget::hitTestTrainCandidates` 返回按距离排序的多候选列表（合并同车次同次经过的相邻线段、保留折返/重复经停的各自 `occurrenceId` 与经过时刻）：单候选沿用直接选车；多候选在松手后贴近指针展开紧凑浮层（`trainCandidatePopup`），展示种别色块、车次号、方向、当前区间/停站与经过时刻，支持悬停与上下键实时驱动独立预览高亮（`previewTrainId`，顶层叠画不破坏普通线缓存，且预览与 Esc 取消绝不切走原选中车、左侧页面或触发排图草稿弹窗），单击或 Enter 确认后再走正常的切车草稿保护与右→左精准定位。
 
 #### 密集运行图的普通线缓存
 
@@ -403,8 +404,8 @@ struct DataChangedEvent {
 
 ### 3. 绘图数据准备与业务分析服务（`railweave_logic`）
 在 `Logic` 与 `GUI` 之间，画布与表格不直接拼接 `Train`、`TrainRoute`、`Schedule` 原始数据，而是由纯 C++17 服务预先整理派生投影后交由 Qt 视图渲染：
-- **`DiagramService` & `DiagramDisplayData`**：构建 `DiagramAxis`、运行线分段（自动完成未填时刻 `Pass` 站线性插值）、纵轴对齐时刻矩阵 `AxisTimetableColumn` 与区间冲突高亮，并自动过滤 `Train::isTemplateOnly == true` 的基底模板车次；配合 `TrainSchedulePlan` 与 `StationStopRule` 支持单站定制排图推算。
-- **`StationTimetableService`**：按车站查询停靠/通过列车列表，同样自动过滤 `isTemplateOnly` 车次。
+- **`DiagramService` & `DiagramDisplayData`**：构建 `DiagramAxis`、运行线分段（自动完成未填时刻 `Pass` 站线性插值）、纵轴对齐时刻矩阵 `AxisTimetableColumn` 与区间冲突高亮，并自动过滤 `Train::isTemplateOnly == true` 的基底模板车次；配合 `TrainSchedulePlan` 与 `StationStopRule` 支持单站定制排图推算。视图层 `DiagramCanvasWidget` 支持可选的「站序对齐」纵坐标投影（直接映射 `LineTimetableWidget` 各站实际行中心 Y 并对隐藏站插值，不篡改原始 `yNormalized` 或区间运行时分；导出图像始终保持完整比例纵轴与完整站名栏），并通过运行线时间/站序包围盒裁剪、同视口几何命中复用、小幅平移标签槽位复用及被避让车次顶层临时悬停标牌（零干扰正在编辑的车次）保证密集运行图交互流畅稳定。
+- **`StationTimetableService`**：按车站查询停靠/通过列车列表，自动过滤 `isTemplateOnly` 车次，并沿列车径路解析各次经停的入站/出站相邻站（`prevStationId`/`nextStationId`，自动跳过中间独立信号场），支撑单站时刻表按实际相邻进路多选筛选与「不显示终着」过滤。
 - **`StationTrackQuery` & 独立股道 `ConflictChecker`**：`StationTrackQuery`（纯 C++17，零 Qt）基于列车进出站区间求可达股道交集，返回方向限制、能力兼容状态及同时段占用车次与释放时刻，供独立时刻表、底部排图推算表与左侧线路时刻表共用；`ConflictChecker` 按独立股道 ID 判定占用重叠（忽略 `platformAppearances` 站台分组以避免岛式站台误报），无 `trackId` 时对旧文本 `platform` 走兼容分支并标明依据；`TimetableService::validateTrainTimetable` 校验股道办客/正线能力与进出站可达性。
 - **`ConflictChecker` / `MeetingAnalyzer` / `AssistScheduler` / `RunTimeCalibrator`**：提供全网/增量冲突扫描（`SingleTrackHeadOn`、`HeadwayViolation`、`IllegalOvertake`、`PlatformOverlap`）、单线会车与避让站推荐、沙箱冲突消解建议（`FixProposal` / `TimeWindowCandidate`，支持「NIMBY 写回兼容模式」按基底模板联动停站、按 `OperatingEntry` 分组联动平移并自动过滤不可写回的新增停站策略）及区间基准运行时间标定。
 - **按需/局部刷新**：`NetworkScene`、`SchedulingWorkbench`、`MainWindow` 监听 `QtSessionBridge::dataChanged` 与 `documentReset`，按事件类型与 `entityId` 局部更新图元或按需重建运行图投影，避免无关重算。
@@ -450,7 +451,7 @@ struct OperationResult {
 3. **原子保存与二进制流 `.bak` 覆盖写入**：`writeAtomicFile` 写入时先创建父目录并写 `<目标>.tmp` 临时文件且 `flush` 校验完整；若启用备份且目标文件已存在，通过二进制流覆盖工具 **`copyFileOverwrite`**（先移除旧 `.bak` 再以 `std::ios::binary | std::ios::trunc` 拷贝）生成 `<目标>.bak`，随后以 `fs::rename` 原子替换目标文件（跨文件系统或占用场景下移除旧目标后重试 `rename`）。
 4. **加载时平行区间重叠兼容修复**：`ProjectParser::parseFromString` 反序列化完成后自动调用 `rebalanceOverlappingParallelSectionsOnLoad`，对各 `NetworkLayout` 中可见平行区间的 `parallelOffset` 做重叠检测并自动均匀重排，防止历史工程打开后多线视觉重合。
 5. **NIMBY 存档的单步 `MacroCommand` 事务导入**：
-   - NIMBY Rails 存档全量导入（`NimbySaveStationImporter::buildImportCommand` 在 `splitMultiTrackCorridors` 默认开启下，通过走廊级 2-Port 顶点不相交最大流、信号场/连续复复线短段延续、规范几何朝向居中对称排布、跨站物理连通束对齐与紧密四线共享中心折线，生成车站、信号场、可复用平行 `SectionNet` 如 `nimby_net_2`、复线区间/路径点、按束分网的独立信号场及多向分岔普通车站（`≥3` 邻接方向）物理 `forbiddenTransitions` 进路约束及记录平行线网提示的 `NimbyTrackCorridorIndex`；`NimbySaveTimetableImporter::appendImportCommands` 与 `NimbySaveSyncDiff` 结合物理轨道追踪逐跳提示与 `0x6` 主站台/显式途经 `TrackID` 执行精准走廊线网重映射与增量同步线网/人工进路保留，追加列车种别、模板车次与全天派生班次）先在只读预览与重映射阶段生成候选数据，经用户确认后再打包为单个 **`app::MacroCommand`** 一次性事务写入 `ProjectDocument`，严禁解析过程中途篡改现有工程，并确保单步 `Undo/Redo` 完整回退。
+   - NIMBY Rails 存档全量导入（`NimbySaveStationImporter::buildImportCommand` 在 `splitMultiTrackCorridors` 默认开启下，通过走廊级 2-Port 顶点不相交最大流、信号场成对平行长渡线首汇入道岔补收与场内越界末点裁剪、统一屏幕坐标系 `(sx = mercatorX, sy = -mercatorY)` 与画布法向 `(-ty, tx)` 对齐的横截面分束排序 `orderByCrossSection`、规范几何朝向居中对称排布、跨站物理连通束对齐与紧密四线共享中心折线，生成车站、信号场、可复用平行 `SectionNet` 如 `nimby_net_2`、复线区间/路径点、按束分网的独立信号场及多向分岔普通车站（`≥3` 邻接方向）物理 `forbiddenTransitions` 进路约束及记录平行线网提示的 `NimbyTrackCorridorIndex`；`NimbySaveTimetableImporter::appendImportCommands` 与 `NimbySaveSyncDiff` 结合物理轨道追踪逐跳提示与 `0x6` 主站台/显式途经 `TrackID` 执行精准走廊线网重映射与增量同步线网/人工进路保留，Support 模式按模板+派生同步链导入，Free 模式由 `createTemplateTrains = false` 直接生成独立完整车次）先在只读预览与重映射阶段生成候选数据，经用户确认后再打包为单个 **`app::MacroCommand`** 一次性事务写入 `ProjectDocument`，严禁解析过程中途篡改现有工程，并确保单步 `Undo/Redo` 完整回退。
    - **相邻停站间的路径还原**。导入时，`NimbyTrackCorridorIndex` 按有序站对、两端站台轨道 ID 和有序路径点建立临时索引。`segmentCorridorNets` 保存逐区间的平行线网提示，`segmentStationPaths` 保存物理轨道经过的车站、信号场序列（含两端）。仅采纳端点吻合、归属完整且合并连续重复后没有回环的多区间序列。两个索引均不写入工程文件。
    - `NimbyRouteRemapper` 优先沿该站序逐段检查区间方向、进站区间与站内进路，以上一段实际到达的区间约束下一段出站。没有可靠站序或无法合法通行时，沿用原有直连、搜索及可选方向回退规则。路径缓存区分站台和路径点顺序，避免相同站对的不同经由相互覆盖。
 6. **自动恢复（Auto-Recovery）**：`QtSessionBridge` 启动 3 分钟周期定时器，在工程已绑定文件路径且 `isDirty()` 时调用 `ProjectWriter::saveRecoverySnapshot` 写出 `<项目名>.ndrecovery`（底层同样走 `writeAtomicFile`，已移除旧 `.rwrecovery` 兼容）；正常退出或手动保存后由 `removeRecoverySnapshot` 清理；启动打开文件发现残留恢复文件时提示用户恢复或丢弃。

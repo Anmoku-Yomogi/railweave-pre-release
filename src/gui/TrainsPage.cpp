@@ -13,6 +13,8 @@
 #include "logic/TimetableService.h"
 
 #include <QAbstractItemView>
+#include <QAction>
+#include <QWidgetAction>
 #include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
@@ -101,21 +103,26 @@ void TrainsPage::buildUi() {
         menu->popup(filterMenuBtn_->mapToGlobal(QPoint(0, filterMenuBtn_->height() + 2)));
     });
 
-    expandAllBtn_ = new QPushButton(QStringLiteral("展开"), this);
-    expandAllBtn_->setToolTip(QStringLiteral("全部展开种别与派生子车次"));
-    collapseSubTypesBtn_ = new QPushButton(QStringLiteral("折子"), this);
-    collapseSubTypesBtn_->setToolTip(QStringLiteral("展开父种别并折叠子种别与派生子车次"));
-    collapseAllBtn_ = new QPushButton(QStringLiteral("折叠"), this);
-    collapseAllBtn_->setToolTip(QStringLiteral("全部折叠种别与派生子车次"));
-    connect(expandAllBtn_, &QPushButton::clicked, this, &TrainsPage::onExpandAll);
-    connect(collapseSubTypesBtn_, &QPushButton::clicked, this, &TrainsPage::onCollapseSubTypes);
-    connect(collapseAllBtn_, &QPushButton::clicked, this, &TrainsPage::onCollapseAll);
+    viewMenuBtn_ = new QToolButton(this);
+    viewMenuBtn_->setObjectName(QStringLiteral("trainsViewMenuBtn"));
+    viewMenuBtn_->setText(QStringLiteral("视图"));
+    viewMenuBtn_->setPopupMode(QToolButton::InstantPopup);
+    auto* viewMenu = new QMenu(viewMenuBtn_);
+    viewMenuBtn_->setMenu(viewMenu);
+    viewMenu->addAction(QStringLiteral("全部展开"), this, &TrainsPage::onExpandAll);
+    viewMenu->addAction(QStringLiteral("折叠子项"), this, &TrainsPage::onCollapseSubTypes);
+    viewMenu->addAction(QStringLiteral("全部折叠"), this, &TrainsPage::onCollapseAll);
+    viewMenu->addSeparator();
+    auto* grouping = new QWidgetAction(viewMenu);
+    groupByTypeCheck_ = new QCheckBox(QStringLiteral("按种别分组"), viewMenu);
+    groupByTypeCheck_->setChecked(true);
+    groupByTypeCheck_->setContentsMargins(8, 3, 8, 3);
+    grouping->setDefaultWidget(groupByTypeCheck_);
+    viewMenu->addAction(grouping);
 
     searchRow->addWidget(searchEdit_, 1);
     searchRow->addWidget(filterMenuBtn_);
-    searchRow->addWidget(expandAllBtn_);
-    searchRow->addWidget(collapseSubTypesBtn_);
-    searchRow->addWidget(collapseAllBtn_);
+    searchRow->addWidget(viewMenuBtn_);
     root->addLayout(searchRow);
 
     auto* filterRow = new QHBoxLayout();
@@ -123,22 +130,22 @@ void TrainsPage::buildUi() {
 
     typeFilterCombo_ = new QComboBox(this);
     typeFilterCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    typeFilterCombo_->setMinimumContentsLength(4);
+    typeFilterCombo_->setMinimumContentsLength(2);
     dirFilterCombo_ = new QComboBox(this);
     dirFilterCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    dirFilterCombo_->setMinimumContentsLength(4);
+    dirFilterCombo_->setMinimumContentsLength(2);
     statusFilterCombo_ = new QComboBox(this);
     statusFilterCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    statusFilterCombo_->setMinimumContentsLength(4);
+    statusFilterCombo_->setMinimumContentsLength(2);
     statusFilterCombo_->addItem(QStringLiteral("全部状态"), 0);
     statusFilterCombo_->addItem(QStringLiteral("仅无路径"), 1);
     statusFilterCombo_->addItem(QStringLiteral("仅时刻未完成"), 2);
 
-    groupByTypeCheck_ = new QCheckBox(QStringLiteral("按种别"), this);
-    groupByTypeCheck_->setChecked(true);
-    groupByTypeCheck_->setToolTip(QStringLiteral("按父种别 -> 子种别分级折叠展示列车"));
+    const bool allowTemplates = isTemplateTrainManualUiEnabled();
     foldDerivedCheck_ = new QCheckBox(QStringLiteral("折派生"), this);
-    foldDerivedCheck_->setChecked(true);
+    foldDerivedCheck_->setChecked(allowTemplates);
+    foldDerivedCheck_->setVisible(allowTemplates);
+    foldDerivedCheck_->setEnabled(allowTemplates);
     foldDerivedCheck_->setToolTip(QStringLiteral("勾选后将同基底派生子车次折叠到基底列车下"));
 
     searchDebounceTimer_ = new QTimer(this);
@@ -175,70 +182,41 @@ void TrainsPage::buildUi() {
     filterRow->addWidget(typeFilterCombo_, 1);
     filterRow->addWidget(dirFilterCombo_, 1);
     filterRow->addWidget(statusFilterCombo_, 1);
-    filterRow->addWidget(groupByTypeCheck_);
     filterRow->addWidget(foldDerivedCheck_);
     root->addLayout(filterRow);
 
-    // 2. 操作工具栏（双行简明按钮，避免窄栏文字溢出）
+    // 2. 常用操作与更多菜单
     newBtn_ = new QPushButton(QStringLiteral("新建"), this);
-    newBtn_->setToolTip(QStringLiteral("新建列车"));
-    editBtn_ = new QPushButton(QStringLiteral("信息"), this);
-    editBtn_->setToolTip(QStringLiteral("编辑列车基本信息"));
-    routeBtn_ = new QPushButton(QStringLiteral("路径"), this);
-    routeBtn_->setToolTip(QStringLiteral("配置列车径路"));
-    timetableBtn_ = new QPushButton(QStringLiteral("时刻表"), this);
-    timetableBtn_->setToolTip(QStringLiteral("打开详细时刻表编辑器"));
-    deleteBtn_ = new QPushButton(QStringLiteral("删除"), this);
-    deleteBtn_->setToolTip(QStringLiteral("删除选中的列车"));
-
-    dupBtn_ = new QPushButton(QStringLiteral("复制"), this);
-    dupBtn_->setToolTip(QStringLiteral("复制选中列车生成新车次"));
     batchGenBtn_ = new QPushButton(QStringLiteral("批量生成"), this);
-    batchGenBtn_->setToolTip(QStringLiteral("按时段与发车间隔批量生成子车次"));
-    revDupBtn_ = new QPushButton(QStringLiteral("反向复制"), this);
-    revDupBtn_->setToolTip(QStringLiteral("按反向路径复制生成回程车次"));
-    rangeMgrBtn_ = new QPushButton(QStringLiteral("号段"), this);
-    rangeMgrBtn_->setToolTip(QStringLiteral("管理自定义车次号段"));
-
+    deleteBtn_ = new QPushButton(QStringLiteral("删除"), this);
     connect(newBtn_, &QPushButton::clicked, this, &TrainsPage::onNewTrain);
-    connect(editBtn_, &QPushButton::clicked, this, &TrainsPage::onEditTrain);
-    connect(routeBtn_, &QPushButton::clicked, this, &TrainsPage::onEditRoute);
-    connect(timetableBtn_, &QPushButton::clicked, this, &TrainsPage::onEditTimetable);
-    connect(dupBtn_, &QPushButton::clicked, this, &TrainsPage::onDuplicateTrain);
     connect(batchGenBtn_, &QPushButton::clicked, this, &TrainsPage::onBatchGenerate);
-    connect(revDupBtn_, &QPushButton::clicked, this, &TrainsPage::onReverseDuplicate);
-    connect(rangeMgrBtn_, &QPushButton::clicked, this, &TrainsPage::onManageRanges);
     connect(deleteBtn_, &QPushButton::clicked, this, &TrainsPage::onDeleteTrains);
 
-    auto* btnRow1 = new QHBoxLayout();
-    btnRow1->setSpacing(4);
-    btnRow1->addWidget(newBtn_, 1);
-    btnRow1->addWidget(editBtn_, 1);
-    btnRow1->addWidget(routeBtn_, 1);
-    btnRow1->addWidget(timetableBtn_, 1);
-    btnRow1->addWidget(deleteBtn_, 1);
-    root->addLayout(btnRow1);
-
-    auto* btnRow2 = new QHBoxLayout();
-    btnRow2->setSpacing(4);
-    btnRow2->addWidget(dupBtn_, 1);
-    btnRow2->addWidget(batchGenBtn_, 1);
-    btnRow2->addWidget(revDupBtn_, 1);
-    btnRow2->addWidget(rangeMgrBtn_, 1);
-    root->addLayout(btnRow2);
-
-    auto* btnRow3 = new QHBoxLayout();
-    btnRow3->setSpacing(4);
-    batchRenumberBtn_ = new QPushButton(QStringLiteral("批量改号..."), this);
-    batchRenumberBtn_->setToolTip(QStringLiteral("按线路、种别和方向批量重新分配车次号段"));
-    batchRenumberBtn_->setVisible(isSupportEditionEnabled());
-    btnRow3->addWidget(batchRenumberBtn_, 1);
-    connect(batchRenumberBtn_, &QPushButton::clicked, this, [this] {
-        if (auto* ext = activeSupportExtension(); ext && bridge_) {
+    moreBtn_ = new QToolButton(this);
+    moreBtn_->setObjectName(QStringLiteral("trainsMoreBtn"));
+    moreBtn_->setText(QStringLiteral("更多"));
+    moreBtn_->setPopupMode(QToolButton::InstantPopup);
+    moreMenu_ = new QMenu(moreBtn_);
+    moreMenu_->setObjectName(QStringLiteral("trainsMoreMenu"));
+    moreBtn_->setMenu(moreMenu_);
+    dupAction_ = moreMenu_->addAction(QStringLiteral("复制车次"), this, &TrainsPage::onDuplicateTrain);
+    revDupAction_ = moreMenu_->addAction(QStringLiteral("反向复制"), this, &TrainsPage::onReverseDuplicate);
+    moreMenu_->addSeparator();
+    rangeMgrAction_ = moreMenu_->addAction(QStringLiteral("车次号段管理…"), this, &TrainsPage::onManageRanges);
+    batchRenumberAction_ = moreMenu_->addAction(QStringLiteral("批量改号…"), this, [this] {
+        if (auto* ext = activeSupportExtension(); ext && bridge_)
             ext->openBatchRenumberDialog(bridge_, this);
-        }
     });
-    root->addLayout(btnRow3);
+    batchRenumberAction_->setVisible(isSupportEditionEnabled());
+
+    auto* buttons = new QHBoxLayout();
+    buttons->setSpacing(4);
+    buttons->addWidget(newBtn_, 1);
+    buttons->addWidget(batchGenBtn_, 2);
+    buttons->addWidget(moreBtn_);
+    buttons->addWidget(deleteBtn_, 1);
+    root->addLayout(buttons);
 
     // 3. 列车树（支持父/基底列车与派生子车次折叠）
     tree_ = new QTreeWidget(this);
@@ -259,6 +237,30 @@ void TrainsPage::buildUi() {
     tree_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     tree_->setAlternatingRowColors(true);
     tree_->setSortingEnabled(false);
+    tree_->setContextMenuPolicy(Qt::CustomContextMenu);
+    auto* contextMenu = new QMenu(tree_);
+    contextMenu->setObjectName(QStringLiteral("trainsContextMenu"));
+    timetableAction_ = contextMenu->addAction(QStringLiteral("打开详细时刻表编辑器"), this, &TrainsPage::onEditTimetable);
+    routeAction_ = contextMenu->addAction(QStringLiteral("配置运行路径"), this, &TrainsPage::onEditRoute);
+    editAction_ = contextMenu->addAction(QStringLiteral("编辑基本信息"), this, &TrainsPage::onEditTrain);
+    contextMenu->addSeparator();
+    contextMenu->addAction(dupAction_);
+    contextMenu->addAction(revDupAction_);
+    batchGenAction_ = contextMenu->addAction(QStringLiteral("批量生成…"), this, &TrainsPage::onBatchGenerate);
+    contextMenu->addSeparator();
+    deleteAction_ = contextMenu->addAction(QStringLiteral("删除选中车次"), this, &TrainsPage::onDeleteTrains);
+    connect(tree_, &QTreeWidget::customContextMenuRequested, this, [this, contextMenu](const QPoint& pos) {
+        auto* item = tree_->itemAt(pos);
+        if (!item || item->isDisabled() || item->data(1, Qt::UserRole).toString().isEmpty()) return;
+        if (!item->isSelected()) {
+            const auto id = item->data(1, Qt::UserRole).toString();
+            tree_->setCurrentItem(item, 1, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+            // 排图工作台可能因未保存的编辑退回原车次，此时不能对原车次弹出菜单。
+            if (QtSessionBridge::toQString(selectedTrainId()) != id) return;
+        }
+        updateButtonStates();
+        contextMenu->popup(tree_->viewport()->mapToGlobal(pos));
+    });
 
     auto* hdr = tree_->header();
     hdr->setSectionResizeMode(0, QHeaderView::Interactive);
@@ -399,8 +401,8 @@ void TrainsPage::populateTree(const core::ProjectDocument& doc) {
     const bool hasActiveFilter = !query.isEmpty() || !filterTypeId.isEmpty() ||
                                  !filterDir.isEmpty() || statusFilter != 0 ||
                                  filterCriteria_.isActive();
-    const bool groupByType = !groupByTypeCheck_ || groupByTypeCheck_->isChecked();
-    const bool foldDerived = !foldDerivedCheck_ || foldDerivedCheck_->isChecked();
+    const bool groupByType = groupByTypeCheck_->isChecked();
+    const bool foldDerived = isTemplateTrainManualUiEnabled() && foldDerivedCheck_->isChecked();
     const TrainFilterPrecomputed precomputedFilter =
         buildTrainFilterPrecomputed(doc, filterCriteria_);
 
@@ -495,6 +497,7 @@ void TrainsPage::populateTree(const core::ProjectDocument& doc) {
         QString numDisplay = QtSessionBridge::toQString(tr.trainNumber);
         if (tr.isTemplateOnly) {
             numDisplay += QStringLiteral(" [模板]");
+            if (!isTemplateTrainManualUiEnabled()) item->setDisabled(true);
         }
         if (isChild && tr.syncWithBase) {
             numDisplay += QStringLiteral(" [同步]");
@@ -865,7 +868,7 @@ std::vector<core::TrainID> TrainsPage::selectedTrainIds() const {
     }
     std::unordered_set<core::TrainID> seen;
     for (QTreeWidgetItem* item : tree_->selectedItems()) {
-        if (!item) {
+        if (!item || item->isDisabled()) {
             continue;
         }
         const core::TrainID id =
@@ -881,15 +884,27 @@ void TrainsPage::updateButtonStates() {
     const auto ids = selectedTrainIds();
     const bool single = (ids.size() == 1);
     const bool any = !ids.empty();
-    const bool hasAnyTrains = bridge_ && !bridge_->document().trains.empty();
+    const bool hasAnyTrains = bridge_ && std::any_of(
+        bridge_->document().trains.begin(), bridge_->document().trains.end(),
+        [](const auto& entry) { return !entry.second.isTemplateOnly || isTemplateTrainManualUiEnabled(); });
+    bool hasRoute = false;
+    if (single && bridge_) {
+        const auto& trains = bridge_->document().trains;
+        const auto it = trains.find(ids.front());
+        hasRoute = it != trains.end() && it->second.route.occurrences.size() >= 2;
+    }
 
-    editBtn_->setEnabled(single);
-    routeBtn_->setEnabled(single);
-    timetableBtn_->setEnabled(single);
-    dupBtn_->setEnabled(single);
+    editAction_->setEnabled(single);
+    routeAction_->setEnabled(single);
+    timetableAction_->setEnabled(hasRoute);
+    dupAction_->setEnabled(single);
+    revDupAction_->setEnabled(hasRoute);
+    rangeMgrAction_->setEnabled(bridge_ != nullptr);
+    batchRenumberAction_->setEnabled(isSupportEditionEnabled() && hasAnyTrains);
     batchGenBtn_->setEnabled(hasAnyTrains);
-    revDupBtn_->setEnabled(single);
+    batchGenAction_->setEnabled(single && hasAnyTrains);
     deleteBtn_->setEnabled(any);
+    deleteAction_->setEnabled(any);
 }
 
 void TrainsPage::onExpandAll() {
@@ -970,7 +985,7 @@ void TrainsPage::onSelectionChanged() {
 
 void TrainsPage::onTreeDoubleClicked(QTreeWidgetItem* item, int col) {
     (void)col;
-    if (!item || !bridge_) {
+    if (!item || item->isDisabled() || !bridge_) {
         return;
     }
     if (!item->data(0, Qt::UserRole + 2).toString().isEmpty()) {
@@ -1444,6 +1459,12 @@ void TrainsPage::onDuplicateTrain() {
         QMessageBox::warning(this, QStringLiteral("复制失败"),
                              QtSessionBridge::toQString(dupRes.errorMessage));
         return;
+    }
+    if (!isTemplateTrainManualUiEnabled()) {
+        dupRes.value.isTemplateOnly = false;
+        dupRes.value.baseTrainId.reset();
+        dupRes.value.syncWithBase = false;
+        dupRes.value.baseTimeOffsetSeconds = 0;
     }
     if (!copySchedCheck->isChecked()) {
         dupRes.value.schedule = logic::TimetableService::initializeSchedule(

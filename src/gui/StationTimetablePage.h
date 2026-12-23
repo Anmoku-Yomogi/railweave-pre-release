@@ -5,15 +5,22 @@
 #include <QColor>
 #include <QRectF>
 #include <QString>
+#include <QStringList>
+#include <map>
+#include <set>
 #include <QWidget>
 #include <cstdint>
 #include <vector>
 
 class QCheckBox;
 class QComboBox;
+class QLabel;
+class QVBoxLayout;
+class QMenu;
 class QMouseEvent;
 class QPaintEvent;
 class QResizeEvent;
+class QPushButton;
 class QScrollArea;
 class QToolButton;
 
@@ -30,6 +37,7 @@ struct StationTimetableCell {
     QColor typeColor;
     QString destinationName;
     QString directionLabel;
+    QString corridorLabel;
     QString platform;
     QString arrivalText;
     QString departureText;
@@ -96,15 +104,44 @@ public:
 
     JapaneseStationTimetableWidget* timetableWidget() const { return timetableWidget_; }
     core::StationID selectedStationId() const;
+    struct StationViewState {
+        core::StationID stationId;
+        QString lineData{};
+        QStringList selectedCorridors;
+        QString typeData;
+        int periodIndex = 0;
+        bool showPass = false;
+        bool hideTerminal = false;
+        int scrollX = 0;
+        int scrollY = 0;
+    };
+    StationViewState viewState() const;
+    void restoreViewState(const StationViewState&);
+    void setFullscreenMode(bool fullscreen);
+    bool isFullscreenMode() const { return fullscreenMode_; }
+    QComboBox* lineFilterCombo() const { return lineFilterCombo_; }
+    QComboBox* periodFilterCombo() const { return periodFilterCombo_; }
+    QToolButton* corridorFilterButton() const { return corridorFilterBtn_; }
+    QMenu* corridorFilterMenu() const { return corridorFilterMenu_; }
+    QCheckBox* hideTerminalCheck() const { return hideTerminalCheck_; }
+    QStringList availableCorridorKeys() const;
+    QStringList selectedCorridorKeys() const;
+    void setSelectedCorridorKeys(const QStringList& keys);
+    QComboBox* typeFilterCombo() const { return typeFilterCombo_; }
+    QCheckBox* showPassCheck() const { return showPassCheck_; }
+    QScrollArea* scrollArea() const { return scrollArea_; }
+    QPushButton* fullscreenButton() const { return fullscreenBtn_; }
 
 public slots:
     void refresh();
     void selectStation(const core::StationID& stationId);
 
 signals:
+    void fullscreenToggleRequested(bool fullscreen);
     void openTrainTimetableRequested(const QString& trainId, const QString& occurrenceId);
 
 protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
 
 private slots:
@@ -114,16 +151,35 @@ private slots:
 
 private:
     void buildUi();
+    void updateFilterLayout();
+    void updateLineFilterOptions(const core::ProjectDocument& doc, const QString& selection);
     void populateStationAndFilters(const core::ProjectDocument& doc);
     void populateTable(const core::ProjectDocument& doc);
 
     QtSessionBridge* bridge_ = nullptr;
     bool populating_ = false;
 
+    QVBoxLayout* filterLayout_ = nullptr;
+    bool wideFilterLayout_ = false;
+    QLabel* stationLabel_ = nullptr;
     QComboBox* stationCombo_ = nullptr;
+    QComboBox* lineFilterCombo_ = nullptr;
+    struct LineNeighbors {
+        std::set<core::StationID> next;
+        std::set<core::StationID> prev;
+    };
+    std::map<QString, LineNeighbors> lineNeighbors_;
     QToolButton* stationPickBtn_ = nullptr;
-    QComboBox* dirFilterCombo_ = nullptr;
+    QToolButton* corridorFilterBtn_ = nullptr;
+    QMenu* corridorFilterMenu_ = nullptr;
+    QCheckBox* hideTerminalCheck_ = nullptr;
+    core::StationID lastCorridorStationId_;
+    std::set<QString> selectedCorridorKeys_;
+    void updateCorridorMenu(const QList<QPair<QString, QString>>& options);
     QComboBox* typeFilterCombo_ = nullptr;
+    bool fullscreenMode_ = false;
+    QComboBox* periodFilterCombo_ = nullptr;
+    QPushButton* fullscreenBtn_ = nullptr;
     QCheckBox* showPassCheck_ = nullptr;
     QScrollArea* scrollArea_ = nullptr;
     JapaneseStationTimetableWidget* timetableWidget_ = nullptr;

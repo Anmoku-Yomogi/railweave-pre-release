@@ -38,6 +38,7 @@ struct NimbyTrainIdAllocator {
     static NimbyTrainIdAllocator fromDocument(const core::ProjectDocument& doc);
 
     core::TrainID allocTrainId(const char* prefix);
+    std::string allocIndependentNumber(const NimbyPlannedTimetableLine& line, std::size_t legIndex);
     std::string allocUniqueTrainNumber(const std::string& baseCode, int seqHint);
 };
 

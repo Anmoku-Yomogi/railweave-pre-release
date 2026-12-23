@@ -1,4 +1,5 @@
 #include "gui/GlobalConflictPanel.h"
+#include <QSpinBox>
 #include "gui/AppSettings.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/SupportExtension.h"
@@ -118,7 +119,7 @@ GlobalConflictPanel::GlobalConflictPanel(QtSessionBridge* bridge, QWidget* paren
     : QWidget(parent), bridge_(bridge) {
     buildUi();
     connectSignals();
-    refreshAll();
+    onSettingsChanged();
 }
 
 void GlobalConflictPanel::buildUi() {
@@ -129,15 +130,35 @@ void GlobalConflictPanel::buildUi() {
     auto* filterBar = new QHBoxLayout();
     filterBar->setSpacing(6);
 
+    const bool support = isSupportEditionEnabled();
+    levelCombo_ = new QComboBox(this);
+    levelCombo_->setObjectName("conflictLevelCombo");
+    levelCombo_->addItem(QStringLiteral("轻度（越行/相撞）"), 0);
+    if (support) {
+        levelCombo_->addItem(QStringLiteral("中度（+追踪间隔）"), 1);
+        levelCombo_->addItem(QStringLiteral("重度（+站台冲突）"), 2);
+    } else {
+        levelCombo_->setEnabled(false);
+        levelCombo_->setToolTip(QStringLiteral("Free 版仅提供轻度冲突检测；中度（追踪间隔）与重度（站台冲突）为 Support 版功能"));
+    }
+    headwaySpin_ = new QSpinBox(this);
+    headwaySpin_->setObjectName("conflictHeadwaySpin");
+    headwaySpin_->setRange(0, 3600);
+    headwaySpin_->setSingleStep(30);
+    headwaySpin_->setSuffix(" s");
+    headwaySpin_->setToolTip(QStringLiteral("安全追踪间隔，区间要求更高时取较大值"));
+    headwaySpin_->setVisible(support);
+    filterBar->addWidget(levelCombo_);
+    filterBar->addWidget(headwaySpin_);
     typeFilterCombo_ = new QComboBox(this);
     typeFilterCombo_->addItem(QStringLiteral("全部类型"), -1);
     typeFilterCombo_->addItem(QStringLiteral("单线对向相撞"),
                               static_cast<int>(logic::GlobalConflictType::SingleTrackHeadOn));
-    typeFilterCombo_->addItem(QStringLiteral("追踪间隔不足"),
+    if (support) typeFilterCombo_->addItem(QStringLiteral("追踪间隔不足"),
                               static_cast<int>(logic::GlobalConflictType::HeadwayViolation));
     typeFilterCombo_->addItem(QStringLiteral("区间越行"),
                               static_cast<int>(logic::GlobalConflictType::IllegalOvertake));
-    typeFilterCombo_->addItem(QStringLiteral("同股道/站台冲突"),
+    if (support) typeFilterCombo_->addItem(QStringLiteral("同股道/站台冲突"),
                               static_cast<int>(logic::GlobalConflictType::PlatformOverlap));
 
     lineFilterCombo_ = new QComboBox(this);
@@ -156,7 +177,7 @@ void GlobalConflictPanel::buildUi() {
     filterBar->addWidget(lineFilterCombo_);
     filterBar->addWidget(new QLabel(QStringLiteral("车次:"), this));
     filterBar->addWidget(trainFilterCombo_);
-    filterBar->addWidget(platformOverlapCheck_);
+    platformOverlapCheck_->hide();
     filterBar->addWidget(showIgnoredCheck_);
     filterBar->addStretch(1);
     filterBar->addWidget(scanNowBtn_);
@@ -205,6 +226,19 @@ void GlobalConflictPanel::buildUi() {
     clearIgnoredBtn_ = new QPushButton(QStringLiteral("清空已忽略"), this);
 
     actionBar->addWidget(summaryLabel_, 1);
+    addCompareBtn_ = new QPushButton(QStringLiteral("高亮冲突双方"), this);
+    addCompareBtn_->setObjectName("addCompareBtn");
+    addCompareBtn_->setEnabled(false);
+    actionBar->addWidget(addCompareBtn_);
+    connect(addCompareBtn_, &QPushButton::clicked, this, [this] {
+        const auto selected = selectedConflict();
+        if (!selected) return;
+        QStringList ids;
+        for (const auto& id : {selected->trainA, selected->trainB})
+            if (!id.empty()) ids.append(QtSessionBridge::toQString(id));
+        ids.removeDuplicates();
+        if (!ids.empty()) emit addTrainsToCompareRequested(ids);
+    });
     actionBar->addWidget(toggleIgnoreBtn_);
     actionBar->addWidget(assistFixBtn_);
     actionBar->addWidget(clearIgnoredBtn_);
@@ -227,6 +261,12 @@ void GlobalConflictPanel::connectSignals() {
             this, &GlobalConflictPanel::onFilterChanged);
     connect(trainFilterCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &GlobalConflictPanel::onFilterChanged);
+    if (isSupportEditionEnabled()) {
+        connect(levelCombo_, &QComboBox::currentIndexChanged, &AppSettings::instance(),
+                &AppSettings::setConflictAnalysisLevel);
+        connect(headwaySpin_, &QSpinBox::valueChanged, &AppSettings::instance(),
+                &AppSettings::setConflictSafetyHeadwaySeconds);
+    }
     connect(platformOverlapCheck_, &QCheckBox::toggled,
             this, &GlobalConflictPanel::onPlatformCheckToggled);
     connect(showIgnoredCheck_, &QCheckBox::toggled,
@@ -250,9 +290,7 @@ int GlobalConflictPanel::conflictCount() const {
 }
 
 logic::ConflictCheckOptions GlobalConflictPanel::currentScanOptions() const {
-    logic::ConflictCheckOptions opts;
-    opts.checkPlatformOverlap = platformOverlapCheck_->isChecked();
-    return opts;
+    return AppSettings::instance().conflictOptions();
 }
 
 void GlobalConflictPanel::refreshAll() {
@@ -463,6 +501,7 @@ void GlobalConflictPanel::updateButtonStates() {
     const auto sel = selectedConflict();
     const bool hasSel = sel.has_value();
     toggleIgnoreBtn_->setEnabled(hasSel);
+    addCompareBtn_->setEnabled(hasSel);
     assistFixBtn_->setEnabled(hasSel);
     detailLabel_->setVisible(hasSel);
     if (hasSel) {
@@ -541,7 +580,7 @@ void GlobalConflictPanel::onDataChanged(const std::vector<core::DataChangedEvent
     std::unordered_set<core::TrainID> dirtyTrainIds;
 
     const auto& doc = bridge_->document();
-    const bool checkPlatforms = platformOverlapCheck_->isChecked();
+    const bool checkPlatforms = currentScanOptions().checkPlatformOverlap;
 
     auto collectTrainScope = [&](const core::TrainID& tid) {
         dirtyTrainIds.insert(tid);
@@ -685,6 +724,20 @@ void GlobalConflictPanel::onDocumentReset() {
 }
 
 void GlobalConflictPanel::onSettingsChanged() {
+    const auto& settings = AppSettings::instance();
+    const int level = static_cast<int>(settings.effectiveConflictLevel());
+    const int seconds = settings.conflictSafetyHeadwaySeconds();
+    if (level != appliedLevel_ || seconds != appliedHeadway_) {
+        appliedLevel_ = level;
+        appliedHeadway_ = seconds;
+        const QSignalBlocker a(levelCombo_), b(headwaySpin_), c(platformOverlapCheck_);
+        levelCombo_->setCurrentIndex(level);
+        headwaySpin_->setValue(seconds);
+        headwaySpin_->setEnabled(level > 0);
+        platformOverlapCheck_->setChecked(level == 2);
+        refreshAll();
+        return;
+    }
     applyFilterAndPopulateTable();
 }
 
@@ -696,8 +749,12 @@ void GlobalConflictPanel::onFilterChanged() {
 }
 
 void GlobalConflictPanel::onPlatformCheckToggled(bool checked) {
-    (void)checked;
-    refreshAll();
+    if (isSupportEditionEnabled()) {
+        levelCombo_->setCurrentIndex(checked ? 2 : 1);
+    } else {
+        const QSignalBlocker blocker(platformOverlapCheck_);
+        platformOverlapCheck_->setChecked(false);
+    }
 }
 
 void GlobalConflictPanel::onCellDoubleClicked(int row, int col) {

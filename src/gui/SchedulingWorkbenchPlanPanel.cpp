@@ -358,12 +358,10 @@ void SchedulingWorkbench::saveTrainProperties() {
 void SchedulingWorkbench::refreshTrainDetails() {
     batchPicker_->setCurrentTrainId(currentTrainId_, false);
     typeEdit_->clear();
-    singleTrainTable_->setRowCount(0);
     const bool valid = bridge_ && bridge_->document().trains.count(currentTrainId_);
     savePropertiesBtn_->setEnabled(valid);
     if (!valid) {
         for (auto* edit : {numberEdit_, nameEdit_, formationEdit_, directionEdit_}) edit->clear();
-        trainSummary_->setText(QStringLiteral("请选择一趟列车。"));
         return;
     }
     const auto& doc = bridge_->document();
@@ -377,31 +375,6 @@ void SchedulingWorkbench::refreshTrainDetails() {
     typeEdit_->model()->sort(0);
     typeEdit_->setCurrentIndex(typeEdit_->findData(q(train.trainTypeId)));
 
-    const auto& stations = train.route.occurrences;
-    const auto& records = train.schedule.records;
-    singleTrainTable_->setRowCount(static_cast<int>(stations.size()));
-    int stops = 0;
-    for (int row = 0; row < singleTrainTable_->rowCount(); ++row) {
-        singleTrainTable_->setItem(row, 0, new QTableWidgetItem(stationDisplayName(stations[row].stationId)));
-        if (static_cast<std::size_t>(row) >= records.size()) continue;
-        const auto& rec = records[row];
-        const bool stop = rec.stopType == core::StopType::Stop;
-        if (stop) ++stops;
-        singleTrainTable_->setItem(row, 1, new QTableWidgetItem(formatCompactTime(rec.arrivalTime)));
-        singleTrainTable_->setItem(row, 2, new QTableWidgetItem(formatCompactTime(rec.departureTime)));
-        singleTrainTable_->setItem(row, 3, new QTableWidgetItem(stop ? QStringLiteral("停站") :
-            rec.stopType == core::StopType::Pass ? QStringLiteral("通过") : QStringLiteral("—")));
-    }
-    QString duration = QStringLiteral("—");
-    if (!records.empty() && records.front().departureTime && records.back().arrivalTime) {
-        const auto seconds = records.back().arrivalTime->seconds - records.front().departureTime->seconds;
-        duration = QStringLiteral("%1分%2秒").arg(seconds / 60).arg(seconds % 60);
-    }
-    const QString endpoints = stations.empty() ? QStringLiteral("未配置路径") :
-        stationDisplayName(stations.front().stationId) + QStringLiteral(" → ") +
-        stationDisplayName(stations.back().stationId);
-    trainSummary_->setText(QStringLiteral("%1 %2\n%3\n历时 %4 · 停站 %5")
-        .arg(q(train.trainNumber), q(train.trainName), endpoints, duration).arg(stops));
 }
 
 void SchedulingWorkbench::syncTemplateControlsFromCurrentTrain() {

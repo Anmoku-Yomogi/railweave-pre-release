@@ -476,10 +476,8 @@ static void testNimbyImportWizardStage13(const fs::path& tempDir) {
     }
 }
 
-#ifdef NETDIA_SUPPORT_ENABLED
-static void testBatchAndSyncNumberingDialogs() {
+static std::shared_ptr<railweave::import::NimbySaveParseResult> makeNumberingSave(QtSessionBridge& bridge) {
     using namespace railweave::import;
-    QtSessionBridge bridge;
     const auto layout = bridge.activeLayoutId();
     for (const auto& id : {"nimby_a", "nimby_b"}) {
         Station station;
@@ -509,6 +507,60 @@ static void testBatchAndSyncNumberingDialogs() {
     entry.timeSeconds = 21600;
     entry.repeatCount = 2;
     save->timetables.assignments.push_back({"group", 1, {"line"}});
+    return save;
+}
+
+// 复用同步测试的双站样本，即使没有本地九州存档也执行首次导入。
+static void testTimetableImportEdition() {
+    class TestImportDialog : public NimbySaveImportDialog {
+    public:
+        using NimbySaveImportDialog::NimbySaveImportDialog;
+        void loadSample(const railweave::import::NimbySaveParseResult& save) {
+            parseResult_ = save;
+            hasLoadedSave_ = true;
+            rebuildPlan();
+            goToStep(StepConfirm);
+        }
+    };
+    QtSessionBridge bridge;
+    auto sample = makeNumberingSave(bridge);
+    TestImportDialog dlg(&bridge, 2, QPointF());
+    dlg.loadSample(*sample);
+    assert(dlg.currentNumberingPlan().totalDispatchCount == 2);
+    assert(dlg.acceptImportNow());
+    const auto& trains = bridge.document().trains;
+    assert(dlg.importedDispatchedTrainCount() == 2);
+    const auto summary = dlg.resultSummaryLabel()->text();
+#ifdef NETDIA_SUPPORT_ENABLED
+    assert(isSupportEditionEnabled() && dlg.importedTemplateTrainCount() == 1);
+    assert(summary.contains(QStringLiteral("运行模板 1 个")) && trains.size() == 3);
+#else
+    assert(!isSupportEditionEnabled() && dlg.importedTemplateTrainCount() == 0);
+    assert(summary.contains(QStringLiteral("独立完整车次：2")) && !summary.contains(QStringLiteral("模板")));
+    assert(!dlg.expandDispatchesCheck()->text().contains(QStringLiteral("模板")) && trains.size() == 2);
+#endif
+    int runs = 0;
+    for (const auto& [_, train] : trains) {
+        assert(train.schedule.records.size() == 2);
+        assert(train.schedule.records.front().departureTime && train.schedule.records.back().arrivalTime);
+#ifdef NETDIA_SUPPORT_ENABLED
+        if (train.isTemplateOnly) continue;
+        assert(train.baseTrainId && train.syncWithBase && trains.at(*train.baseTrainId).isTemplateOnly);
+#else
+        assert(!train.isTemplateOnly && !train.baseTrainId && !train.syncWithBase);
+        assert(train.baseTimeOffsetSeconds == 0 && train.trainNumber.find("-TPL") == std::string::npos);
+#endif
+        ++runs;
+    }
+    assert(runs == 2);
+    assert(bridge.undo().success && bridge.document().trains.empty());
+}
+
+#ifdef NETDIA_SUPPORT_ENABLED
+static void testBatchAndSyncNumberingDialogs() {
+    using namespace railweave::import;
+    QtSessionBridge bridge;
+    auto save = makeNumberingSave(bridge);
     NimbySaveSyncDialog initial(&bridge, 2, QPointF());
     assert(initial.openInSyncDiffMode({}, save));
     assert(initial.numberingPreviewTable()->rowCount() == 1);
@@ -1807,6 +1859,7 @@ int main(int argc, char* argv[]) {
     testCrossingOverpassCasing();
     testSignalBoxSeamlessJunction();
     testCrossSectionParallelAvoidance();
+    testTimetableImportEdition();
 #ifdef NETDIA_SUPPORT_ENABLED
     testBatchAndSyncNumberingDialogs();
 #endif

@@ -4,15 +4,29 @@
 #include "core/Data.h"
 #include "gui/GraphicsItems.h"
 #include "logic/TimeUtils.h"
+#include "logic/ConflictChecker.h"
 
 #include <QHash>
 #include <QKeySequence>
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <array>
 #include <vector>
 
 namespace railweave::gui {
+
+struct LinePreferences {
+    enum Density { Compact, Standard, Detailed };
+    enum Mode { Auto, ArrivalOnly, DepartureOnly, Custom };
+    enum Rule { Depart, Arrive, Both, Hidden, BothTracks };
+    Density normal = Compact, maximized = Standard;
+    Mode mode = Auto;
+    bool syncWithDiagram = false;
+    bool japanese = false, tracks = false;
+    std::array<Rule, 11> levels{Depart, Depart, Depart, Depart, Depart,
+                                Both, Both, Both, Both, Both, Both};
+};
 
 enum class QuickSectionType {
     Bidirectional = 0,
@@ -128,6 +142,14 @@ public:
     QKeySequence shortcut(const QString& id) const;
     void setShortcut(const QString& id, const QKeySequence& seq);
 
+    int conflictAnalysisLevel() const { return conflictLevel_; }
+    void setConflictAnalysisLevel(int level);
+    int conflictSafetyHeadwaySeconds() const { return safetyHeadway_; }
+    void setConflictSafetyHeadwaySeconds(int seconds);
+    logic::ConflictAnalysisLevel effectiveConflictLevel() const;
+    logic::ConflictCheckOptions conflictOptions() const;
+    LinePreferences linePreferences() const { return line_; }
+    void setLinePreferences(const LinePreferences& prefs);
     QStringList ignoredConflictKeys() const { return ignoredConflictKeys_; }
     void setIgnoredConflictKeys(const QStringList& keys);
     void addIgnoredConflictKey(const QString& key);
@@ -159,6 +181,8 @@ private:
     bool defaultSmartSnapDrag_ = true;
     LodDisplayConfig lodDisplayConfig_;
     QHash<QString, QKeySequence> shortcuts_;
+    int conflictLevel_ = 1, safetyHeadway_ = 180;
+    LinePreferences line_;
     QStringList ignoredConflictKeys_;
 };
 

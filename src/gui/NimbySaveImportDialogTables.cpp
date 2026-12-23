@@ -399,8 +399,8 @@ void NimbySaveImportDialog::refreshNumbering() {
     using Parity = app::TrainNumberParity;
     const auto q = QtSessionBridge::toQString;
     const auto& doc = bridge_->document();
-    currentNumberingPlan_ = import::buildTimetableNumberingPlan(
-        doc, ttPlan_, currentTimetableOptions(), numberingConfig_);
+    const auto options = currentTimetableOptions();
+    currentNumberingPlan_ = import::buildTimetableNumberingPlan(doc, ttPlan_, options, numberingConfig_);
     const auto& plan = currentNumberingPlan_;
     auto* table = ttNumberingTable_;
     QSignalBlocker block(table);
@@ -437,7 +437,8 @@ void NimbySaveImportDialog::refreshNumbering() {
             }
             put(3, type);
             put(4, p.excluded ? QStringLiteral("已排除") :
-                p.dispatchCount ? QString::number(p.dispatchCount) : QStringLiteral("0（仅模板）"));
+                options.createTemplateTrains && !p.dispatchCount ? QStringLiteral("0（仅模板）")
+                                                                  : QString::number(p.dispatchCount));
             QString mode = "保留原始命名";
             if (rule.mode == Mode::AutoSequential)
                 mode = QStringLiteral("自动连续：%1%2 步长 %3").arg(q(rule.autoPrefix))
@@ -468,7 +469,9 @@ void NimbySaveImportDialog::refreshNumbering() {
         }
     }
     table->setUpdatesEnabled(true);
-    numberingSummary_->setText(QStringLiteral("正式班次 %1 · 缺号 %2 · 重复 %3 · 未匹配 %4")
+    numberingSummary_->setText((options.createTemplateTrains
+        ? QStringLiteral("正式班次 %1 · 缺号 %2 · 重复 %3 · 未匹配 %4")
+        : QStringLiteral("独立完整车次：%1 · 缺号 %2 · 重复 %3 · 未匹配 %4"))
         .arg(plan.totalDispatchCount).arg(plan.totalShortageCount)
         .arg(plan.totalDuplicateCount).arg(plan.totalUnmatchedCount));
 }
@@ -630,6 +633,7 @@ void NimbySaveImportDialog::refreshTimetableTable() {
         visibleIndices.push_back(i);
     }
 
+    const auto options = currentTimetableOptions();
     const QSignalBlocker blocker(ttTable_);
     ttTable_->setUpdatesEnabled(false);
     ttTable_->setRowCount(static_cast<int>(visibleIndices.size()));
@@ -696,17 +700,19 @@ void NimbySaveImportDialog::refreshTimetableTable() {
 
         std::size_t legDispatches = 0;
         for (const auto& lg : item.legs) {
-            legDispatches += lg.dispatchCount();
+            legDispatches += import::plannedRunCount(options, item, lg);
         }
         QString countText;
         if (!item.routeValid) {
             countText = QStringLiteral("-");
+        } else if (!options.createTemplateTrains) {
+            countText = QStringLiteral("%1 趟").arg(legDispatches);
         } else if (!item.hasSimulatedTimings) {
             countText = QStringLiteral("%1 骨架模板").arg(item.legs.size());
         } else {
             countText = QStringLiteral("%1 模板 / %2 班次")
                             .arg(item.legs.size())
-                            .arg(chkExpandDispatches_->isChecked() ? legDispatches : 0);
+                            .arg(legDispatches);
         }
         auto* countItem = new QTableWidgetItem(countText);
         countItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
@@ -969,17 +975,19 @@ void NimbySaveImportDialog::updateSummaryLabels() {
     const auto templates = std::count_if(
         currentNumberingPlan_.legs.begin(), currentNumberingPlan_.legs.end(),
         [](const auto& entry) { return !entry.second.excluded; });
+    const auto trainSummary = currentTimetableOptions().createTemplateTrains
+        ? QStringLiteral("模板 %1 · 正式班次 %2").arg(templates).arg(currentNumberingPlan_.totalDispatchCount)
+        : QStringLiteral("独立完整车次：%1 趟").arg(currentNumberingPlan_.totalDispatchCount);
     if (lblTtScopeSummary_) {
         if (!chkImportTimetables_->isChecked()) {
             lblTtScopeSummary_->setText(QStringLiteral("时刻表导入已关闭"));
         } else {
             lblTtScopeSummary_->setText(
-                QStringLiteral("已选运行线 %1 / %2 条（可路由 %3） · 模板 %4 · 正式班次 %5")
+                QStringLiteral("已选运行线 %1 / %2 条（可路由 %3） · %4")
                     .arg(ttPlan_.selectedLineCount)
                     .arg(parseResult_.timetables.lineTimetables.size())
                     .arg(ttPlan_.routableLineCount)
-                    .arg(templates)
-                    .arg(currentNumberingPlan_.totalDispatchCount));
+                    .arg(trainSummary));
         }
     }
 
@@ -1012,9 +1020,8 @@ void NimbySaveImportDialog::updateSummaryLabels() {
     if (!chkImportTimetables_ || !chkImportTimetables_->isChecked()) {
         ttSummary = QStringLiteral("时刻表未勾选");
     } else if (ttPlan_.selectedLineCount > 0) {
-        ttSummary = QStringLiteral("勾选运行线 %1 条 → 模板 %2 / 班次 %3")
-                        .arg(ttPlan_.selectedLineCount).arg(templates)
-                        .arg(currentNumberingPlan_.totalDispatchCount);
+        ttSummary = QStringLiteral("勾选运行线 %1 条 → %2")
+                        .arg(ttPlan_.selectedLineCount).arg(trainSummary);
     } else {
         ttSummary = QStringLiteral("时刻表 0 条选中");
     }

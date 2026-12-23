@@ -1,4 +1,5 @@
 #include "gui/AppSettings.h"
+#include "gui/SupportExtension.h"
 
 #include <QSettings>
 
@@ -227,6 +228,7 @@ void AppSettings::setWorkbenchLayout(const WorkbenchLayout& layout) {
     QSettings qs = makeAppQSettings();
     qs.setValue(QStringLiteral("workbench/editorWidth"), layout.editorWidth);
     qs.setValue(QStringLiteral("workbench/editorPage"), layout.editorPage);
+    qs.setValue(QStringLiteral("workbench/hasTrainTypesTab"), true);
     qs.setValue(QStringLiteral("workbench/bottomHeight"), layout.bottomHeight);
     qs.setValue(QStringLiteral("workbench/bottomPage"), layout.bottomPage);
 }
@@ -234,7 +236,11 @@ void AppSettings::setWorkbenchLayout(const WorkbenchLayout& layout) {
 void AppSettings::load() {
     QSettings qs = makeAppQSettings();
     workbench_.editorWidth = std::max(0, qs.value(QStringLiteral("workbench/editorWidth"), 0).toInt());
-    workbench_.editorPage = std::clamp(qs.value(QStringLiteral("workbench/editorPage"), 0).toInt(), 0, 4);
+    int editorPage = qs.value(QStringLiteral("workbench/editorPage"), 0).toInt();
+    // 旧布局的单站、路径、属性页在插入种别后顺移一位。
+    if (!qs.value(QStringLiteral("workbench/hasTrainTypesTab"), false).toBool() &&
+        editorPage >= 2 && editorPage <= 4) ++editorPage;
+    workbench_.editorPage = std::clamp(editorPage, 0, 5);
     workbench_.bottomHeight = std::max(80, qs.value(QStringLiteral("workbench/bottomHeight"), 300).toInt());
     workbench_.bottomPage = std::clamp(qs.value(QStringLiteral("workbench/bottomPage"), 0).toInt(), 0, 3);
     defaultDwellSeconds_ =
@@ -314,6 +320,20 @@ void AppSettings::load() {
     qs.endGroup();
 
     ignoredConflictKeys_.clear();
+    conflictLevel_ = 1;
+    safetyHeadway_ = 180;
+    line_ = {};
+    conflictLevel_ = std::clamp(qs.value("conflict/level", 1).toInt(), 0, 2);
+    safetyHeadway_ = std::clamp(qs.value("conflict/safetyHeadwaySeconds", 180).toInt(), 0, 3600);
+    line_.syncWithDiagram = qs.value("lineTable/syncWithDiagram", false).toBool();
+    line_.normal = LinePreferences::Density(std::clamp(qs.value("lineTable/normal", int(line_.normal)).toInt(), 0, 2));
+    line_.maximized = LinePreferences::Density(std::clamp(qs.value("lineTable/maximized", int(line_.maximized)).toInt(), 0, 2));
+    line_.mode = LinePreferences::Mode(std::clamp(qs.value("lineTable/mode", int(line_.mode)).toInt(), 0, 3));
+    line_.tracks = qs.value("lineTable/tracks", false).toBool();
+    line_.japanese = qs.value("lineTable/japanese", false).toBool();
+    for (int i = 0; i <= 10; ++i)
+        line_.levels[i] = LinePreferences::Rule(std::clamp(
+            qs.value("lineTable/" + QString::number(i), int(line_.levels[i])).toInt(), 0, 3));
     const QStringList rawKeys = qs.value(QStringLiteral("assist/ignoredConflictKeys")).toStringList();
     for (const QString& k : rawKeys) {
         const QString trimmed = k.trimmed();
@@ -323,9 +343,56 @@ void AppSettings::load() {
     }
 }
 
+void AppSettings::setConflictAnalysisLevel(int level) {
+    level = std::clamp(level, 0, 2);
+    if (level == conflictLevel_) return;
+    conflictLevel_ = level;
+    makeAppQSettings().setValue("conflict/level", level);
+    emit settingsChanged();
+}
+
+void AppSettings::setConflictSafetyHeadwaySeconds(int seconds) {
+    seconds = std::clamp(seconds, 0, 3600);
+    if (seconds == safetyHeadway_) return;
+    safetyHeadway_ = seconds;
+    makeAppQSettings().setValue("conflict/safetyHeadwaySeconds", seconds);
+    emit settingsChanged();
+}
+
+logic::ConflictAnalysisLevel AppSettings::effectiveConflictLevel() const {
+    return isSupportEditionEnabled() ? static_cast<logic::ConflictAnalysisLevel>(conflictLevel_)
+                                     : logic::ConflictAnalysisLevel::Light;
+}
+
+logic::ConflictCheckOptions AppSettings::conflictOptions() const {
+    return logic::ConflictChecker::optionsForLevel(effectiveConflictLevel(), safetyHeadway_);
+}
+
+static void saveLinePreferences(QSettings& qs, const LinePreferences& line_) {
+    qs.setValue("lineTable/syncWithDiagram", line_.syncWithDiagram);
+    qs.setValue("lineTable/normal", int(line_.normal));
+    qs.setValue("lineTable/maximized", int(line_.maximized));
+    qs.setValue("lineTable/mode", int(line_.mode));
+    qs.setValue("lineTable/tracks", line_.tracks);
+    qs.setValue("lineTable/japanese", line_.japanese);
+    for (int i = 0; i <= 10; ++i)
+        qs.setValue("lineTable/" + QString::number(i), int(line_.levels[i]));
+}
+
+void AppSettings::setLinePreferences(const LinePreferences& prefs) {
+    line_ = prefs;
+    QSettings qs = makeAppQSettings();
+    saveLinePreferences(qs, line_);
+    qs.sync();
+    emit settingsChanged();
+}
+
 void AppSettings::save() {
     setWorkbenchLayout(workbench_);
     QSettings qs = makeAppQSettings();
+    saveLinePreferences(qs, line_);
+    qs.setValue("conflict/level", conflictLevel_);
+    qs.setValue("conflict/safetyHeadwaySeconds", safetyHeadway_);
     qs.setValue(QStringLiteral("preferences/defaultDwellSeconds"), defaultDwellSeconds_);
     qs.setValue(QStringLiteral("preferences/defaultCrossMidnightStyle"),
                 static_cast<int>(defaultCrossMidnightStyle_));
@@ -364,6 +431,7 @@ void AppSettings::save() {
 }
 
 void AppSettings::resetToDefaults() {
+    line_ = {};
     workbench_ = {};
     defaultDwellSeconds_ = 60;
     defaultCrossMidnightStyle_ = logic::CrossMidnightStyle::Extended24;

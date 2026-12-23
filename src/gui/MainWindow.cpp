@@ -1,3 +1,4 @@
+#include <QScreen>
 #include "gui/MainWindow.h"
 
 #include "app/Commands.h"
@@ -947,6 +948,19 @@ void MainWindow::openTimetableEditorForTrain(const core::TrainID& trainId,
     auto existing = openTimetableDialogs_.value(key);
     if (!existing) {
         auto* dlg = new TimetableEditorDialog(bridge_, trainId, this);
+        dlg->setWindowFlags(Qt::Window);
+        dlg->setModal(false);
+        const QRect area = screen()->availableGeometry();
+        const int step = openTimetableDialogs_.size();
+        dlg->resize(dlg->size().boundedTo(area.size()));
+        const QPoint origin = area.center() - dlg->rect().center();
+        dlg->move(std::clamp(origin.x() + step * 32, area.x(), area.x() + area.width() - dlg->width()),
+                  std::clamp(origin.y() + step * 28, area.y(), area.y() + area.height() - dlg->height()));
+        connect(dlg, &TimetableEditorDialog::openTrainTimetableRequested, this,
+                [this](const QString& id, const QString& occ) {
+                    openTimetableEditorForTrain(QtSessionBridge::fromQString(id),
+                                                QtSessionBridge::fromQString(occ));
+                });
         dlg->setAttribute(Qt::WA_DeleteOnClose, true);
         connect(dlg, &TimetableEditorDialog::stationFocusRequested, this,
                 [this](const QString& sid) {

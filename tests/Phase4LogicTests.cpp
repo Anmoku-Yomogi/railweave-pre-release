@@ -770,7 +770,34 @@ void testSignalBoxTimetableGuards() {
     assert(depOk.value.records[1].departureTime == ServiceTime{29000});
 
     // StationTimetableService 过滤独立信号场
+    Train train;
+    train.id = "neighbors";
+    train.schedule = sched;
+    doc.trains.emplace(train.id, train);
     assert(StationTimetableService::queryStation(doc, "sSB").empty());
+    const auto first = StationTimetableService::queryStation(doc, "sA").at(0);
+    assert(first.prevStationId.empty() && first.prevStationName.empty());
+    assert(first.nextStationId == "sB" && first.nextStationName == "Station B");
+    const auto last = StationTimetableService::queryStation(doc, "sB").at(0);
+    assert(last.prevStationId == "sA" && last.prevStationName == "Station A");
+    assert(last.nextStationId.empty() && last.nextStationName.empty());
+
+    auto& records = doc.trains.at(train.id).schedule.records;
+    records.front().stopType = StopType::Pass;
+    records.push_back(records[1]);
+    records.push_back(records[0]);
+    records.back().stationId = "sC";
+    const auto through = StationTimetableService::queryStation(doc, "sB").at(0);
+    assert(through.prevStationId == "sA" && through.prevStationName == "Station A");
+    assert(through.nextStationId == "sC" && through.nextStationName == "Station C");
+    records.back().stationId = "sA";
+    const auto turnback = StationTimetableService::queryStation(doc, "sB").at(0);
+    assert(turnback.prevStationId == "sA" && turnback.nextStationId == "sA");
+    records.pop_back();
+    records.erase(records.begin());
+    const auto isolated = StationTimetableService::queryStation(doc, "sB").at(0);
+    assert(isolated.prevStationId == "sSB" && isolated.nextStationId == "sSB");
+    assert(isolated.prevStationName == sb.name && isolated.nextStationName == sb.name);
 }
 
 }  // namespace
@@ -844,6 +871,44 @@ static void testTrackQueryAndConflicts() {
     auto& b = doc.trains.at("B").schedule.records[1];
     assert(overlaps().empty());
     b.trackId = "4";
+    {
+        using Level = ConflictAnalysisLevel;
+        using Type = GlobalConflictType;
+        auto sample = doc;
+        auto& times = sample.trains.at("B").schedule.records;
+        times.front().departureTime = ServiceTime{60};
+        times.back().arrivalTime = ServiceTime{1260};
+        auto has = [&](Level level, int seconds, Type type) {
+            const auto options = ConflictChecker::optionsForLevel(level, seconds);
+            for (const auto& conflict : ConflictChecker::checkAll(sample, options))
+                if (conflict.type == type) return true;
+            return false;
+        };
+        assert(!has(Level::Light, 180, Type::HeadwayViolation));
+        assert(!has(Level::Light, 180, Type::PlatformOverlap));
+        assert(!has(Level::Medium, 60, Type::HeadwayViolation));
+        assert(has(Level::Medium, 61, Type::HeadwayViolation));
+        assert(!has(Level::Medium, 180, Type::PlatformOverlap));
+        assert(has(Level::Heavy, 180, Type::PlatformOverlap));
+        assert(has(Level::Heavy, 180, Type::HeadwayViolation));
+        auto section = *sample.railwayNetwork.getSection("L1");
+        section.minHeadway = Duration{90};
+        section.direction = SectionDirection::Bidirectional;
+        assert(sample.railwayNetwork.updateSection(section).success);
+        assert(has(Level::Medium, 30, Type::HeadwayViolation));
+        assert(!has(Level::Light, 180, Type::HeadwayViolation));
+        times[1].arrivalTime = ServiceTime{540};
+        assert(has(Level::Light, 180, Type::IllegalOvertake));
+        auto& reverse = sample.trains["C"];
+        reverse.id = "C";
+        reverse.trainNumber = "KC";
+        reverse.route.occurrences = {{"cb", "sB"}, {"ca", "sA"}};
+        reverse.route.sectionIds = {"L1"};
+        reverse.route.directions = {TraversalDirection::EndToStart};
+        reverse.schedule.records = {{"cb", "sB", {}, ServiceTime{120}, StopType::Stop, ""},
+                                    {"ca", "sA", ServiceTime{720}, {}, StopType::Stop, ""}};
+        assert(has(Level::Light, 180, Type::SingleTrackHeadOn));
+    }
     const auto conflicts = overlaps();
     assert(conflicts.size() == 1);
     const auto& c = conflicts.front();

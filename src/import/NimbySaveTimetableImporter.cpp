@@ -249,7 +249,9 @@ NimbyTimetableImportPlan NimbySaveTimetableImporter::buildTimetablePlan(
         } else if (!item.hasSimulatedTimings) {
             item.statusText = anyDirFallback
                                   ? "存档无模拟耗时(全0 · 含方向回退)"
-                                  : "存档无模拟耗时(全0 · 仅可导骨架模板)";
+                                  : options.createTemplateTrains
+                                        ? "存档无模拟耗时(全0 · 仅可导骨架模板)"
+                                        : "存档无模拟耗时（导入后需补填时刻）";
             ++plan.routableLineCount;
         } else {
             item.statusText = anyDirFallback ? "已重映射（含方向回退）" : "路网精确重映射";
@@ -421,13 +423,8 @@ NimbyTimetableImportPlan NimbySaveTimetableImporter::buildTimetablePlan(
                 neededNewTypeNames.insert(item.targetTrainTypeName);
             }
             for (const auto& leg : item.legs) {
-                if (options.expandScheduledDispatches && item.hasSimulatedTimings &&
-                    leg.hasDispatches()) {
-                    ++plan.plannedTemplateTrainCount;
-                    plan.plannedDispatchedTrainCount += leg.dispatchCount();
-                } else {
-                    ++plan.plannedTemplateTrainCount;
-                }
+                if (options.createTemplateTrains) ++plan.plannedTemplateTrainCount;
+                plan.plannedDispatchedTrainCount += plannedRunCount(options, item, leg);
             }
         }
     }
@@ -497,13 +494,15 @@ NimbyNumberingAssignmentPlan buildTimetableNumberingPlan(
             p.directionLabel = rule.directionGroupLabel.empty()
                 ? leg.originStationName + "→" + leg.destStationName : rule.directionGroupLabel;
             p.excluded = rule.excludeFromImport;
-            if (p.excluded || !options.expandScheduledDispatches ||
-                !line.hasSimulatedTimings || !leg.hasDispatches()) continue;
-
-            p.dispatchCount = leg.dispatchCount();
+            if (p.excluded) continue;
+            p.dispatchCount = plannedRunCount(options, line, leg);
+            if (!p.dispatchCount) continue;
+            const bool expanded = expandsDispatches(options, line, leg);
             plan.totalDispatchCount += p.dispatchCount;
             p.assignedNumbersByDispatchIdx.resize(p.dispatchCount);
-            if (rule.mode == NimbyLegNumberingMode::KeepOriginal) {
+            if (!expanded && rule.mode == NimbyLegNumberingMode::KeepOriginal) {
+                p.orderedPreviewNumbers.push_back(pool.allocIndependentNumber(line, i));
+            } else if (rule.mode == NimbyLegNumberingMode::KeepOriginal) {
                 auto base = line.code.empty() ? deriveShortDiaName(
                     line.targetTrainTypeName.empty() ? line.name : line.targetTrainTypeName, {}) : line.code;
                 if (line.legs.size() > 1) base += "L" + std::to_string(i + 1);
@@ -545,7 +544,7 @@ NimbyNumberingAssignmentPlan buildTimetableNumberingPlan(
                 }
             }
             if (!p.issue.empty()) plan.issues.push_back(line.name + " " + p.directionLabel + " " + p.issue);
-            auto order = dispatchOrder(leg);
+            auto order = expanded ? dispatchOrder(leg) : std::vector<std::size_t>{0};
             for (std::size_t j = 0; j < p.orderedPreviewNumbers.size(); ++j)
                 p.assignedNumbersByDispatchIdx[order[j]] = p.orderedPreviewNumbers[j];
         }
@@ -631,8 +630,7 @@ void NimbySaveTimetableImporter::appendImportCommands(
                 auto it = numberingPlan->legs.find(numberingKey(line, leg));
                 if (it == numberingPlan->legs.end()) return;
                 if (it->second.excluded) continue;
-                const auto count = options.expandScheduledDispatches && line.hasSimulatedTimings
-                    ? leg.dispatchCount() : 0;
+                const auto count = plannedRunCount(options, line, leg);
                 if (it->second.dispatchCount != count) return;
             }
         }
@@ -703,14 +701,16 @@ void NimbySaveTimetableImporter::appendImportCommands(
         std::vector<Train> templates, runs;
         buildPlannedLineTrains(item, typeId, options, trainAlloc, templates, runs,
                                {}, {}, {}, numberingPlan);
-        // 排班展开保留模板的记录顺序和站台文本，首次导入还需继承真实股道引用。
-        std::unordered_map<TrainID, const Schedule*> schedules;
-        for (const auto& tpl : templates) schedules.emplace(tpl.id, &tpl.schedule);
-        for (auto& run : runs) {
-            if (!run.baseTrainId) continue;
-            const auto& source = schedules.at(*run.baseTrainId)->records;
-            for (std::size_t i = 0; i < run.schedule.records.size(); ++i)
-                run.schedule.records[i].trackId = source.at(i).trackId;
+        // 独立车次已从临时骨架取得股道，只有保留基底时才需按关联回填。
+        if (options.createTemplateTrains) {
+            std::unordered_map<TrainID, const Schedule*> schedules;
+            for (const auto& tpl : templates) schedules.emplace(tpl.id, &tpl.schedule);
+            for (auto& run : runs) {
+                if (!run.baseTrainId) continue;
+                const auto& source = schedules.at(*run.baseTrainId)->records;
+                for (std::size_t i = 0; i < run.schedule.records.size(); ++i)
+                    run.schedule.records[i].trackId = source.at(i).trackId;
+            }
         }
         createdTemplates += static_cast<int>(templates.size());
         createdDispatched += static_cast<int>(runs.size());

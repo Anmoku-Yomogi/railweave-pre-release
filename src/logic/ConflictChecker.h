@@ -34,10 +34,13 @@ struct GlobalConflict {
 };
 
 /// 全局冲突扫描选项。
+enum class ConflictAnalysisLevel { Light = 0, Medium = 1, Heavy = 2 };
+
 struct ConflictCheckOptions {
     bool checkPlatformOverlap = false;
     int64_t defaultMinHeadwaySeconds = 180;
     std::unordered_set<std::string> ignoredConflictKeys;
+    bool checkHeadway = true;
 };
 
 /// 列车在单个物理区间上的有效时空占用片段（含未填时刻 Pass 站线性插值）。
@@ -57,6 +60,10 @@ struct TrainSectionTraversal {
 /// 全路网区间与车站冲突扫描服务（纯 C++17，无 Qt 依赖）。
 class ConflictChecker {
 public:
+    static ConflictCheckOptions optionsForLevel(
+        ConflictAnalysisLevel level, int64_t safetyHeadwaySeconds = 180,
+        std::unordered_set<std::string> ignoredKeys = {});
+
     /// 提取单趟列车经 Pass 线性插值后的全部有效区间占用片段。
     static std::vector<TrainSectionTraversal> extractTrainTraversals(
         const core::ProjectDocument& doc,

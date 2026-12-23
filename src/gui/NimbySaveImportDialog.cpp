@@ -664,11 +664,14 @@ QWidget* NimbySaveImportDialog::buildStep2SelectPage() {
     ttCoreRow->setSpacing(12);
     chkImportTimetables_ = new QCheckBox(QStringLiteral("导入列车种别与时刻表"), ttScopeFrame);
     chkImportTimetables_->setChecked(true);
-    chkImportTimetables_->setToolTip(
-        QStringLiteral("将 NIMBY 运行线映射为软件的“列车种别 + 列车运行模板/班次”，不自动创建逻辑线路"));
+    const bool createTemplates = isSupportEditionEnabled();
+    chkImportTimetables_->setToolTip(createTemplates
+        ? QStringLiteral("将 NIMBY 运行线映射为软件的“列车种别 + 列车运行模板/班次”，不自动创建逻辑线路")
+        : QStringLiteral("将 NIMBY 运行线导入为列车种别与独立完整车次，不自动创建逻辑线路"));
 
     chkExpandDispatches_ = new QCheckBox(
-        QStringLiteral("按排班指令展开全天班次（基底模板 + 派生车次）"), ttScopeFrame);
+        createTemplates ? QStringLiteral("按排班指令展开全天班次（基底模板 + 派生车次）")
+                        : QStringLiteral("按排班指令展开全天班次（独立完整车次）"), ttScopeFrame);
     chkExpandDispatches_->setChecked(true);
 
     cmbOperatingDay_ = new QComboBox(ttScopeFrame);
@@ -782,7 +785,7 @@ QWidget* NimbySaveImportDialog::buildStep2SelectPage() {
         QStringLiteral("目标列车种别 (可编辑)"),
         QStringLiteral("拓扑形态"),
         QStringLiteral("匹配停站"),
-        QStringLiteral("模板 / 班次"),
+        createTemplates ? QStringLiteral("模板 / 班次") : QStringLiteral("独立完整车次"),
         QStringLiteral("路网重映射状态"),
     });
     ttTable_->verticalHeader()->setVisible(false);
@@ -825,7 +828,8 @@ QWidget* NimbySaveImportDialog::buildStep2SelectPage() {
     ttNumberingTable_ = new QTableWidget(0, 9, numberingPanel_);
     ttNumberingTable_->setHorizontalHeaderLabels({
         QStringLiteral("启用"), QStringLiteral("来源线路"), QStringLiteral("拆分行程与方向"),
-        QStringLiteral("目标种别"), QStringLiteral("正式班次"), QStringLiteral("分号方式与号段"),
+        QStringLiteral("目标种别"), createTemplates ? QStringLiteral("正式班次") : QStringLiteral("独立车次"),
+        QStringLiteral("分号方式与号段"),
         QStringLiteral("奇偶 / 归组"), QStringLiteral("剩余容量"), QStringLiteral("编号预览")});
     ttNumberingTable_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     ttNumberingTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -1113,6 +1117,7 @@ void NimbySaveImportDialog::onTimetableFilterChanged() {
 
 import::NimbyTimetableImportOptions NimbySaveImportDialog::currentTimetableOptions() const {
     import::NimbyTimetableImportOptions opts;
+    opts.createTemplateTrains = isSupportEditionEnabled();
     opts.importTimetables = chkImportTimetables_ && chkImportTimetables_->isChecked();
     opts.splitRoundTripsAtTurnback = !chkSplitRoundTrips_ || chkSplitRoundTrips_->isChecked();
     opts.expandScheduledDispatches = !chkExpandDispatches_ || chkExpandDispatches_->isChecked();

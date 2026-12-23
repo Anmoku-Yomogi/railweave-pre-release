@@ -988,6 +988,59 @@ std::vector<JunctionCluster> clusterSignalBoxJunctions(
                                   extraSwitches.end());
     }
 
+    // 较长的平行联络线只补收成对的首个汇入道岔，不从补收点继续扩张。
+    constexpr double kCrossoverSwitchRadiusM = 650.0;
+    constexpr double kPairToleranceM = 120.0;
+    auto separationM = [&](int u, int v) {
+        const auto& a = trackNodes[g.filteredToOrig[u]];
+        const auto& b = trackNodes[g.filteredToOrig[v]];
+        return std::hypot(a.mercatorX - b.mercatorX, a.mercatorY - b.mercatorY) * g.cosScale;
+    };
+    struct Crossover {
+        int source;
+        double distanceM;
+        std::vector<int> stations;
+    };
+    for (std::size_t ci = 0; ci < clusters.size(); ++ci) {
+        std::map<int, Crossover> candidates;
+        for (int source : clusters[ci].nodes) {
+            for (int ei = g.undirHead[source]; ei < g.undirHead[source + 1]; ++ei) {
+                int prev = source;
+                int w = g.undirCsr[ei].toNode;
+                double d = g.undirCsr[ei].weightM;
+                while (d <= kCrossoverSwitchRadiusM && g.nodeStation[w] < 0 &&
+                       clusterClaim[w] < 0 && g.undirDeg[w] == 2) {
+                    const int first = g.undirHead[w];
+                    const auto& next = g.undirCsr[first + (g.undirCsr[first].toNode == prev)];
+                    prev = w;
+                    w = next.toNode;
+                    d += next.weightM;
+                }
+                if (d > kCrossoverSwitchRadiusM || g.nodeStation[w] >= 0 ||
+                    clusterClaim[w] >= 0 || g.undirDeg[w] < 3 ||
+                    separationM(source, w) > kCrossoverSwitchRadiusM) continue;
+                auto found = candidates.find(w);
+                if (found != candidates.end() && found->second.distanceM <= d) continue;
+                double wMinD = kInf;
+                inspectTurnoutPass1(w, wSts, wMinD);
+                if (!wSts.empty() && wSts.size() < 3 && wMinD >= 180.0 &&
+                    isSubsetOf(wSts, clusterUnionSts[ci])) {
+                    candidates.insert_or_assign(w, Crossover{source, d, wSts});
+                }
+            }
+        }
+        for (const auto& [w, a] : candidates) {
+            for (const auto& [other, b] : candidates) {
+                if (a.source == b.source || a.stations != b.stations ||
+                    std::abs(a.distanceM - b.distanceM) > kPairToleranceM ||
+                    separationM(w, other) > kPairToleranceM) continue;
+                clusters[ci].nodes.push_back(w);
+                clusterClaim[w] = static_cast<int>(ci);
+                break;
+            }
+        }
+    }
+
     return clusters;
 }
 
@@ -1940,28 +1993,30 @@ void orderByCrossSection(const TrackCsrGraph& g, const std::vector<NimbyRawTrack
     }
     const double mx = (ax + bx) / (2 * paths.size());
     const double my = (ay + by) / (2 * paths.size());
-    double dx = (bx - ax) / paths.size(), dy = (by - ay) / paths.size();
-    if (dx < -1e-6 || (std::abs(dx) <= 1e-6 && dy < 0)) {
-        dx = -dx;
-        dy = -dy;
+    // 先将北向为正的 Mercator Y 转为屏幕 Y，再按画布的法向 (-ty, tx) 排序。
+    double sdx = (bx - ax) / paths.size();
+    double sdy = -(by - ay) / paths.size();
+    if (sdx < -1e-6 || (std::abs(sdx) <= 1e-6 && sdy < 0.0)) {
+        sdx = -sdx;
+        sdy = -sdy;
     }
-    const double length = std::max(1e-6, std::hypot(dx, dy));
-    dx /= length;
-    dy /= length;
+    const double length = std::max(1e-6, std::hypot(sdx, sdy));
+    const double tx = sdx / length, ty = sdy / length;
     for (auto& path : paths) {
         int prev = path.srcTermNode;
         double closest = kInf;
         for (std::size_t i = 0; i <= path.intermediateNodes.size(); ++i) {
             const int next = i == path.intermediateNodes.size() ? path.dstTermNode
                                                                : path.intermediateNodes[i];
-            const double x = node(prev).mercatorX - mx, y = node(prev).mercatorY - my;
-            const double vx = node(next).mercatorX - node(prev).mercatorX;
-            const double vy = node(next).mercatorY - node(prev).mercatorY;
-            const double along = x * dx + y * dy, span = vx * dx + vy * dy;
-            const double t = std::abs(span) < 1e-6 ? 0 : std::clamp(-along / span, 0.0, 1.0);
+            const double sx = node(prev).mercatorX - mx, sy = -(node(prev).mercatorY - my);
+            const double svx = node(next).mercatorX - node(prev).mercatorX;
+            const double svy = -(node(next).mercatorY - node(prev).mercatorY);
+            const double along = sx * tx + sy * ty, span = svx * tx + svy * ty;
+            const double t = std::abs(span) < 1e-6 ? 0.0 : std::clamp(-along / span, 0.0, 1.0);
             if (std::abs(along + span * t) < closest) {
                 closest = std::abs(along + span * t);
-                path.lateralOffsetMeters = ((y + t * vy) * dx - (x + t * vx) * dy) * g.cosScale;
+                path.lateralOffsetMeters =
+                    ((sx + t * svx) * (-ty) + (sy + t * svy) * tx) * g.cosScale;
             }
             prev = next;
         }
@@ -2686,6 +2741,24 @@ void buildPlannedSectionEdgesAndInterlocking(
                 edge.waypoints = traceSmoothedWaypoints(
                     trackNodes, g.filteredToOrig, pass2.finalDijk.parentState, stStart, stEnd,
                     stA.finalPos, stB.finalPos, plan, options.waypointSimplifyTolerancePx);
+                // 道岔位置可能越过信号场质心。仅裁掉场内使末段折返的路径点。
+                auto trimOvershoot = [&](const Point2D& start, const Point2D& center) {
+                    auto& pts = edge.waypoints;
+                    while (!pts.empty()) {
+                        const auto& p = pts.back();
+                        const auto& prev = pts.size() > 1 ? pts[pts.size() - 2] : start;
+                        const double dx = center.x - p.x, dy = center.y - p.y;
+                        if (std::hypot(dx, dy) > 325.0 * plan.effectivePixelsPerMeter ||
+                            dx * (p.x - prev.x) + dy * (p.y - prev.y) >= 0.0) break;
+                        pts.pop_back();
+                    }
+                };
+                if (stB.isSignalBox) trimOvershoot(stA.finalPos, stB.finalPos);
+                if (stA.isSignalBox) {
+                    std::reverse(edge.waypoints.begin(), edge.waypoints.end());
+                    trimOvershoot(stB.finalPos, stA.finalPos);
+                    std::reverse(edge.waypoints.begin(), edge.waypoints.end());
+                }
             }
 
             // 剪式交叉渡线/短喉被收敛时，保持为标准复线（cross.count >= 2 => 2，1 => 1）

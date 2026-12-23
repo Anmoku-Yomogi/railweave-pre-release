@@ -129,6 +129,113 @@ void buildMixedCorridorDoc(ProjectDocument& doc) {
         8 * 3600 + 120, 180);
 }
 
+void testRelatedTrains() {
+    ProjectDocument doc;
+    buildMixedCorridorDoc(doc);
+    auto& net = doc.railwayNetwork;
+    const auto axis = DiagramService::buildAxisFromLine(net, "line_main").value;
+    DiagramRenderOptions opts;
+    opts.checkHeadway = false;
+    opts.includeOtherParallelNets = true;
+    auto display = [&] { return DiagramService::buildDisplayData(doc, axis, opts); };
+    auto analyze = [&] { return DiagramService::analyzeRelatedTrains(doc, display(), "tr_fwd"); };
+    using Kind = TrainRelationKind;
+    auto data = display();
+    assert(DiagramService::analyzeRelatedTrains(doc, data, "").empty());
+    assert(DiagramService::analyzeRelatedTrains(doc, data, "missing").empty());
+    data.conflicts.push_back(data.conflicts.at(0));
+    auto result = DiagramService::analyzeRelatedTrains(doc, data, "tr_fwd");
+    assert(result.size() == 1 && result[0].primaryKind == Kind::Conflict);
+    assert(result[0].events.size() == 1 && result[0].events[0].locationName == "乙站 → 丙站");
+    assert(result[0].events[0].sectionId == "sec_BC_bi");
+    data.trainRuns.clear();
+    assert(DiagramService::analyzeRelatedTrains(doc, data, "tr_fwd").empty());
+
+    constexpr int64_t start = 8 * 3600;
+    const auto fwd = TraversalDirection::StartToEnd;
+    auto& reverse = doc.trains.at("tr_rev");
+    reverse = makeTimedTrain("tr_rev", "K102", "tt_exp", {"st_C", "st_B", "st_A"},
+        {"sec_BC_bi", "sec_BA_bwd"}, {TraversalDirection::EndToStart, fwd}, start, 180);
+    result = analyze();
+    assert(result.size() == 1 && result[0].primaryKind == Kind::NormalMeeting);
+    assert(result[0].events.size() == 1);
+    const auto meeting = result[0].events.front();
+    assert(meeting.stationId == "st_B" && meeting.sectionId == "sec_BC_bi");
+    assert(meeting.locationName == "乙站" && meeting.timeSeconds == start + 180 &&
+           meeting.reason == "单线正常交会");
+    reverse = makeTimedTrain("tr_rev", "K102", "tt_exp", {"st_C", "st_B"},
+        {"sec_BC_bi"}, {TraversalDirection::EndToStart}, start - 540, 180);
+    result = analyze();
+    assert(result.size() == 1 && result[0].events.at(0).timeSeconds == start + 240);
+    reverse.schedule.records.back().arrivalTime = ServiceTime{start - 361};
+    assert(analyze().empty());
+    reverse = makeTimedTrain("tr_rev", "K102", "tt_exp", {"st_B", "st_A"},
+        {"sec_BA_bwd"}, {fwd}, start + 210, 180);
+    assert(display().trainRuns.size() == 2 && analyze().empty());
+
+    doc.trains.erase("tr_rev");
+    auto fast = makeTimedTrain("fast", "K103", "tt_exp", {"st_A", "st_B", "st_C"},
+        {"sec_AB_fwd", "sec_BC_bi"}, {fwd, fwd}, start + 30, 180);
+    auto& pass = fast.schedule.records[1];
+    pass.stopType = StopType::Pass;
+    pass.departureTime = pass.arrivalTime;
+    fast.schedule.records.back().arrivalTime = ServiceTime{start + 390};
+    doc.trains[fast.id] = fast;
+    result = analyze();
+    assert(result.size() == 1 && result[0].primaryKind == Kind::Overtake);
+    const auto overtaking = result[0].events.at(0);
+    assert(overtaking.locationName == "乙站" && overtaking.timeSeconds == start + 210 &&
+           overtaking.reason == "站内待避越行");
+    SectionNet parallel;
+    parallel.id = "nimby_net_2";
+    parallel.name = "平行线";
+    assert(net.addSectionNet(parallel).success);
+    assert(net.addSection(makeSec("ab2", parallel.id, "st_A", "st_B", SectionDirection::ForwardOnly)).success);
+    assert(net.addSection(makeSec("bc2", parallel.id, "st_B", "st_C", SectionDirection::Bidirectional)).success);
+    doc.trains.at("fast").route.sectionIds = {"ab2", "bc2"};
+    assert(display().trainRuns.size() == 2 && analyze().empty());
+}
+
+void testConflictLevels() {
+    ProjectDocument doc;
+    buildMixedCorridorDoc(doc);
+    const auto axis = DiagramService::buildAxisFromLine(doc.railwayNetwork, "line_main").value;
+    DiagramRenderOptions opts;
+    opts.checkHeadway = false;
+    auto scan = [&] { return DiagramService::buildDisplayData(doc, axis, opts).conflicts; };
+    auto conflicts = scan();
+    assert(conflicts.size() == 1 && conflicts.front().reason == "同一物理区间对向占用冲突");
+    doc.trains.erase("tr_rev");
+    auto& next = doc.trains["next"];
+    next = makeTimedTrain("next", "K103", "tt_exp", {"st_A", "st_B", "st_C"},
+                          {"sec_AB_fwd", "sec_BC_bi"},
+                          {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd},
+                          8 * 3600 + 30, 180);
+    auto& middle = next.schedule.records[1];
+    middle.platform = doc.trains.at("tr_fwd").schedule.records[1].platform = "1";
+    assert(scan().empty());
+    opts.checkPlatformOverlap = true;
+    conflicts = scan();
+    assert(conflicts.size() == 1 && conflicts[0].isStationConflict && conflicts[0].hopIndex == 1);
+    opts.checkPlatformOverlap = false;
+    opts.checkHeadway = true;
+    opts.safetyHeadwaySeconds = 31;
+    conflicts = scan();
+    assert(conflicts.size() == 2);
+    for (const auto& c : conflicts)
+        assert(!c.isStationConflict && c.reason == "同向追踪间隔不足");
+    opts.safetyHeadwaySeconds = 30;
+    assert(scan().empty());
+    middle.arrivalTime->seconds -= 10;
+    conflicts = scan();
+    assert(conflicts.size() == 1 && conflicts[0].hopIndex == 0 && conflicts[0].reason == "同向追踪间隔不足");
+    opts.checkHeadway = false;
+    middle.arrivalTime->seconds -= 30;
+    conflicts = scan();
+    assert(conflicts.size() == 1 && conflicts[0].reason == "同一物理区间非法越行");
+    assert(conflicts[0].startSeconds <= conflicts[0].endSeconds);
+}
+
 void testAxisModesAndOppositeTrackRule() {
     ProjectDocument doc;
     buildMixedCorridorDoc(doc);
@@ -782,6 +889,8 @@ void testParallelNetsSymmetryAndInvert() {
 }  // namespace
 
 int main() {
+    testRelatedTrains();
+    testConflictLevels();
     testAxisModesAndOppositeTrackRule();
     testPerStationCustomScheduling();
     testDiagramExcludesTemplateOnlyTrains();

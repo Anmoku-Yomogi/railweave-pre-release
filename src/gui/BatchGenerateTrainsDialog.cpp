@@ -70,7 +70,9 @@ BatchGenerateTrainsDialog::BatchGenerateTrainsDialog(QtSessionBridge* bridge,
 }
 
 void BatchGenerateTrainsDialog::buildUi() {
-    setWindowTitle(QStringLiteral("按时段批量生成子车次"));
+    const bool showTemplateUi = isTemplateTrainManualUiEnabled();
+    setWindowTitle(showTemplateUi ? QStringLiteral("按时段批量生成子车次")
+                                  : QStringLiteral("按时段批量生成独立车次"));
     setMinimumWidth(480);
 
     auto* root = new QVBoxLayout(this);
@@ -108,7 +110,7 @@ void BatchGenerateTrainsDialog::buildUi() {
     intervalRow->addWidget(intervalSecSpin_);
     intervalRow->addStretch(1);
 
-    baseForm->addRow(QStringLiteral("基底列车:"), baseTrainCombo_);
+    baseForm->addRow(showTemplateUi ? QStringLiteral("基底列车:") : QStringLiteral("参考列车:"), baseTrainCombo_);
     baseForm->addRow(QStringLiteral("起始发车时刻:"), startRow);
     baseForm->addRow(QStringLiteral("结束发车时刻:"), endTimeEdit_);
     baseForm->addRow(QStringLiteral("发车间隔:"), intervalRow);
@@ -164,9 +166,8 @@ void BatchGenerateTrainsDialog::buildUi() {
 
     root->addWidget(modeGroupBox);
 
-    const bool showTemplateUi = isTemplateTrainManualUiEnabled();
-    auto* optGroup = new QGroupBox(
-        showTemplateUi ? QStringLiteral("模板与联动选项") : QStringLiteral("联动选项"), this);
+    auto* optGroup = new QGroupBox(QStringLiteral("模板与联动选项"), this);
+    optGroup->setVisible(showTemplateUi);
     auto* optLayout = new QVBoxLayout(optGroup);
     optLayout->setSpacing(4);
     markBaseTemplateCheck_ = new QCheckBox(
@@ -177,7 +178,8 @@ void BatchGenerateTrainsDialog::buildUi() {
     }
     syncChildrenCheck_ = new QCheckBox(
         QStringLiteral("随基底停站变动同步"), optGroup);
-    syncChildrenCheck_->setChecked(true);
+    syncChildrenCheck_->setVisible(showTemplateUi);
+    syncChildrenCheck_->setChecked(showTemplateUi);
     optLayout->addWidget(markBaseTemplateCheck_);
     optLayout->addWidget(syncChildrenCheck_);
     root->addWidget(optGroup);
@@ -248,7 +250,7 @@ void BatchGenerateTrainsDialog::populateBaseTrains(const core::TrainID& preferre
     trains.reserve(doc.trains.size());
     for (const auto& [tid, tr] : doc.trains) {
         (void)tid;
-        trains.push_back(&tr);
+        if (!tr.isTemplateOnly || isTemplateTrainManualUiEnabled()) trains.push_back(&tr);
     }
     std::sort(trains.begin(), trains.end(),
               [](const core::Train* a, const core::Train* b) {
@@ -552,7 +554,8 @@ void BatchGenerateTrainsDialog::updatePreview() {
 
     previewSummaryLabel_->setStyleSheet(QStringLiteral("font-weight: bold; color: #0F172A;"));
     previewSummaryLabel_->setText(
-        QStringLiteral("预计生成 %1 趟子车次").arg(timeSlots.size()));
+        (isTemplateTrainManualUiEnabled() ? QStringLiteral("预计生成 %1 趟子车次")
+                                          : QStringLiteral("预计生成 %1 趟独立完整车次")).arg(timeSlots.size()));
 
     QStringList sampleTexts;
     const std::size_t showCount = std::min<std::size_t>(timeSlots.size(), 8);
@@ -641,7 +644,8 @@ void BatchGenerateTrainsDialog::onAcceptClicked() {
         customStartSeqSpin_->value(),
         seqStepSpin_->value(),
         markBaseTemplate,
-        syncChildrenCheck_->isChecked());
+        syncChildrenCheck_->isChecked(),
+        isTemplateTrainManualUiEnabled());
     if (!cmdRes.success) {
         QMessageBox::warning(this, QStringLiteral("批量生成失败"),
                              QtSessionBridge::toQString(cmdRes.errorMessage));

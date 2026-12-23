@@ -7,18 +7,23 @@
 #include "logic/TimeUtils.h"
 #include "logic/TimetableService.h"
 
+#include <QAbstractItemView>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QFont>
 #include <QFontMetricsF>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMenu>
 #include <QMetaMethod>
+#include <QSignalBlocker>
 #include <QMouseEvent>
 #include <QPaintEvent>
 #include <QPainter>
 #include <QResizeEvent>
 #include <QScrollArea>
+#include <QScrollBar>
+#include <QPushButton>
 #include <QToolButton>
 #include <QToolTip>
 #include <QVBoxLayout>
@@ -179,6 +184,9 @@ QString JapaneseStationTimetableWidget::buildCellTooltip(const StationTimetableC
     lines << QStringLiteral("车次: %1 (%2)").arg(cell.trainNumber, cell.typeShortName);
     if (!cell.directionLabel.isEmpty()) {
         lines << QStringLiteral("方向: %1").arg(cell.directionLabel);
+    }
+    if (!cell.corridorLabel.isEmpty()) {
+        lines << QStringLiteral("进路: %1").arg(cell.corridorLabel);
     }
     if (!cell.arrivalText.isEmpty()) {
         lines << QStringLiteral("到达: %1").arg(cell.arrivalText);
@@ -390,9 +398,9 @@ void StationTimetablePage::buildUi() {
     root->setContentsMargins(6, 6, 6, 6);
     root->setSpacing(6);
 
-    auto* filterRow1 = new QHBoxLayout();
-    filterRow1->setSpacing(4);
-    auto* stLabel = new QLabel(QStringLiteral("车站:"), this);
+    filterLayout_ = new QVBoxLayout();
+    root->addLayout(filterLayout_);
+    stationLabel_ = new QLabel(QStringLiteral("车站:"), this);
     stationCombo_ = new QComboBox(this);
     stationCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     stationCombo_->setMinimumContentsLength(6);
@@ -400,26 +408,60 @@ void StationTimetablePage::buildUi() {
     stationPickBtn_ = new QToolButton(this);
     stationPickBtn_->setText(QStringLiteral("筛选"));
     stationPickBtn_->setToolTip(QStringLiteral("按关键字/线路/规模筛选车站"));
-    filterRow1->addWidget(stLabel);
-    filterRow1->addWidget(stationCombo_, 1);
-    filterRow1->addWidget(stationPickBtn_);
-    root->addLayout(filterRow1);
-
-    auto* filterRow2 = new QHBoxLayout();
-    filterRow2->setSpacing(4);
-    dirFilterCombo_ = new QComboBox(this);
-    dirFilterCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    dirFilterCombo_->setMinimumContentsLength(4);
+    lineFilterCombo_ = new QComboBox(this);
+    lineFilterCombo_->setObjectName("stationLineFilterCombo");
+    lineFilterCombo_->setToolTip(QStringLiteral("按经过本站的逻辑线路及上下行方向筛选车次"));
+    lineFilterCombo_->setMaximumWidth(210);
+    lineFilterCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    lineFilterCombo_->setMinimumContentsLength(6);
+    lineFilterCombo_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    lineFilterCombo_->view()->setTextElideMode(Qt::ElideNone);
+    connect(lineFilterCombo_, &QComboBox::currentIndexChanged, this, &StationTimetablePage::onFilterChanged);
+    corridorFilterBtn_ = new QToolButton(this);
+    corridorFilterBtn_->setObjectName("stationCorridorFilterBtn");
+    corridorFilterBtn_->setPopupMode(QToolButton::InstantPopup);
+    corridorFilterBtn_->setMaximumWidth(175);
+    corridorFilterBtn_->setMinimumWidth(96);
+    corridorFilterBtn_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    corridorFilterBtn_->setText(QStringLiteral("全部进路"));
+    corridorFilterMenu_ = new QMenu(corridorFilterBtn_);
+    corridorFilterMenu_->setObjectName("stationCorridorFilterMenu");
+    corridorFilterMenu_->installEventFilter(this);
+    corridorFilterBtn_->setMenu(corridorFilterMenu_);
+    auto* selectAll = corridorFilterMenu_->addAction(QStringLiteral("全选"));
+    selectAll->setObjectName("corridorSelectAllAction");
+    connect(selectAll, &QAction::triggered, this, [this] {
+        setSelectedCorridorKeys(availableCorridorKeys());
+    });
+    auto* clearAll = corridorFilterMenu_->addAction(QStringLiteral("清空"));
+    clearAll->setObjectName("corridorClearAllAction");
+    connect(clearAll, &QAction::triggered, this, [this] { setSelectedCorridorKeys({}); });
+    corridorFilterMenu_->addSeparator();
     typeFilterCombo_ = new QComboBox(this);
     typeFilterCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     typeFilterCombo_->setMinimumContentsLength(4);
+    typeFilterCombo_->setMaximumWidth(140);
+    typeFilterCombo_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     showPassCheck_ = new QCheckBox(QStringLiteral("含通过"), this);
     showPassCheck_->setToolTip(QStringLiteral("勾选后同时显示仅通过不停车的车次"));
     showPassCheck_->setChecked(false);
-    filterRow2->addWidget(dirFilterCombo_, 1);
-    filterRow2->addWidget(typeFilterCombo_, 1);
-    filterRow2->addWidget(showPassCheck_);
-    root->addLayout(filterRow2);
+    hideTerminalCheck_ = new QCheckBox(QStringLiteral("不显示终着"), this);
+    hideTerminalCheck_->setObjectName("stationHideTerminalCheck");
+    hideTerminalCheck_->setToolTip(QStringLiteral("勾选后隐藏在本站终到的车次"));
+    periodFilterCombo_ = new QComboBox(this);
+    periodFilterCombo_->setMaximumWidth(145);
+    periodFilterCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    periodFilterCombo_->setMinimumContentsLength(4);
+    periodFilterCombo_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    periodFilterCombo_->setObjectName("stationPeriodFilter");
+    periodFilterCombo_->addItems({"全部时段", "早高峰 (06-09)", "白天 (09-17)", "晚高峰 (17-20)", "夜间 (20-06)"});
+    fullscreenBtn_ = new QPushButton(this);
+    fullscreenBtn_->setObjectName("stationFullscreenBtn");
+    setFullscreenMode(false);
+    connect(periodFilterCombo_, &QComboBox::currentIndexChanged, this, &StationTimetablePage::onFilterChanged);
+    connect(fullscreenBtn_, &QPushButton::clicked, this, [this] {
+        emit fullscreenToggleRequested(!fullscreenMode_);
+    });
 
     connect(stationCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
             this, &StationTimetablePage::onFilterChanged);
@@ -437,7 +479,7 @@ void StationTimetablePage::buildUi() {
             }
         }
     });
-    connect(dirFilterCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
+    connect(hideTerminalCheck_, &QCheckBox::toggled,
             this, &StationTimetablePage::onFilterChanged);
     connect(typeFilterCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
             this, &StationTimetablePage::onFilterChanged);
@@ -457,8 +499,118 @@ void StationTimetablePage::buildUi() {
     root->addWidget(scrollArea_, 1);
 }
 
+void StationTimetablePage::updateFilterLayout() {
+    const bool wide = fullscreenMode_ || width() >= 820;
+    if (filterLayout_->count() && wide == wideFilterLayout_) return;
+    wideFilterLayout_ = wide;
+    // Removing the row layouts leaves their widgets owned by this page.
+    while (filterLayout_->count()) delete filterLayout_->takeAt(0);
+    auto addRow = [this] {
+        auto* row = new QHBoxLayout();
+        row->setSpacing(4);
+        filterLayout_->addLayout(row);
+        return row;
+    };
+    auto* station = addRow();
+    stationCombo_->setMaximumWidth(wide ? 300 : QWIDGETSIZE_MAX);
+    station->addWidget(stationLabel_);
+    station->addWidget(stationCombo_, wide ? 0 : 1);
+    station->addWidget(stationPickBtn_);
+    if (wide) {
+        station->addStretch(1);
+        station->addWidget(fullscreenBtn_);
+    }
+    auto* filters = addRow();
+    filters->addWidget(lineFilterCombo_, wide ? 0 : 1);
+    filters->addWidget(corridorFilterBtn_, wide ? 0 : 1);
+    if (!wide) filters = addRow();
+    filters->addWidget(typeFilterCombo_, wide ? 0 : 1);
+    filters->addWidget(periodFilterCombo_, wide ? 0 : 1);
+    if (!wide) filters = addRow();
+    filters->addWidget(showPassCheck_);
+    filters->addWidget(hideTerminalCheck_);
+    filters->addStretch(1);
+    if (!wide) filters->addWidget(fullscreenBtn_);
+}
+
+bool StationTimetablePage::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == corridorFilterMenu_ && event->type() == QEvent::MouseButtonRelease) {
+        auto* mouse = static_cast<QMouseEvent*>(event);
+        auto* action = corridorFilterMenu_->actionAt(mouse->position().toPoint());
+        if (mouse->button() == Qt::LeftButton && action && action->isCheckable()) {
+            action->trigger();
+            return true;
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+QStringList StationTimetablePage::availableCorridorKeys() const {
+    QStringList keys;
+    for (auto* action : corridorFilterMenu_->actions()) {
+        if (action->isCheckable()) keys << action->data().toString();
+    }
+    return keys;
+}
+
+QStringList StationTimetablePage::selectedCorridorKeys() const {
+    return QStringList(selectedCorridorKeys_.begin(), selectedCorridorKeys_.end());
+}
+
+void StationTimetablePage::setSelectedCorridorKeys(const QStringList& keys) {
+    selectedCorridorKeys_ = std::set<QString>(keys.begin(), keys.end());
+    onFilterChanged();
+}
+
+void StationTimetablePage::updateCorridorMenu(const QList<QPair<QString, QString>>& options) {
+    // Reuse unchanged actions so a toggle never destroys its own sender.
+    QList<QAction*> actions;
+    for (auto* action : corridorFilterMenu_->actions()) {
+        if (action->isCheckable()) actions << action;
+    }
+    while (actions.size() > options.size()) {
+        auto* action = actions.takeLast();
+        corridorFilterMenu_->removeAction(action);
+        action->deleteLater();
+    }
+    std::set<QString> valid;
+    QStringList selectedLabels;
+    for (qsizetype i = 0; i < options.size(); ++i) {
+        const auto& [key, label] = options[i];
+        if (i == actions.size()) {
+            auto* action = corridorFilterMenu_->addAction(label);
+            action->setCheckable(true);
+            connect(action, &QAction::toggled, this, [this, action](bool checked) {
+                const auto key = action->data().toString();
+                if (checked) selectedCorridorKeys_.insert(key);
+                else selectedCorridorKeys_.erase(key);
+                onFilterChanged();
+            });
+            actions << action;
+        }
+        auto* action = actions[i];
+        action->setData(key);
+        action->setText(label);
+        const bool checked = selectedCorridorKeys_.count(key) != 0;
+        if (checked) {
+            valid.insert(key);
+            selectedLabels << label;
+        }
+        if (action->isChecked() != checked) {
+            const QSignalBlocker blocker(action);
+            action->setChecked(checked);
+        }
+    }
+    selectedCorridorKeys_.swap(valid);
+    const auto count = selectedCorridorKeys_.size();
+    corridorFilterBtn_->setText(!count || count == static_cast<std::size_t>(options.size())
+        ? QStringLiteral("全部进路") : count == 1 ? selectedLabels.first() : QStringLiteral("已选 %1 条进路").arg(count));
+    corridorFilterBtn_->setToolTip(count ? selectedLabels.join('\n') : corridorFilterBtn_->text());
+}
+
 void StationTimetablePage::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
+    updateFilterLayout();
     if (scrollArea_ && timetableWidget_) {
         timetableWidget_->setMinViewportWidth(scrollArea_->viewport()->width());
     }
@@ -469,6 +621,7 @@ void StationTimetablePage::onDataChanged(const std::vector<core::DataChangedEven
         if (ev.entity == core::DataChangedEvent::EntityType::Train ||
             ev.entity == core::DataChangedEvent::EntityType::Schedule ||
             ev.entity == core::DataChangedEvent::EntityType::TrainType ||
+            ev.entity == core::DataChangedEvent::EntityType::Line ||
             ev.entity == core::DataChangedEvent::EntityType::Station) {
             refresh();
             return;
@@ -486,7 +639,6 @@ void StationTimetablePage::onFilterChanged() {
 
 void StationTimetablePage::populateStationAndFilters(const core::ProjectDocument& doc) {
     const QString prevStation = stationCombo_->currentData().toString();
-    const QString prevDir = dirFilterCombo_->currentData().toString();
     const QString prevType = typeFilterCombo_->currentData().toString();
 
     stationCombo_->clear();
@@ -516,22 +668,6 @@ void StationTimetablePage::populateStationAndFilters(const core::ProjectDocument
         stationCombo_->setCurrentIndex(0);
     }
 
-    std::set<std::string> dirs;
-    for (const auto& [tid, tr] : doc.trains) {
-        (void)tid;
-        if (!tr.directionLabel.empty()) {
-            dirs.insert(tr.directionLabel);
-        }
-    }
-    dirFilterCombo_->clear();
-    dirFilterCombo_->addItem(QStringLiteral("全部方向"), QString());
-    for (const auto& d : dirs) {
-        const QString dq = QtSessionBridge::toQString(d);
-        dirFilterCombo_->addItem(dq, dq);
-    }
-    const int dirIdx = dirFilterCombo_->findData(prevDir);
-    dirFilterCombo_->setCurrentIndex(dirIdx >= 0 ? dirIdx : 0);
-
     typeFilterCombo_->clear();
     typeFilterCombo_->addItem(QStringLiteral("全部种别"), QString());
     std::vector<const core::TrainType*> types;
@@ -549,6 +685,61 @@ void StationTimetablePage::populateStationAndFilters(const core::ProjectDocument
     typeFilterCombo_->setCurrentIndex(typeIdx >= 0 ? typeIdx : 0);
 }
 
+void StationTimetablePage::updateLineFilterOptions(const core::ProjectDocument& doc,
+                                                   const QString& selection) {
+    const QSignalBlocker blocker(lineFilterCombo_);
+    lineFilterCombo_->clear();
+    lineNeighbors_.clear();
+    lineFilterCombo_->addItem(QStringLiteral("全部线路"), QString());
+    const auto stId = selectedStationId();
+    const auto& network = doc.railwayNetwork;
+    std::vector<const core::Line*> lines;
+    for (const auto& [id, line] : network.lines()) {
+        const auto& ids = line.stationIds;
+        if (!stId.empty() && std::find(ids.begin(), ids.end(), stId) != ids.end())
+            lines.push_back(&line);
+    }
+    std::sort(lines.begin(), lines.end(), [](const auto* a, const auto* b) {
+        return a->name == b->name ? a->id < b->id : a->name < b->name;
+    });
+    auto stationName = [&](const core::StationID& id) {
+        const auto* st = network.getStation(id);
+        return QtSessionBridge::toQString(st ? st->name : id);
+    };
+    for (const auto* line : lines) {
+        std::vector<core::StationID> ids;
+        for (const auto& id : line->stationIds) {
+            const auto* st = network.getStation(id);
+            if (!st || !st->isSignalBox()) ids.push_back(id);
+        }
+        const auto key = QtSessionBridge::toQString(line->id);
+        const auto name = QtSessionBridge::toQString(line->name);
+        auto& neighbors = lineNeighbors_[key];
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (ids[i] != stId) continue;
+            if (i) neighbors.prev.insert(ids[i - 1]);
+            if (i + 1 < ids.size()) neighbors.next.insert(ids[i + 1]);
+        }
+        lineFilterCombo_->addItem(QStringLiteral("%1（双向）").arg(name), key + "|both");
+        if (neighbors.prev.empty() && neighbors.next.empty()) continue;
+        const auto start = stationName(ids.front());
+        const auto end = stationName(ids.back());
+        lineFilterCombo_->addItem(start == end ? QStringLiteral("  %1 · 正向").arg(name)
+                                               : QStringLiteral("  %1 · 往%2方向").arg(name, end),
+                                  key + "|fwd");
+        lineFilterCombo_->addItem(start == end ? QStringLiteral("  %1 · 反向").arg(name)
+                                               : QStringLiteral("  %1 · 往%2方向").arg(name, start),
+                                  key + "|rev");
+    }
+    auto* view = lineFilterCombo_->view();
+    const auto metrics = view->fontMetrics();
+    int longest = 0;
+    for (int i = 0; i < lineFilterCombo_->count(); ++i)
+        longest = std::max(longest, metrics.horizontalAdvance(lineFilterCombo_->itemText(i)));
+    view->setMinimumWidth(longest + 48);
+    lineFilterCombo_->setCurrentIndex(std::max(0, lineFilterCombo_->findData(selection)));
+}
+
 void StationTimetablePage::populateTable(const core::ProjectDocument& doc) {
     if (!timetableWidget_) {
         return;
@@ -558,42 +749,94 @@ void StationTimetablePage::populateTable(const core::ProjectDocument& doc) {
     }
 
     const QString stIdQ = stationCombo_->currentData().toString();
+    const core::StationID stId = QtSessionBridge::fromQString(stIdQ);
+    if (lastCorridorStationId_ != stId) {
+        updateLineFilterOptions(doc, {});
+        selectedCorridorKeys_.clear();
+        lastCorridorStationId_ = stId;
+    }
     if (stIdQ.isEmpty()) {
+        updateCorridorMenu({});
         timetableWidget_->setTimetableData(QStringLiteral("车站时刻表"), {});
         return;
     }
 
-    const core::StationID stId = QtSessionBridge::fromQString(stIdQ);
     const core::Station* station = doc.railwayNetwork.getStation(stId);
     const QString stationName = station ? QtSessionBridge::toQString(station->name) : stIdQ;
 
-    const QString filterDir = dirFilterCombo_->currentData().toString();
     const QString filterTypeId = typeFilterCombo_->currentData().toString();
-    const bool includePass = showPassCheck_ && showPassCheck_->isChecked();
+    const auto allEntries = logic::StationTimetableService::queryStation(doc, stId);
+    struct Row {
+        const logic::StationTimetableEntry* entry;
+        QString key;
+    };
+    std::vector<Row> rows;
+    std::map<QString, QString> labels;
+    for (const auto& e : allEntries) {
+        if (e.stopType == core::StopType::None ||
+            (e.stopType == core::StopType::Pass && !showPassCheck_->isChecked())) continue;
+        const bool isTerminalArrival = !e.departureTime && e.stopType == core::StopType::Stop && e.arrivalTime;
+        if ((!e.departureTime && !isTerminalArrival) ||
+            (hideTerminalCheck_->isChecked() && isTerminalArrival)) continue;
 
-    QStringList headerParts{stationName};
-    if (!filterDir.isEmpty()) {
-        headerParts << filterDir;
+        const QString key = QStringLiteral("%1->%2").arg(QtSessionBridge::toQString(e.prevStationId),
+                                                        QtSessionBridge::toQString(e.nextStationId));
+        rows.push_back({&e, key});
+        if (labels.count(key)) continue;
+        const auto prev = QtSessionBridge::toQString(e.prevStationName);
+        const auto next = QtSessionBridge::toQString(e.nextStationName);
+        if (e.prevStationId.empty()) {
+            labels[key] = e.nextStationId.empty() ? QStringLiteral("本站始发终着")
+                                                  : QStringLiteral("始发 → %1").arg(next);
+        } else if (e.nextStationId.empty()) {
+            labels[key] = QStringLiteral("%1 → 终着").arg(prev);
+        } else {
+            labels[key] = QStringLiteral("%1 → %2").arg(prev, next);
+            if (e.prevStationId == e.nextStationId) labels[key] += QStringLiteral(" (折返)");
+        }
     }
+    QList<QPair<QString, QString>> options;
+    for (const auto& [key, label] : labels) options.append(qMakePair(key, label));
+    auto group = [](const QString& key) {
+        return key.startsWith("->") ? 1 : key.endsWith("->") ? 2 : 0;
+    };
+    std::stable_sort(options.begin(), options.end(), [&](const auto& a, const auto& b) {
+        const int ga = group(a.first), gb = group(b.first);
+        return ga != gb ? ga < gb : a.second < b.second;
+    });
+    updateCorridorMenu(options);
+    const auto count = selectedCorridorKeys_.size();
+    const bool restrictCorridors = count > 0 && count < labels.size();
+    QStringList headerParts{stationName};
+    const auto lineData = lineFilterCombo_->currentData().toString();
+    const auto separator = lineData.lastIndexOf('|');
+    const auto mode = lineData.mid(separator + 1);
+    const auto line = lineNeighbors_.find(lineData.left(separator));
+    if (!lineData.isEmpty()) headerParts << lineFilterCombo_->currentText().trimmed();
+    if (count == 1) headerParts << labels.at(*selectedCorridorKeys_.begin());
+    else if (restrictCorridors) headerParts << QStringLiteral("已选%1条进路").arg(count);
     if (!filterTypeId.isEmpty()) {
         headerParts << typeFilterCombo_->currentText();
     }
+    const int period = periodFilterCombo_->currentIndex();
+    if (period > 0) headerParts << periodFilterCombo_->currentText();
     headerParts << QStringLiteral("时刻表");
     const QString headerTitle = headerParts.join(QLatin1Char(' '));
 
-    const auto allEntries = logic::StationTimetableService::queryStation(doc, stId);
     std::vector<StationTimetableCell> cells;
-    cells.reserve(allEntries.size());
-
-    for (const auto& e : allEntries) {
-        if (e.stopType == core::StopType::None) {
-            continue;
-        }
-        if (e.stopType == core::StopType::Pass && !includePass) {
-            continue;
-        }
-        if (!filterDir.isEmpty() && QtSessionBridge::toQString(e.directionLabel) != filterDir) {
-            continue;
+    cells.reserve(rows.size());
+    for (const auto& row : rows) {
+        if (restrictCorridors && !selectedCorridorKeys_.count(row.key)) continue;
+        const auto& e = *row.entry;
+        if (line != lineNeighbors_.end()) {
+            // Reverse travel swaps the two neighbor sets. Only arrivals without
+            // a following station use the incoming side of the line.
+            const auto& neighbors = line->second;
+            const bool arrival = e.nextStationId.empty();
+            const auto& id = arrival ? e.prevStationId : e.nextStationId;
+            const bool fwd = (arrival ? neighbors.prev : neighbors.next).count(id);
+            const bool rev = (arrival ? neighbors.next : neighbors.prev).count(id);
+            if (id.empty() || !(mode == "fwd" ? fwd : mode == "rev" ? rev : fwd || rev)) continue;
         }
         auto trIt = doc.trains.find(e.trainId);
         if (!filterTypeId.isEmpty()) {
@@ -603,15 +846,11 @@ void StationTimetablePage::populateTable(const core::ProjectDocument& doc) {
             }
         }
 
-        std::optional<core::ServiceTime> dispTime = e.departureTime;
-        bool isTerminalArrival = false;
-        if (!dispTime.has_value() && e.stopType == core::StopType::Stop && e.arrivalTime.has_value()) {
-            dispTime = e.arrivalTime;
-            isTerminalArrival = true;
-        }
-        if (!dispTime.has_value()) {
-            continue;
-        }
+        const bool isTerminalArrival = !e.departureTime;
+        const auto& dispTime = isTerminalArrival ? e.arrivalTime : e.departureTime;
+        const int hour = ((dispTime->seconds % 86400 + 86400) % 86400) / 3600;
+        const int bucket = hour < 6 || hour >= 20 ? 4 : hour < 9 ? 1 : hour < 17 ? 2 : 3;
+        if (period && period != bucket) continue;
 
         StationTimetableCell cell;
         cell.trainId = QtSessionBridge::toQString(e.trainId);
@@ -648,6 +887,7 @@ void StationTimetablePage::populateTable(const core::ProjectDocument& doc) {
         }
         cell.destinationName = destName;
         cell.directionLabel = QtSessionBridge::toQString(e.directionLabel);
+        cell.corridorLabel = labels.at(row.key);
         cell.platform = QtSessionBridge::toQString(e.platform);
         cell.arrivalText = e.arrivalTime.has_value() ? formatServiceTimeOpt(e.arrivalTime) : QString();
         cell.departureText =
@@ -682,7 +922,40 @@ void StationTimetablePage::refresh() {
     ScopedBoolGuard guard(populating_);
     const auto& doc = bridge_->document();
     populateStationAndFilters(doc);
+    if (lastCorridorStationId_ == selectedStationId())
+        updateLineFilterOptions(doc, lineFilterCombo_->currentData().toString());
     populateTable(doc);
+}
+
+void StationTimetablePage::setFullscreenMode(bool fullscreen) {
+    fullscreenMode_ = fullscreen;
+    updateFilterLayout();
+    fullscreenBtn_->setText(fullscreen ? QStringLiteral("退出全屏 (Esc)") : QStringLiteral("全屏查看"));
+    fullscreenBtn_->setStyleSheet(fullscreen ? QStringLiteral(
+        "QPushButton { background: #1D4ED8; color: white; padding: 5px 10px; border-radius: 4px; }") : QString());
+}
+
+StationTimetablePage::StationViewState StationTimetablePage::viewState() const {
+    return {selectedStationId(), lineFilterCombo_->currentData().toString(), selectedCorridorKeys(),
+            typeFilterCombo_->currentData().toString(), periodFilterCombo_->currentIndex(),
+            showPassCheck_->isChecked(), hideTerminalCheck_->isChecked(), scrollArea_->horizontalScrollBar()->value(),
+            scrollArea_->verticalScrollBar()->value()};
+}
+
+void StationTimetablePage::restoreViewState(const StationViewState& state) {
+    if (!bridge_) return;
+    ScopedBoolGuard guard(populating_);
+    stationCombo_->setCurrentIndex(stationCombo_->findData(QtSessionBridge::toQString(state.stationId)));
+    typeFilterCombo_->setCurrentIndex(std::max(0, typeFilterCombo_->findData(state.typeData)));
+    periodFilterCombo_->setCurrentIndex(state.periodIndex);
+    showPassCheck_->setChecked(state.showPass);
+    hideTerminalCheck_->setChecked(state.hideTerminal);
+    lastCorridorStationId_ = selectedStationId();
+    updateLineFilterOptions(bridge_->document(), state.lineData);
+    setSelectedCorridorKeys(state.selectedCorridors);
+    populateTable(bridge_->document());
+    scrollArea_->horizontalScrollBar()->setValue(state.scrollX);
+    scrollArea_->verticalScrollBar()->setValue(state.scrollY);
 }
 
 void StationTimetablePage::selectStation(const core::StationID& stationId) {

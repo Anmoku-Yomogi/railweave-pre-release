@@ -9,6 +9,8 @@
 #include <unordered_set>
 #include <vector>
 
+class QAction;
+class QMenu;
 class QCheckBox;
 class QComboBox;
 class QLineEdit;
@@ -34,7 +36,7 @@ public:
     QCheckBox* groupByTypeCheck() const { return groupByTypeCheck_; }
     QCheckBox* foldDerivedCheck() const { return foldDerivedCheck_; }
     QToolButton* filterMenuButton() const { return filterMenuBtn_; }
-    QPushButton* batchRenumberButton() const { return batchRenumberBtn_; }
+    QAction* batchRenumberAction() const { return batchRenumberAction_; }
     const TrainFilterCriteria& filterCriteria() const { return filterCriteria_; }
     void setFilterCriteria(const TrainFilterCriteria& criteria);
 
@@ -86,20 +88,22 @@ private:
     QComboBox* statusFilterCombo_ = nullptr;
     QCheckBox* groupByTypeCheck_ = nullptr;
     QCheckBox* foldDerivedCheck_ = nullptr;
-    QPushButton* expandAllBtn_ = nullptr;
-    QPushButton* collapseSubTypesBtn_ = nullptr;
-    QPushButton* collapseAllBtn_ = nullptr;
+    QToolButton* viewMenuBtn_ = nullptr;
     QTreeWidget* tree_ = nullptr;
 
     QPushButton* newBtn_ = nullptr;
-    QPushButton* editBtn_ = nullptr;
-    QPushButton* routeBtn_ = nullptr;
-    QPushButton* timetableBtn_ = nullptr;
-    QPushButton* dupBtn_ = nullptr;
     QPushButton* batchGenBtn_ = nullptr;
-    QPushButton* revDupBtn_ = nullptr;
-    QPushButton* rangeMgrBtn_ = nullptr;
-    QPushButton* batchRenumberBtn_ = nullptr;
+    QToolButton* moreBtn_ = nullptr;
+    QMenu* moreMenu_ = nullptr;
+    QAction* dupAction_ = nullptr;
+    QAction* revDupAction_ = nullptr;
+    QAction* rangeMgrAction_ = nullptr;
+    QAction* batchRenumberAction_ = nullptr;
+    QAction* timetableAction_ = nullptr;
+    QAction* routeAction_ = nullptr;
+    QAction* editAction_ = nullptr;
+    QAction* batchGenAction_ = nullptr;
+    QAction* deleteAction_ = nullptr;
     QPushButton* deleteBtn_ = nullptr;
 };
 

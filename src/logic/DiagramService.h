@@ -12,6 +12,24 @@
 
 namespace railweave::logic {
 
+enum class TrainRelationKind { Conflict, NormalMeeting, Overtake };
+
+struct TrainRelationEvent {
+    core::TrainID relatedTrainId;
+    TrainRelationKind kind = TrainRelationKind::NormalMeeting;
+    std::string locationName;
+    int64_t timeSeconds = 0;
+    std::string reason;
+    core::StationID stationId;
+    core::SectionID sectionId;
+};
+
+struct TrainRelationSummary {
+    core::TrainID relatedTrainId;
+    TrainRelationKind primaryKind = TrainRelationKind::NormalMeeting;
+    std::vector<TrainRelationEvent> events;
+};
+
 /// 运行图展示轴构建模式。
 enum class DiagramAxisMode {
     ByLine,
@@ -41,6 +59,9 @@ struct DiagramRenderOptions {
     core::ServiceTime timeStart{0};
     core::ServiceTime timeEnd{86400};
     std::unordered_set<core::TrainTypeID> hiddenTrainTypes;
+    bool checkHeadway = true;
+    int64_t safetyHeadwaySeconds = 0;
+    bool checkPlatformOverlap = false;
 };
 
 /// 运行图纵轴单站展示元数据。
@@ -106,6 +127,7 @@ struct DiagramConflict {
     int64_t startSeconds = 0;
     int64_t endSeconds = 0;
     std::string reason;
+    bool isStationConflict = false;
 };
 
 /// 与当前运行图纵轴严格对齐的时刻表矩阵单元格。
@@ -185,6 +207,10 @@ struct TrainSchedulePlan {
 /// 运行图纵轴构建、轨道投影与自定义单站排图服务（纯 C++17，无 Qt 依赖）。
 class DiagramService {
 public:
+    static std::vector<TrainRelationSummary> analyzeRelatedTrains(
+        const core::ProjectDocument& doc, const DiagramDisplayData& displayData,
+        const core::TrainID& targetTrainId);
+
     /// 按逻辑线路构建运行图纵轴。
     static core::OperationResult<DiagramAxis> buildAxisFromLine(
         const core::RailwayNetwork& net,

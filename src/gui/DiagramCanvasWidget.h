@@ -5,6 +5,9 @@
 #include "logic/DiagramService.h"
 #include "logic/TimeUtils.h"
 
+#include <QColor>
+#include <optional>
+#include <vector>
 #include <QImage>
 #include <QString>
 #include <QWidget>
@@ -17,12 +20,75 @@ class DiagramCanvasWidget : public QWidget {
     Q_OBJECT
 
 public:
+    struct RenderStats {
+        double totalPaintMs = 0.0;
+        double lineLayerMs = 0.0;
+        double hitCollectMs = 0.0;
+        double labelLayoutMs = 0.0;
+        int visibleRuns = 0;
+        int candidateSegments = 0;
+        int totalNumberCandidates = 0;
+        int placedLabels = 0;
+        int suppressedLabels = 0;
+        int reusedLabels = 0;
+        bool lineLayerReused = false;
+        bool hitCacheReused = false;
+        bool tempHoverLabelShown = false;
+    };
+    RenderStats lastRenderStats() const;
+    std::vector<core::TrainID> placedNumberTrainIds() const;
+    std::optional<QRectF> placedNumberRect(const core::TrainID& trainId) const;
+    std::optional<QRectF> tempHoverLabelRect() const;
+    void setHoveredTrainForTest(const core::TrainID& trainId,
+                                std::optional<QPointF> anchorPos = std::nullopt);
+
+    struct StationAlignmentState {
+        bool active = false;
+        bool hideStationLabels = true;
+        std::vector<double> stationScreenY;
+        int totalStations = 0;
+        int alignedStations = 0;
+        int hiddenStations = 0;
+        int scrollMin = 0;
+        int scrollMax = 0;
+        int scrollPage = 0;
+        int scrollValue = 0;
+        QString statusHint;
+    };
+    void setStationAlignment(const StationAlignmentState& alignment);
+    void clearStationAlignment();
+    bool isStationAlignmentActive() const;
+    std::optional<double> stationScreenY(std::size_t stationIndex) const;
+    QString stationAlignmentHint() const;
+
     explicit DiagramCanvasWidget(QWidget* parent = nullptr);
     ~DiagramCanvasWidget() override;
 
+    struct TrainHitCandidate {
+        core::TrainID trainId;
+        QString trainNumber;
+        QColor color;
+        QString directionText, locationText, timeText;
+        core::OccurrenceID occurrenceId;
+        core::StationID stationId;
+        int preferredField = 0;
+        double distancePx = 0.0;
+    };
+    std::vector<TrainHitCandidate> hitTestTrainCandidates(const QPointF& pos) const;
+    const core::TrainID& previewTrainId() const;
+    const core::TrainID& selectedTrainId() const;
+    void setPreviewTrainId(const core::TrainID& trainId);
+
     void setDisplayData(const logic::DiagramDisplayData& data);
+    void setPinnedCompareTrains(const std::vector<core::TrainID>& trainIds);
+    void clearPinnedCompareTrains();
+    const std::vector<core::TrainID>& pinnedCompareTrains() const;
     void setSelectedTrainId(const core::TrainID& trainId);
     void setTrainFocusActive(bool active);
+    void setRelatedTrains(const std::vector<logic::TrainRelationSummary>& relations);
+    void clearRelatedTrains();
+    bool hasRelatedTrains() const;
+    bool isRelatedTrain(const core::TrainID& trainId) const;
     void setTrainLabelMode(int mode); // 0 自动，1 仅选中或悬停，2 隐藏
     void setTrainLabelRows(int rows); // 每侧 1–4 行
     void setExternalLabelMode(int mode); // 0 仅选中或悬停，1 全部
@@ -41,10 +107,19 @@ public:
     core::ServiceTime visibleTimeStart() const;
     core::ServiceTime visibleTimeEnd() const;
 
+    int leftAxisWidth() const;
+    bool panToTrainKeepingZoom(const core::TrainID& trainId);
     double zoomX() const;
     double zoomY() const;
     void setZoomFactors(double zx, double zy);
 
+    void setHighlightedOccurrence(const core::TrainID&, const core::OccurrenceID&, int preferredField = 0);
+    void clearHighlightedOccurrence();
+    const core::TrainID& highlightedOccurrenceTrainId() const;
+    const core::OccurrenceID& highlightedOccurrenceId() const;
+    bool simulateDragPreview(const core::TrainID&, const core::OccurrenceID&, bool, int64_t, bool);
+    void cancelActiveDrag();
+    bool isDraggingNode() const;
     void setDragEditEnabled(bool enabled);
     bool isDragEditEnabled() const;
     bool simulateDragPoint(const core::TrainID& trainId,
@@ -72,9 +147,18 @@ public:
     const logic::DiagramDisplayData& displayData() const;
 
 signals:
+    void alignedVerticalWheelRequested(int pixelDelta);
+    void alignedVerticalScrollRequested(int value);
     void conflictClicked(const QString& conflictKey);
+    void trainCompareToggleRequested(const QString& trainId);
     void trainClicked(const QString& trainId);
+    void trainLocationClicked(const QString& trainId, const QString& occurrenceId,
+                              const QString& stationId, int preferredField);
     void trainDoubleClicked(const QString& trainId);
+    void stationContextMenuRequested(const QString& stationId, const QPoint& globalPos);
+    void trainNodeDragPreviewChanged(const QString& trainId, const QString& occurrenceId,
+                                     bool isArrival, qint64 deltaSeconds, bool cascadeFollowing);
+    void trainNodeDragPreviewEnded();
     void stationClicked(const QString& stationId);
     void axisHopNetClicked(int displayRowIndex, const QPoint& globalPos);
     void hoveredInfoChanged(const QString& info);
@@ -85,6 +169,8 @@ signals:
                               bool cascadeFollowing);
 
 protected:
+    bool event(QEvent*) override;
+    void keyPressEvent(QKeyEvent*) override;
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
@@ -95,6 +181,9 @@ protected:
     void leaveEvent(QEvent* event) override;
 
 private:
+    void commitCandidateSelection(TrainHitCandidate candidate);
+    void showCandidatePopup(QPoint pos, std::vector<TrainHitCandidate> candidates);
+    bool eventFilter(QObject* watched, QEvent* event) override;
     struct State;
     std::unique_ptr<State> state_;
 };

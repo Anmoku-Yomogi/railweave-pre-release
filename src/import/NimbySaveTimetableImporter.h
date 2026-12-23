@@ -93,6 +93,7 @@ struct NimbyTimetableImportOptions {
     int operatingDayBit = 0;                ///< 0..6 对应周一..周日；-1 表示合并全部运行日（去重）
     bool allowIgnoreDirectionFallback = true;
     int maxDispatchesPerLeg = 200;
+    bool createTemplateTrains = true;  ///< false 时每程直接生成独立车次，不保留模板或同步关系。
 };
 
 /// 按纯路网停站拓扑划分的运行线形态。
@@ -153,6 +154,20 @@ struct NimbyPlannedTimetableLine {
     std::string statusText;
     std::vector<NimbyPlannedRouteLeg> legs;
 };
+
+inline bool expandsDispatches(const NimbyTimetableImportOptions& options,
+                              const NimbyPlannedTimetableLine& line,
+                              const NimbyPlannedRouteLeg& leg) {
+    return options.expandScheduledDispatches && line.hasSimulatedTimings && leg.hasDispatches();
+}
+
+/// 每程需分号的正式车次数。独立模式未展开班次时保留一趟原始行程。
+inline std::size_t plannedRunCount(const NimbyTimetableImportOptions& options,
+                                   const NimbyPlannedTimetableLine& line,
+                                   const NimbyPlannedRouteLeg& leg) {
+    if (expandsDispatches(options, line, leg)) return leg.dispatchCount();
+    return options.createTemplateTrains ? 0 : 1;
+}
 
 /// 完整时刻表导入预演计划。
 struct NimbyTimetableImportPlan {

@@ -8,6 +8,7 @@
 #include <optional>
 #include <vector>
 
+class QSpinBox;
 class QCheckBox;
 class QComboBox;
 class QLabel;
@@ -28,6 +29,8 @@ public:
     int conflictCount() const;
     void refreshAll();
     QTableWidget* table() const { return table_; }
+    QComboBox* levelCombo() const { return levelCombo_; }
+    QSpinBox* headwaySpin() const { return headwaySpin_; }
     QComboBox* typeFilterCombo() const { return typeFilterCombo_; }
     QComboBox* lineFilterCombo() const { return lineFilterCombo_; }
     QComboBox* trainFilterCombo() const { return trainFilterCombo_; }
@@ -40,6 +43,7 @@ public:
     bool openAssistFixForSelected();
 
 signals:
+    void addTrainsToCompareRequested(const QStringList& trainIds);
     void filteredConflictsChanged();
     void jumpToConflictRequested(const QString& trainId,
                                  const QString& sectionId,
@@ -73,6 +77,9 @@ private:
     std::vector<logic::GlobalConflict> allConflicts_;
     std::vector<logic::GlobalConflict> filteredConflicts_;
 
+    QComboBox* levelCombo_ = nullptr;
+    QSpinBox* headwaySpin_ = nullptr;
+    int appliedLevel_ = -1, appliedHeadway_ = -1;
     QComboBox* typeFilterCombo_ = nullptr;
     QComboBox* lineFilterCombo_ = nullptr;
     QComboBox* trainFilterCombo_ = nullptr;
@@ -84,6 +91,7 @@ private:
     QLabel* summaryLabel_ = nullptr;
     QLabel* detailLabel_ = nullptr;
     QPushButton* toggleIgnoreBtn_ = nullptr;
+    QPushButton* addCompareBtn_ = nullptr;
     QPushButton* assistFixBtn_ = nullptr;
     QPushButton* clearIgnoredBtn_ = nullptr;
 };

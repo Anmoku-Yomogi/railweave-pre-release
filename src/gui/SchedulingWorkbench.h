@@ -3,6 +3,8 @@
 
 #include "core/Data.h"
 #include "gui/TrainFilterIndex.h"
+#include "gui/StationTimetablePage.h"
+#include <QPersistentModelIndex>
 #include "logic/DiagramService.h"
 #include "logic/TimeUtils.h"
 
@@ -26,11 +28,13 @@ class QSpinBox;
 class QSplitter;
 class QStackedWidget;
 class QTabWidget;
+class QTableView;
 class QTableWidget;
 class QTableWidgetItem;
 class QToolButton;
 
 namespace railweave::gui {
+class LineTimetableWidget;
 
 class DiagramCanvasWidget;
 class GlobalConflictPanel;
@@ -85,12 +89,25 @@ public:
     int visiblePlanRowCount() const;
 
     DiagramCanvasWidget* diagramCanvas() const { return diagramCanvas_; }
-    QTableWidget* axisTimetableTable() const { return axisTimetableTable_; }
+    const std::vector<core::TrainID>& pinnedCompareTrains() const { return pinnedCompareTrains_; }
+    bool isTrainPinnedForCompare(const core::TrainID& id) const;
+    void pinTrainForCompare(const core::TrainID& id);
+    void pinTrainsForCompare(const std::vector<core::TrainID>& ids);
+    void unpinTrainForCompare(const core::TrainID& id);
+    void toggleTrainComparePin(const core::TrainID& id);
+    void clearCompareTrains();
+    void enterStationFullscreen(const core::StationID& stationId = {});
+    void leaveStationFullscreen();
+    bool isStationFullscreenActive() const { return stationFullscreen_.has_value(); }
+    StationTimetablePage* stationTimetablePage() const { return stationTimetablePage_; }
+    LineTimetableWidget* lineTimetableWidget() const { return lineTable_; }
+    QTableView* axisTimetableTable() const { return axisTimetableTable_; }
     QTableWidget* planTable() const { return planTable_; }
     QTabWidget* leftTabs() const { return leftTabs_; }
-    QStackedWidget* timetableViewStack() const { return timetableViewStack_; }
     QTabWidget* bottomTabs() const { return bottomTabs_; }
     void showEditorPage(int index);
+    TrainTypesPage* trainTypesPage() const { return trainTypesPage_; }
+    void showTrainTypesPage();
     void showBottomPage(int index);
     GlobalConflictPanel* globalConflictPanel() const { return globalConflictPanel_; }
     QString diagramToolHint() const;
@@ -120,6 +137,7 @@ public:
     bool renameDiagramConfig(const core::DiagramID& diagramId, const QString& newName);
     bool deleteDiagramConfig(const core::DiagramID& diagramId);
     QComboBox* diagramConfigCombo() const { return diagramConfigCombo_; }
+    QComboBox* focusModeCombo() const { return focusModeCombo_; }
     QPushButton* saveDiagramConfigButton() const { return saveDiagramConfigBtn_; }
     QPushButton* newDiagramConfigButton() const { return newDiagramConfigBtn_; }
     QPushButton* renameDiagramConfigButton() const { return renameDiagramConfigBtn_; }
@@ -170,7 +188,7 @@ private slots:
     void onBatchScheduleDialog();
     void onReverseReturnDialog();
 
-    void onAxisTimetableCellDoubleClicked(int row, int col);
+    void onAxisTimetableCellDoubleClicked(int row, int col, bool track);
     void onCanvasTrainClicked(const QString& trainId);
     void onCanvasTrainDoubleClicked(const QString& trainId);
     void onCanvasStationClicked(const QString& stationId);
@@ -200,6 +218,18 @@ private:
     void fitTrainTimeWindow();
     bool initialAxisPending_ = true;
 
+    void applyCanvasDrag(const QString&, const QString&, bool, qint64, bool, bool preview);
+    struct StationFullscreenSnapshot {
+        bool editorVisible, editorMaximized, bottomVisible, bottomMaximized;
+        int editorWidth, editorTab, bottomHeight, bottomTab;
+        QList<int> horizontalSizes, verticalSizes;
+        double panX, panY;
+        QPersistentModelIndex currentIndex;
+        int scrollX, scrollY;
+        StationTimetablePage::StationViewState station;
+    };
+    std::optional<StationFullscreenSnapshot> stationFullscreen_;
+    void finishStationFullscreen(bool restoreContent);
     struct FocusSnapshot {
         logic::DiagramAxis axis;
         bool valid, inverted;
@@ -216,7 +246,6 @@ private:
         int stopFilter;
         int editorTab, bottomTab, editorWidth, bottomHeight;
         bool editorVisible, bottomVisible, maximized, editorMaximized;
-        int timetableView;
         QList<int> horizontalSizes, verticalSizes;
     };
     std::optional<FocusSnapshot> focusSnapshot_;
@@ -228,6 +257,7 @@ private:
     void enterTrainFocus();
     void leaveTrainFocus(bool restore);
     void updateTrainFocusControls();
+    void syncFocusRelatedTrains();
     void setTrainAxisControls(const core::TrainID& trainId);
 
     void repopulateAxisSelectors();
@@ -260,6 +290,7 @@ private:
     QString stationDisplayName(const core::StationID& id) const;
 
     QtSessionBridge* bridge_ = nullptr;
+    bool syncingTrainSelection_ = false;
     bool populating_ = false;
     bool planDirty_ = false;
 
@@ -295,6 +326,7 @@ private:
     QPushButton* invertAxisBtn_ = nullptr;
     QComboBox* timeRangeCombo_ = nullptr;
     QPushButton* focusTrainBtn_ = nullptr;
+    QComboBox* focusModeCombo_ = nullptr;
     QCheckBox* proportionalYCheck_ = nullptr;
     QCheckBox* minuteLabelsCheck_ = nullptr;
     QCheckBox* conflictCheck_ = nullptr;
@@ -319,6 +351,7 @@ private:
     QWidget* editorPane_ = nullptr;
     QLabel* editorTitle_ = nullptr;
     QToolButton* bottomCollapseBtn_ = nullptr;
+    void updateStationAlignmentAvailability();
     void collapseEditor();
     void collapseBottom();
     QWidget* bottomPane_ = nullptr;
@@ -331,9 +364,8 @@ private:
     void saveTrainProperties();
     QWidget* upperPane_ = nullptr;
     QToolButton* editorMaximizeBtn_ = nullptr;
-    QStackedWidget* timetableViewStack_ = nullptr;
-    QLabel* trainSummary_ = nullptr;
-    QTableWidget* singleTrainTable_ = nullptr;
+    std::vector<core::TrainID> pinnedCompareTrains_;
+    void refreshCompare();
     QLineEdit *numberEdit_, *nameEdit_, *formationEdit_, *directionEdit_;
     QComboBox* typeEdit_ = nullptr;
     QPushButton* savePropertiesBtn_ = nullptr;
@@ -378,6 +410,11 @@ private:
 
     // 其余嵌入面板
     TrainsPage* trainsPage_ = nullptr;
+    TrainTypesPage* trainTypesPage_ = nullptr;
+    // indexOf 需要实际加入页签的滚动容器。
+    QWidget* lineTabWidget_ = nullptr;
+    QWidget* trainTypesTabWidget_ = nullptr;
+    QWidget* stationTabWidget_ = nullptr;
     QWidget* routeTabWidget_ = nullptr;
     QPushButton* pickRouteOnNetworkBtn_ = nullptr;
     RoutePanel* routePanel_ = nullptr;
@@ -386,7 +423,8 @@ private:
     QSplitter* verticalSplitter_ = nullptr;
     DiagramCanvasWidget* diagramCanvas_ = nullptr;
     QTabWidget* bottomTabs_ = nullptr;
-    QTableWidget* axisTimetableTable_ = nullptr;
+    LineTimetableWidget* lineTable_ = nullptr;
+    QTableView* axisTimetableTable_ = nullptr;
     StationTimetablePage* stationTimetablePage_ = nullptr;
     GlobalConflictPanel* globalConflictPanel_ = nullptr;
     bool conflictAnalysisActive_ = false;

@@ -59,6 +59,10 @@ struct StationTimetableEntry {
     std::string destinationName;
     std::string directionLabel;
     core::ServiceTime sortKey;
+    core::StationID prevStationId;
+    std::string prevStationName;
+    core::StationID nextStationId;
+    std::string nextStationName;
 };
 
 /// 时刻表核心业务逻辑服务（纯 C++17，无 Qt 依赖）。

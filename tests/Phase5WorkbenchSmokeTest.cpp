@@ -1,3 +1,12 @@
+#include "gui/LineTimetableWidget.h"
+#include "import/NimbySaveStationImporter.h"
+#include <QFileInfo>
+#include <map>
+#include <unordered_map>
+#include <QAction>
+#include <QClipboard>
+#include <QHeaderView>
+#include <QToolBar>
 #include "gui/TimetableEditorDialog.h"
 #include "gui/TrackPickerDialog.h"
 #include "app/Commands.h"
@@ -27,11 +36,14 @@
 #include <QImage>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QListWidget>
 #include <QLineEdit>
 #include "gui/AppSettings.h"
 #include <QSettings>
+#include <QSpinBox>
 #include <QTemporaryDir>
-#include <QStackedWidget>
+#include <QScrollArea>
+#include <QTabBar>
 #include <QSplitter>
 #include <QMenu>
 #include <QMessageBox>
@@ -57,10 +69,403 @@ using namespace railweave::core;
 using namespace railweave::gui;
 using namespace railweave::logic;
 
+using LM = LineTimetableModel;
+using LP = LinePreferences;
+
+static int lineRow(QAbstractItemModel* model, LM::Field field, QString station = {}) {
+    for (int r = 0; r < model->rowCount(); ++r) {
+        if (model->headerData(r, Qt::Vertical, LM::FieldType).toInt() == field &&
+            model->headerData(r, Qt::Vertical, LM::StationId).toString() == station) return r;
+    }
+    return -1;
+}
+
+static int trainColumn(QAbstractItemModel* model, QString id) {
+    for (int c = 0; c < model->columnCount(); ++c)
+        if (model->headerData(c, Qt::Horizontal, LM::TrainId).toString() == id) return c;
+    return -1;
+}
+
+static void testStationCorridors() {
+    QtSessionBridge bridge;
+    auto doc = bridge.document();
+    for (const std::string id : {"st_H", "st_1", "st_2", "st_3", "st_sig", "st_X", "st_Y"}) {
+        Station st;
+        st.id = st.name = id;
+        if (id == "st_sig") {
+            st.kind = StationKind::SignalBox;
+            st.level = 0;
+        } else {
+            st.level = 5;
+        }
+        assert(doc.railwayNetwork.addStation(st).success);
+    }
+    auto addLine = [&](const std::string& id, const std::vector<StationID>& stations) {
+        Line line;
+        line.id = line.name = id;
+        line.stationIds = stations;
+        assert(doc.railwayNetwork.addLine(line).success);
+    };
+    addLine("line_main", {"st_1", "st_sig", "st_H", "st_2"});
+    addLine("line_branch", {"st_1", "st_H", "st_3"});
+    addLine("line_other", {"st_X", "st_Y"});
+    auto add = [&](const std::string& id, const std::vector<StationID>& stations) {
+        auto& train = doc.trains[id];
+        train.id = train.trainNumber = id;
+        train.directionLabel = id;
+        for (std::size_t i = 0; i < stations.size(); ++i) {
+            ScheduleRecord rec;
+            rec.stationId = stations[i];
+            rec.occurrenceId = id + std::to_string(i);
+            rec.stopType = rec.stationId == "st_sig" ? StopType::Pass : StopType::Stop;
+            const auto time = static_cast<int64_t>(28800 + i * 300);
+            if (i && rec.stopType == StopType::Stop) rec.arrivalTime = ServiceTime{time};
+            if (i + 1 < stations.size()) rec.departureTime = ServiceTime{time + 60};
+            train.schedule.records.push_back(rec);
+        }
+    };
+    add("forward", {"st_1", "st_sig", "st_H", "st_2"});
+    add("reverse", {"st_2", "st_H", "st_1"});
+    add("branch", {"st_1", "st_H", "st_3"});
+    add("start", {"st_H", "st_2"});
+    add("end", {"st_1", "st_H"});
+    add("turn", {"st_2", "st_H", "st_2"});
+    add("other", {"st_X", "st_Y"});
+    bridge.session().loadDocument(std::move(doc), false);
+    StationTimetablePage page(&bridge);
+    page.selectStation("st_H");
+    const QStringList expected{"st_1->st_2", "st_1->st_3", "st_2->st_1", "st_2->st_2",
+                               "->st_2", "st_1->"};
+    auto* table = page.timetableWidget();
+    assert(page.availableCorridorKeys() == expected && table->entryCount() == 6);
+    page.hideTerminalCheck()->setChecked(true);
+    assert(page.availableCorridorKeys() == expected.mid(0, 5) && table->entryCount() == 5);
+    for (const auto& cell : table->cells()) assert(cell.trainId != "end" && !cell.isTerminalArrival);
+    page.hideTerminalCheck()->setChecked(false);
+    assert(page.availableCorridorKeys() == expected && table->entryCount() == 6);
+    auto* menu = page.corridorFilterMenu();
+    const auto actions = menu->actions();
+    assert(actions.size() == 9 && actions[6]->text() == QStringLiteral("st_2 → st_2 (折返)"));
+    actions[3]->setChecked(true);
+    assert(page.corridorFilterButton()->text() == QStringLiteral("st_1 → st_2"));
+    actions[4]->trigger();
+    page.refresh();
+    assert(page.selectedCorridorKeys() == expected.mid(0, 2));
+    assert(table->entryCount() == 2);
+    assert(table->cells()[0].trainId == "branch" && table->cells()[1].trainId == "forward");
+    page.hideTerminalCheck()->setChecked(true);
+    const auto snapshot = page.viewState();
+    page.selectStation("st_X");
+    assert(page.selectedCorridorKeys().isEmpty());
+    page.hideTerminalCheck()->setChecked(false);
+    page.restoreViewState(snapshot);
+    assert(page.hideTerminalCheck()->isChecked() && page.selectedCorridorKeys() == expected.mid(0, 2));
+    assert(table->entryCount() == 2);
+    page.hideTerminalCheck()->setChecked(false);
+    menu->findChild<QAction*>("corridorSelectAllAction")->trigger();
+    assert(page.selectedCorridorKeys().size() == 6 && table->entryCount() == 6);
+    menu->findChild<QAction*>("corridorClearAllAction")->trigger();
+    assert(page.selectedCorridorKeys().isEmpty() && table->entryCount() == 6);
+
+    auto* lines = page.lineFilterCombo();
+    const QStringList options{"", "line_branch|both", "line_branch|fwd", "line_branch|rev",
+                              "line_main|both", "line_main|fwd", "line_main|rev"};
+    assert(lines->count() == options.size() && lines->itemText(0) == QStringLiteral("全部线路"));
+    for (int i = 0; i < lines->count(); ++i) assert(lines->itemData(i).toString() == options[i]);
+    auto checkTrains = [&](QStringList ids) {
+        QStringList actual;
+        for (const auto& cell : table->cells()) actual << cell.trainId;
+        actual.sort();
+        ids.sort();
+        assert(actual == ids);
+    };
+    lines->setCurrentIndex(lines->findData("line_main|fwd"));
+    assert(lines->currentText().contains(QStringLiteral("往st_2方向")));
+    checkTrains({"forward", "start", "turn", "end"});
+    page.hideTerminalCheck()->setChecked(true);
+    checkTrains({"forward", "start", "turn"});
+    page.hideTerminalCheck()->setChecked(false);
+    lines->setCurrentIndex(lines->findData("line_main|rev"));
+    assert(lines->currentText().contains(QStringLiteral("往st_1方向")));
+    checkTrains({"reverse"});
+    lines->setCurrentIndex(lines->findData("line_branch|fwd"));
+    checkTrains({"branch", "end"});
+    lines->setCurrentIndex(lines->findData("line_main|both"));
+    checkTrains({"forward", "start", "turn", "end", "reverse"});
+    lines->setCurrentIndex(lines->findData("line_main|fwd"));
+    page.setSelectedCorridorKeys({"->st_2"});
+    page.refresh();
+    checkTrains({"start"});
+    const auto docked = page.viewState();
+    assert(docked.lineData == "line_main|fwd");
+    page.selectStation("st_X");
+    assert(lines->currentIndex() == 0 && lines->findData("line_main|fwd") < 0);
+    page.resize(1400, 800);
+    page.setFullscreenMode(true);
+    page.restoreViewState(docked);
+    page.show();
+    QApplication::processEvents();
+    assert(page.viewState().lineData == docked.lineData);
+    checkTrains({"start"});
+    assert(page.corridorFilterButton()->width() <= 175 && page.typeFilterCombo()->width() <= 140);
+    assert(lines->width() <= 210 && page.periodFilterCombo()->width() <= 145);
+    assert(lines->geometry().center().y() == page.periodFilterCombo()->geometry().center().y());
+    const auto full = page.viewState();
+    page.setFullscreenMode(false);
+    page.resize(350, 800);
+    lines->setCurrentIndex(0);
+    page.restoreViewState(full);
+    QApplication::processEvents();
+    assert(page.lineFilterCombo() == lines && page.viewState().lineData == docked.lineData);
+    assert(lines->y() < page.periodFilterCombo()->y());
+    checkTrains({"start"});
+}
+
+using NumberRects = std::map<TrainID, QRectF>;
+
+static NumberRects numberRects(const DiagramCanvasWidget& canvas) {
+    NumberRects result;
+    for (const auto& id : canvas.placedNumberTrainIds())
+        result.emplace(id, canvas.placedNumberRect(id).value());
+    return result;
+}
+
+static int bandChanges(const NumberRects& before, const NumberRects& after, double top, double bottom) {
+    int changes = 0;
+    for (const auto& [id, box] : after) {
+        const auto it = before.find(id);
+        if (it == before.end()) continue;
+        const double a = it->second.center().y(), b = box.center().y();
+        if ((a < top && b > bottom) || (a > bottom && b < top)) ++changes;
+    }
+    return changes;
+}
+
+static void testStage44DenseLabels() {
+    DiagramDisplayData data;
+    for (std::size_t i = 0; i < 8; ++i) {
+        auto& row = data.stationRows.emplace_back();
+        row.index = i;
+        row.stationId = row.stationName = "S" + std::to_string(i);
+        row.yNormalized = i / 7.0;
+    }
+    for (int i = 0; i < 40; ++i) {
+        auto& run = data.trainRuns.emplace_back();
+        run.trainId = i == 0 ? "tr_edit" : "tr_" + std::to_string(i);
+        run.trainNumber = "G" + std::to_string(1234000 + i);
+        run.colorHex = "#1D4ED8";
+        const int start = i < 32 ? 7 * 3600 + 600 + i * 2 : 16 * 3600 + (i - 32) * 240;
+        auto& points = run.segments.emplace_back().points;
+        for (std::size_t j = 0; j < 8; ++j) {
+            points.push_back({start + static_cast<int64_t>(j) * 60, j, j / 7.0,
+                              StopType::Stop, run.trainId + std::to_string(j), j > 0, {}});
+        }
+    }
+    DiagramCanvasWidget canvas;
+    canvas.resize(900, 520);
+    canvas.setTimeRange(ServiceTime{0}, ServiceTime{86400});
+    canvas.setDisplayData(data);
+    canvas.setSelectedTrainId("tr_edit");
+    canvas.setTrainLabelRows(1);
+    auto paint = [&] {
+        const auto pixmap = canvas.grab();
+        assert(!pixmap.isNull());
+        return canvas.lastRenderStats();
+    };
+    canvas.fitTimeWindow(ServiceTime{0}, ServiceTime{86400});
+    const auto day = paint();
+    canvas.fitTimeWindow(ServiceTime{25200}, ServiceTime{27000});
+    const auto peak = paint();
+    assert(peak.visibleRuns == 32 && peak.visibleRuns < day.visibleRuns);
+    assert(peak.candidateSegments < day.candidateSegments);
+    const double top = canvas.stationScreenY(0).value();
+    const double bottom = canvas.stationScreenY(7).value();
+    auto before = numberRects(canvas);
+    for (int i = 0; i < 5; ++i) {
+        canvas.setHorizontalScrollOffset(canvas.horizontalScrollOffset() + 12);
+        const auto frame = paint();
+        assert(frame.reusedLabels > 0 && frame.lineLayerReused && !frame.hitCacheReused);
+        auto current = numberRects(canvas);
+        assert(bandChanges(before, current, top, bottom) == 0);
+        before = std::move(current);
+    }
+    assert(canvas.lastRenderStats().suppressedLabels > 0);
+    assert(before.count("tr_edit"));
+    TrainID hidden;
+    for (int i = 1; i < 32; ++i) {
+        const auto& id = data.trainRuns[i].trainId;
+        if (!before.count(id)) {
+            hidden = id;
+            break;
+        }
+    }
+    assert(!hidden.empty());
+    const auto cleanExport = canvas.renderToImage(1000, 600);
+    canvas.setHoveredTrainForTest(hidden);
+    const auto hover = paint();
+    const auto badge = canvas.tempHoverLabelRect();
+    assert(hover.tempHoverLabelShown && hover.hitCacheReused && badge);
+    assert(!badge->intersects(before.at("tr_edit")));
+    assert(numberRects(canvas) == before);
+    const auto image = canvas.renderToImage(1000, 600);
+    assert(!image.isNull() && image == cleanExport);
+    assert(canvas.tempHoverLabelRect() == badge && numberRects(canvas) == before);
+    assert(canvas.lastRenderStats().tempHoverLabelShown);
+    canvas.setHoveredTrainForTest({});
+    const auto leave = paint();
+    assert(!leave.tempHoverLabelShown && !canvas.tempHoverLabelRect());
+    assert(numberRects(canvas) == before);
+
+    canvas.setPreviewTrainId(hidden);
+    const auto preview = paint();
+    assert(preview.tempHoverLabelShown && preview.hitCacheReused && numberRects(canvas) == before);
+    canvas.setTrainLabelMode(2);
+    const auto disabled = paint();
+    assert(!disabled.tempHoverLabelShown && numberRects(canvas).empty());
+    canvas.setTrainLabelMode(1);
+    const auto limited = paint();
+    assert(limited.tempHoverLabelShown && canvas.placedNumberRect("tr_edit"));
+
+    // No station in view, but a diagonal still crosses the entire plot.
+    canvas.setPreviewTrainId({});
+    canvas.setTrainLabelMode(0);
+    data.trainRuns.resize(1);
+    auto& points = data.trainRuns.front().segments.front().points;
+    points = {points.front(), points.back()};
+    canvas.setDisplayData(data);
+    DiagramCanvasWidget::StationAlignmentState alignment;
+    alignment.active = true;
+    alignment.stationScreenY = {-400, -300, -200, -100, 620, 720, 820, 920};
+    canvas.setStationAlignment(alignment);
+    const auto crossing = paint();
+    assert(!crossing.hitCacheReused && crossing.candidateSegments == 1 && crossing.placedLabels == 1);
+    canvas.clearStationAlignment();
+    const auto restored = paint();
+    assert(!restored.hitCacheReused && restored.placedLabels == 1);
+}
+
+static void testStage44Kyushu() {
+    using namespace railweave::import;
+    const QDir folder(QFileInfo(QString::fromUtf8(__FILE__)).absoluteDir().absoluteFilePath(
+        QStringLiteral("../src/import/nimbySavesParser")));
+    const QString path = folder.filePath(QStringLiteral("testSave/九州聯合客運鉄道.nimbyrails5"));
+    if (!QFileInfo::exists(path)) return;
+    const auto parsed = NimbySaveStationImporter::parseSaveFile(
+        path.toUtf8().toStdString(), folder.filePath(QStringLiteral("src/libzstd.dll")).toUtf8().toStdString());
+    assert(parsed.success);
+    ProjectSession session;
+    const auto& doc = session.document();
+    const auto layout = session.activeLayoutId();
+    const NimbyStationImportOptions options;
+    const auto plan = NimbySaveStationImporter::buildImportPlan(doc, layout, parsed.value, options);
+    const auto network = NimbySaveStationImporter::buildEffectiveNetworkPreview(doc, layout, plan, options);
+    const auto timetable = NimbySaveTimetableImporter::buildTimetablePlan(
+        doc, network, parsed.value.timetables, {}, {}, {}, &plan.corridorIndex);
+
+    // Choose the busiest multi-stop leg and centre on its busiest interchange.
+    const NimbyPlannedRouteLeg* trunk = nullptr;
+    std::unordered_map<StationID, std::size_t> traffic;
+    for (const auto& item : timetable.items) {
+        for (const auto& leg : item.legs) {
+            for (const auto& record : leg.baseSchedule.records)
+                traffic[record.stationId] += leg.dispatchCount();
+            if (leg.baseSchedule.records.size() >= 4 && leg.hasDispatches() &&
+                (!trunk || leg.dispatchCount() > trunk->dispatchCount())) trunk = &leg;
+        }
+    }
+    assert(trunk);
+    DiagramDisplayData data;
+    const auto& records = trunk->baseSchedule.records;
+    std::size_t hub = 0;
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        auto& row = data.stationRows.emplace_back();
+        row.index = i;
+        row.stationId = records[i].stationId;
+        row.stationName = network.getStation(row.stationId)->name;
+        row.yNormalized = double(i) / (records.size() - 1);
+        if (traffic[row.stationId] > traffic[records[hub].stationId]) hub = i;
+    }
+    for (const auto& dispatch : trunk->plannedDispatches) {
+        auto& run = data.trainRuns.emplace_back();
+        run.trainId = run.trainNumber = "K" + std::to_string(1000 + data.trainRuns.size());
+        run.colorHex = "#2563EB";
+        auto& points = run.segments.emplace_back().points;
+        for (std::size_t i = 0; i < records.size(); ++i) {
+            const auto& rec = records[i];
+            auto add = [&](ServiceTime time, bool arrival) {
+                points.push_back({dispatch.offsetSec + time.seconds, i, data.stationRows[i].yNormalized,
+                                  rec.stopType, rec.occurrenceId, arrival, {}});
+            };
+            if (rec.arrivalTime) add(*rec.arrivalTime, true);
+            if (rec.departureTime && rec.departureTime != rec.arrivalTime) add(*rec.departureTime, false);
+        }
+    }
+    auto measure = [&](const char* view, int start, int end, bool local) {
+        DiagramCanvasWidget canvas;
+        canvas.resize(1280, 720);
+        canvas.setDisplayData(data);
+        // Allow eight actual pans even when the initial window spans all 24 hours.
+        canvas.setTimeRange(ServiceTime{0}, ServiceTime{26 * 3600});
+        canvas.fitAllStations();
+        canvas.fitTimeWindow(ServiceTime{start}, ServiceTime{end});
+        // Band boundaries stay on screen even if the hub zoom pushes both
+        // terminal stations outside the viewport.
+        const double top = canvas.stationScreenY(0).value();
+        const double bottom = canvas.stationScreenY(records.size() - 1).value();
+        if (local) {
+            canvas.setZoomFactors(canvas.zoomX(), canvas.zoomY() * 3);
+            canvas.setVerticalScrollOffset(*canvas.stationScreenY(hub) - canvas.height() / 2);
+        }
+        auto paint = [&] {
+            const auto pixmap = canvas.grab();
+            assert(!pixmap.isNull());
+            return canvas.lastRenderStats();
+        };
+        const auto first = paint();
+        auto previous = numberRects(canvas);
+        int reused = 0, jumps = 0;
+        double panMs = 0, hoverMs = 0;
+        for (int i = 0; i < 8; ++i) {
+            canvas.setHorizontalScrollOffset(canvas.horizontalScrollOffset() + 12);
+            const auto frame = paint();
+            panMs += frame.totalPaintMs;
+            reused += frame.reusedLabels;
+            auto current = numberRects(canvas);
+            jumps += bandChanges(previous, current, top, bottom);
+            previous = std::move(current);
+        }
+        assert(!previous.empty());
+        bool hits = true;
+        for (int i = 0; i < 8; ++i) {
+            canvas.setHoveredTrainForTest(i % 2 ? TrainID{} : previous.begin()->first);
+            const auto frame = paint();
+            hoverMs += frame.totalPaintMs;
+            hits &= frame.hitCacheReused;
+        }
+        assert(hits);
+        std::cout << "[Stage44Kyushu] " << view << " firstMs=" << first.totalPaintMs
+                  << " layerMs=" << first.lineLayerMs << " hitMs=" << first.hitCollectMs
+                  << " labelsMs=" << first.labelLayoutMs << " runs=" << first.visibleRuns
+                  << " segments=" << first.candidateSegments << " placed=" << first.placedLabels
+                  << " hidden=" << first.suppressedLabels << " panAvgMs=" << panMs / 8
+                  << " reused=" << reused << " jumps=" << jumps << " hoverAvgMs=" << hoverMs / 8
+                  << " hitReuse=" << hits << std::endl;
+        return std::make_pair(first.candidateSegments, reused);
+    };
+    const auto day = measure("day", 0, 86400, false);
+    const auto peak = measure("peak", 25200, 32400, false);
+    const auto local = measure("hub", 27000, 30600, true);
+    assert(local.first * 2 < day.first);
+    assert(day.second > 0 && peak.second > 0 && local.second > 0);
+}
+
 int main(int argc, char* argv[]) {
     qputenv("QT_QPA_PLATFORM", QByteArray("offscreen"));
     QApplication app(argc, argv);
 
+    testStage44DenseLabels();
+    testStage44Kyushu();
+    testStationCorridors();
     QTemporaryDir settingsDir;
     assert(settingsDir.isValid());
     QSettings::setDefaultFormat(QSettings::IniFormat);
@@ -140,8 +545,9 @@ int main(int argc, char* argv[]) {
             route.occurrences.push_back(
                 RouteOccurrence{id + "_occ_" + std::to_string(i), stIds[i]});
         }
+        // 新车次没有旧时刻表需要对齐，保留夹具指定的停站 ID 以精确验证焦点恢复。
         assert(win.bridge()
-                   ->execute(std::make_unique<SetTrainRouteCommand>(id, route, true), false)
+                   ->execute(std::make_unique<SetTrainRouteCommand>(id, route, false), false)
                    .success);
         assert(win.bridge()
                    ->execute(std::make_unique<InitializeScheduleCommand>(id, ScheduleInitMode::AllStop),
@@ -170,6 +576,766 @@ int main(int argc, char* argv[]) {
     createTimedTrain("tr_rev", "K102", {"st_C", "st_B", "st_A"}, {"sec_BC_bi", "sec_BA_bwd"},
                      {TraversalDirection::EndToStart, TraversalDirection::StartToEnd},
                      8 * 3600 + 60);
+
+    // 4.3b：站序对齐只改变屏幕投影，导出与工程数据保持原样。
+    {
+        auto& settings = AppSettings::instance();
+        const auto layoutBefore = settings.workbenchLayout();
+        const auto prefsBefore = settings.linePreferences();
+        QtSessionBridge bridge;
+        SchedulingWorkbench panel(&bridge);
+        bridge.session().loadDocument(ProjectDocument(win.bridge()->document()), false);
+        panel.selectLineAxis("line_main");
+        panel.resize(1280, 800);
+        panel.show();
+        panel.showEditorPage(0);
+        auto* line = panel.lineTimetableWidget();
+        auto* grid = line->view();
+        auto* canvas = panel.diagramCanvas();
+        grid->setFixedHeight(80);
+        line->setStationRule("st_A", LP::Both);
+        line->setStationRule("st_C", LP::Both);
+        QApplication::processEvents();
+        assert(!line->stationAlignEnabled() && !canvas->isStationAlignmentActive());
+        assert(canvas->isVisible() && line->isVisible());
+        canvas->setZoomFactors(2, 2);
+        canvas->setVerticalScrollOffset(51);
+        const double savedZoomY = canvas->zoomY();
+        const double savedPanY = canvas->verticalScrollOffset();
+        const int normalWidth = canvas->leftAxisWidth();
+        const auto runTimes = [&] {
+            std::vector<std::optional<Duration>> times;
+            for (const auto* id : {"sec_AB_fwd", "sec_BA_bwd", "sec_BC_bi", "sec_CD_bi"})
+                times.push_back(bridge.document().railwayNetwork.getSection(id)->baseRunTime);
+            return times;
+        };
+        const auto normalized = [&] {
+            std::vector<double> ys;
+            for (const auto& row : canvas->displayData().stationRows) ys.push_back(row.yNormalized);
+            return ys;
+        };
+        const auto times = runTimes();
+        const auto ys = normalized();
+        assert(ys.size() == 3 && !canvas->stationScreenY(3));
+        const auto normalImage = canvas->renderToImage(800, 600);
+        line->setStationAlignEnabled(true);
+        QApplication::processEvents();
+        assert(canvas->isStationAlignmentActive() && canvas->leftAxisWidth() < normalWidth);
+        auto checkCenters = [&] {
+            for (int i = 0; i < 3; ++i) {
+                int first = -1, last = -1;
+                for (int r = 0; r < line->model()->rowCount(); ++r) {
+                    if (grid->isRowHidden(r) || line->model()->row(r).station != i) continue;
+                    if (first < 0) first = r;
+                    last = r;
+                }
+                assert(first >= 0);
+                const double center = 0.5 * (grid->rowViewportPosition(first) +
+                    grid->rowViewportPosition(last) + grid->rowHeight(last));
+                const auto origin = canvas->mapFromGlobal(grid->viewport()->mapToGlobal(QPoint()));
+                assert(std::abs(canvas->stationScreenY(i).value() - origin.y() - center) <= 1.5);
+            }
+        };
+        checkCenters();
+        line->setStationRule("st_B", LP::Hidden);
+        assert(canvas->isStationAlignmentActive() && canvas->stationAlignmentHint().contains("插值"));
+        assert(canvas->stationScreenY(0).value() < canvas->stationScreenY(1).value());
+        assert(canvas->stationScreenY(1).value() < canvas->stationScreenY(2).value());
+        line->setStationRule("st_B", {});
+        QApplication::processEvents();
+        auto* scroll = grid->verticalScrollBar();
+        scroll->setValue(0);
+        assert(scroll->maximum() > 20);
+        const double initialY = canvas->stationScreenY(0).value();
+        scroll->setValue(scroll->value() + 20);
+        assert(std::abs(canvas->stationScreenY(0).value() - initialY + 20) < 1e-6);
+        const QPointF pos = canvas->rect().center();
+        QWheelEvent wheel(pos, canvas->mapToGlobal(pos), {}, QPoint(0, -120), Qt::NoButton,
+                          Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(canvas, &wheel);
+        assert(scroll->value() > 20);
+        assert(std::abs(canvas->stationScreenY(0).value() - initialY + scroll->value()) < 1e-6);
+        checkCenters();
+        const auto exported = canvas->renderToImage(800, 600);
+        assert(!exported.isNull() && exported == normalImage && canvas->isStationAlignmentActive());
+        checkCenters();
+        auto checkRestored = [&] {
+            assert(!line->stationAlignEnabled() && !canvas->isStationAlignmentActive());
+            assert(canvas->leftAxisWidth() == normalWidth);
+            assert(std::abs(canvas->zoomY() - savedZoomY) < 1e-6);
+            assert(std::abs(canvas->verticalScrollOffset() - savedPanY) < 1.0);
+            assert(runTimes() == times && normalized() == ys);
+        };
+        panel.showEditorPage(1);
+        QApplication::processEvents();
+        checkRestored();
+        panel.showEditorPage(0);
+        line->setStationAlignEnabled(true);
+        assert(canvas->isStationAlignmentActive());
+        line->setStationAlignEnabled(false);
+        checkRestored();
+        settings.setLinePreferences(prefsBefore);
+        settings.setWorkbenchLayout(layoutBefore);
+    }
+
+    // 4.3a：独立窗口验证真实快捷键、预览与布局恢复，不污染后续用例。
+    {
+        const auto layoutBefore = AppSettings::instance().workbenchLayout();
+        auto doc = win.bridge()->document();
+        doc.trains.at("tr_fwd").directionLabel = "下行";
+        MainWindow testWindow;
+        testWindow.resize(1440, 950);
+        testWindow.show();
+        auto* bridge = testWindow.bridge();
+        bridge->session().loadDocument(std::move(doc), false);
+        testWindow.setWorkspaceMode(WorkspaceMode::Scheduling);
+        auto* panel = testWindow.schedulingWorkbench();
+        panel->selectLineAxis("line_main");
+        panel->selectTrainForScheduling("tr_fwd");
+        panel->showEditorPage(0);
+        panel->showBottomPage(0);
+        testWindow.activateWindow();
+        QApplication::processEvents();
+        auto* line = panel->lineTimetableWidget();
+        auto* grid = line->view();
+        auto* model = line->model();
+        auto* canvas = panel->diagramCanvas();
+        const bool wasSync = line->syncWithDiagramEnabled();
+        line->setSyncWithDiagramEnabled(true);
+        auto at = [&](const QString& station, LM::Field field) {
+            return model->index(lineRow(model, field, station), trainColumn(model, "tr_fwd"));
+        };
+        auto viewport = [&] {
+            return std::vector<double>{canvas->horizontalScrollOffset(), canvas->verticalScrollOffset(),
+                                       canvas->zoomX(), canvas->zoomY()};
+        };
+        canvas->setZoomFactors(4, 2);
+        canvas->setHorizontalScrollOffset(155);
+        canvas->setVerticalScrollOffset(51);
+        auto before = viewport();
+        auto middle = at("st_B", LM::CombinedStop);
+        assert(middle.isValid() && middle.data().toString() == "0805");
+        grid->setCurrentIndex(middle);
+        grid->clicked(middle);
+        assert(canvas->highlightedOccurrenceTrainId() == "tr_fwd");
+        assert(canvas->highlightedOccurrenceId() == "tr_fwd_occ_1" && viewport() == before);
+        line->setSyncWithDiagramEnabled(false);
+        assert(canvas->highlightedOccurrenceId().empty());
+        line->setSyncWithDiagramEnabled(true);
+        assert(canvas->highlightedOccurrenceId() == "tr_fwd_occ_1");
+        auto departure = [&] {
+            return bridge->document().trains.at("tr_fwd").schedule.records.at(1).departureTime->seconds;
+        };
+        auto preview = [&](bool cascade) {
+            assert(canvas->simulateDragPreview("tr_fwd", "tr_fwd_occ_1", false, 60, cascade));
+            assert(canvas->isDraggingNode() && line->hasDragPreview());
+            assert(middle.data(LM::DragPreview).toBool() && middle.data().toString() == "0806");
+            const auto terminal = at("st_C", LM::CombinedStop);
+            assert(terminal.isValid() && terminal.data(LM::DragPreview).toBool() == cascade);
+            assert(terminal.data().toString() == (cascade ? "0809" : "0808"));
+            assert(!bridge->session().isDirty() && departure() == 29100);
+        };
+        auto cancelled = [&] {
+            assert(!canvas->isDraggingNode() && !line->hasDragPreview());
+            assert(!middle.data(LM::DragPreview).toBool() && middle.data().toString() == "0805");
+            assert(!bridge->session().isDirty() && !bridge->session().canUndo());
+        };
+        preview(false);
+        canvas->cancelActiveDrag();
+        cancelled();
+        preview(true);
+        QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(canvas, &escape);
+        cancelled();
+        preview(false);
+        QMouseEvent right(QEvent::MouseButtonPress, QPointF(), QPointF(), Qt::RightButton,
+                          Qt::RightButton, Qt::NoModifier);
+        QApplication::sendEvent(canvas, &right);
+        cancelled();
+        preview(true);
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(), QPointF(), Qt::LeftButton,
+                            Qt::NoButton, Qt::ShiftModifier);
+        QApplication::sendEvent(canvas, &release);
+        QApplication::processEvents();
+        assert(!line->hasDragPreview() && bridge->session().isDirty() && departure() == 29160);
+        assert(bridge->document().trains.at("tr_fwd").schedule.records.back().arrivalTime->seconds == 29340);
+        canvas->setFocus();
+        QKeyEvent undo(QEvent::KeyPress, Qt::Key_Z, Qt::ControlModifier);
+        QApplication::sendEvent(canvas, &undo);
+        QApplication::processEvents();
+        assert(departure() == 29100 && !bridge->session().canUndo());
+        assert(bridge->document().trains.at("tr_fwd").schedule.records.back().arrivalTime->seconds == 29280);
+
+        auto* station = panel->stationTimetablePage();
+        auto* bottom = panel->findChild<QWidget*>("bottomPane");
+        auto* left = panel->findChild<QWidget*>("editorPane");
+        station->selectStation("st_A");
+        station->hideTerminalCheck()->setChecked(true);
+        station->setSelectedCorridorKeys({"->st_B"});
+        const auto oldStation = station->viewState();
+        assert(oldStation.hideTerminal && oldStation.selectedCorridors == QStringList{"->st_B"});
+        grid->setCurrentIndex(at("st_B", LM::CombinedStop));
+        const auto current = grid->currentIndex();
+        const int x = grid->horizontalScrollBar()->value(), y = grid->verticalScrollBar()->value();
+        const auto width = left->width(), height = bottom->height();
+        before = viewport();
+        panel->enterStationFullscreen("st_B");
+        QApplication::processEvents();
+        assert(panel->isStationFullscreenActive() && station->isFullscreenMode() && station->isVisible());
+        assert(canvas->isHidden() && bottom->isHidden() && station->selectedStationId() == "st_B");
+        station->periodFilterCombo()->setCurrentIndex(1);
+        assert(station->timetableWidget()->entryCount() == 2);
+        station->hideTerminalCheck()->setChecked(false);
+        station->setSelectedCorridorKeys({"st_A->st_C"});
+        assert(station->selectedCorridorKeys() == QStringList{"st_A->st_C"});
+        station->typeFilterCombo()->setCurrentIndex(station->typeFilterCombo()->findData("tt_express"));
+        station->showPassCheck()->setChecked(true);
+        assert(station->timetableWidget()->entryCount() == 1);
+        station->periodFilterCombo()->setCurrentIndex(4);
+        assert(station->timetableWidget()->entryCount() == 0);
+        QKeyEvent exitStation(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(station->fullscreenButton(), &exitStation);
+        QApplication::processEvents();
+        assert(!panel->isStationFullscreenActive() && !station->isFullscreenMode());
+        assert(panel->leftTabs()->currentIndex() == 0 && canvas->isVisible() && bottom->isVisible());
+        assert(left->width() == width && bottom->height() == height && viewport() == before);
+        assert(grid->currentIndex() == current && grid->horizontalScrollBar()->value() == x &&
+               grid->verticalScrollBar()->value() == y);
+        auto restored = station->viewState();
+        assert(restored.stationId == oldStation.stationId && restored.selectedCorridors == oldStation.selectedCorridors &&
+               restored.hideTerminal == oldStation.hideTerminal &&
+               restored.typeData == oldStation.typeData && restored.periodIndex == oldStation.periodIndex &&
+               restored.showPass == oldStation.showPass && restored.scrollX == oldStation.scrollX &&
+               restored.scrollY == oldStation.scrollY);
+        panel->showEditorPage(3);
+        station->periodFilterCombo()->setCurrentIndex(1);
+        station->fullscreenButton()->click();
+        assert(panel->isStationFullscreenActive());
+        station->periodFilterCombo()->setCurrentIndex(3);
+        station->fullscreenButton()->click();
+        assert(panel->leftTabs()->currentIndex() == 3 && station->viewState().periodIndex == 1);
+        panel->showEditorPage(0);
+
+        // 同车两次经停乙站，使用各自经停 ID，不能按站名合并。
+        auto repeated = canvas->displayData();
+        repeated.stationRows.push_back(repeated.stationRows.at(1));
+        for (auto& col : repeated.timetableColumns) {
+            auto visit = col.cells.at(1);
+            visit.occurrenceId += "_return";
+            col.cells.push_back(visit);
+        }
+        DiagramAxis axis;
+        axis.sectionIds = mainLine.sectionIds;
+        line->refresh(bridge->document(), axis, repeated, true);
+        before = viewport();
+        grid->setCurrentIndex(at("st_B", LM::CombinedStop));
+        grid->setCurrentIndex(model->index(model->rowCount() - 1, trainColumn(model, "tr_fwd")));
+        assert(canvas->highlightedOccurrenceId() == "tr_fwd_occ_1_return" && viewport() == before);
+        grid->setCurrentIndex(model->index(0, trainColumn(model, "tr_fwd")));
+        assert(canvas->highlightedOccurrenceId().empty());
+        line->refresh(bridge->document(), axis, canvas->displayData(), true);
+        line->setSyncWithDiagramEnabled(wasSync);
+        AppSettings::instance().setWorkbenchLayout(layoutBefore);
+    }
+
+    // 临时浏览不改变固定高亮，换文档时清空。
+    {
+        QtSessionBridge bridge;
+        SchedulingWorkbench panel(&bridge);
+        auto doc = win.bridge()->document();
+        auto& reverse = doc.trains.at("tr_rev");
+        for (auto& rec : reverse.schedule.records) {
+            if (rec.arrivalTime) rec.arrivalTime->seconds -= 60;
+            if (rec.departureTime) rec.departureTime->seconds -= 60;
+        }
+        auto third = reverse;
+        third.id = "third";
+        third.trainNumber = "K103";
+        third.schedule.id = "third_sched";
+        third.route.occurrences = {{"third_C","st_C"},{"third_D","st_D"}};
+        third.route.sectionIds = {"sec_CD_bi"};
+        third.route.directions = {TraversalDirection::StartToEnd};
+        third.schedule.records = {reverse.schedule.records.front(),reverse.schedule.records.back()};
+        third.schedule.records[0].occurrenceId = "third_C";
+        third.schedule.records[1].occurrenceId = "third_D";
+        third.schedule.records[1].stationId = "st_D";
+        doc.trains.emplace(third.id,third);
+        bridge.session().loadDocument(ProjectDocument(doc),false);
+        panel.selectLineAxis("line_main");
+        panel.selectTrainForScheduling("tr_fwd");
+        panel.show();
+        panel.showEditorPage(0);
+        panel.resize(1280, 800);
+        QApplication::processEvents();
+        auto* line = panel.lineTimetableWidget();
+        auto* only = line->findChild<QCheckBox*>("linePinnedOnly");
+        auto* clear = line->findChild<QAction*>("lineClearPinned");
+        auto* model = line->model();
+        const int total = model->columnCount();
+        assert(total >= 2 && only && clear && !only->isVisible() && !clear->isVisible());
+        panel.pinTrainForCompare("tr_fwd");
+        QApplication::processEvents();
+        assert(only->isVisible() && only->text() == "仅看高亮 (1)" && clear->isVisible());
+        only->click();
+        assert(line->pinnedOnlyEnabled() && model->columnCount() == 1 && trainColumn(model,"tr_fwd") == 0);
+        only->click();
+        assert(!line->pinnedOnlyEnabled() && model->columnCount() == total);
+        only->click();
+        panel.pinTrainsForCompare({"tr_rev","tr_fwd"});
+        assert(model->columnCount() == 2 && trainColumn(model,"tr_rev") >= 0 && trainColumn(model,"tr_fwd") >= 0);
+        panel.selectTrainForScheduling("third");
+        assert(panel.pinnedCompareTrains().size() == 2);
+        assert(panel.diagramCanvas()->pinnedCompareTrains() == panel.pinnedCompareTrains());
+        clear->trigger();
+        QApplication::processEvents();
+        assert(!only->isChecked() && !only->isVisible() && !clear->isVisible());
+        assert(!line->pinnedOnlyEnabled() && model->columnCount() == total);
+        assert(panel.diagramCanvas()->pinnedCompareTrains().empty());
+
+        doc.trains.at("tr_fwd").schedule.records[1].platform = "2";
+        reverse.schedule.records[1].platform = "2";
+        for (auto& rec : reverse.schedule.records) {
+            if (rec.arrivalTime) rec.arrivalTime->seconds += 120;
+            if (rec.departureTime) rec.departureTime->seconds += 120;
+        }
+        bridge.session().loadDocument(ProjectDocument(doc),false);
+        panel.selectLineAxis("line_main");
+        auto* conflicts = panel.globalConflictPanel();
+        conflicts->refreshAll();
+        auto* join = conflicts->findChild<QPushButton*>("addCompareBtn");
+        conflicts->table()->clearSelection();
+        assert(join && !join->isEnabled() && conflicts->conflictCount() > 0);
+        conflicts->table()->selectRow(0);
+        assert(join->isEnabled());
+        join->click();
+        assert(panel.isTrainPinnedForCompare("tr_fwd") && panel.isTrainPinnedForCompare("tr_rev"));
+        QApplication::processEvents();
+        assert(join->text() == "高亮冲突双方");
+        assert(panel.diagramCanvas()->pinnedCompareTrains() == panel.pinnedCompareTrains());
+        assert(only->isVisible() && only->text() == "仅看高亮 (2)" && clear->isVisible());
+        bridge.session().loadDocument(std::move(doc),false);
+        assert(panel.pinnedCompareTrains().empty() && !clear->isVisible());
+    }
+
+    // 阶段 4.2a：同一纵轴上，只有实际共用单线的反向列车参与交会。
+    {
+        auto doc = win.bridge()->document();
+        auto& net = doc.railwayNetwork;
+        SectionNet parallel;
+        parallel.id = "nimby_net_2";
+        parallel.name = "平行线";
+        assert(net.addSectionNet(parallel).success);
+        auto other = doc.trains.at("tr_rev");
+        other.id = "parallel";
+        other.trainNumber = "K104";
+        for (auto& id : other.route.sectionIds) {
+            auto sec = *net.getSection(id);
+            id += "_parallel";
+            sec.id = id;
+            sec.sectionNetId = parallel.id;
+            assert(net.addSection(sec).success);
+        }
+        for (auto& rec : other.schedule.records) {
+            if (rec.arrivalTime) rec.arrivalTime->seconds += 120;
+            if (rec.departureTime) rec.departureTime->seconds += 120;
+        }
+        doc.trains.emplace(other.id, other);
+        QtSessionBridge bridge;
+        SchedulingWorkbench panel(&bridge);
+        panel.resize(1450, 850);
+        panel.show();
+        bridge.session().loadDocument(std::move(doc), false);
+        panel.selectLineAxis("line_main");
+        panel.selectTrainForScheduling("tr_fwd");
+        panel.setIncludeOppositeTrack(true);
+        panel.parallelNetsCheckBox()->setChecked(true);
+        auto* focus = panel.findChild<QPushButton*>("focusTrainBtn");
+        auto* mode = panel.focusModeCombo();
+        auto* canvas = panel.diagramCanvas();
+        assert(focus && mode && mode->isHidden());
+        focus->click();
+        QApplication::processEvents();
+        assert(mode->isVisible() && mode->currentIndex() == 0 && !canvas->hasRelatedTrains());
+        assert(mode->currentText() == QStringLiteral("仅突出本车"));
+        mode->setCurrentIndex(1);
+        assert(mode->currentText() == QStringLiteral("同时突出相关车次"));
+        assert(canvas->displayData().trainRuns.size() == 3);
+        assert(canvas->isRelatedTrain("tr_rev") && !canvas->isRelatedTrain("parallel"));
+        canvas->setTimeRange(ServiceTime{28800}, ServiceTime{29400});
+        canvas->resetZoom();
+        assert(!canvas->grab().isNull());
+        QPointF origin;
+        for (auto* bar : canvas->findChildren<QScrollBar*>(QString(), Qt::FindDirectChildrenOnly)) {
+            if (bar->orientation() == Qt::Horizontal) origin.setX(bar->x() + 12);
+            else origin.setY(bar->y() + 14);
+        }
+        const auto& rows = canvas->displayData().stationRows;
+        // K102 从丙站 08:01 到乙站 08:05，取区间中点，避开交会处的重叠命中。
+        const auto pos = origin + QPointF((canvas->contentWidth() - 28) * 0.3,
+            (canvas->contentHeight() - 32) * (rows.at(1).yNormalized + rows.at(2).yNormalized) / 2);
+        QString hint;
+        const auto connection = QObject::connect(canvas, &DiagramCanvasWidget::hoveredInfoChanged,
+            [&](const QString& text) { hint = text; });
+        QMouseEvent move(QEvent::MouseMove, pos, canvas->mapToGlobal(pos),
+                         Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(canvas, &move);
+        QObject::disconnect(connection);
+        assert(hint.contains(QStringLiteral("关联车次 K102")) && hint.contains(QStringLiteral("乙站")) &&
+               hint.contains(QStringLiteral("08:05")) && hint.contains(QStringLiteral("单线正常交会")));
+        mode->setCurrentIndex(0);
+        assert(!canvas->hasRelatedTrains());
+        mode->setCurrentIndex(1);
+        panel.selectTrainForScheduling("tr_rev");
+        assert(!canvas->isRelatedTrain("tr_rev") && canvas->isRelatedTrain("tr_fwd"));
+        focus->click();
+        assert(!canvas->hasRelatedTrains() && mode->isHidden());
+    }
+
+    // 阶段 4.1：隔离的同向重叠车次，使用真实画布、草稿对话框和线路表。
+    {
+        auto doc = win.bridge()->document();
+        for (const auto& id : {"overlap2", "overlap3"}) {
+            auto train = doc.trains.at("tr_fwd");
+            train.id = id;
+            train.trainNumber = train.id == "overlap2" ? "K102" : "K103";
+            doc.trains.emplace(train.id, train);
+        }
+        doc.trains.erase("tr_rev");
+        QtSessionBridge bridge;
+        SchedulingWorkbench panel(&bridge);
+        panel.resize(1250, 800);
+        panel.show();
+        bridge.session().loadDocument(std::move(doc), false);
+        panel.selectLineAxis("line_main");
+        panel.selectTrainForScheduling("tr_fwd");
+        auto* canvas = panel.diagramCanvas();
+        auto* grid = panel.axisTimetableTable();
+        auto* sync = panel.lineTimetableWidget()->findChild<QCheckBox*>("lineSyncWithDiagram");
+        const bool wasSync = sync->isChecked();
+        sync->setChecked(true);
+        auto* focus = panel.findChild<QPushButton*>("focusTrainBtn");
+        focus->click();
+        assert(focus->text() == QStringLiteral("退出聚焦"));
+        QApplication::processEvents();
+        const auto original = canvas->displayData();
+        assert(original.trainRuns.size() == 3);
+        canvas->setTrainLabelMode(2);
+        auto prepare = [&] {
+            canvas->setTimeRange(ServiceTime{28800}, ServiceTime{29400});
+            canvas->resetZoom();
+            assert(!canvas->grab().isNull());
+        };
+        auto point = [&](double seconds, double ratio) {
+            QPointF origin;
+            for (auto* bar : canvas->findChildren<QScrollBar*>(QString(), Qt::FindDirectChildrenOnly)) {
+                if (bar->orientation() == Qt::Horizontal) origin.setX(bar->x() + 12);
+                else origin.setY(bar->y() + 14);
+            }
+            const auto& rows = canvas->displayData().stationRows;
+            const double y = rows[0].yNormalized * (1 - ratio) + rows[1].yNormalized * ratio;
+            return origin + QPointF((canvas->contentWidth() - 28) * seconds / 600,
+                                    (canvas->contentHeight() - 32) * y);
+        };
+        auto click = [](QWidget* target, QPointF pos) {
+            QMouseEvent press(QEvent::MouseButtonPress, pos, target->mapToGlobal(pos),
+                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(target, &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, pos, target->mapToGlobal(pos),
+                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(target, &release);
+        };
+        auto one = original;
+        one.trainRuns.erase(std::remove_if(one.trainRuns.begin(), one.trainRuns.end(),
+            [](const auto& run) { return run.trainId != "tr_fwd"; }), one.trainRuns.end());
+        canvas->setDisplayData(one);
+        prepare();
+        assert(canvas->hitTestTrainCandidates(point(240, 1)).size() == 1);
+        const auto stop = canvas->hitTestTrainCandidates(point(285, 1));
+        assert(stop.size() == 1 && stop.front().locationText == QStringLiteral("乙站（停站）"));
+        assert(stop.front().preferredField == 2 && stop.front().timeText == "08:04:45");
+        canvas->setSelectedTrainId({});
+        auto ctrlClick = [&] {
+            auto pos = point(60,.25);
+            QMouseEvent down(QEvent::MouseButtonPress,pos,canvas->mapToGlobal(pos),
+                             Qt::LeftButton,Qt::LeftButton,Qt::ControlModifier);
+            QApplication::sendEvent(canvas,&down);
+            QMouseEvent up(QEvent::MouseButtonRelease,pos,canvas->mapToGlobal(pos),
+                           Qt::LeftButton,Qt::NoButton,Qt::ControlModifier);
+            QApplication::sendEvent(canvas,&up);
+        };
+        ctrlClick();
+        assert(panel.isTrainPinnedForCompare("tr_fwd") && canvas->selectedTrainId().empty());
+        ctrlClick();
+        assert(panel.pinnedCompareTrains().empty() && canvas->selectedTrainId().empty());
+        click(canvas, point(60, .25));
+        assert(canvas->selectedTrainId() == "tr_fwd" && !canvas->findChild<QFrame*>("trainCandidatePopup"));
+
+        // 压缩时间轴上的 A-B-C-B-A，两次 B 站之间有完整的折返区间。
+        auto& pts = one.trainRuns.front().segments.front().points;
+        const auto base = pts;
+        pts = {base[0], base[1], base[2], base[3], base[3], base[1], base[2], base[0]};
+        for (int i = 0; i < 8; ++i) {
+            pts[i].timeSeconds = 28920 + i;
+            if (i >= 5) pts[i].occurrenceId += "_return";
+        }
+        canvas->setDisplayData(one);
+        prepare();
+        const auto repeated = canvas->hitTestTrainCandidates(point(123.5, 1));
+        assert(repeated.size() == 2 && repeated[0].occurrenceId != repeated[1].occurrenceId);
+        assert(repeated[0].timeText != repeated[1].timeText);
+        canvas->setDisplayData(original);
+        prepare();
+        const auto hits = canvas->hitTestTrainCandidates(point(60, .25));
+        assert(hits.size() == 3);
+        for (int i = 0; i < 3; ++i) {
+            assert(hits[i].trainNumber == QString("K10%1").arg(i + 1));
+            assert(hits[i].directionText == QStringLiteral("正向") && hits[i].color.isValid());
+            assert(hits[i].locationText == QStringLiteral("甲站 → 乙站") && hits[i].timeText == "08:01");
+            assert(!i || hits[i - 1].distancePx <= hits[i].distancePx);
+        }
+        panel.setStationStopTypeInPlan(1, StopType::Stop, 90);
+        const auto draft = panel.planTable()->item(1, 3)->text();
+        const auto tab = panel.leftTabs()->currentIndex();
+        const auto before = grid->currentIndex();
+        int selections = 0, locations = 0;
+        QObject::connect(canvas, &DiagramCanvasWidget::trainClicked, &panel, [&] { ++selections; });
+        QObject::connect(canvas, &DiagramCanvasWidget::trainLocationClicked, &panel, [&] { ++locations; });
+        auto unchanged = [&] {
+            assert(panel.hasUnsavedPlanChanges() && panel.planTable()->item(1, 3)->text() == draft);
+            assert(canvas->selectedTrainId() == "tr_fwd" && panel.schedTrainPicker()->currentTrainId() == "tr_fwd");
+            assert(panel.leftTabs()->currentIndex() == tab);
+            assert(grid->currentIndex() == before);
+            assert(focus->text() == QStringLiteral("退出聚焦") && !QApplication::activeModalWidget());
+        };
+        auto open = [&] {
+            prepare();
+            click(canvas, point(60, .25));
+            auto* popup = canvas->findChild<QFrame*>("trainCandidatePopup");
+            assert(popup && popup->isVisible());
+            auto* list = popup->findChild<QListWidget*>("trainCandidateList");
+            assert(list && list->count() == 3 && list->currentRow() == 0);
+            assert(canvas->previewTrainId() == "tr_fwd");
+            return list;
+        };
+        ctrlClick();
+        auto* compareList = canvas->findChild<QListWidget*>("trainCandidateList");
+        assert(compareList && compareList->isVisible());
+        compareList->setCurrentRow(1);
+        QKeyEvent confirmPin(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
+        QApplication::sendEvent(compareList,&confirmPin);
+        assert(panel.isTrainPinnedForCompare("overlap2") && selections == 0 && locations == 0);
+        unchanged();
+        panel.clearCompareTrains();
+        auto* list = open();
+        auto key = [&](int code) {
+            QKeyEvent event(QEvent::KeyPress, code, Qt::NoModifier);
+            QApplication::sendEvent(list, &event);
+        };
+        key(Qt::Key_Down);
+        assert(canvas->previewTrainId() == "overlap2");
+        key(Qt::Key_Up);
+        assert(canvas->previewTrainId() == "tr_fwd");
+        QEvent leave(QEvent::Leave);
+        QApplication::sendEvent(canvas, &leave);
+        assert(canvas->previewTrainId() == "tr_fwd");
+        auto* viewport = list->viewport();
+        const QPoint pos = list->visualItemRect(list->item(2)).center();
+        QMouseEvent move(QEvent::MouseMove, pos, viewport->mapToGlobal(pos),
+                         Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(viewport, &move);
+        assert(canvas->previewTrainId() == "overlap3");
+        unchanged();
+        key(Qt::Key_Escape);
+        assert(!list->isVisible() && canvas->previewTrainId().empty() && !selections && !locations);
+        unchanged();
+        auto confirm = [&](QMessageBox::StandardButton answer) {
+            list = open();
+            key(Qt::Key_Down);
+            bool prompted = false;
+            QTimer::singleShot(0, &panel, [&] {
+                auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                assert(box && box->button(answer));
+                prompted = true;
+                box->button(answer)->click();
+            });
+            key(Qt::Key_Return);
+            assert(prompted && !list->isVisible() && canvas->previewTrainId().empty());
+        };
+        confirm(QMessageBox::Cancel);
+        unchanged();
+        confirm(QMessageBox::Discard);
+        assert(!panel.hasUnsavedPlanChanges() && panel.schedTrainPicker()->currentTrainId() == "overlap2");
+        assert(canvas->selectedTrainId() == "overlap2");
+        assert(grid->currentIndex().column() == trainColumn(grid->model(), "overlap2"));
+        assert(grid->currentIndex().row() == lineRow(grid->model(), LM::Departure, "st_A"));
+        list = open();
+        click(list->viewport(), list->visualItemRect(list->item(2)).center());
+        assert(!list->isVisible() && canvas->previewTrainId().empty());
+        assert(canvas->selectedTrainId() == "overlap3" && panel.schedTrainPicker()->currentTrainId() == "overlap3");
+        assert(grid->currentIndex().column() == trainColumn(grid->model(), "overlap3"));
+        assert(selections == 3 && locations == 3);
+        sync->setChecked(wasSync);
+        focus->click();
+    }
+
+    // 阶段 3.3，所有交互使用独立文档，避免修改后续排图夹具。
+    auto answerStage33 = [](QString name, QStringList expected, QMessageBox::StandardButton choice) {
+        QTimer::singleShot(0, [=] {
+            auto box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            assert(box && box->objectName() == name);
+            for (const auto& part : expected) assert(box->text().contains(part));
+            box->button(choice)->click();
+        });
+    };
+    {
+        QtSessionBridge bridge;
+        bridge.session().loadDocument(win.bridge()->document(), false);
+        TimetableEditorDialog dlg(&bridge, "tr_fwd");
+        dlg.show();
+        auto menu = [&](QString name, int count) {
+            auto button = dlg.findChild<QToolButton*>(name);
+            assert(button && button->isEnabled() && button->popupMode() == QToolButton::InstantPopup);
+            assert(button->menu() && button->menu()->actions().size() == count);
+            return button->menu()->actions();
+        };
+        auto batch = menu("batchAdjustBtn", 3);
+        auto exchange = menu("dataExchangeBtn", 3);
+        auto init = menu("initSkeletonBtn", 4);
+        assert(exchange[1]->isEnabled());
+        for (int i : {0,1}) {
+            dlg.scheduleTable()->clearSelection();
+            QTimer::singleShot(0, [i] {
+                auto dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                assert(dialog);
+                auto preview = dialog->findChild<QLabel*>("batchImpactLabel");
+                assert(preview);
+                auto edit = dialog->findChild<QLineEdit*>();
+                edit->setText(i ? "1" : "+0");
+                assert(preview->text().contains("影响 0 站"));
+                edit->setText(i ? "4" : "+3");
+                assert(preview->text().contains(i ? "影响 2 站 · 乙站 → 丙站" : "影响 3 站 · 甲站 → 丙站"));
+                assert(preview->text().contains("终到 08:08:00 → 08:11:00 (+3分)"));
+                dialog->reject();
+            });
+            batch[i]->trigger();
+            assert(!dlg.hasUnsavedChanges());
+        }
+        answerStage33("initOverwriteDialog", {"1. 甲站", "2. 乙站", "3. 丙站", "08:04:00", "08:05:00"}, QMessageBox::Cancel);
+        init[0]->trigger();
+        assert(!dlg.hasUnsavedChanges() && dlg.draftSchedule().records[1].arrivalTime == ServiceTime{29040});
+        answerStage33("initOverwriteDialog", {"甲站", "丙站"}, QMessageBox::Yes);
+        init[0]->trigger();
+        assert(dlg.hasUnsavedChanges() && !dlg.draftSchedule().records[1].arrivalTime);
+        auto filter = dlg.findChild<QCheckBox*>("stopsOnlyCheck");
+        filter->click();
+        assert(!exchange[1]->isEnabled());
+        filter->click();
+        dlg.discardUnsavedChanges();
+        auto external = [&](Schedule schedule) {
+            assert(bridge.execute(std::make_unique<ModifyScheduleCommand>("tr_fwd", schedule), false).success);
+            QApplication::processEvents();
+        };
+        auto schedule = dlg.draftSchedule();
+        schedule.records[1].arrivalTime.reset();
+        schedule.records[1].departureTime.reset();
+        external(schedule);
+        answerStage33("batchImpactConfirmDialog", {"影响 1 站", "乙站 → 乙站", "终到不变"}, QMessageBox::Yes);
+        batch[2]->trigger();
+        assert(dlg.draftSchedule().records[1].arrivalTime == ServiceTime{29040});
+        assert(dlg.saveChanges());
+
+        auto banner = dlg.findChild<QWidget*>("draftConflictBanner");
+        assert(dlg.quickSetArrivalAtRow(2,"08:10"));
+        schedule = bridge.document().trains.at("tr_fwd").schedule;
+        schedule.records.back().arrivalTime = ServiceTime{29460};
+        external(schedule);
+        assert(banner->isVisible() && dlg.draftSchedule().records.back().arrivalTime == ServiceTime{29400});
+        auto diff = banner->findChild<QLabel*>()->text();
+        assert(diff.contains("丙站") && diff.contains("08:10:00") && diff.contains("08:11:00"));
+        answerStage33("draftConflictSaveDialog", {"08:10:00","08:11:00"}, QMessageBox::Cancel);
+        assert(!dlg.saveChanges() && dlg.hasUnsavedChanges());
+        banner->findChild<QPushButton*>("keepDraftBtn")->click();
+        assert(!banner->isVisible() && dlg.hasUnsavedChanges() && dlg.saveChanges());
+        assert(bridge.document().trains.at("tr_fwd").schedule.records.back().arrivalTime == ServiceTime{29400});
+        assert(dlg.quickSetArrivalAtRow(2,"08:12"));
+        external(schedule);
+        assert(banner->isVisible());
+        banner->findChild<QPushButton*>("reloadLatestBtn")->click();
+        assert(!banner->isVisible() && !dlg.hasUnsavedChanges());
+        assert(dlg.draftSchedule().records.back().arrivalTime == ServiceTime{29460});
+    }
+    {
+        auto doc = win.bridge()->document();
+        auto& rec = doc.trains.at("tr_fwd").schedule.records[1];
+        rec.stopType = StopType::Pass;
+        rec.arrivalTime = ServiceTime{28740};
+        QtSessionBridge bridge;
+        SchedulingWorkbench panel(&bridge);
+        bridge.session().loadDocument(std::move(doc), false);
+        panel.show();
+        panel.showEditorPage(0);
+        panel.selectTrainForScheduling("tr_fwd");
+        TimetableEditorDialog dlg(&bridge, "tr_fwd");
+        dlg.show();
+        QApplication::processEvents();
+        auto table = dlg.scheduleTable();
+        auto filter = dlg.findChild<QCheckBox*>("stopsOnlyCheck");
+        filter->setChecked(true);
+        assert(table->isRowHidden(1));
+        auto navigate = [](QWidget* parent, int column) {
+            auto tree = parent->findChild<QTreeWidget*>("validationIssueTree");
+            assert(tree && tree->isVisible() && tree->topLevelItemCount() == 2);
+            auto errors = tree->topLevelItem(0);
+            auto warnings = tree->topLevelItem(1);
+            assert(errors->text(0).startsWith("错误 (") && errors->childCount());
+            assert(warnings->text(0).startsWith("警告 (") && warnings->childCount());
+            for (int i = 0; i < warnings->childCount(); ++i) {
+                auto item = warnings->child(i);
+                if (item->data(0,Qt::UserRole).toString() != "tr_fwd_occ_1") continue;
+                assert(item->data(0,Qt::UserRole+1).toInt() == column);
+                tree->itemClicked(item,0);
+                return;
+            }
+            assert(false);
+        };
+        navigate(&dlg,5);
+        assert(filter->isChecked() && !table->isRowHidden(1) && table->currentRow()==1 && table->currentColumn()==5);
+        assert(table->item(1,0)->data(Qt::UserRole).toString()=="tr_fwd_occ_1");
+        table->item(1,5)->setText("08:04:00");
+        assert(filter->isChecked() && table->isRowHidden(1) && dlg.saveChanges());
+        QApplication::processEvents();
+    }
+    {
+        MainWindow compare;
+        auto doc = win.bridge()->document();
+        auto child = doc.trains.at("tr_fwd");
+        child.id = "derived";
+        child.trainNumber = "K103";
+        child.baseTrainId = "tr_fwd";
+        child.syncWithBase = true;
+        doc.trains.emplace(child.id, child);
+        compare.bridge()->session().loadDocument(std::move(doc), false);
+        compare.show();
+        compare.schedulingWorkbench()->openTimetableDialogRequested("derived", {});
+        auto derived = compare.findChild<TimetableEditorDialog*>();
+        assert(derived && derived->trainId()=="derived" && derived->isVisible());
+        auto viewBase = derived->findChild<QPushButton*>("viewBaseTrainBtn");
+        assert(viewBase && viewBase->isVisible());
+        viewBase->click();
+        auto windows = compare.findChildren<TimetableEditorDialog*>();
+        assert(windows.size()==2 && derived->isVisible() && !derived->isModal());
+        auto base = windows[0]==derived ? windows[1] : windows[0];
+        assert(base->trainId()=="tr_fwd" && base->isVisible() && !base->isModal());
+        assert(base->windowType()==Qt::Window && base->parentWidget()==&compare);
+        assert(base->quickSetArrivalAtRow(2,"08:10"));
+        answerStage33("baseImpactConfirmDialog", {"1 趟"}, QMessageBox::Cancel);
+        assert(!base->saveChanges() && base->hasUnsavedChanges());
+        answerStage33("baseImpactConfirmDialog", {"1 趟"}, QMessageBox::Yes);
+        assert(base->saveChanges() && !base->hasUnsavedChanges());
+        base->close();
+        derived->close();
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
 
     // 同一份时刻表在三个入口间切换，验证股道选择、文本兼容与命令栈。
     {
@@ -234,6 +1400,84 @@ int main(int argc, char* argv[]) {
         assert(bridge.redo().success && !middle().trackId);
         const auto& first = bridge.document().trains.at(tid).schedule.records.front();
         assert(!first.trackId && first.platform == "旧站台");
+    }
+
+    // 同向两车相隔 300 秒，区间无物理重叠。只改变安全间隔即可验证三个视图。
+    {
+        auto doc = win.bridge()->document();
+        auto& next = doc.trains.at("tr_rev");
+        next.route = doc.trains.at("tr_fwd").route;
+        next.schedule = doc.trains.at("tr_fwd").schedule;
+        for (auto& rec : next.schedule.records) {
+            if (rec.arrivalTime) rec.arrivalTime->seconds += 300;
+            if (rec.departureTime) rec.departureTime->seconds += 300;
+        }
+        QtSessionBridge bridge;
+        SchedulingWorkbench panel(&bridge);
+        bridge.session().loadDocument(std::move(doc), false);
+        panel.selectLineAxis("line_main");
+        auto* conflicts = panel.globalConflictPanel();
+        auto* levels = conflicts->levelCombo();
+        auto* seconds = conflicts->headwaySpin();
+        auto* model = panel.lineTimetableWidget()->model();
+        auto check = [&](bool expected) {
+            assert(model->columnCount() == 2);
+            assert((conflicts->conflictCount() > 0) == expected);
+            assert(!panel.diagramCanvas()->displayData().conflicts.empty() == expected);
+            bool warning = false;
+            for (int r = 0; r < model->rowCount(); ++r)
+                warning |= !model->index(r, 0).data(LM::Conflict).toString().isEmpty();
+            assert(warning == expected);
+        };
+        assert(seconds->value() == 180);
+        check(false);
+        if (isSupportEditionEnabled()) {
+            assert(levels->count() == 3 && levels->currentIndex() == 1 && seconds->isEnabled());
+            seconds->setValue(330);
+            check(true);
+            levels->setCurrentIndex(0);
+            assert(!seconds->isEnabled());
+            check(false);
+            conflicts->platformOverlapCheck()->setChecked(true);
+            assert(levels->currentIndex() == 2 && seconds->isEnabled());
+            check(true);
+            conflicts->platformOverlapCheck()->setChecked(false);
+            assert(levels->currentIndex() == 1);
+            seconds->setValue(180);
+            check(false);
+
+            auto overlapping = bridge.document();
+            for (auto& rec : overlapping.trains.at("tr_rev").schedule.records) {
+                if (rec.arrivalTime) rec.arrivalTime->seconds -= 270;
+                if (rec.departureTime) rec.departureTime->seconds -= 270;
+            }
+            for (auto& [id, train] : overlapping.trains)
+                train.schedule.records.at(1).platform = "1";
+            bridge.session().loadDocument(std::move(overlapping), false);
+            panel.selectLineAxis("line_main");
+            for (int level = 0; level <= 2; ++level) {
+                levels->setCurrentIndex(level);
+                const auto& boxes = panel.diagramCanvas()->displayData().conflicts;
+                assert(boxes.empty() == (level == 0));
+                bool station = false, headway = false;
+                for (const auto& box : boxes) {
+                    station |= box.isStationConflict && box.hopIndex == 1;
+                    headway |= box.reason == "同向追踪间隔不足";
+                }
+                assert(station == (level == 2) && headway == (level >= 1));
+                assert(!panel.diagramCanvas()->grab().isNull());
+            }
+            levels->setCurrentIndex(1);
+        } else {
+            assert(levels->count() == 1 && !levels->isEnabled() && seconds->isHidden());
+            assert(conflicts->typeFilterCombo()->count() == 3);
+            auto& settings = AppSettings::instance();
+            settings.setConflictAnalysisLevel(2);
+            settings.setConflictSafetyHeadwaySeconds(330);
+            check(false);
+            settings.setConflictAnalysisLevel(1);
+            settings.setConflictSafetyHeadwaySeconds(180);
+        }
     }
 
     // 仅导入车次、没有逻辑线路时，也能自动显示跨午夜的运行线。
@@ -325,7 +1569,10 @@ int main(int argc, char* argv[]) {
             QApplication::processEvents();
         };
         auto openTime = [table]() -> QLineEdit* {
-            table->cellDoubleClicked(1, 0);
+            auto x = table->model()->index(lineRow(table->model(), LM::CombinedStop, "st_B"), 0);
+            assert(x.isValid());
+            table->setCurrentIndex(x);
+            table->doubleClicked(x);
             for (auto* edit : table->findChildren<QLineEdit*>("axisTimeEditor"))
                 if (edit->isVisible()) return edit;
             return nullptr;
@@ -341,8 +1588,18 @@ int main(int argc, char* argv[]) {
         assert(edit);
         edit->setText("240010 / 240120");
         key(edit, Qt::Key_Return);
+        assert(!table->findChild<QLineEdit*>("axisTimeEditor"));
         auto middle = [&]() { return bridge.document().trains.at("tr_fwd").schedule.records[1]; };
         assert(middle().arrivalTime == ServiceTime{86410} && middle().departureTime == ServiceTime{86480});
+        assert(table->currentIndex().data(LM::Occurrence).toString() == "tr_fwd_occ_1");
+        assert(table->currentIndex().data(LM::Seconds).toBool());
+        assert(table->currentIndex().data().toString() == "240120");
+        edit = openTime();
+        assert(edit && edit->text() == "24:00:10 / 24:01:20");
+        key(edit, Qt::Key_Escape);
+        QKeyEvent copy(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier);
+        QApplication::sendEvent(table, &copy);
+        assert(QApplication::clipboard()->text() == "停 24:00:10 / 24:01:20");
         assert(bridge.undo().success);
         assert(middle().arrivalTime == ServiceTime{86400} && middle().departureTime == ServiceTime{86460});
         key(table, Qt::Key_Escape);
@@ -364,20 +1621,32 @@ int main(int argc, char* argv[]) {
             QApplication::processEvents();
             auto* left = panel.findChild<QWidget*>("editorPane");
             assert(left->width() >= size.width() * .28 && left->width() <= size.width() * .32);
-            assert(panel.leftTabs()->count() == 5 && panel.timetableViewStack()->count() == 3);
-            for (int i = 0; i < 3; ++i) {
-                panel.timetableViewStack()->setCurrentIndex(i);
-                assert(panel.timetableViewStack()->widget(i)->isVisible());
-            }
-            for (int i = 1; i < 5; ++i) {
+            assert(panel.leftTabs()->count() == 6);
+            assert(panel.trainTypesPage() && panel.leftTabs()->tabText(2) == QStringLiteral("种别"));
+            assert(panel.leftTabs()->tabText(3) == QStringLiteral("单站"));
+            assert(panel.leftTabs()->tabText(4) == QStringLiteral("路径"));
+            assert(panel.leftTabs()->tabText(5) == QStringLiteral("属性"));
+            auto* page = qobject_cast<QScrollArea*>(panel.leftTabs()->widget(0));
+            assert(page && page->widget() == panel.lineTimetableWidget() && table->isVisible());
+            assert(!page->findChild<QTabBar*>() && !page->findChild<QWidget*>("singleTrainTable"));
+            assert(!page->findChild<QWidget*>("compareTable"));
+            for (int i = 1; i < 6; ++i) {
                 panel.showEditorPage(i);
+                assert(panel.trainTypesPage()->isVisible() == (i == 2));
                 assert(panel.leftTabs()->currentIndex() == i && panel.leftTabs()->widget(i)->isVisible());
             }
             auto* maximize = panel.findChild<QToolButton*>("editorMaximizeBtn");
             maximize->click();
             assert(canvas->isHidden());
+            auto* density = panel.findChild<QComboBox*>("lineDensity");
+            assert(density->currentIndex() == LP::Compact && table->columnWidth(0) == 58);
+            density->setCurrentIndex(LP::Detailed);
+            assert(table->columnWidth(0) == 96);
             maximize->click();
             assert(canvas->isVisible());
+            assert(density->currentIndex() == LP::Detailed && table->columnWidth(0) == 96);
+            density->setCurrentIndex(LP::Compact);
+            assert(table->columnWidth(0) == 58);
             panel.showEditorPage(0);
             panel.showBottomPage(1);
             QApplication::processEvents();
@@ -385,30 +1654,29 @@ int main(int argc, char* argv[]) {
             assert(bottom->width() >= left->width() + canvas->width());
             const auto width = left->width(), height = bottom->height();
             focus->click();
-            panel.timetableViewStack()->setCurrentIndex(0);
-            panel.showEditorPage(3);
+            panel.showEditorPage(4);
             panel.showBottomPage(0);
             panel.findChild<QToolButton*>("bottomMaximizeBtn")->click();
             assert(canvas->isHidden() && bottom->isVisible());
             focus->click();
             QApplication::processEvents();
             assert(canvas->isVisible() && left->width() == width && bottom->height() == height);
-            assert(panel.leftTabs()->currentIndex() == 0 && panel.timetableViewStack()->currentIndex() == 2);
+            assert(panel.leftTabs()->currentIndex() == 0 && table->isVisible());
             assert(panel.bottomTabs()->currentIndex() == 1);
             panel.findChild<QToolButton*>("bottomCollapseBtn")->click();
             panel.findChild<QToolButton*>("editorCollapseBtn")->click();
             assert(left->isHidden() && bottom->isHidden());
         }
         auto& settings = AppSettings::instance();
-        settings.setWorkbenchLayout({390, 4, 250, 1});
+        settings.setWorkbenchLayout({390, 5, 250, 1});
         settings.resetToDefaults();
         assert(settings.workbenchLayout().editorWidth == 0 && settings.workbenchLayout().bottomPage == 0);
         settings.load();
         SchedulingWorkbench restored(&bridge);
         restored.resize(1280, 800);
         restored.show();
-        assert(restored.leftTabs()->currentIndex() == 4 && restored.bottomTabs()->currentIndex() == 1);
-        restored.showEditorPage(4);
+        assert(restored.leftTabs()->currentIndex() == 5 && restored.bottomTabs()->currentIndex() == 1);
+        restored.showEditorPage(5);
         restored.showBottomPage(1);
         QApplication::processEvents();
         assert(restored.findChild<QWidget*>("editorPane")->width() == 390);
@@ -446,11 +1714,16 @@ int main(int argc, char* argv[]) {
         waitForSingleClick();
         assert(editor->isHidden() && bottom->isHidden());
         bool foundRange = false;
-        for (auto* menu : win.findChildren<QMenu*>())
-            if (menu->title() == QStringLiteral("管理(&M)"))
-                for (auto* action : menu->actions())
-                    foundRange |= action->text() == QStringLiteral("车次号段管理...");
+        QAction* manageTypes = nullptr;
+        for (auto* menu : win.findChildren<QMenu*>()) {
+            if (menu->title() != QStringLiteral("管理(&M)")) continue;
+            for (auto* action : menu->actions()) {
+                foundRange |= action->text() == QStringLiteral("车次号段管理...");
+                if (action->text() == QStringLiteral("列车种别管理")) manageTypes = action;
+            }
+        }
         assert(foundRange);
+        assert(manageTypes && manageTypes->isEnabled());
         auto* meeting = wb->findChild<QToolButton*>("bottomPage3Btn");
         assert((meeting && meeting->isVisible()) == isSupportEditionEnabled());
         assert(wb->bottomTabs()->count() == (isSupportEditionEnabled() ? 4 : 3));
@@ -461,6 +1734,13 @@ int main(int argc, char* argv[]) {
             button->click();
             QApplication::processEvents();
         };
+        manageTypes->trigger();
+        QApplication::processEvents();
+        assert(win.workspaceMode() == WorkspaceMode::Scheduling);
+        assert(wb->leftTabs()->currentIndex() == 2 && editor->isVisible());
+        assert(wb->trainTypesPage() && wb->trainTypesPage()->isVisible());
+        clickTool("editorPage2Btn");
+        assert(editor->isHidden());
         clickTool("editorPage0Btn");
         assert(wb->axisTimetableTable()->isVisible());
         clickTool("editorPage1Btn");
@@ -483,8 +1763,8 @@ int main(int argc, char* argv[]) {
         clickTool("bottomCollapseBtn");
         assert(bottom->isHidden() && canvas->isVisible());
         canvas->stationClicked(QStringLiteral("st_B"));
-        assert(editor->isVisible() && wb->leftTabs()->currentIndex() == 2 && bottom->isHidden());
-        clickTool("editorPage2Btn");
+        assert(editor->isVisible() && wb->leftTabs()->currentIndex() == 3 && bottom->isHidden());
+        clickTool("editorPage3Btn");
         clickTool("bottomPage1Btn");
         clickTool("bottomMaximizeBtn");
         wb->showGlobalConflictTab();
@@ -511,6 +1791,253 @@ int main(int argc, char* argv[]) {
     assert(revWithOpp->segments.size() == 1);
     assert(revWithOpp->segments[0].points.size() == 4);  // C发, B到, B发, A到
 
+    auto* line = wb->lineTimetableWidget();
+    auto* grid = wb->axisTimetableTable();
+    auto* lm = line->model();
+    assert(grid->model() == lm && qobject_cast<QAbstractTableModel*>(grid->model()));
+    assert(grid->objectName() == "axisTimetable" && grid->columnWidth(0) == 58);
+    const int forward = trainColumn(lm, "tr_fwd");
+    assert(forward >= 0 && lm->columnCount() == 2);
+    {
+        grid->setCurrentIndex(lm->index(0,forward));
+        QKeyEvent tab(QEvent::KeyPress, Qt::Key_Tab, Qt::NoModifier);
+        QApplication::sendEvent(grid, &tab);
+        assert(grid->currentIndex().column() != forward && !lm->isMetadataRow(grid->currentIndex().row()));
+        QKeyEvent back(QEvent::KeyPress, Qt::Key_Backtab, Qt::ShiftModifier);
+        QApplication::sendEvent(grid, &back);
+        assert(grid->currentIndex().column() == forward && !grid->currentIndex().data(LM::Occurrence).toString().isEmpty());
+    }
+    {
+        auto* canvas = wb->diagramCanvas();
+        assert(canvas->leftAxisWidth() <= 140);
+        auto* sync = line->findChild<QCheckBox*>("lineSyncWithDiagram");
+        assert(sync && !sync->isChecked());
+        sync->click();
+        assert(AppSettings::instance().linePreferences().syncWithDiagram);
+        auto* editor = wb->findChild<QWidget*>("editorPane");
+        if (!editor->isHidden()) wb->findChild<QToolButton*>("editorCollapseBtn")->click();
+        canvas->trainClicked("tr_fwd");
+        assert(editor->isHidden() && grid->currentIndex().column() == forward);
+        const auto zx = canvas->zoomX(), zy = canvas->zoomY();
+        const auto pan = canvas->horizontalScrollOffset();
+        canvas->setZoomFactors(6.0, 1.5);
+        canvas->setHorizontalScrollOffset(0);
+        const auto x = canvas->zoomX(), y = canvas->zoomY();
+        const auto reverse = lm->index(3, trainColumn(lm, "tr_rev"));
+        const auto vertical = canvas->verticalScrollOffset();
+        grid->setCurrentIndex(reverse);
+        assert(canvas->horizontalScrollOffset() == 0);
+        grid->clicked(reverse);
+        assert(canvas->horizontalScrollOffset() == 0 && canvas->zoomX() == x && canvas->zoomY() == y);
+        assert(canvas->verticalScrollOffset() == vertical);
+        const auto arrival = lm->index(lineRow(lm, LM::Arrival, "st_A"), forward);
+        const auto departure = lm->index(lineRow(lm, LM::Departure, "st_A"), forward);
+        const auto middle = lm->index(lineRow(lm, LM::CombinedStop, "st_B"), forward);
+        const auto occ = departure.data(LM::Occurrence).toString();
+        assert(!occ.isEmpty());
+        canvas->trainLocationClicked("tr_fwd", occ, "st_A", 1);
+        assert(grid->currentIndex() == arrival);
+        canvas->trainLocationClicked("tr_fwd", occ, "st_A", 2);
+        assert(grid->currentIndex() == departure);
+        canvas->trainLocationClicked("tr_fwd", {}, "st_B", 1);
+        assert(grid->currentIndex() == middle);
+
+        const auto start = canvas->timeStart(), end = canvas->timeEnd();
+        canvas->setTimeRange(ServiceTime{8 * 3600}, ServiceTime{8 * 3600 + 600});
+        canvas->resetZoom();
+        assert(!canvas->grab().isNull());
+        QPointF origin;
+        for (const auto* bar : canvas->findChildren<QScrollBar*>()) {
+            if (bar->orientation() == Qt::Horizontal) origin.setX(bar->x() + 12.0);
+            else origin.setY(bar->y() + 14.0);
+        }
+        auto clickAB = [&](double ratio) {
+            const auto& rows = canvas->displayData().stationRows;
+            const auto norm = rows[0].yNormalized * (1 - ratio) + rows[1].yNormalized * ratio;
+            const auto pos = origin + QPointF((canvas->contentWidth() - 28) * ratio * 240 / 600,
+                                              (canvas->contentHeight() - 32) * norm);
+            QMouseEvent press(QEvent::MouseButtonPress, pos, canvas->mapToGlobal(pos),
+                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(canvas, &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, pos, canvas->mapToGlobal(pos),
+                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(canvas, &release);
+        };
+        clickAB(0.25);
+        assert(grid->currentIndex() == departure);
+        clickAB(0.75);
+        assert(grid->currentIndex() == middle);
+        sync->click();
+        grid->setCurrentIndex(reverse);
+        grid->clicked(reverse);
+        clickAB(0.25);
+        canvas->trainClicked("tr_fwd");
+        canvas->trainLocationClicked("tr_fwd", occ, "st_A", 2);
+        assert(grid->currentIndex() == reverse && canvas->horizontalScrollOffset() == 0);
+        canvas->setTimeRange(start, end);
+        canvas->setZoomFactors(zx, zy);
+        canvas->setHorizontalScrollOffset(pan);
+    }
+    assert(lm->rowCount() == 7 && lineRow(lm, LM::Origin) == 1);
+    assert(lm->headerData(forward, Qt::Horizontal).toString() ==
+           "K101\n" + QString::fromStdString(lm->column(forward).trainTypeDiaName));
+    assert(lineRow(lm, LM::NumberRange) == 0 && lineRow(lm, LM::Destination) == 2);
+    for (int r = 0; r < lm->rowCount(); ++r) assert(lm->isMetadataRow(r) == (r < 3));
+    grid->verticalHeader()->sectionClicked(0);
+    assert(lm->rowCount() == 4 && lineRow(lm, LM::Origin) == -1);
+    assert(!lm->isMetadataRow(0) && lineRow(lm, LM::Arrival, "st_A") == 0);
+    assert(!line->grab().isNull());
+    line->findChild<QAction*>("lineDetails")->trigger();
+    auto* spacing = line->findChild<QComboBox*>("lineDensity");
+    spacing->setCurrentIndex(LP::Standard);
+    assert(grid->columnWidth(0) == 74 && lineRow(lm, LM::Name) == 1);
+    spacing->setCurrentIndex(LP::Detailed);
+    assert(grid->columnWidth(0) == 96);
+    spacing->setCurrentIndex(LP::Compact);
+    auto cell = [&](LM::Field field, QString id) {
+        return lm->index(lineRow(lm, field, id), trainColumn(lm, "tr_fwd"));
+    };
+    assert(cell(LM::Arrival, "st_A").data().toString() == "·");
+    assert(cell(LM::Departure, "st_A").data().toString() == "0800");
+    assert(cell(LM::CombinedStop, "st_B").data(LM::Dot).toBool());
+    assert(cell(LM::CombinedStop, "st_C").data().toString() == "0808");
+    auto* modes = line->findChild<QComboBox*>("lineMode");
+    modes->setCurrentIndex(LP::ArrivalOnly);
+    assert(lm->rowCount() == 6 && cell(LM::Arrival, "st_B").data().toString() == "0804");
+    modes->setCurrentIndex(LP::DepartureOnly);
+    assert(lm->rowCount() == 6 && cell(LM::Departure, "st_B").data().toString() == "0805");
+    assert(cell(LM::Departure, "st_C").data().toString() == QStringLiteral("〇"));
+    assert(!line->grab().isNull());
+    line->setStationRule("st_B", LP::BothTracks);
+    assert(modes->currentIndex() == LP::Custom && lm->rowCount() == 8);
+    assert(lm->stationShowsTrack(1) && !lm->stationShowsTrack(0) && line->trackStripWidth() == 18);
+    assert(lineRow(lm, LM::Departure, "st_B") == lineRow(lm, LM::Arrival, "st_B") + 1);
+    line->setStationRule("st_B", LP::Hidden);
+    assert(lm->rowCount() == 6 && lineRow(lm, LM::Arrival, "st_B") < 0);
+    line->setStationRule("st_B", {});
+    grid->verticalHeader()->sectionClicked(lineRow(lm, LM::CombinedStop, "st_B"));
+    assert(lm->rowCount() == 8 && cell(LM::Arrival, "st_B").isValid());
+    grid->verticalHeader()->sectionClicked(lineRow(lm, LM::Arrival, "st_B"));
+    modes->setCurrentIndex(LP::Auto);
+    auto* tracks = line->findChild<QCheckBox*>("lineTracks");
+    tracks->click();
+    assert(lm->rowCount() == 7 && line->trackStripWidth() == 18 && grid->columnWidth(0) == 76);
+    auto spanA = lm->stationRowSpan(4);
+    assert(spanA.firstRow == 3 && spanA.rowCount == 2 && spanA.offset == 1);
+    assert(lm->stationRowSpan(3).rowCount == 2 && lm->stationRowSpan(5).rowCount == 1);
+    assert(!line->grab().isNull());
+    auto* japanese = line->findChild<QCheckBox*>("lineSymbols");
+    japanese->click();
+    modes->setCurrentIndex(LP::ArrivalOnly);
+    assert(cell(LM::Arrival, "st_A").data().toString() == "=");
+    modes->setCurrentIndex(LP::DepartureOnly);
+    assert(cell(LM::Departure, "st_C").data().toString() == QStringLiteral("〇"));
+    modes->setCurrentIndex(LP::Auto);
+    assert(!line->grab().isNull());
+    japanese->click();
+    spacing->setCurrentIndex(LP::Standard);
+    assert(grid->columnWidth(0) == 94);
+    spacing->setCurrentIndex(LP::Detailed);
+    assert(grid->columnWidth(0) == 118);
+    spacing->setCurrentIndex(LP::Compact);
+    tracks->click();
+    assert(!line->trackStripWidth() && grid->columnWidth(0) == 58 && lm->rowCount() == 7);
+    assert(!line->grab().isNull());
+    auto& prefs = AppSettings::instance();
+    const auto defaults = prefs.linePreferences();
+    auto changed = defaults;
+    changed.levels[2] = LP::Arrive;
+    prefs.setLinePreferences(changed);
+    prefs.load();
+    assert(prefs.linePreferences().levels[2] == LP::Arrive);
+    {
+        auto doc = win.bridge()->document();
+        auto& rev = doc.trains.at("tr_rev").schedule.records;
+        rev[1].arrivalTime = ServiceTime{8 * 3600 + 330};
+        DiagramAxis axis;
+        axis.sectionIds = mainLine.sectionIds;
+        LM sample;
+        railweave::gui::LineLayout layout;
+        layout.prefs = prefs.linePreferences();
+        sample.setSource(doc, axis, wb->diagramCanvas()->displayData(), layout);
+        assert(lineRow(&sample, LM::Arrival, "st_B") == 5);
+        auto withPlatform = wb->diagramCanvas()->displayData();
+        for (auto& col : withPlatform.timetableColumns) col.cells[1].platform = " 1 ";
+        LM legacy;
+        legacy.setSource(doc, axis, withPlatform, layout);
+        assert(legacy.index(5, forward).data(LM::TrackShort).toString() == "1");
+        auto station = *doc.railwayNetwork.getStation("st_B");
+        station.yard.layers.push_back({"L", "地面", 0, ""});
+        StationTrack assigned;
+        assigned.id = "track_2";
+        assigned.layerId = "L";
+        assigned.code = "2";
+        assigned.name = "2号股道";
+        station.yard.tracks.push_back(assigned);
+        assert(doc.railwayNetwork.updateStation(station).success);
+        doc.trains.at("tr_fwd").schedule.records[1].trackId = assigned.id;
+        legacy.setSource(doc, axis, withPlatform, layout);
+        auto assignedCell = legacy.index(5, forward);
+        assert(assignedCell.data(LM::TrackShort).toString() == "2");
+        assert(assignedCell.data(LM::Raw).toString().contains("2号股道"));
+        assert(assignedCell.data(Qt::ToolTipRole).toString().contains("2号股道"));
+        bool conflict = false;
+        for (int r = 0; r < sample.rowCount(); ++r) {
+            auto x = sample.index(r, forward);
+            const auto reason = x.data(LM::Conflict).toString();
+            if (!reason.isEmpty()) {
+                assert(reason.contains(QStringLiteral("单线对向冲突")));
+                assert(x.data(Qt::ToolTipRole).toString().contains(reason));
+                conflict = true;
+            }
+        }
+        assert(conflict);
+    }
+    prefs.setLinePreferences(defaults);
+    {
+        auto* action = line->findChild<QAction*>("lineLegend");
+        assert(action && action->text() == "图例");
+        QTimer::singleShot(0, [] {
+            auto* msg = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            assert(msg && msg->text().contains("ㇾ") && msg->text().contains("缺少必要时刻") &&
+                   msg->text().contains(QStringLiteral("〇")));
+            msg->accept();
+        });
+        action->trigger();
+    }
+    grid->setCurrentIndex(cell(LM::CombinedStop, "st_B"));
+    LineFilter filter;
+    filter.direction = 1;
+    line->setFilter(filter, false);
+    assert(lm->columnCount() == 1 && grid->currentIndex().data(LM::Occurrence).toString() == "tr_fwd_occ_1");
+    assert(findRevRun());
+    line->setFilter(filter, true);
+    assert(!findRevRun() && line->synchronized());
+    QString lostHint;
+    auto connection = QObject::connect(wb, &SchedulingWorkbench::statusHintChanged,
+        [&](const QString& text, bool) { lostHint = text; });
+    filter.direction = 2;
+    line->setFilter(filter, false);
+    assert(findRevRun() && lm->columnCount() == 1 && trainColumn(lm, "tr_rev") == 0);
+    assert(!lostHint.isEmpty() && grid->currentIndex().data(LM::StationId).toString() == "st_B");
+    QObject::disconnect(connection);
+    filter = {};
+    filter.type = "不存在的种别";
+    line->setFilter(filter, false);
+    assert(lm->columnCount() == 0);
+    filter = {};
+    filter.via = "st_B";
+    filter.stops = true;
+    filter.from = "st_A";
+    filter.to = "st_C";
+    filter.window = {{28800, 28830}};
+    line->setFilter(filter, false);
+    assert(lm->columnCount() == 1 && trainColumn(lm, "tr_fwd") == 0);
+    filter.to = "st_D";
+    line->setFilter(filter, false);
+    assert(lm->columnCount() == 0);
+    line->setFilter({}, false);
+
     // 取消勾选“同时绘制对向车道”：双向单线 B-C 仍保留，复线对向 B-A 不绘制
     wb->setIncludeOppositeTrack(false);
     QApplication::processEvents();
@@ -518,19 +2045,24 @@ int main(int argc, char* argv[]) {
     assert(revNoOpp != nullptr);
     assert(revNoOpp->segments.size() == 1);
     assert(revNoOpp->segments[0].points.size() == 2);  // 仅 C->B 双向单线段
+    wb->setIncludeOppositeTrack(true);
+    QApplication::processEvents();
 
     // 3. 倒置线路测试：运行图纵轴与时刻表矩阵行均同步倒置
     assert(!wb->isAxisInverted());
-    assert(wb->axisTimetableTable()->rowCount() == 3);
-    assert(wb->axisTimetableTable()->verticalHeaderItem(0)->text().contains(QStringLiteral("甲站")));
+    assert(lm->rowCount() == 7 && lm->stations().size() == 3);
+    grid->setCurrentIndex(cell(LM::Departure, "st_A"));
+    assert(lm->headerData(3, Qt::Vertical).toString().contains(QStringLiteral("甲站")));
 
     wb->toggleInvertAxis();
     QApplication::processEvents();
     assert(wb->isAxisInverted());
+    assert(grid->currentIndex().data(LM::Occurrence).toString() == "tr_fwd_occ_0");
+    assert(grid->currentIndex().data(LM::FieldType).toInt() == LM::Departure);
     assert(wb->diagramCanvas()->displayData().stationRows[0].stationId == "st_C");
     assert(wb->diagramCanvas()->displayData().stationRows[2].stationId == "st_A");
-    assert(wb->axisTimetableTable()->verticalHeaderItem(0)->text().contains(QStringLiteral("丙站")));
-    assert(wb->axisTimetableTable()->verticalHeaderItem(2)->text().contains(QStringLiteral("甲站")));
+    assert(lm->headerData(3, Qt::Vertical).toString().contains(QStringLiteral("丙站")));
+    assert(lm->headerData(5, Qt::Vertical).toString().contains(QStringLiteral("甲站")));
 
     wb->toggleInvertAxis();
     QApplication::processEvents();
@@ -553,7 +2085,7 @@ int main(int argc, char* argv[]) {
     assert(wb->hasUnsavedPlanChanges());
     const auto draftDwell = wb->planTable()->item(1, 3)->text();
     wb->showBottomPage(0);
-    wb->showEditorPage(4);
+    wb->showEditorPage(5);
     wb->showBottomPage(1);
     wb->showEditorPage(0);
     assert(wb->hasUnsavedPlanChanges() && wb->planTable()->item(1, 3)->text() == draftDwell);
@@ -1274,10 +2806,10 @@ int main(int argc, char* argv[]) {
         assert(plotRect.width() > 200 && plotRect.height() > 200);
         const int64_t tStart = stopCanvas.timeStart().seconds;
         const int64_t tEnd = stopCanvas.timeEnd().seconds;
-        const double spanW = stopCanvas.contentWidth() - 48.0;
+        const double spanW = stopCanvas.contentWidth() - 28.0;
         const double spanH = stopCanvas.contentHeight() - 32.0;
         auto nodePos = [&](int64_t sec, double yNorm) {
-            const double x = static_cast<double>(plotRect.left()) + 24.0 -
+            const double x = static_cast<double>(plotRect.left()) + 12.0 -
                              stopCanvas.horizontalScrollOffset() +
                              static_cast<double>(sec - tStart) / static_cast<double>(tEnd - tStart) * spanW;
             const double y = static_cast<double>(plotRect.top()) + 14.0 -
@@ -1489,6 +3021,26 @@ int main(int argc, char* argv[]) {
     auto allocNums = allocateUnusedTrainNumbers(win.bridge()->document(), "nr_g", 2);
     assert(allocNums.success && allocNums.value.size() == 2 && allocNums.value[0] == "G1");
 
+    // 在原车尚未设为模板时验证两个版本的批量生成入口及撤销。
+    {
+        BatchGenerateTrainsDialog batch(win.bridge(), "tr_fwd", &win);
+        assert(QMetaObject::invokeMethod(&batch, "onAcceptClicked", Qt::DirectConnection));
+        assert(batch.result() == QDialog::Accepted && !batch.generatedTrainIds().empty());
+        const auto& trains = win.bridge()->document().trains;
+        assert(!trains.at("tr_fwd").isTemplateOnly);
+        for (const auto& id : batch.generatedTrainIds()) {
+            const auto& generated = trains.at(id);
+            assert(!generated.isTemplateOnly && !generated.schedule.records.empty());
+            if (isTemplateTrainManualUiEnabled()) {
+                assert(generated.baseTrainId == TrainID("tr_fwd") && generated.syncWithBase);
+            } else {
+                assert(!generated.baseTrainId && !generated.syncWithBase && generated.baseTimeOffsetSeconds == 0);
+            }
+        }
+        assert(win.bridge()->undo().success);
+        for (const auto& id : batch.generatedTrainIds()) assert(!win.bridge()->document().trains.count(id));
+    }
+
     auto batchCmdRes = buildBatchGenerateByTimeRangeCommand(
         win.bridge()->document(),
         "tr_fwd",
@@ -1508,7 +3060,7 @@ int main(int argc, char* argv[]) {
     QApplication::processEvents();
 
     // 模板车次被勾选为仅作模板，且不出现在运行图中，并在排图列表中显示车站等级
-    wb->showEditorPage(4);
+    wb->showEditorPage(5);
     QApplication::processEvents();
     wb->selectTrainForScheduling("tr_fwd");
     assert(wb->templateOnlyCheck() != nullptr && wb->templateOnlyCheck()->isChecked());
@@ -1529,7 +3081,7 @@ int main(int argc, char* argv[]) {
         assert(assistBtn != nullptr && assistBtn->isHidden());
     }
     if (auto* tp = win.secondaryDrawer()->trainsPage()) {
-        assert(tp->batchRenumberButton() != nullptr && tp->batchRenumberButton()->isHidden());
+        assert(tp->batchRenumberAction() != nullptr && !tp->batchRenumberAction()->isVisible());
     }
     {
         BatchGenerateTrainsDialog batchDlg(win.bridge(), "tr_fwd", &win);
@@ -1561,6 +3113,79 @@ int main(int argc, char* argv[]) {
     assert(win.bridge()->document().trains.at("tr_fwd_c1").schedule.records[0].departureTime ==
            ServiceTime{9 * 3600});
 
+    // 验证随基底同步车次双击编辑提示框（Support: 编辑基底 / 解除同步 / 取消；Free: 解除同步 / 取消）
+    {
+        wb->showEditorPage(0);
+        QApplication::processEvents();
+        assert(wb->axisTimetableTable()->isVisible());
+        const int c1Col = trainColumn(lm, "tr_fwd_c1");
+        assert(c1Col >= 0);
+        int c1Row = lineRow(lm, LM::Departure, "st_A");
+        if (c1Row < 0) c1Row = lineRow(lm, LM::CombinedStop, "st_A");
+        if (c1Row < 0) c1Row = lineRow(lm, LM::Arrival, "st_C");
+        if (c1Row < 0) c1Row = lineRow(lm, LM::CombinedStop, "st_C");
+        assert(c1Row >= 0);
+        assert(win.bridge()->document().trains.at("tr_fwd_c1").syncWithBase);
+
+        QString openedBaseId;
+        QString openedBaseOcc;
+        auto baseConn = QObject::connect(
+            wb, &SchedulingWorkbench::openTimetableDialogRequested,
+            [&](const QString& tid, const QString& occ) {
+                openedBaseId = tid;
+                openedBaseOcc = occ;
+            });
+
+        auto findDialogBtn = [](QMessageBox* box, const QString& substr) -> QAbstractButton* {
+            for (auto* b : box->buttons()) {
+                if (b->text().contains(substr)) return b;
+            }
+            return nullptr;
+        };
+
+        QTimer::singleShot(0, [&] {
+            auto* dlg = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            assert(dlg && dlg->objectName() == QStringLiteral("syncedTrainActionDialog"));
+            auto* editBaseBtn = findDialogBtn(dlg, QStringLiteral("编辑基底"));
+            auto* detachBtn = findDialogBtn(dlg, QStringLiteral("解除同步"));
+            auto* cancelBtn = findDialogBtn(dlg, QStringLiteral("取消"));
+            assert(detachBtn != nullptr && cancelBtn != nullptr);
+#ifdef NETDIA_SUPPORT_ENABLED
+            assert(editBaseBtn != nullptr);
+            editBaseBtn->click();
+#else
+            assert(editBaseBtn == nullptr);
+            cancelBtn->click();
+#endif
+        });
+        emit wb->axisTimetableTable()->doubleClicked(lm->index(c1Row, c1Col));
+        QApplication::processEvents();
+#ifdef NETDIA_SUPPORT_ENABLED
+        assert(openedBaseId == QStringLiteral("tr_fwd"));
+        assert(!openedBaseOcc.isEmpty());
+#else
+        assert(openedBaseId.isEmpty());
+#endif
+        assert(win.bridge()->document().trains.at("tr_fwd_c1").syncWithBase);
+
+        QTimer::singleShot(0, [&] {
+            auto* dlg = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            assert(dlg && dlg->objectName() == QStringLiteral("syncedTrainActionDialog"));
+            auto* detachBtn = findDialogBtn(dlg, QStringLiteral("解除同步"));
+            assert(detachBtn != nullptr);
+            detachBtn->click();
+        });
+        emit wb->axisTimetableTable()->doubleClicked(lm->index(c1Row, c1Col));
+        QApplication::processEvents();
+        assert(!win.bridge()->document().trains.at("tr_fwd_c1").syncWithBase);
+        if (auto* ed = wb->axisTimetableTable()->findChild<QLineEdit*>(QStringLiteral("axisTimeEditor"))) {
+            ed->close();
+        }
+        assert(win.bridge()->undo().success);
+        assert(win.bridge()->document().trains.at("tr_fwd_c1").syncWithBase);
+        QObject::disconnect(baseConn);
+    }
+
     // 切回线路图工作台，验证 TrainsPage 中子车次折叠在基底车次下
     win.setWorkspaceMode(WorkspaceMode::Network);
     win.openSecondaryDrawer(DrawerPage::Trains);
@@ -1590,7 +3215,16 @@ int main(int argc, char* argv[]) {
         return nullptr;
     };
     baseTreeItem = findTrainTreeItem(QStringLiteral("tr_fwd"));
-    assert(baseTreeItem != nullptr && baseTreeItem->childCount() == 3);
+    assert(baseTreeItem != nullptr);
+    if (isTemplateTrainManualUiEnabled()) {
+        assert(baseTreeItem->childCount() == 3);
+    } else {
+        assert(baseTreeItem->isDisabled() && baseTreeItem->childCount() == 0);
+        for (const auto& id : {"tr_fwd_c1", "tr_fwd_c2", "tr_fwd_c3"}) {
+            auto* child = findTrainTreeItem(QString::fromLatin1(id));
+            assert(child && !child->isDisabled() && child->parent() == baseTreeItem->parent());
+        }
+    }
 
     // 9. 验证排图推算参数默认收起并可切换、车次复制及撤销
     win.setWorkspaceMode(WorkspaceMode::Scheduling);
@@ -1853,32 +3487,79 @@ int main(int argc, char* argv[]) {
         wb->selectLineAxis("line_main");
         QApplication::processEvents();
 
-        QTableWidget* tt = wb->axisTimetableTable();
+        QTableView* tt = wb->axisTimetableTable();
         assert(tt != nullptr);
-        // line_main 有 4 个节点，加上顶/底两个外延行共 6 行
-        assert(tt->rowCount() == 6);
-        assert(tt->verticalHeaderItem(0)->text().contains(QStringLiteral("始发站")));
-        assert(tt->verticalHeaderItem(5)->text().contains(QStringLiteral("终到站")));
-        assert(tt->verticalHeaderItem(3)->text().contains(QStringLiteral("[信]")));
+        const int origin = lineRow(lm, LM::Origin);
+        const int bottomRow = lineRow(lm, LM::Outside);
+        const int signalRow = lineRow(lm, LM::CombinedStop, QString::fromStdString(sbBcId));
+        assert(lm->stations().size() == 4 && lm->rowCount() == lineRow(lm, LM::Destination) + 7);
+        assert(lm->headerData(origin, Qt::Vertical).toString().contains(QStringLiteral("始发站")));
+        assert(lm->headerData(bottomRow, Qt::Vertical).toString().contains(QStringLiteral("终到站")));
+        assert(lm->headerData(signalRow, Qt::Vertical).toString().contains(QStringLiteral("[信]")));
 
         int outerCol = -1;
         int branchCol = -1;
-        for (int c = 0; c < tt->columnCount(); ++c) {
-            const QString hdr = tt->horizontalHeaderItem(c)->text();
+        for (int c = 0; c < lm->columnCount(); ++c) {
+            const QString hdr = lm->headerData(c, Qt::Horizontal).toString();
             if (hdr.startsWith(QStringLiteral("G701"))) outerCol = c;
             if (hdr.startsWith(QStringLiteral("D702"))) branchCol = c;
         }
         assert(outerCol >= 0 && branchCol >= 0);
-        assert(tt->item(0, outerCol)->text() == QStringLiteral("自 前站发"));
-        assert(tt->item(5, outerCol)->text() == QStringLiteral("往 丁站行"));
+        assert(lm->index(origin, outerCol).data().toString() == QStringLiteral("自 前站发"));
+        assert(lm->index(bottomRow, outerCol).data().toString() == QStringLiteral("往 丁站行"));
         // D702 在 sb_bc (第3行) 切入，第2行（乙站）为空邻格，渲染 "↘ 支线西发"
-        assert(tt->item(2, branchCol)->text().contains(QStringLiteral("↘ 支线西发")));
+        assert(lm->index(signalRow - 1, branchCol).data().toString().contains(QStringLiteral("↘ 支线西发")));
 
+        auto* symbols = line->findChild<QCheckBox*>("lineSymbols");
+        assert(lm->index(signalRow, outerCol).data().toString() == "通 1011");
+        symbols->click();
+        assert(lm->index(signalRow, outerCol).data().toString() == "ㇾ1011");
+        assert(lm->index(lineRow(lm, LM::Arrival, "st_A"), branchCol).data().toString() == "=");
+        assert(lm->index(lineRow(lm, LM::Arrival, "st_A"), trainColumn(lm, "tr_fwd_c1")).data().toString() == "=");
+        assert(lm->index(signalRow, outerCol).data(LM::Raw).toString() == "通 10:11");
+        symbols->click();
+
+        // 单元测试：日式符号模式下仅中间绕行（前后均有非 None 经停）显示 "||"，始发前/终到后未运行显示 "="
+        {
+            DiagramDisplayData detourData;
+            detourData.stationRows.resize(3);
+            for (std::size_t idx = 0; idx < 3; ++idx) {
+                detourData.stationRows[idx].index = idx;
+                detourData.stationRows[idx].stationId = "det_st_" + std::to_string(idx);
+                detourData.stationRows[idx].stationName = "站" + std::to_string(idx);
+            }
+            AxisTimetableColumn detourCol;
+            detourCol.trainId = "tr_detour";
+            detourCol.cells.resize(3);
+            detourCol.cells[0].stopType = StopType::Stop;
+            detourCol.cells[1].stopType = StopType::None;
+            detourCol.cells[2].stopType = StopType::Stop;
+            AxisTimetableColumn partialCol;
+            partialCol.trainId = "tr_partial";
+            partialCol.cells.resize(3);
+            partialCol.cells[0].stopType = StopType::None;
+            partialCol.cells[1].stopType = StopType::Stop;
+            partialCol.cells[2].stopType = StopType::None;
+            detourData.timetableColumns = {detourCol, partialCol};
+
+            ProjectDocument emptyDoc;
+            DiagramAxis emptyAxis;
+            railweave::gui::LineLayout detourLayout;
+            detourLayout.prefs.japanese = true;
+            detourLayout.prefs.mode = LinePreferences::ArrivalOnly;
+            detourLayout.expanded = false;
+            LM detourModel;
+            detourModel.setSource(emptyDoc, emptyAxis, detourData, detourLayout);
+            assert(detourModel.rowCount() == 3 && detourModel.columnCount() == 2);
+            assert(detourModel.index(1, 0).data().toString() == "||");
+            assert(detourModel.index(0, 1).data().toString() == "=");
+            assert(detourModel.index(2, 1).data().toString() == "=");
+        }
         // 双击信号场行不触发打开时刻表弹窗
         int ttPopupCount = 0;
         QObject::connect(wb, &SchedulingWorkbench::openTimetableDialogRequested,
                          [&](const QString&, const QString&) { ++ttPopupCount; });
-        emit tt->cellDoubleClicked(3, outerCol);
+        emit tt->doubleClicked(lm->index(signalRow, outerCol));
         QApplication::processEvents();
         assert(ttPopupCount == 0);
 
@@ -1888,11 +3569,11 @@ int main(int argc, char* argv[]) {
         wb->showSignalBoxesCheck()->setChecked(false);
         QApplication::processEvents();
         assert(!wb->diagramCanvas()->showSignalBoxes());
-        assert(tt->isRowHidden(3));
+        assert(tt->isRowHidden(signalRow));
         wb->showSignalBoxesCheck()->setChecked(true);
         QApplication::processEvents();
         assert(wb->diagramCanvas()->showSignalBoxes());
-        assert(!tt->isRowHidden(3));
+        assert(!tt->isRowHidden(signalRow));
 
         // 排图 planTable_ 锁定信号场为 Pass（禁 Stop / 清空 dwell）
         wb->selectTrainForScheduling("tr_outer");
@@ -2070,7 +3751,50 @@ int main(int argc, char* argv[]) {
         TrainsPage* trainsPage = win.secondaryDrawer()->trainsPage();
         assert(trainsPage != nullptr);
         assert(trainsPage->groupByTypeCheck() != nullptr && trainsPage->groupByTypeCheck()->isChecked());
-        assert(trainsPage->foldDerivedCheck() != nullptr && trainsPage->foldDerivedCheck()->isChecked());
+        const bool manualTemplates = isTemplateTrainManualUiEnabled();
+        auto* fold = trainsPage->foldDerivedCheck();
+        assert(fold && fold->isChecked() == manualTemplates && fold->isVisible() == manualTemplates);
+        assert(fold->isEnabled() == manualTemplates);
+        QStringList labels;
+        for (auto* button : trainsPage->findChildren<QPushButton*>(QString(), Qt::FindDirectChildrenOnly)) {
+            assert(button->isVisible());
+            labels << button->text();
+        }
+        assert(labels.size() == 3 && labels.contains(QStringLiteral("新建")) &&
+               labels.contains(QStringLiteral("批量生成")) && labels.contains(QStringLiteral("删除")));
+        for (const auto& old : {"信息", "路径", "时刻表"})
+            assert(!labels.contains(QString::fromUtf8(old)));
+
+        auto* more = trainsPage->findChild<QToolButton*>("trainsMoreBtn");
+        auto* view = trainsPage->findChild<QToolButton*>("trainsViewMenuBtn");
+        assert(more && more->isVisible() && more->text() == QStringLiteral("更多"));
+        assert(more->popupMode() == QToolButton::InstantPopup && more->menu());
+        assert(more->menu()->objectName() == QStringLiteral("trainsMoreMenu"));
+        assert(view && view->isVisible() && view->popupMode() == QToolButton::InstantPopup && view->menu());
+        auto menuLabels = [](QMenu* menu) {
+            QStringList result;
+            for (auto* action : menu->actions())
+                if (action->isVisible() && !action->isSeparator()) result << action->text();
+            return result;
+        };
+        auto viewLabels = menuLabels(view->menu());
+        assert(viewLabels.contains(QStringLiteral("全部展开")) && viewLabels.contains(QStringLiteral("折叠子项")) &&
+               viewLabels.contains(QStringLiteral("全部折叠")));
+        auto moreLabels = menuLabels(more->menu());
+        assert(moreLabels.contains(QStringLiteral("复制车次")) && moreLabels.contains(QStringLiteral("反向复制")));
+        assert(moreLabels.contains(QStringLiteral("车次号段管理…")));
+        assert(moreLabels.contains(QStringLiteral("批量改号…")) == isSupportEditionEnabled());
+        assert(trainsPage->batchRenumberAction()->isVisible() == isSupportEditionEnabled());
+        auto* context = trTree->findChild<QMenu*>("trainsContextMenu");
+        assert(context && trTree->contextMenuPolicy() == Qt::CustomContextMenu);
+        const auto contextLabels = menuLabels(context);
+        for (const auto& label : {"打开详细时刻表编辑器", "配置运行路径", "编辑基本信息",
+                                  "复制车次", "反向复制", "批量生成…", "删除选中车次"})
+            assert(contextLabels.contains(QString::fromUtf8(label)));
+        trainsPage->selectTrain("tr_fwd_c1");
+        assert(context->actions().front()->isEnabled());
+        trTree->clearSelection();
+        assert(!context->actions().front()->isEnabled() && !more->menu()->actions().front()->isEnabled());
         assert(trainsPage->filterMenuButton() != nullptr);
 
         trainsPage->foldDerivedCheck()->setChecked(false);
@@ -2078,10 +3802,14 @@ int main(int argc, char* argv[]) {
         QTreeWidgetItem* tpFwdFlat = findTrainTreeItem(QStringLiteral("tr_fwd"));
         assert(tpFwdFlat != nullptr && tpFwdFlat->childCount() == 0);
 
-        trainsPage->foldDerivedCheck()->setChecked(true);
-        QApplication::processEvents();
-        QTreeWidgetItem* tpFwdFolded = findTrainTreeItem(QStringLiteral("tr_fwd"));
-        assert(tpFwdFolded != nullptr && tpFwdFolded->childCount() == 3);
+        if (manualTemplates) {
+            fold->setChecked(true);
+            QApplication::processEvents();
+            QTreeWidgetItem* tpFwdFolded = findTrainTreeItem(QStringLiteral("tr_fwd"));
+            assert(tpFwdFolded != nullptr && tpFwdFolded->childCount() == 3);
+        } else {
+            assert(fold->isHidden() && !fold->isChecked() && tpFwdFlat->isDisabled());
+        }
 
         trainsPage->setFilterCriteria(byRange);
         assert(findTrainTreeItem(QStringLiteral("tr_sub_g5")) != nullptr);
@@ -2193,9 +3921,9 @@ int main(int argc, char* argv[]) {
         assert(canvas->displayData().axis.sectionIds == std::vector<SectionID>{"sec_p_n2_f"});
         assert(hasDispTrain("tr_p_n2_fwd") && hasDispTrain("tr_p_n2_rev"));
         assert(!hasDispTrain("tr_p_def_fwd") && !hasDispTrain("tr_p_def_rev"));
-        const auto* header = wb->axisTimetableTable()->verticalHeaderItem(0);
-        assert(header->text() == QStringLiteral("复线甲"));
-        assert(header->toolTip().contains(QStringLiteral("平行复线网2")));
+        const int firstStation = lineRow(lm, LM::Destination) + 1;
+        assert(lm->headerData(firstStation, Qt::Vertical).toString() == QStringLiteral("复线甲"));
+        assert(lm->headerData(firstStation, Qt::Vertical, Qt::ToolTipRole).toString().contains(QStringLiteral("平行复线网2")));
         assert(wb->switchAxisHopSectionNet(0, RailwayNetwork::kDefaultNetId));
         assert(hasDispTrain("tr_p_def_fwd") && !hasDispTrain("tr_p_n2_fwd"));
         assert(wb->customCandidateCombo()->currentText().contains(QStringLiteral("DefaultNet")));
@@ -2209,7 +3937,8 @@ int main(int argc, char* argv[]) {
         QApplication::processEvents();
         canvas->repaint();
         assert(!canvas->renderToImage(1600, 1200).isNull());
-        QPoint badge;
+        assert(canvas->leftAxisWidth() <= 175);
+    QPoint badge;
         for (const auto* bar : canvas->findChildren<QScrollBar*>()) {
             if (bar->orientation() == Qt::Horizontal) badge.setX(bar->x() - 44);
             else badge.setY(bar->geometry().center().y());

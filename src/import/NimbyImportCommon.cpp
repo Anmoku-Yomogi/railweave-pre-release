@@ -146,6 +146,16 @@ std::string NimbyTrainIdAllocator::allocUniqueTrainNumber(const std::string& bas
     return cand;
 }
 
+std::string NimbyTrainIdAllocator::allocIndependentNumber(
+    const NimbyPlannedTimetableLine& line, std::size_t legIndex) {
+    const auto& name = line.targetTrainTypeName.empty() ? line.name : line.targetTrainTypeName;
+    auto number = line.code.empty() ? deriveShortDiaName(name, {}) : line.code;
+    if (number.empty()) number = "NB";
+    if (line.legs.size() > 1) number += " (" + std::to_string(legIndex + 1) + ")";
+    if (usedTrainNumbers.insert(number).second) return number;
+    return allocUniqueTrainNumber(number, 1);
+}
+
 void buildPlannedLineTrains(const NimbyPlannedTimetableLine& item,
                             const TrainTypeID& typeId,
                             const NimbyTimetableImportOptions& options,
@@ -177,17 +187,23 @@ void buildPlannedLineTrains(const NimbyPlannedTimetableLine& item,
         const auto legBaselines = buildLegStopBaselines(leg);
 
         Train tpl;
-        tpl.id = (li < reuseTplIds.size() && !reuseTplIds[li].empty()) ? reuseTplIds[li]
-                                           : allocator.allocTrainId("nimby_tpl_");
-        tpl.trainNumber = baseCode + legSuffix + "-TPL";
+        const bool hasDispatches = expandsDispatches(options, item, leg);
+        if (options.createTemplateTrains) {
+            tpl.id = (li < reuseTplIds.size() && !reuseTplIds[li].empty())
+                         ? reuseTplIds[li] : allocator.allocTrainId("nimby_tpl_");
+            tpl.trainNumber = baseCode + legSuffix + "-TPL";
+        } else if (!hasDispatches) {
+            tpl.id = allocator.allocTrainId("nimby_tr_");
+            tpl.trainNumber = preview ? preview->assignedNumbersByDispatchIdx.at(0)
+                                      : allocator.allocIndependentNumber(item, li);
+        }
         tpl.trainName = item.name + legSuffix;
         tpl.trainTypeId = typeId;
         tpl.directionLabel = dirText;
         tpl.route = legRoute;
         tpl.schedule = leg.baseSchedule;
         tpl.schedule.id = "sched_" + tpl.id;
-        // 无排班配车的运行线统一仅作为模板导入，不在 00:00 生成占用运行图的实线车次
-        tpl.isTemplateOnly = true;
+        tpl.isTemplateOnly = options.createTemplateTrains;
         {
             NimbyTrainSourceMeta meta;
             meta.scheduleId = item.scheduleId;
@@ -208,13 +224,12 @@ void buildPlannedLineTrains(const NimbyPlannedTimetableLine& item,
             tpl.nimbySource = std::move(meta);
         }
 
-        const TrainID tplId = tpl.id;
-        const Schedule tplBaseSched = tpl.schedule;
-        outTemplates.push_back(std::move(tpl));
-
-        const bool hasDispatches = options.expandScheduledDispatches &&
-                                   item.hasSimulatedTimings && leg.hasDispatches();
+        if (!options.createTemplateTrains && !hasDispatches) {
+            outRuns.push_back(std::move(tpl));
+            continue;
+        }
         if (hasDispatches) {
+            const auto& tplBaseSched = tpl.schedule;
             for (std::size_t di = 0; di < leg.dispatchCount(); ++di) {
                 const auto& dp = leg.plannedDispatches[di];
                 const int64_t offsetSec = dp.offsetSec;
@@ -239,6 +254,7 @@ void buildPlannedLineTrains(const NimbyPlannedTimetableLine& item,
                     cRec.stationId = bRec.stationId;
                     cRec.stopType = bRec.stopType;
                     cRec.platform = bRec.platform;
+                    if (!options.createTemplateTrains) cRec.trackId = bRec.trackId;
                     cRec.arrivalTime =
                         bRec.arrivalTime
                             ? std::optional<ServiceTime>(ServiceTime{
@@ -253,9 +269,11 @@ void buildPlannedLineTrains(const NimbyPlannedTimetableLine& item,
                         cRec, ri == 0, ri + 1 == tplBaseSched.records.size());
                 }
                 run.isTemplateOnly = false;
-                run.baseTrainId = tplId;
-                run.syncWithBase = true;
-                run.baseTimeOffsetSeconds = offsetSec;
+                if (options.createTemplateTrains) {
+                    run.baseTrainId = tpl.id;
+                    run.syncWithBase = true;
+                    run.baseTimeOffsetSeconds = offsetSec;
+                }
                 {
                     NimbyTrainSourceMeta meta;
                     meta.scheduleId = item.scheduleId;
@@ -274,6 +292,7 @@ void buildPlannedLineTrains(const NimbyPlannedTimetableLine& item,
                 outRuns.push_back(std::move(run));
             }
         }
+        if (options.createTemplateTrains) outTemplates.push_back(std::move(tpl));
     }
 }
 

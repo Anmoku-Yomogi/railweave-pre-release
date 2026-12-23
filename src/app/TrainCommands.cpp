@@ -1643,7 +1643,8 @@ OperationResult<std::unique_ptr<MacroCommand>> buildBatchGenerateByTimeRangeComm
     int customStartSeq,
     int seqStep,
     bool markBaseAsTemplateOnly,
-    bool syncChildrenWithBase) {
+    bool syncChildrenWithBase,
+    bool linkToBase) {
     auto baseIt = doc.trains.find(baseTrainId);
     if (baseIt == doc.trains.end()) {
         return OperationResult<std::unique_ptr<MacroCommand>>::fail(
@@ -1739,7 +1740,7 @@ OperationResult<std::unique_ptr<MacroCommand>> buildBatchGenerateByTimeRangeComm
     auto macro = std::make_unique<MacroCommand>(
         "按时段批量生成 " + std::to_string(slots.size()) + " 趟车次");
 
-    if (markBaseAsTemplateOnly && !baseTrain.isTemplateOnly) {
+    if (linkToBase && markBaseAsTemplateOnly && !baseTrain.isTemplateOnly) {
         macro->addCommand(std::make_unique<SetTrainTemplateOptionsCommand>(
             baseTrainId, true, baseTrain.baseTrainId, baseTrain.syncWithBase,
             baseTrain.baseTimeOffsetSeconds));
@@ -1754,9 +1755,9 @@ OperationResult<std::unique_ptr<MacroCommand>> buildBatchGenerateByTimeRangeComm
         }
         Train child = std::move(dupRes.value);
         child.isTemplateOnly = false;
-        child.baseTrainId = baseTrainId;
-        child.syncWithBase = syncChildrenWithBase;
-        child.baseTimeOffsetSeconds = offsetSec;
+        child.baseTrainId = linkToBase ? std::optional<TrainID>(baseTrainId) : std::nullopt;
+        child.syncWithBase = linkToBase && syncChildrenWithBase;
+        child.baseTimeOffsetSeconds = linkToBase ? offsetSec : 0;
         macro->addCommand(std::make_unique<CreateTrainCommand>(std::move(child)));
     }
 
