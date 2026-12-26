@@ -11,6 +11,7 @@
 
 class QAction;
 class QActionGroup;
+class QHBoxLayout;
 class QCheckBox;
 class QComboBox;
 class QEvent;
@@ -49,7 +50,7 @@ enum class WorkspaceMode {
     Scheduling = 1
 };
 
-/// NetDia 铁路网络与列车排图综合编辑器主窗口（双独立工作台模式：线路图编辑 + 列车排图与运行图）。
+/// TopoDia 铁路网络与列车排图综合编辑器主窗口（双独立工作台模式：线路图编辑 + 列车排图与运行图）。
 class MainWindow : public QMainWindow {
     Q_OBJECT
 
@@ -85,6 +86,9 @@ public:
     QAction* showSignalBoxesAction() const { return actShowSignalBoxes_; }
     QAction* showSignalBoxNamesAction() const { return actShowSignalBoxNames_; }
     QAction* abbreviateSignalBoxNamesAction() const { return actAbbreviateSignalBoxNames_; }
+    QAction* showDepotsAction() const { return actShowDepots_; }
+    QAction* showDepotNamesAction() const { return actShowDepotNames_; }
+    QAction* abbreviateDepotNamesAction() const { return actAbbreviateDepotNames_; }
     QAction* adaptiveLodAction() const { return actAdaptiveLod_; }
     QAction* scaleStationByLevelAction() const { return actScaleStationByLevel_; }
     QAction* smartSnapDragAction() const { return actSmartSnapDrag_; }
@@ -110,6 +114,9 @@ public:
     std::shared_ptr<import::NimbySaveParseResult> pendingNimbyParsedSave() const;
     QToolButton* panToolSlotButton() const { return btnSlotPan_; }
     QToolButton* selectToolSlotButton() const { return btnSlotSelect_; }
+
+public slots:
+    void loadDemoProject();
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -154,6 +161,7 @@ private:
     void setupTrainRouteViewBar();
     void refreshTrainRouteViewBar();
     void setupActionsMenusAndBars();
+    void showAboutTopoDia();
     void setupStatusBar();
     bool confirmDiscardIfDirty();
     void addRecentFile(const QString& filePath);
@@ -185,6 +193,8 @@ private:
     QWidget* canvasContainer_ = nullptr;
     QFrame* networkEmptyGuideCard_ = nullptr;
     QPushButton* btnGuideAddFirstStation_ = nullptr;
+    QHBoxLayout* guideButtons_ = nullptr;
+    QPushButton* btnGuideLoadDemo_ = nullptr;
     QPushButton* btnGuideImportNimby_ = nullptr;
     MinimapWidget* minimap_ = nullptr;
     QFrame* viewCapsule_ = nullptr;
@@ -227,6 +237,7 @@ private:
     QAction* actPan_ = nullptr;
     QAction* actAddStation_ = nullptr;
     QAction* actAddSignalBox_ = nullptr;
+    QAction* actAddDepot_ = nullptr;
     QAction* actAddSection_ = nullptr;
     QAction* actQuickSection_ = nullptr;
     QAction* actBuildLine_ = nullptr;
@@ -299,6 +310,9 @@ private:
     QAction* actShowSignalBoxes_ = nullptr;
     QAction* actShowSignalBoxNames_ = nullptr;
     QAction* actAbbreviateSignalBoxNames_ = nullptr;
+    QAction* actShowDepots_ = nullptr;
+    QAction* actShowDepotNames_ = nullptr;
+    QAction* actAbbreviateDepotNames_ = nullptr;
     QAction* actAdaptiveLod_ = nullptr;
     QAction* actScaleStationByLevel_ = nullptr;
     QActionGroup* coloringGroup_ = nullptr;

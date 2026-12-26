@@ -1,4 +1,5 @@
 #include "support/gui/SupportExtensionImpl.h"
+#include "support/gui/CustomTagMappingDialog.h"
 #include "support/gui/StationPlatformAppearanceDialog.h"
 
 #include "app/Commands.h"
@@ -24,6 +25,29 @@
 #include <QMessageBox>
 
 namespace railweave::gui {
+
+import::NimbyStationImportOptions::StationTagEvaluator
+SupportExtensionImpl::createCustomStationTagEvaluator() const {
+    auto rules = loadSavedCustomTagRules();
+    if (rules.empty()) return {};
+    return [rules = std::move(rules)](const auto& tags, const auto& ids, const auto& builtIn) {
+        return import::evaluateCustomAndBuiltInStationTags(rules, tags, ids, builtIn);
+    };
+}
+
+QWidget* SupportExtensionImpl::createCustomTagRulesSettingsSection(
+    QWidget* parent, std::function<void()>& commit, std::function<void()>& reset) {
+    auto* widget = new CustomTagMappingWidget(parent);
+    commit = [widget] { widget->save(); };
+    reset = [widget] { widget->resetDefaults(); };
+    return widget;
+}
+
+bool SupportExtensionImpl::openCustomTagMappingDialog(
+    QWidget* parent, const std::vector<import::NimbyRawTag>& availableTags) {
+    CustomTagMappingDialog dialog(parent, availableTags);
+    return dialog.exec() == QDialog::Accepted;
+}
 
 bool SupportExtensionImpl::openStationPlatformAppearanceDialog(
     const core::Station& station, std::vector<core::StationPlatformAppearance>& appearances,
@@ -170,6 +194,7 @@ private:
         }
 
         import::NimbyStationImportOptions stOpts;
+        stOpts.customStationTagEvaluator = supportExtensionSingleton().createCustomStationTagEvaluator();
         stOpts.defaultStationLevel =
             host_.defaultStationLevel ? host_.defaultStationLevel() : 0;
         stOpts.doubleTrackHandedness =

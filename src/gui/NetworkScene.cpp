@@ -285,7 +285,7 @@ void NetworkScene::setRenderOptions(const RenderOptions& opts) {
     const RenderOptions oldOpts = renderOptions_;
     if (opts.adaptiveLod != oldOpts.adaptiveLod || !(opts.lodConfig == oldOpts.lodConfig) ||
         opts.scaleStationByLevel != oldOpts.scaleStationByLevel ||
-        opts.showSignalBoxes != oldOpts.showSignalBoxes || opts.hiddenLines != oldOpts.hiddenLines ||
+        opts.showDepots != oldOpts.showDepots || opts.showSignalBoxes != oldOpts.showSignalBoxes || opts.hiddenLines != oldOpts.hiddenLines ||
         opts.hiddenNets != oldOpts.hiddenNets || opts.coloringMode != oldOpts.coloringMode)
         transfersDirty_ = true;
     renderOptions_ = opts;

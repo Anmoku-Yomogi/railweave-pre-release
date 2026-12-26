@@ -287,7 +287,7 @@ void testLargeScaleAndRoundTrip() {
     const fs::path tempDir = fs::temp_directory_path() / "railweave_phase2_app_test";
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
-    const std::string projPath = (tempDir / "scale_test.ndproj").string();
+    const std::string projPath = (tempDir / "scale_test.tdproj").string();
 
     assert(session.saveAs(projPath).success);
     assert(!session.isDirty());
@@ -387,7 +387,7 @@ void testUtf8FilePathPersistence() {
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
 
-    const std::string utf8FilePath = tempDir.u8string() + "/北海道鉄道_测试.ndproj";
+    const std::string utf8FilePath = tempDir.u8string() + "/北海道鉄道_测试.tdproj";
     assert(session.saveAs(utf8FilePath).success);
     assert(fs::exists(fs::u8path(utf8FilePath)));
 
@@ -1120,9 +1120,9 @@ void testDistinctLineColorsParentInheritanceAndPersistence() {
     assert(session.execute(
                std::make_unique<ModifyLineLayoutCommand>(layId, childId, childLl), false)
                .success);
-    const fs::path tempDir = fs::temp_directory_path() / "netdia_line_inherit_test";
+    const fs::path tempDir = fs::temp_directory_path() / "topodia_line_inherit_test";
     fs::create_directories(tempDir);
-    const std::string projPath = (tempDir / "inherit.ndproj").string();
+    const std::string projPath = (tempDir / "inherit.tdproj").string();
     assert(session.saveAs(projPath).success);
     ProjectSession reloaded;
     assert(reloaded.loadFromFile(projPath).success);
@@ -1352,7 +1352,179 @@ void testStationYardSplitRemapping() {
     }
 }
 
+void testSixDirectionStationKindConversion() {
+    using Side = StationThroatSide;
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+
+    assert(session.execute(std::make_unique<CreateStationCommand>(
+        Station{"A", "甲站", "甲", 5, ""}, layId, Point2D{0, 0}), false).success);
+    assert(session.execute(std::make_unique<CreateStationCommand>(
+        Station{"M", "中站", "中", 4, ""}, layId, Point2D{200, 0}), false).success);
+    assert(session.execute(std::make_unique<CreateStationCommand>(
+        Station{"B", "乙站", "乙", 5, ""}, layId, Point2D{400, 0}), false).success);
+    assert(session.execute(std::make_unique<CreateSectionCommand>(
+        Section{"s_am", "AM", "A", "M", Duration(180), SectionDirection::Bidirectional,
+                RailwayNetwork::kDefaultNetId, std::nullopt}, layId), false).success);
+    assert(session.execute(std::make_unique<CreateSectionCommand>(
+        Section{"s_mb", "MB", "M", "B", Duration(180), SectionDirection::Bidirectional,
+                RailwayNetwork::kDefaultNetId, std::nullopt}, layId), false).success);
+
+    // Add train type & an unanchored train passing through M (A -> M -> B)
+    auto& docMut = session.mutableDocumentUnchecked();
+    docMut.trainTypes["TT"] = {"TT", "普通", "普", std::nullopt, 0, 0, 1.0, "#111111", LineStyleEnum::Solid};
+    Train trPass;
+    trPass.id = "T_pass";
+    trPass.trainNumber = "K1";
+    trPass.trainTypeId = "TT";
+    trPass.route = {{{"p1", "A"}, {"p2", "M"}, {"p3", "B"}},
+                    {"s_am", "s_mb"},
+                    {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd},
+                    {"p1", "p3"}};
+    trPass.schedule = {"sc_p", {{"p1", "A", {}, ServiceTime(100), StopType::Stop, ""},
+                                {"p2", "M", {}, ServiceTime(280), StopType::Pass, ""},
+                                {"p3", "B", ServiceTime(460), {}, StopType::Stop, ""}}};
+    docMut.trains[trPass.id] = trPass;
+
+    // 1) Station -> Depot blocked because T_pass auto-transits M and M has no yard / through track
+    auto blockRes = buildConvertStationKindCommand(session.document(), "M", StationKind::Depot);
+    assert(!blockRes.success && blockRes.errorCode == "DEPOT_AUTO_TRANSIT_CONFLICT");
+
+    // Same-kind conversion rejected
+    auto noopRes = buildConvertStationKindCommand(session.document(), "M", StationKind::Station);
+    assert(!noopRes.success && noopRes.errorCode == "NO_KIND_CHANGE");
+
+    // Configure yard on M with storage track only -> still blocked
+    {
+        Station mYard = *session.document().railwayNetwork.getStation("M");
+        mYard.yard.layers = {{"L0", "地面", 0, ""}};
+        mYard.yard.tracks = {{"T_store", "L0", "1", "存车1", 0, {true, false, true, true}}};
+        mYard.yard.attachments = {{"s_am", "L0", Side::Left, 0}, {"s_mb", "L0", Side::Right, 0}};
+        mYard.yard.links = {{"s_am", "T_store", Side::Left}, {"s_mb", "T_store", Side::Right}};
+        mYard.platformAppearances = {{"P1", "1号台", "L0", StationPlatformKind::Side, {"T_store"}, 0}};
+        assert(session.execute(std::make_unique<ModifyStationCommand>(mYard), false).success);
+    }
+    blockRes = buildConvertStationKindCommand(session.document(), "M", StationKind::Depot);
+    assert(!blockRes.success && blockRes.errorCode == "DEPOT_AUTO_TRANSIT_CONFLICT");
+
+    // Add connected canPassThrough track -> Station -> Depot succeeds & preserves yard
+    {
+        Station mYard = *session.document().railwayNetwork.getStation("M");
+        mYard.yard.tracks.push_back({"T_pass", "L0", "2", "通过线", 1, {false, true, false, false}});
+        mYard.yard.links.push_back({"s_am", "T_pass", Side::Left});
+        mYard.yard.links.push_back({"s_mb", "T_pass", Side::Right});
+        mYard.depotDataJson = R"({"slot":7})";
+        assert(session.execute(std::make_unique<ModifyStationCommand>(mYard), false).success);
+        session.mutableDocumentUnchecked().trains.at("T_pass").schedule.records[1].trackId = "T_pass";
+    }
+    auto toDepot = buildConvertStationKindCommand(session.document(), "M", StationKind::Depot);
+    assert(toDepot.success);
+    assert(session.execute(std::move(toDepot.value), false).success);
+    assert(session.document().railwayNetwork.getStation("M")->isDepot());
+    assert(session.document().railwayNetwork.getStation("M")->yard.tracks.size() == 2);
+    assert(session.undo().success);
+    assert(session.document().railwayNetwork.getStation("M")->isPassengerStation());
+    assert(session.redo().success);
+    assert(session.document().railwayNetwork.getStation("M")->isDepot());
+
+    // 2) Depot -> Station succeeds with upgraded level & preserves yard, Undo/Redo restores
+    auto depotToSt = buildConvertStationKindCommand(session.document(), "M", StationKind::Station, 7);
+    assert(depotToSt.success);
+    assert(session.execute(std::move(depotToSt.value), false).success);
+    assert(session.document().railwayNetwork.getStation("M")->isPassengerStation());
+    assert(session.document().railwayNetwork.getStation("M")->level == 7);
+    assert(session.document().railwayNetwork.getStation("M")->yard.tracks.size() == 2);
+    assert(session.undo().success);
+    assert(session.document().railwayNetwork.getStation("M")->isDepot());
+
+    // 3) Depot -> SignalBox: blocked by endpoint train, blocked by stopping train if !convertStoppingTrainsToPass,
+    // succeeds when convertStoppingTrainsToPass==true and clears yard/platformAppearances/depotDataJson/trackId!
+    Train trEnd;
+    trEnd.id = "T_end";
+    trEnd.trainNumber = "DJ1";
+    trEnd.trainTypeId = "TT";
+    trEnd.route = {{{"e1", "M"}, {"e2", "B"}}, {"s_mb"}, {TraversalDirection::StartToEnd}, {"e1", "e2"}};
+    trEnd.schedule = {"sc_e", {{"e1", "M", {}, ServiceTime(500), StopType::Stop, "", "T_store"},
+                               {"e2", "B", ServiceTime(680), {}, StopType::Stop, ""}}};
+    session.mutableDocumentUnchecked().trains[trEnd.id] = trEnd;
+    auto blockedByEnd = buildConvertStationKindCommand(session.document(), "M", StationKind::SignalBox, 0, true);
+    assert(!blockedByEnd.success && blockedByEnd.errorCode == "SIGNAL_BOX_ENDPOINT_CONFLICT");
+    session.mutableDocumentUnchecked().trains.erase("T_end");
+
+    Train trStop;
+    trStop.id = "T_stop";
+    trStop.trainNumber = "DJ2";
+    trStop.trainTypeId = "TT";
+    trStop.route = {{{"s1", "A"}, {"s2", "M"}, {"s3", "B"}},
+                    {"s_am", "s_mb"},
+                    {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd},
+                    {"s1", "s2", "s3"}};
+    trStop.schedule = {"sc_s", {{"s1", "A", {}, ServiceTime(1000), StopType::Stop, ""},
+                                {"s2", "M", ServiceTime(1180), ServiceTime(1240), StopType::Stop, "1", "T_store"},
+                                {"s3", "B", ServiceTime(1420), {}, StopType::Stop, ""}}};
+    session.mutableDocumentUnchecked().trains[trStop.id] = trStop;
+
+    auto blockedByStop = buildConvertStationKindCommand(session.document(), "M", StationKind::SignalBox, 0, false);
+    assert(!blockedByStop.success && blockedByStop.errorCode == "SIGNAL_BOX_STOP_CONFLICT");
+
+    auto depotToSb = buildConvertStationKindCommand(session.document(), "M", StationKind::SignalBox, 0, true);
+    assert(depotToSb.success);
+    assert(session.execute(std::move(depotToSb.value), false).success);
+    {
+        const Station* sb = session.document().railwayNetwork.getStation("M");
+        assert(sb && sb->isSignalBox() && sb->level == 0);
+        assert(!sb->yard.isConfigured() && sb->platformAppearances.empty() && !sb->depotDataJson.has_value());
+        const auto& stopRec = session.document().trains.at("T_stop").schedule.records[1];
+        assert(stopRec.stopType == StopType::Pass && !stopRec.arrivalTime.has_value() &&
+               stopRec.departureTime == ServiceTime(1240) && !stopRec.trackId.has_value());
+        const auto& passRec = session.document().trains.at("T_pass").schedule.records[1];
+        assert(!passRec.trackId.has_value());
+    }
+    assert(session.undo().success);
+    {
+        const Station* restored = session.document().railwayNetwork.getStation("M");
+        assert(restored && restored->isDepot() && restored->yard.tracks.size() == 2);
+        assert(restored->platformAppearances.size() == 1 && restored->depotDataJson.has_value());
+        const auto& stopRec = session.document().trains.at("T_stop").schedule.records[1];
+        assert(stopRec.stopType == StopType::Stop && stopRec.arrivalTime == ServiceTime(1180) &&
+               stopRec.trackId == std::optional<StationTrackID>("T_store"));
+        const auto& passRec = session.document().trains.at("T_pass").schedule.records[1];
+        assert(passRec.trackId == std::optional<StationTrackID>("T_pass"));
+    }
+    assert(session.redo().success);
+    assert(session.document().railwayNetwork.getStation("M")->isSignalBox());
+
+    // 4) SignalBox -> Depot blocked while T_pass auto-transits M (empty yard)
+    auto sbToDepotBlocked = buildConvertStationKindCommand(session.document(), "M", StationKind::Depot);
+    assert(!sbToDepotBlocked.success && sbToDepotBlocked.errorCode == "DEPOT_AUTO_TRANSIT_CONFLICT");
+
+    // Anchor M in T_pass -> SignalBox -> Depot succeeds and preserves forbiddenTransitions!
+    session.mutableDocumentUnchecked().trains.at("T_pass").route.anchorOccurrenceIds = {"p1", "p2", "p3"};
+    {
+        Station sbMod = *session.document().railwayNetwork.getStation("M");
+        sbMod.forbiddenTransitions = {{"s_mb", "s_am"}};
+        assert(session.execute(std::make_unique<ModifyStationCommand>(sbMod), false).success);
+    }
+    auto sbToDepot = buildConvertStationKindCommand(session.document(), "M", StationKind::Depot);
+    assert(sbToDepot.success);
+    assert(session.execute(std::move(sbToDepot.value), false).success);
+    assert(session.document().railwayNetwork.getStation("M")->isDepot());
+    assert(session.document().railwayNetwork.getStation("M")->forbiddenTransitions.size() == 1);
+    assert(session.undo().success);
+    assert(session.document().railwayNetwork.getStation("M")->isSignalBox());
+
+    // 5) SignalBox -> Station succeeds
+    auto sbToSt = buildConvertStationKindCommand(session.document(), "M", StationKind::Station, 6);
+    assert(sbToSt.success);
+    assert(session.execute(std::move(sbToSt.value), false).success);
+    assert(session.document().railwayNetwork.getStation("M")->isPassengerStation());
+    assert(session.document().railwayNetwork.getStation("M")->level == 6);
+    assert(session.undo().success);
+    assert(session.document().railwayNetwork.getStation("M")->isSignalBox());
+}
+
 int main() {
+    testSixDirectionStationKindConversion();
     testStationYardSplitRemapping();
     testStationYardCommand();
     testStationAndMergeCommands();

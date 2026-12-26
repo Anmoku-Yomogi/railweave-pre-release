@@ -1041,7 +1041,8 @@ bool SchedulingWorkbench::rerouteTrainAlongCurrentAxisToRow(
         core::ScheduleRecord rec;
         rec.stationId = currentAxis_.occurrences[plan->rows[h + 1]].stationId;
         rec.occurrenceId = bridge_->session().generateId("occ");
-        rec.stopType = net.getStation(rec.stationId)->isSignalBox() ? core::StopType::Pass : core::StopType::Stop;
+        const auto* step = net.getStation(rec.stationId);
+        rec.stopType = (step->isSignalBox() || (step->isDepot() && h + 1 < plan->sections.size())) ? core::StopType::Pass : core::StopType::Stop;
         route.occurrences.push_back({rec.occurrenceId, rec.stationId});
         records.push_back(std::move(rec));
     }
@@ -1158,7 +1159,8 @@ core::TrainID SchedulingWorkbench::insertEmptyTrainOnAxis(bool oppositeDirection
         core::ScheduleRecord rec;
         rec.occurrenceId = occId;
         rec.stationId = stId;
-        rec.stopType = isSig ? core::StopType::Pass : core::StopType::Stop;
+        rec.stopType = (isSig || (st && st->isDepot() && i > 0 && i + 1 < axisIndices.size()))
+                           ? core::StopType::Pass : core::StopType::Stop;
         newTrain.schedule.records.push_back(std::move(rec));
     }
 
@@ -1643,9 +1645,9 @@ void SchedulingWorkbench::openEditTrainInfoDialog(const core::TrainID& tid) {
     QString routeSummary = QStringLiteral("未配置运行路径");
     if (train.route.occurrences.size() >= 2) {
         const QString origin = formatStationLabel(
-            doc.railwayNetwork, train.route.occurrences.front().stationId, false);
+            doc.railwayNetwork, train.route.occurrences.front().stationId, true);
         const QString dest = formatStationLabel(
-            doc.railwayNetwork, train.route.occurrences.back().stationId, false);
+            doc.railwayNetwork, train.route.occurrences.back().stationId, true);
         routeSummary = QStringLiteral("%1 → %2 · 共 %3 站")
                            .arg(origin, dest)
                            .arg(train.route.occurrences.size());
@@ -2399,7 +2401,7 @@ void SchedulingWorkbench::populateAxisTimetableTable() {
     if (!bridge_) return;
     ScopedBoolGuard guard(populating_);
     lineTable_->refresh(bridge_->document(), currentAxis_, displayData_,
-                        !showSignalBoxesCheck_ || showSignalBoxesCheck_->isChecked());
+                        !showSignalBoxesCheck_ || showSignalBoxesCheck_->isChecked(), showDepotsAction_->isChecked());
 }
 
 }  // namespace railweave::gui

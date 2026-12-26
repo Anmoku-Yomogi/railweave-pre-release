@@ -4,7 +4,7 @@
 #include "gui/QtSessionBridge.h"
 #include "gui/SupportExtension.h"
 #include "import/NimbyZstdCodec.h"
-#include "import/NimbyNetDiaTagRules.h"
+#include "import/NimbyTopoDiaTagRules.h"
 
 #include <QAbstractItemView>
 #include <QApplication>
@@ -409,6 +409,18 @@ QWidget* NimbySaveImportDialog::buildStep2SelectPage() {
         "QPushButton:hover { color: #1D4ED8; }"));
 
     netMainRow->addWidget(lblNetScopeSummary_, 1);
+    if (isSupportEditionEnabled()) {
+        lblNetScopeSummary_->setWordWrap(true);
+        btnCustomTagRules_ = new QPushButton(QStringLiteral("自定义标签映射…"), netScopeFrame);
+        netMainRow->addWidget(btnCustomTagRules_);
+        connect(btnCustomTagRules_, &QPushButton::clicked, this, [this] {
+            auto* extension = activeSupportExtension();
+            if (extension && extension->openCustomTagMappingDialog(this, parseResult_.tags)) {
+                rebuildPlan();
+                if (hasLoadedSave_ && currentStepIndex() != StepConfirm) refreshConfirmDiffPage();
+            }
+        });
+    }
     netMainRow->addWidget(chkImportTrackSections_);
     netMainRow->addWidget(btnNetAdvancedToggle_);
     netScopeLay->addLayout(netMainRow);
@@ -491,7 +503,7 @@ QWidget* NimbySaveImportDialog::buildStep2SelectPage() {
         QStringLiteral("识别多复复线并分网导入"), netAdvancedPanel_);
     chkSplitMultiTrack_->setChecked(true);
     chkSplitMultiTrack_->setToolTip(
-        QStringLiteral("将同走廊多组平行复线（如复复线快慢线）自动拆分至独立平行 SectionNet 线网导入"));
+        QStringLiteral("将同走廊多组平行复线（如复复线快慢线）自动拆分至独立平行线网导入"));
 
     optsGrid->addWidget(new QLabel(QStringLiteral("整体放大倍率:"), netAdvancedPanel_), 0, 0);
     optsGrid->addWidget(spnScaleMultiplier_, 0, 1);
@@ -509,15 +521,15 @@ QWidget* NimbySaveImportDialog::buildStep2SelectPage() {
     chkImportStationYards_ = new QCheckBox(QStringLiteral("导入站内股道与咽喉"), netAdvancedPanel_);
     chkImportStationYards_->setChecked(true);
     chkImportStationYards_->setObjectName(QStringLiteral("importStationYards"));
-    chkApplyNetDiaTags_ = new QCheckBox(QStringLiteral("应用 netdia 标签规则"), netAdvancedPanel_);
-    chkApplyNetDiaTags_->setChecked(true);
-    chkApplyNetDiaTags_->setObjectName(QStringLiteral("applyNetDiaTags"));
+    chkApplyTopoDiaTags_ = new QCheckBox(QStringLiteral("应用 topodia 标签规则"), netAdvancedPanel_);
+    chkApplyTopoDiaTags_->setChecked(true);
+    chkApplyTopoDiaTags_->setObjectName(QStringLiteral("applyTopoDiaTags"));
     QStringList ruleTips;
-    for (const auto& rule : import::builtInNetDiaTagRuleDocs())
+    for (const auto& rule : import::builtInTopoDiaTagRuleDocs())
         ruleTips << QString::fromStdString(rule.tagPath + "  " + rule.effect + " " + rule.status);
-    chkApplyNetDiaTags_->setToolTip(ruleTips.join(QLatin1Char('\n')));
+    chkApplyTopoDiaTags_->setToolTip(ruleTips.join(QLatin1Char('\n')));
     optsGrid->addWidget(chkImportStationYards_, 4, 0, 1, 2);
-    optsGrid->addWidget(chkApplyNetDiaTags_, 4, 2, 1, 4);
+    optsGrid->addWidget(chkApplyTopoDiaTags_, 4, 2, 1, 4);
     optsGrid->setColumnStretch(6, 1);
     netAdvancedPanel_->setVisible(false);
     netScopeLay->addWidget(netAdvancedPanel_);
@@ -553,7 +565,7 @@ QWidget* NimbySaveImportDialog::buildStep2SelectPage() {
     });
     connect(chkImportStationYards_, &QCheckBox::toggled, this,
             &NimbySaveImportDialog::onTrackOptionsChanged);
-    connect(chkApplyNetDiaTags_, &QCheckBox::toggled, this,
+    connect(chkApplyTopoDiaTags_, &QCheckBox::toggled, this,
             &NimbySaveImportDialog::onOptionsChanged);
     connect(chkIncludePlannedTracks_, &QCheckBox::toggled, this,
             &NimbySaveImportDialog::onTrackOptionsChanged);
@@ -959,7 +971,7 @@ QWidget* NimbySaveImportDialog::buildStep3ConfirmPage() {
     bindLay->setSpacing(6);
 
     lblBindScopeDesc_ = new QLabel(
-        QStringLiteral("本次操作范围：仅将上述确认内容以单步可撤销命令写入当前 NetDia 工程；原 .nimbyrails5 存档文件全程只读、不会被改写。"),
+        QStringLiteral("本次操作范围：仅将上述确认内容以单步可撤销命令写入当前 TopoDia 工程；原 .nimbyrails5 存档文件全程只读、不会被改写。"),
         bindGroup);
     lblBindScopeDesc_->setWordWrap(true);
     lblBindScopeDesc_->setStyleSheet(QStringLiteral("color: #334155; font-size: 12px;"));
@@ -1156,7 +1168,9 @@ import::NimbyStationImportOptions NimbySaveImportDialog::currentOptions() const 
     opts.autoInferLevelFromPlatforms = !chkAutoInferLevel_ || chkAutoInferLevel_->isChecked();
     opts.importTrackSections = !chkImportTrackSections_ || chkImportTrackSections_->isChecked();
     opts.importStationYards = chkImportStationYards_->isChecked();
-    opts.applyNetDiaTags = chkApplyNetDiaTags_->isChecked();
+    opts.applyTopoDiaTags = chkApplyTopoDiaTags_->isChecked();
+    if (auto* extension = activeSupportExtension())
+        opts.customStationTagEvaluator = extension->createCustomStationTagEvaluator();
     opts.includePlannedTracks = chkIncludePlannedTracks_ && chkIncludePlannedTracks_->isChecked();
     opts.importTrackWaypoints = !chkImportTrackWaypoints_ || chkImportTrackWaypoints_->isChecked();
     opts.autoCreateSignalBoxes = !chkAutoCreateSignalBoxes_ || chkAutoCreateSignalBoxes_->isChecked();
@@ -1170,7 +1184,7 @@ void NimbySaveImportDialog::rebuildSectionsOnly() {
     ScopedWaitCursor waitCursor;
     import::NimbySaveStationImporter::rebuildPlannedSections(
         bridge_->document(), bridge_->activeLayoutId(), parseResult_.trackNodes, currentOptions(),
-        plan_, &parseResult_.timetables);
+        plan_, &parseResult_.timetables, &parseResult_.trackSignals());
     hasEffectiveNetwork_ = false;
     if (chkImportTimetables_ && chkImportTimetables_->isChecked()) {
         refreshEffectiveNetworkAndTimetables();
@@ -1206,7 +1220,7 @@ void NimbySaveImportDialog::rebuildPlan() {
     plan_.selectedImportCount = selectedCnt;
     import::NimbySaveStationImporter::rebuildPlannedSections(
         bridge_->document(), bridge_->activeLayoutId(), parseResult_.trackNodes, opts, plan_,
-        &parseResult_.timetables);
+        &parseResult_.timetables, &parseResult_.trackSignals());
 
     refreshTable();
     hasEffectiveNetwork_ = false;

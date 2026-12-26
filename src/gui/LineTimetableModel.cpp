@@ -46,6 +46,14 @@ void LineTimetableModel::setSource(const core::ProjectDocument& doc, const logic
     beginResetModel();
     source.stationRows = d.stationRows;
     source.timetableColumns = d.timetableColumns;
+    for (auto& col : source.timetableColumns) {
+        auto markDepot = [&](const core::StationID& id, std::string& name) {
+            const auto* station = doc.railwayNetwork.getStation(id);
+            if (station && station->isDepot()) name = "[库] " + name;
+        };
+        markDepot(col.originStationId, col.originStationName);
+        markDepot(col.destinationStationId, col.destinationStationName);
+    }
     info.clear();
     warnings.clear();
     tracks.clear();
@@ -156,13 +164,13 @@ void LineTimetableModel::rebuild() {
             rule = P::Depart;
         if (rule == P::Hidden)
             continue;
-        visible[i] = true;
+        visible[i] = !s.isDepot || layout.depotsVisible;
         bool both = rule == P::Both || rule == P::BothTracks || layout.unfolded.contains(id);
         rows.push_back({i, both || rule == P::Arrive    ? Arrival
                            : p.mode == P::DepartureOnly ? Departure
                                                         : CombinedStop});
         trackFlags[i] = p.tracks || rule == P::BothTracks;
-        showTracks |= trackFlags[i];
+        showTracks |= visible[i] && trackFlags[i];
         if (both)
             rows.push_back({i, Departure});
     }
@@ -249,6 +257,7 @@ QVariant LineTimetableModel::headerData(int n, Qt::Orientation o, int role) cons
         return layout.unfolded.contains(id);
     if (role == TrainId || role == StationId)
         return id;
+    if (role == Depot) return s.isDepot;
     if (role == SignalBox)
         return s.isSignalBox;
     if (role == Qt::ToolTipRole)
@@ -258,7 +267,7 @@ QVariant LineTimetableModel::headerData(int n, Qt::Orientation o, int role) cons
                (s.nextHopSectionNetName.empty() ? QString{}
                                                 : "\n下一区间线网: " + q(s.nextHopSectionNetName));
     if (role == Qt::DisplayRole) {
-        return (s.isSignalBox ? "[信] " : "") + q(s.stationName) +
+        return (s.isSignalBox ? "[信] " : s.isDepot ? "[库] " : "") + q(s.stationName) +
                (s.nextHopBidirectionalSingle ? " [单]" : "");
     }
     return {};
@@ -328,6 +337,7 @@ QVariant LineTimetableModel::data(const QModelIndex& idx, int role) const {
     const auto& s = stations()[i];
     if (role == StationId)
         return q(s.stationId);
+    if (role == Depot) return s.isDepot;
     if (role == SignalBox)
         return s.isSignalBox;
     if (i >= int(col.cells.size()))

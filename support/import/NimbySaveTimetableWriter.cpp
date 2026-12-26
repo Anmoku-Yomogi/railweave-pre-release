@@ -526,7 +526,7 @@ std::string formatSubLineChecklist(const NimbySubLineGuidance& g) {
 std::string formatSummaryTxt(const NimbyWriteBackPlan& plan,
                              const NimbyWriteBackResult& result) {
     std::ostringstream oss;
-    oss << "=== NetDia -> NIMBY Rails 二进制写回摘要 ===\n";
+    oss << "=== TopoDia -> NIMBY Rails 二进制写回摘要 ===\n";
     oss << "源存档: " << plan.sourceSavePath << "\n";
     oss << "目标新存档: " << result.targetSavePath << "\n";
     oss << "存档版本: " << (plan.saveRelease.empty() ? "1.19.10" : plan.saveRelease) << "\n";

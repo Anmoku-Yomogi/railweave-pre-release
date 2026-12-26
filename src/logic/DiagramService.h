@@ -63,6 +63,7 @@ struct DiagramRenderOptions {
     bool checkHeadway = true;
     int64_t safetyHeadwaySeconds = 0;
     bool checkPlatformOverlap = false;
+    bool showDepots = true;                 ///< 是否在运行图纵轴与时刻表展示列车所行
 };
 
 /// 运行图纵轴单站展示元数据。
@@ -82,6 +83,7 @@ struct DiagramStationRow {
     core::SectionNetID nextHopSectionNetId{};
     std::string nextHopSectionNetName{};
     bool nextHopHasParallelNets = false;
+    bool isDepot = false;
 };
 
 /// 运行线上单个时空坐标点。

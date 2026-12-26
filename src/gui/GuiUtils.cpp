@@ -42,11 +42,11 @@ void StayOpenMenu::keyPressEvent(QKeyEvent* event) {
 }
 
 QString GuiFileFilters::kProjectOpen() {
-    return QStringLiteral("NetDia 工程 (*.ndproj);;JSON 文件 (*.json);;所有文件 (*.*)");
+    return QStringLiteral("TopoDia 工程 (*.tdproj);;JSON 文件 (*.json);;所有文件 (*.*)");
 }
 
 QString GuiFileFilters::kProjectSave() {
-    return QStringLiteral("NetDia 工程 (*.ndproj);;JSON 文件 (*.json);;所有文件 (*.*)");
+    return kProjectOpen();
 }
 
 QString GuiFileFilters::kNimbySave() {
@@ -79,6 +79,7 @@ QString formatStationLabel(const core::RailwayNetwork& net,
         return QtSessionBridge::toQString(id);
     }
     const QString name = QtSessionBridge::toQString(st->name);
+    if (tagSignalBox && st->isDepot()) return QStringLiteral("[库] ") + name;
     if (tagSignalBox && st->isSignalBox()) {
         return QStringLiteral("[信] %1").arg(name);
     }

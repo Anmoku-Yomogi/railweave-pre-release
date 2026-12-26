@@ -100,7 +100,7 @@ SignalBoxEditorDialog::SignalBoxEditorDialog(QtSessionBridge* bridge,
     toolBarRow->setSpacing(6);
 
     auto* btnStayInLane = new QPushButton(QStringLiteral("平行线默认直通 (Ctrl+S)"), this);
-    btnStayInLane->setToolTip(QStringLiteral("按方向与 SectionNet 对向直通，禁止斜交与跨网渡线"));
+    btnStayInLane->setToolTip(QStringLiteral("按方向与所属线网对向直通，禁止斜交与跨网渡线"));
     connect(btnStayInLane, &QPushButton::clicked, this,
             &SignalBoxEditorDialog::applyStayInLanePreset);
 

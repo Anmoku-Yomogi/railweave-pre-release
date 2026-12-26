@@ -398,7 +398,7 @@ void testNumberRangeValidationAllocationAndBatchGenerateSyncUndo() {
     assert(session.document().trains.at("tr_child_1").schedule.records[2].arrivalTime == ServiceTime{9 * 3600 + 720});
 
     // JSON persistence round-trip preserves trainNumberRanges and template/sync fields
-    const std::string jsonPath = "phase34_batch_range_roundtrip.ndproj";
+    const std::string jsonPath = "phase34_batch_range_roundtrip.tdproj";
     assert(session.saveAs(jsonPath).success);
     ProjectSession reloaded;
     auto loaded = reloaded.loadFromFile(jsonPath);
@@ -521,12 +521,12 @@ void testMultiLevelNumberRangeHierarchyPersistenceAndValidation() {
     }
     assert(hasParentBoundsErr);
 
-    // 5. JSON 持久化往返保留 parentRangeId（使用新扩展名 .ndproj）
-    const std::string ndPath = "phase34_multilevel_range.ndproj";
-    assert(session.saveAs(ndPath).success);
+    // 5. JSON 持久化往返保留 parentRangeId（使用新扩展名 .tdproj）
+    const std::string tdPath = "phase34_multilevel_range.tdproj";
+    assert(session.saveAs(tdPath).success);
     ProjectSession reloaded;
-    auto loadRes = reloaded.loadFromFile(ndPath);
-    std::remove(ndPath.c_str());
+    auto loadRes = reloaded.loadFromFile(tdPath);
+    std::remove(tdPath.c_str());
     assert(loadRes.success);
     assert(reloaded.document().trainNumberRanges.at("nr_k_fast").parentRangeId ==
            std::optional<NumberRangeID>("nr_k_root"));
@@ -656,9 +656,121 @@ void testDerivedTrainTypeSyncAndUndo() {
     std::cout << "  [OK] testDerivedTrainTypeSyncAndUndo\n";
 }
 
+void testDepotTrainCommandsAndAnchorMaintenance() {
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+
+    assert(session.execute(std::make_unique<CreateStationCommand>(
+        Station{"A", "甲站", "甲", 5, ""}, layId, Point2D{0, 0}), false).success);
+    assert(session.execute(std::make_unique<CreateStationCommand>(
+        Station{"D", "甲车辆段", "段", 0, "", StationKind::Depot}, layId, Point2D{200, 0}), false).success);
+    assert(session.execute(std::make_unique<CreateStationCommand>(
+        Station{"B", "乙站", "乙", 5, ""}, layId, Point2D{400, 0}), false).success);
+    assert(session.execute(std::make_unique<CreateSectionCommand>(
+        Section{"s_ad", "AD", "A", "D", Duration(180), SectionDirection::Bidirectional,
+                RailwayNetwork::kDefaultNetId, std::nullopt}, layId), false).success);
+    assert(session.execute(std::make_unique<CreateSectionCommand>(
+        Section{"s_db", "DB", "D", "B", Duration(180), SectionDirection::Bidirectional,
+                RailwayNetwork::kDefaultNetId, std::nullopt}, layId), false).success);
+    assert(session.execute(std::make_unique<CreateTrainTypeCommand>(
+        TrainType{"TT_D", "回送", "回", std::nullopt, 0, 0, 1.0, "#475569", LineStyleEnum::Solid}), false).success);
+
+    Train t;
+    t.id = "T_depot";
+    t.trainNumber = "DJ100";
+    t.trainTypeId = "TT_D";
+    assert(session.execute(std::make_unique<CreateTrainCommand>(t), false).success);
+
+    // 1. Unanchored intermediate empty Depot rejected by SetTrainRouteCommand
+    TrainRoute badRoute;
+    badRoute.occurrences = {{"o1", "A"}, {"o2", "D"}, {"o3", "B"}};
+    badRoute.sectionIds = {"s_ad", "s_db"};
+    badRoute.directions = {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd};
+    badRoute.anchorOccurrenceIds = {"o1", "o3"};
+    auto badRes = session.execute(
+        std::make_unique<SetTrainRouteCommand>("T_depot", badRoute, true, std::string{}, true), false);
+    assert(!badRes.success && badRes.errorCode == "NODE_TRANSITION_FORBIDDEN");
+
+    // 2. Anchored intermediate Depot succeeds; initNewRecordsAsStop sets intermediate Depot to Pass
+    TrainRoute anchoredRoute = badRoute;
+    anchoredRoute.anchorOccurrenceIds = {"o1", "o2", "o3"};
+    assert(session.execute(
+        std::make_unique<SetTrainRouteCommand>("T_depot", anchoredRoute, true, std::string{}, true), false).success);
+    {
+        const Train& tr = session.document().trains.at("T_depot");
+        assert(tr.route.anchorOccurrenceIds.size() == 3);
+        assert(tr.schedule.records[0].stopType == StopType::Stop);
+        assert(tr.schedule.records[1].stopType == StopType::Pass);
+        assert(tr.schedule.records[2].stopType == StopType::Stop);
+    }
+
+    // 3. ModifyScheduleCommand allows setting Stop on intermediate Depot
+    Schedule sched = session.document().trains.at("T_depot").schedule;
+    sched.records[0].departureTime = ServiceTime(28800);
+    sched.records[1].stopType = StopType::Stop;
+    sched.records[1].arrivalTime = ServiceTime(28980);
+    sched.records[1].departureTime = ServiceTime(29100);
+    sched.records[2].arrivalTime = ServiceTime(29280);
+    assert(session.execute(std::make_unique<ModifyScheduleCommand>("T_depot", sched), false).success);
+    assert(session.document().trains.at("T_depot").schedule.records[1].stopType == StopType::Stop);
+
+    // Re-running SetTrainRouteCommand preserves existing Stop at kept Depot and remaps anchors
+    TrainRoute reRoute = anchoredRoute;
+    reRoute.occurrences = {{"tmp1", "A"}, {"tmp2", "D"}, {"tmp3", "B"}};
+    reRoute.anchorOccurrenceIds = {"tmp1", "tmp2", "tmp3"};
+    assert(session.execute(
+        std::make_unique<SetTrainRouteCommand>("T_depot", reRoute, true, std::string{}, true), false).success);
+    {
+        const Train& tr = session.document().trains.at("T_depot");
+        assert(tr.schedule.records[1].stopType == StopType::Stop);
+        assert(tr.route.anchorOccurrenceIds ==
+               (std::vector<OccurrenceID>{tr.route.occurrences[0].occurrenceId,
+                                          tr.route.occurrences[1].occurrenceId,
+                                          tr.route.occurrences[2].occurrenceId}));
+    }
+
+    // 4. Endpoint Depot initialized as Stop when initNewRecordsAsStop == true
+    Train tOut;
+    tOut.id = "T_out";
+    tOut.trainNumber = "DJ101";
+    tOut.trainTypeId = "TT_D";
+    assert(session.execute(std::make_unique<CreateTrainCommand>(tOut), false).success);
+    TrainRoute outRoute;
+    outRoute.occurrences = {{"d1", "D"}, {"d2", "B"}};
+    outRoute.sectionIds = {"s_db"};
+    outRoute.directions = {TraversalDirection::StartToEnd};
+    outRoute.anchorOccurrenceIds = {"d1", "d2"};
+    assert(session.execute(
+        std::make_unique<SetTrainRouteCommand>("T_out", outRoute, true, std::string{}, true), false).success);
+    assert(session.document().trains.at("T_out").schedule.records[0].stopType == StopType::Stop);
+
+    // 5. buildDuplicatedTrain & buildReverseDuplicateTrainCommand remap anchorOccurrenceIds & pass validation
+    const Train& src = session.document().trains.at("T_depot");
+    auto dup = buildDuplicatedTrain(src, "T_dup", "DJ102", 600);
+    assert(dup.success);
+    assert(dup.value.route.anchorOccurrenceIds ==
+           (std::vector<OccurrenceID>{"T_dup_occ_1", "T_dup_occ_2", "T_dup_occ_3"}));
+    assert(session.execute(std::make_unique<CreateTrainCommand>(dup.value), false).success);
+
+    auto revCmd = buildReverseDuplicateTrainCommand(
+        session.document(), src, "T_rev", "DJ103", false);
+    assert(revCmd.success);
+    assert(session.execute(std::move(revCmd.value), false).success);
+    {
+        const Train& revTr = session.document().trains.at("T_rev");
+        assert(revTr.route.anchorOccurrenceIds ==
+               (std::vector<OccurrenceID>{"T_rev_occ_1", "T_rev_occ_2", "T_rev_occ_3"}));
+        assert(revTr.schedule.records[1].stopType == StopType::Stop);
+    }
+
+    const auto errs = ProjectValidator::validateStructural(session.document());
+    assert(errs.empty());
+}
+
 }  // namespace
 
 int main() {
+    testDepotTrainCommandsAndAnchorMaintenance();
     testTrainTypePresetsInheritanceAndDelete();
     testRouteScheduleValidationAndRoundTrip();
     testCascadeDeletionClearsTrainRoutesAtomically();

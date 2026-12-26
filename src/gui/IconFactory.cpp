@@ -12,7 +12,9 @@
 #include <QPixmap>
 #include <QPolygonF>
 #include <QtEndian>
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <vector>
 
 namespace railweave::gui {
@@ -104,6 +106,12 @@ void drawIconShape(QPainter& p, IconId id, const QColor& fg) {
             p.drawLine(QPointF(14.3, 17.75), QPointF(18.7, 17.75));
             break;
         }
+        case IconId::AddDepot:
+            p.setPen(QPen(fg, 2.0));
+            p.drawRect(QRectF(4, 6, 12, 12));
+            p.drawLine(17, 4, 21, 4);
+            p.drawLine(19, 2, 19, 6);
+            break;
         case IconId::AddSignalBox: {
             p.setPen(QPen(fg, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             QPolygonF diamond;
@@ -581,92 +589,74 @@ QIcon IconFactory::make(IconId id, const QColor& normalColor, const QColor& onCo
 
 namespace {
 
-void drawNetDiaAppLogo(QPainter& p, int pixelSize) {
-    p.setRenderHint(QPainter::Antialiasing, true);
-    const qreal s = static_cast<qreal>(pixelSize) / 64.0;
-    p.scale(s, s);
+constexpr std::array<int, 7> kAppIconSizes = {16, 24, 32, 48, 64, 128, 256};
 
-    // 1. 清新浅色圆角底卡（纯白 -> 晴空淡蓝渐层 + 天蓝轻描边）
-    const QRectF cardRect(3.0, 3.0, 58.0, 58.0);
-    QPainterPath cardPath;
-    cardPath.addRoundedRect(cardRect, 14.5, 14.5);
+void drawTopoDiaAppLogo(QPainter& p, int pixelSize) {
+    p.setRenderHint(QPainter::Antialiasing);
+    p.scale(pixelSize / 200.0, pixelSize / 200.0);
+    QLinearGradient porcelain(8, 8, 192, 192);
+    porcelain.setColorAt(0, QColor("#FFFFFF"));
+    porcelain.setColorAt(1, QColor("#F4F8FD"));
+    p.setBrush(porcelain);
+    p.setPen(QPen(QColor("#CBD5E1"), 4));
+    p.drawRoundedRect(QRectF(8, 8, 184, 184), 42, 42);
 
-    QLinearGradient bgGrad(3.0, 3.0, 61.0, 61.0);
-    bgGrad.setColorAt(0.0, QColor("#FFFFFF"));
-    bgGrad.setColorAt(0.55, QColor("#F5FAFF"));
-    bgGrad.setColorAt(1.0, QColor("#E6F4FE"));
-    p.setPen(QPen(QColor("#BAE6FD"), 2.0));
-    p.setBrush(bgGrad);
-    p.drawPath(cardPath);
+    p.translate(100, 100);
+    p.scale(0.73, 0.73);
+    p.translate(-100, -100);
+    constexpr double w = 15.6, hw = w / 2, radius = 84;
+    constexpr int gap = 34;
+    const double stemEnd = 100 + radius * std::cos(gap * M_PI / 180.0);
+    p.setPen(QPen(QColor("#0F4C81"), w, Qt::SolidLine, Qt::RoundCap));
+    p.drawArc(QRectF(100-radius, 100-radius, 2*radius, 2*radius),
+              (-90 + gap) * 16, (360 - 2 * gap) * 16);
 
-    // 2. 内部极淡运行图底纹横线
-    p.save();
-    p.setClipPath(cardPath);
-    p.setPen(QPen(QColor("#E0F2FE"), 1.3));
-    p.drawLine(QPointF(4.0, 20.0), QPointF(60.0, 20.0));
-    p.drawLine(QPointF(4.0, 32.0), QPointF(60.0, 32.0));
-    p.drawLine(QPointF(4.0, 44.0), QPointF(60.0, 44.0));
-    p.restore();
-
-    // 3. “N” 字铁路路网 + 运行图斜线意象（天蓝 / 柔粉平行副线 / 薄荷青 / 亮珊瑚红）
-    // 左竖线：#0EA5E9 天蓝
-    p.setPen(QPen(QColor("#0EA5E9"), 5.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    p.drawLine(QPointF(18.0, 47.5), QPointF(18.0, 16.5));
-
-    // 右竖线：#14B8A6 清新薄荷青
-    p.setPen(QPen(QColor("#14B8A6"), 5.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    p.drawLine(QPointF(46.0, 47.5), QPointF(46.0, 16.5));
-
-    // 平行副运行线：淡粉 #FDA4AF，呼应列车平行运行带感
-    p.setPen(QPen(QColor("#FDA4AF"), 2.6, Qt::SolidLine, Qt::RoundCap));
-    p.drawLine(QPointF(24.0, 17.0), QPointF(45.5, 41.0));
-
-    // 主对角运行斜线：亮珊瑚红 #E60033
-    p.setPen(QPen(QColor("#E60033"), 5.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    p.drawLine(QPointF(18.0, 16.5), QPointF(46.0, 47.5));
-
-    // 4. 站点圆环节点（白芯彩边，清新通透）
-    auto drawNode = [&](QPointF c, qreal r, const QColor& ring, qreal w) {
-        p.setPen(QPen(ring, w, Qt::SolidLine, Qt::RoundCap));
-        p.setBrush(QColor("#FFFFFF"));
-        p.drawEllipse(c, r, r);
-    };
-    drawNode(QPointF(18.0, 47.5), 4.2, QColor("#0EA5E9"), 2.5);
-    drawNode(QPointF(46.0, 16.5), 4.2, QColor("#14B8A6"), 2.5);
-    drawNode(QPointF(32.0, 32.0), 3.1, QColor("#E60033"), 2.2);
-    drawNode(QPointF(18.0, 16.5), 5.0, QColor("#E60033"), 2.8);
-    drawNode(QPointF(46.0, 47.5), 5.0, QColor("#E60033"), 2.8);
+    constexpr double top = 78 - hw, bottom = 78 + hw, fr = 9.5;
+    QPainterPath t;
+    t.moveTo(56, top);
+    t.lineTo(144, top);
+    t.arcTo(144-hw, top, w, w, 90, -180);
+    t.lineTo(100+hw+fr, bottom);
+    t.arcTo(100+hw, bottom, 2*fr, 2*fr, 90, 90);
+    t.lineTo(100+hw, stemEnd);
+    t.arcTo(100-hw, stemEnd-hw, w, w, 0, -180);
+    t.lineTo(100-hw, bottom+fr);
+    t.arcTo(100-hw-2*fr, bottom, 2*fr, 2*fr, 0, 90);
+    t.lineTo(56, bottom);
+    t.arcTo(56-hw, top, w, w, -90, -180);
+    t.closeSubpath();
+    p.fillPath(t, QColor("#E60033"));
 }
 
 QImage renderAppLogoImage(int pixelSize) {
-    QImage img(pixelSize, pixelSize, QImage::Format_ARGB32);
+    const int renderSize = std::max(pixelSize, 128);
+    QImage img(renderSize, renderSize, QImage::Format_ARGB32_Premultiplied);
     img.fill(Qt::transparent);
     QPainter p(&img);
-    drawNetDiaAppLogo(p, pixelSize);
-    return img;
+    drawTopoDiaAppLogo(p, renderSize);
+    p.end();
+    return img.scaled(pixelSize, pixelSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
 
 }  // namespace
 
 QIcon IconFactory::makeAppIcon() {
-    static constexpr std::array<int, 7> kSizes = {16, 24, 32, 48, 64, 128, 256};
     QIcon icon;
-    for (int sz : kSizes) {
+    for (int sz : kAppIconSizes) {
         icon.addPixmap(QPixmap::fromImage(renderAppLogoImage(sz)));
     }
     return icon;
 }
 
 bool IconFactory::writeAppIcoFile(const QString& filePath) {
-    static constexpr std::array<int, 7> kSizes = {16, 24, 32, 48, 64, 128, 256};
     struct Frame {
         int size = 0;
         QByteArray pngBytes;
     };
     std::vector<Frame> frames;
-    frames.reserve(kSizes.size());
+    frames.reserve(kAppIconSizes.size());
 
-    for (int sz : kSizes) {
+    for (int sz : kAppIconSizes) {
         QByteArray bytes;
         QBuffer buf(&bytes);
         if (!buf.open(QIODevice::WriteOnly)) {

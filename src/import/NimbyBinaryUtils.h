@@ -17,6 +17,7 @@ inline constexpr uint64_t kTypeStation = 0x2ULL;
 inline constexpr uint64_t kTypeLine = 0x4ULL;
 inline constexpr uint64_t kTypeTrain = 0x5ULL;
 inline constexpr uint64_t kTypeSchedule = 0x6ULL;
+inline constexpr uint64_t kTypeSignal = 0x8ULL;
 
 inline constexpr int64_t kMaxTimeSeconds = 172800;
 inline constexpr int64_t kMaxIntervalSeconds = 86400;

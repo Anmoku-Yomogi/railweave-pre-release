@@ -278,7 +278,14 @@ void SchedulingWorkbench::buildUi() {
     addSection(QStringLiteral("线路与车站"));
     addPair(oppositeTrackCheck_, parallelNetsCheck_);
     addPair(proportionalYCheck_, showSignalBoxesCheck_);
-    display->addWidget(invertAxisBtn_);
+    showDepotsAction_ = new QAction(tr("显示列车所"), this);
+    showDepotsAction_->setCheckable(true);
+    showDepotsAction_->setChecked(true);
+    auto* depotCheck = new QCheckBox(showDepotsAction_->text(), topBarFrame);
+    depotCheck->setChecked(true);
+    connect(depotCheck, &QCheckBox::toggled, showDepotsAction_, &QAction::setChecked);
+    connect(showDepotsAction_, &QAction::toggled, depotCheck, &QCheckBox::setChecked);
+    addPair(depotCheck, invertAxisBtn_);
     addSection(QStringLiteral("运行图标注"));
     addPair(minuteLabelsCheck_, conflictCheck_);
     auto* trainMode = new QComboBox(display->parentWidget());
@@ -290,9 +297,10 @@ void SchedulingWorkbench::buildUi() {
     auto* trainRows = new QSpinBox(display->parentWidget());
     trainLabelRows_ = trainRows;
     trainRows->setObjectName(QStringLiteral("trainLabelRowsSpin"));
-    trainRows->setRange(1, 4);
-    trainRows->setValue(2);
-    trainRows->setToolTip(QStringLiteral("车次号重叠时，图上、下两侧各可排布的行数"));
+    trainRows->setRange(0, 4);
+    trainRows->setSpecialValueText(QStringLiteral("自动"));
+    trainRows->setValue(0);
+    trainRows->setToolTip(QStringLiteral("自动模式下按当前视口车次密集程度动态分配 1–4 层，也可手动固定每侧层数"));
     auto* stopNodeMode = new QComboBox(display->parentWidget());
     stopNodeMode_ = stopNodeMode;
     stopNodeMode->setObjectName(QStringLiteral("stopNodeModeCombo"));
@@ -1129,6 +1137,7 @@ void SchedulingWorkbench::connectSignals() {
             this, &SchedulingWorkbench::onMinuteLabelsToggled);
     connect(conflictCheck_, &QCheckBox::toggled,
             this, &SchedulingWorkbench::onConflictToggled);
+    connect(showDepotsAction_, &QAction::toggled, this, [this]() { rebuildDisplayData(false); });
     connect(showSignalBoxesCheck_, &QCheckBox::toggled, this, [this](bool checked) {
         if (diagramCanvas_) {
             diagramCanvas_->setShowSignalBoxes(checked);
@@ -1723,6 +1732,7 @@ void SchedulingWorkbench::enterTrainFocus() {
     for (auto* option : {oppositeTrackCheck_, parallelNetsCheck_, proportionalYCheck_,
                          minuteLabelsCheck_, conflictCheck_, showSignalBoxesCheck_, showExternalLabelsCheck_})
         view.displayOptions.emplace_back(option, option->isChecked());
+    view.showDepots = showDepotsAction_->isChecked();
     view.trainLabelMode = trainLabelMode_->currentIndex();
     view.trainLabelRows = trainLabelRows_->value();
     view.externalLabelMode = externalLabelMode_->currentIndex();
@@ -1781,6 +1791,7 @@ void SchedulingWorkbench::leaveTrainFocus(bool restore) {
     axisTrainPicker_->setFilterCriteria(view.axisFilter);
     schedTrainPicker_->setFilterCriteria(view.scheduleFilter);
     filterPlanStations(view.stationSearch, view.stopFilter);
+    showDepotsAction_->setChecked(view.showDepots);
     for (const auto& [option, checked] : view.displayOptions) {
         QSignalBlocker blocker(option);
         option->setChecked(checked);
@@ -2307,7 +2318,8 @@ void SchedulingWorkbench::onCanvasAxisHopNetClicked(int displayRowIndex, const Q
     std::size_t hop = row.index;
     while (hop < currentAxis_.sectionIds.size() && currentAxis_.sectionIds[hop] != row.nextHopSectionId) {
         ++hop;
-        if (hop >= rows.size() || !rows[hop].isSignalBox || showSignalBoxesCheck_->isChecked()) return;
+        if (hop >= rows.size() || !((rows[hop].isSignalBox && !showSignalBoxesCheck_->isChecked()) ||
+            (rows[hop].isDepot && !showDepotsAction_->isChecked()))) return;
     }
     if (hop >= currentAxis_.sectionIds.size()) return;
     const auto& net = bridge_->document().railwayNetwork;
@@ -2761,6 +2773,7 @@ void SchedulingWorkbench::rebuildDisplayData(bool fitTimeRangeIfAuto) {
     diagramCanvas_->setShowMinuteLabels(minuteLabelsCheck_->isChecked());
     diagramCanvas_->setShowConflicts(conflictCheck_->isChecked());
     diagramCanvas_->setShowSignalBoxes(showSb);
+    diagramCanvas_->setShowDepots(showDepotsAction_->isChecked());
     diagramCanvas_->setShowExternalLabels(showExt);
     diagramCanvas_->setSelectedTrainId(currentTrainId_);
 
@@ -2925,6 +2938,7 @@ logic::DiagramRenderOptions SchedulingWorkbench::buildRenderOptions() const {
     opts.includeOppositeTrack = oppositeTrackCheck_->isChecked();
     opts.includeOtherParallelNets = parallelNetsCheck_ && parallelNetsCheck_->isChecked();
     opts.proportionalY = proportionalYCheck_->isChecked();
+    opts.showDepots = !showDepotsAction_ || showDepotsAction_->isChecked();
     opts.showSignalBoxes = !showSignalBoxesCheck_ || showSignalBoxesCheck_->isChecked();
     const int rangeMode = timeRangeCombo_->currentData().toInt();
     if (rangeMode == 1) {
@@ -2941,7 +2955,7 @@ QString SchedulingWorkbench::stationDisplayName(const core::StationID& id) const
     if (!bridge_) {
         return QtSessionBridge::toQString(id);
     }
-    return formatStationLabel(bridge_->document().railwayNetwork, id);
+    return formatStationLabel(bridge_->document().railwayNetwork, id, true);
 }
 
 }  // namespace railweave::gui

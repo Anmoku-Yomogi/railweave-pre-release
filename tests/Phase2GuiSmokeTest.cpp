@@ -6,29 +6,36 @@
 #include "core/Validation.h"
 #include "gui/AppSettings.h"
 #include "gui/GraphicsItems.h"
+#include "gui/GuiUtils.h"
 #include "gui/IconFactory.h"
 #include "gui/MainWindow.h"
 #include "gui/MinimapWidget.h"
 #include "gui/NetworkScene.h"
 #include "gui/NetworkView.h"
 #include "gui/NimbySaveImportDialog.h"
+#include "gui/SettingsDialog.h"
 #include "gui/SupportExtension.h"
 #include "import/NimbyZstdCodec.h"
 #include "gui/Panels.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/SignalBoxEditorDialog.h"
 #include "gui/TrainPanels.h"
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
 #include "support/gui/BatchRenumberTrainsDialog.h"
+#include "support/gui/CustomTagMappingDialog.h"
+#include <QSettings>
 #include "support/gui/NimbySaveExportDialog.h"
 #include "support/gui/NimbySaveSyncDialog.h"
 #include "support/gui/NimbySaveWatcher.h"
 #endif
 
 #include <QApplication>
+#include <QSettings>
+#include <QTemporaryDir>
 #include <QCheckBox>
 #include <QDoubleSpinBox>
 #include <QComboBox>
+#include <QDialog>
 #include <QDialogButtonBox>
 #include <QTimer>
 #include "gui/TrainNumberRangeDialog.h"
@@ -65,6 +72,7 @@
 #include <QThread>
 #include <QToolButton>
 #include <QTreeWidget>
+#include "import/NimbyTopoDiaTagRules.h"
 #include <QUrl>
 #include <algorithm>
 #include <cassert>
@@ -80,12 +88,44 @@ using namespace railweave::core;
 using namespace railweave::app;
 using namespace railweave::gui;
 
+static void testAboutTopoDia(MainWindow& window) {
+    auto* help = window.menuBar()->actions().last()->menu();
+    assert(help && help->title() == QStringLiteral("帮助(&H)"));
+    auto* about = help->findChild<QAction*>(QStringLiteral("actionAboutTopoDia"));
+    assert(about && help->actions().contains(about));
+    assert(about->text() == QStringLiteral("关于 TopoDia(&A)…"));
+    bool inspected = false;
+    QTimer::singleShot(0, &window, [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        assert(dialog && dialog->objectName() == QStringLiteral("aboutTopoDiaDialog"));
+        assert(dialog->windowTitle() == QStringLiteral("关于 TopoDia"));
+        assert(!dialog->windowIcon().isNull());
+        auto* logo = dialog->findChild<QLabel*>(QStringLiteral("aboutLogo"));
+        assert(logo && !logo->pixmap().isNull());
+        QStringList labels;
+        for (auto* label : dialog->findChildren<QLabel*>()) labels << label->text();
+        assert(labels.contains(QStringLiteral("TopoDia")));
+        assert(labels.contains(QStringLiteral(TOPODIA_APP_VERSION)));
+#ifdef TOPODIA_SUPPORT_ENABLED
+        assert(labels.contains(QStringLiteral("Support 版")) && !labels.contains(QStringLiteral("Free 版")));
+#else
+        assert(labels.contains(QStringLiteral("Free 版")) && !labels.contains(QStringLiteral("Support 版")));
+#endif
+        auto* buttons = dialog->findChild<QDialogButtonBox*>();
+        assert(buttons && buttons->button(QDialogButtonBox::Close));
+        inspected = true;
+        buttons->button(QDialogButtonBox::Close)->click();
+    });
+    about->trigger();
+    assert(inspected);
+}
+
 static void testNimbyImportWizardStage13(const fs::path& tempDir) {
     using namespace railweave::core;
     using namespace railweave::app;
     using namespace railweave::import;
 
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
     auto collectTreeText = [](QTreeWidget* tree) {
         QStringList all;
         std::function<void(QTreeWidgetItem*)> walk = [&](QTreeWidgetItem* item) {
@@ -136,7 +176,7 @@ static void testNimbyImportWizardStage13(const fs::path& tempDir) {
                dlg.loadErrorLabel()->text().contains(QStringLiteral("读取 NIMBY 存档失败")));
     }
 
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
     // 2. 前置禁用说明、高级设置折叠、标签筛选与跨页不清空勾选 + 同步模式批量按钮
     {
         QtSessionBridge bridge;
@@ -470,7 +510,7 @@ static void testNimbyImportWizardStage13(const fs::path& tempDir) {
         QApplication::processEvents();
         assert(dlg.currentStepIndex() == 2);
         assert(dlg.diffConfirmTree()->topLevelItemCount() == 4);
-#ifndef NETDIA_SUPPORT_ENABLED
+#ifndef TOPODIA_SUPPORT_ENABLED
         assert(dlg.bindAndWatchCheckBox() != nullptr);
         assert(!dlg.bindAndWatchCheckBox()->isVisible());
 #endif
@@ -523,6 +563,100 @@ static void testTimetableImportEdition() {
             goToStep(StepConfirm);
         }
     };
+    {
+        QtSessionBridge local;
+        TestImportDialog wizard(&local, 2, QPointF());
+#ifndef TOPODIA_SUPPORT_ENABLED
+        SettingsDialog settings;
+        assert(settings.customTagRulesSection() == nullptr);
+        assert(wizard.customTagRulesButton() == nullptr);
+#else
+        using namespace railweave::import;
+        QSettings store(QSettings::defaultFormat(), QSettings::UserScope,
+                        QStringLiteral("TopoDia"), QStringLiteral("TopoDia"));
+        const auto key = QStringLiteral("support/nimbyCustomTagRulesJson");
+        const auto original = store.value(key);
+        store.remove(key);
+        store.sync();
+        NimbySaveParseResult save;
+        save.tags = {{1, 0, "我的车辆段"}};
+        save.stations = {{"0x2000000010001", "北侧", "北侧", "", false, 0, 0, 0, 0, 2, 1, 0, {1}}};
+        wizard.loadSample(save);
+        wizard.goToStep(NimbySaveImportDialog::StepSelect);
+        wizard.show();
+        QApplication::processEvents();
+        assert(wizard.customTagRulesButton() && wizard.customTagRulesButton()->isVisible());
+        assert(wizard.currentPlan().items.at(0).targetKind == StationKind::Station);
+        QTimer::singleShot(0, &wizard, [] {
+            auto* mapping = QApplication::activeModalWidget();
+            assert(mapping);
+            auto* add = mapping->findChild<QPushButton*>("addCustomTagRule");
+            assert(add);
+            QTimer::singleShot(0, mapping, [] {
+                auto* editor = QApplication::activeModalWidget();
+                assert(editor);
+                auto* pattern = editor->findChild<QComboBox*>("customTagPattern");
+                auto* action = editor->findChild<QComboBox*>("customTagAction");
+                assert(pattern && pattern->isEditable() && action);
+                const int index = pattern->findText("我的车辆段");
+                assert(index >= 0);
+                pattern->setCurrentIndex(index);
+                action->setCurrentIndex(static_cast<int>(CustomStationTagAction::SetDepot));
+                editor->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+            });
+            add->click();
+            assert(loadSavedCustomTagRules().empty());
+            mapping->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+        });
+        wizard.customTagRulesButton()->click();
+        const auto saved = loadSavedCustomTagRules();
+        SettingsDialog settings;
+        auto* section = settings.customTagRulesSection();
+        assert(section && section->findChild<QTableWidget*>("customTagRulesTable")->rowCount() == 1);
+        assert(QMetaObject::invokeMethod(&settings, "onResetAllDefaults"));
+        assert(section->findChild<QTableWidget*>("customTagRulesTable")->rowCount() == 0);
+        assert(loadSavedCustomTagRules().size() == 1);
+        settings.reject();
+        NimbySaveSyncDialog sync(&local, 2, QPointF());
+        const bool loaded = sync.openInSyncDiffMode({}, std::make_shared<NimbySaveParseResult>(save));
+        if (original.isValid()) store.setValue(key, original);
+        else store.remove(key);
+        store.sync();
+        assert(store.status() == QSettings::NoError && store.value(key) == original);
+        assert(saved.size() == 1 && saved.front().pattern == "我的车辆段");
+        assert(loaded && sync.currentPlan().items.at(0).targetKind == StationKind::Depot);
+        assert(sync.previewTable()->item(0, 1)->text().contains("自定义"));
+        assert(wizard.currentPlan().items.at(0).targetKind == StationKind::Depot);
+        assert(wizard.previewTable()->item(0, 1)->text().contains("自定义"));
+        assert(wizard.previewTable()->item(0, 4)->text().contains("列车所"));
+        assert(!wizard.diffConfirmTree()->findItems("[库] 北侧", Qt::MatchExactly | Qt::MatchRecursive).empty());
+        const auto id = wizard.currentPlan().items.at(0).targetStationId;
+        wizard.goToStep(NimbySaveImportDialog::StepConfirm);
+        assert(wizard.acceptImportNow());
+        const auto* created = local.document().railwayNetwork.getStation(id);
+        assert(created && created->isDepot());
+        assert(local.undo().success && local.document().railwayNetwork.stations().empty());
+#endif
+    }
+    {
+        QtSessionBridge depotBridge;
+        TestImportDialog wizard(&depotBridge, 2, QPointF());
+        railweave::import::NimbySaveParseResult save;
+        save.tags = {{1, 0, "topodia"}, {2, 1, "station"}, {3, 2, "depot"}};
+        save.stations = {{"0x2000000010001", "东侧", "东侧", "", false, 0, 0, 0, 0, 2, 1, 0, {3}}};
+        wizard.loadSample(save);
+        assert(wizard.previewTable()->rowCount() == 1);
+        assert(wizard.previewTable()->item(0, 4)->text().contains(QStringLiteral("列车所")));
+        assert(wizard.previewTable()->item(0, 1)->text().contains(QStringLiteral("存车/折返")));
+        assert(!wizard.diffConfirmTree()->findItems(QStringLiteral("[库] 东侧"),
+                                                     Qt::MatchExactly | Qt::MatchRecursive).empty());
+        const auto id = railweave::import::NimbySaveStationImporter::makeStableStationId(
+            save.stations.front().nimbyId);
+        assert(wizard.acceptImportNow());
+        const auto* depot = depotBridge.document().railwayNetwork.getStation(id);
+        assert(depot && depot->isDepot());
+        assert(depotBridge.undo().success && !depotBridge.document().railwayNetwork.getStation(id));
+    }
     QtSessionBridge bridge;
     auto sample = makeNumberingSave(bridge);
     TestImportDialog dlg(&bridge, 2, QPointF());
@@ -532,7 +666,7 @@ static void testTimetableImportEdition() {
     const auto& trains = bridge.document().trains;
     assert(dlg.importedDispatchedTrainCount() == 2);
     const auto summary = dlg.resultSummaryLabel()->text();
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
     assert(isSupportEditionEnabled() && dlg.importedTemplateTrainCount() == 1);
     assert(summary.contains(QStringLiteral("运行模板 1 个")) && trains.size() == 3);
 #else
@@ -544,7 +678,7 @@ static void testTimetableImportEdition() {
     for (const auto& [_, train] : trains) {
         assert(train.schedule.records.size() == 2);
         assert(train.schedule.records.front().departureTime && train.schedule.records.back().arrivalTime);
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
         if (train.isTemplateOnly) continue;
         assert(train.baseTrainId && train.syncWithBase && trains.at(*train.baseTrainId).isTemplateOnly);
 #else
@@ -557,7 +691,7 @@ static void testTimetableImportEdition() {
     assert(bridge.undo().success && bridge.document().trains.empty());
 }
 
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
 static void testBatchAndSyncNumberingDialogs() {
     using namespace railweave::import;
     QtSessionBridge bridge;
@@ -1574,11 +1708,11 @@ static void testQuickSectionMenusAndNets() {
     bool inspected = false;
     QTimer::singleShot(0, &scene, [&] {
         auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
-        assert(menu && menu->actions().size() >= 4);
-        const QStringList titles{"连续新建车站", "从此站引出新车站", "从此站引出信号场"};
+        assert(menu && menu->actions().size() >= 5);
+        const QStringList titles{"连续新建车站", "从此站引出新车站", "从此站引出信号场", "从此站引出列车所"};
         for (auto* act : menu->actions()) assert(!act->text().contains("引出新车站默认区间类型"));
-        assert(menu->actions()[3]->text().startsWith("新建车站默认等级"));
-        for (int i = 0; i < 3; ++i) {
+        assert(menu->actions()[4]->text().startsWith("新建车站默认等级"));
+        for (int i = 0; i < 4; ++i) {
             auto* entry = menu->actions()[i];
             assert(entry->text() == titles[i] && entry->menu());
             const auto actions = entry->menu()->actions();
@@ -1655,6 +1789,28 @@ static void testQuickSectionMenusAndNets() {
     assert(scene.createSectionNetAndQuickConnect("A", "B", "新单线", false));
     assert(!net.getSectionNet(scene.quickSectionNetId())->isDoubleLine);
     assert(net.getSectionsInNet(scene.quickSectionNetId()).size() == 1);
+}
+
+static void testDemoProjectGuide() {
+    MainWindow window;
+    window.show();
+    QApplication::processEvents();
+    auto* guide = window.findChild<QWidget*>("networkEmptyGuideCard");
+    auto* demo = window.findChild<QPushButton*>("btnGuideLoadDemo");
+    assert(guide && guide->isVisible() && demo && demo->isVisible());
+    demo->click();
+    QApplication::processEvents();
+    const auto& doc = window.bridge()->document();
+    assert(!guide->isVisible() && window.bridge()->session().filePath().empty());
+    assert(doc.railwayNetwork.stations().size() == 5 && doc.railwayNetwork.lines().size() == 2);
+    assert(doc.railwayNetwork.sections().size() == 7);
+    assert(doc.trainTypes.size() == 2 && doc.trains.size() == 4);
+    for (const auto& [id, train] : doc.trains) {
+        assert(train.route.sectionIds.size() == 3 && train.schedule.records.size() == 4);
+        assert(train.schedule.records.front().departureTime && train.schedule.records.back().arrivalTime);
+    }
+    using railweave::validation::ProjectValidator;
+    assert(!ProjectValidator::hasBlockingErrors(ProjectValidator::validateAll(doc)));
 }
 
 static void testParallelLineSelection() {
@@ -1900,7 +2056,7 @@ static void testStationTrackEditor() {
     dialog.show();
     QApplication::processEvents();
     assert(dialog.platformAppearanceButton()->objectName() == "btnPlatformAppearance");
-#if defined(NETDIA_ENABLE_SUPPORT) || defined(NETDIA_SUPPORT_ENABLED)
+#if defined(TOPODIA_ENABLE_SUPPORT) || defined(TOPODIA_SUPPORT_ENABLED)
     assert(dialog.platformAppearanceButton()->isVisible());
 #else
     assert(dialog.platformAppearanceButton()->isHidden());
@@ -1953,15 +2109,20 @@ static void testStationTrackEditor() {
 
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
+    QTemporaryDir settingsDir;
+    assert(settingsDir.isValid());
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
     testStationTrackGeometryAndThroats();
     testStationTrackEditor();
     testQuickSectionMenusAndNets();
+    testDemoProjectGuide();
     testParallelLineSelection();
     testCrossingOverpassCasing();
     testSignalBoxSeamlessJunction();
     testCrossSectionParallelAvoidance();
     testTimetableImportEdition();
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
     testBatchAndSyncNumberingDialogs();
 #endif
     testParallelStationShapes();
@@ -2037,7 +2198,7 @@ int main(int argc, char* argv[]) {
 
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
-    const QString projPath = QtSessionBridge::toQString((tempDir / "gui_smoke.ndproj").string());
+    const QString projPath = QtSessionBridge::toQString((tempDir / "gui_smoke.tdproj").string());
 
     assert(bridge->saveAs(projPath).success);
 
@@ -2069,9 +2230,9 @@ int main(int argc, char* argv[]) {
                .success);
     assert(winSample.scene()->sceneRect().contains(QPointF(30000.0, 5000.0)));
 
-    // 验证含日文/汉字的非 ASCII 路径存档（北海道鉄道.ndproj）可在主窗口正常打开
+    // 验证含日文/汉字的非 ASCII 路径存档（北海道鉄道.tdproj）可在主窗口正常打开
     const QString hokkaidoPath =
-        QFileInfo(kyushuPath).dir().filePath(QString::fromUtf8("saves/北海道鉄道.ndproj"));
+        QFileInfo(kyushuPath).dir().filePath(QString::fromUtf8("saves/北海道鉄道.tdproj"));
     if (QFileInfo::exists(hokkaidoPath)) {
         MainWindow winHokkaido;
         winHokkaido.show();
@@ -2080,11 +2241,11 @@ int main(int argc, char* argv[]) {
         assert(!winHokkaido.bridge()->document().railwayNetwork.sections().empty());
     }
 
-    // 确定性验证非 ASCII 路径（北海道鉄道_测试.ndproj）打开与同站对复线零偏移自动分离
+    // 确定性验证非 ASCII 路径（北海道鉄道_测试.tdproj）打开与同站对复线零偏移自动分离
     {
         const QString hkTestPath =
             QDir(QtSessionBridge::toQString(tempDir.string()))
-                .filePath(QString::fromUtf8("北海道鉄道_测试.ndproj"));
+                .filePath(QString::fromUtf8("北海道鉄道_测试.tdproj"));
         ProjectDocument hkDoc;
         NetworkLayout hkLay;
         hkLay.id = "lay_main";
@@ -2418,6 +2579,64 @@ int main(int argc, char* argv[]) {
         assert(bridge->undo().success);  // 撤销 fullSb 全量拆分
     }
 
+    {
+        const auto id = scene->createDepotAt(QPointF(350, 280));
+        assert(!id.empty() && bridge->document().railwayNetwork.getStation(id)->isDepot());
+        auto* item = scene->findStationItem(id);
+        assert(item && item->isDepot() && !item->isPillShape());
+        const auto path = item->shape();
+        assert(path.contains(path.boundingRect().topLeft() + QPointF(1, 1)));
+        QImage image(64, 64, QImage::Format_ARGB32);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.translate(32, 32);
+        item->paint(&painter, nullptr, nullptr);
+        painter.end();
+        assert(image.pixelColor(37, 37).alpha() > 0);
+        assert(win.showDepotNamesAction()->text() == QStringLiteral("显示列车所名"));
+        assert(win.abbreviateDepotNamesAction()->text() ==
+               QStringLiteral("省略列车所名称 (仅显示 [库])"));
+        win.abbreviateDepotNamesAction()->setChecked(true);
+        assert(item->labelItem()->titleText() == QStringLiteral("[库]"));
+        win.showDepotNamesAction()->setChecked(false);
+        assert(!item->labelItem()->isVisible());
+        win.showDepotNamesAction()->setChecked(true);
+        win.abbreviateDepotNamesAction()->setChecked(false);
+        assert(item->labelItem()->titleText().startsWith(QStringLiteral("[库] 列车所 ")));
+        win.showDepotsAction()->setChecked(false);
+        assert(!item->isVisible() && !scene->renderOptions().showDepots);
+        win.showDepotsAction()->setChecked(true);
+        assert(item->isModelVisible());
+        const auto branch = scene->branchNewStationFrom(id, QPointF(490, 280), false, true, StationKind::Depot);
+        assert(!branch.empty() && bridge->document().railwayNetwork.getStation(branch)->isDepot());
+        assert(scene->convertStationKind(branch, StationKind::SignalBox, false));
+        assert(bridge->document().railwayNetwork.getStation(branch)->isSignalBox());
+        assert(scene->convertStationKind(branch, StationKind::Station, false));
+        assert(bridge->document().railwayNetwork.getStation(branch)->isPassengerStation());
+        assert(scene->convertStationKind(branch, StationKind::Depot, false));
+        assert(bridge->undo().success && bridge->document().railwayNetwork.getStation(branch)->isPassengerStation());
+        assert(bridge->undo().success && bridge->undo().success);
+        assert(bridge->document().railwayNetwork.getStation(branch)->isDepot());
+        assert(bridge->undo().success && bridge->undo().success);
+    }
+    {
+        QtSessionBridge local;
+        auto& doc = local.session().mutableDocumentUnchecked();
+        for (const auto id : {"X", "Y", "Z"})
+            assert(doc.railwayNetwork.addStation({id, id, "", 1, ""}).success);
+        for (const auto id : {"X", "Z"})
+            assert(doc.railwayNetwork.addSection({id, id, id, "Y", Duration(60),
+                SectionDirection::Bidirectional, RailwayNetwork::kDefaultNetId, std::nullopt}).success);
+        auto& train = doc.trains["transit"];
+        train.id = train.trainNumber = "transit";
+        train.route.occurrences = {{"x","X"}, {"y","Y"}, {"z","Z"}};
+        train.route.sectionIds = {"X", "Z"};
+        train.route.anchorOccurrenceIds = {"x", "z"};
+        NetworkScene localScene(&local);
+        assert(!localScene.convertStationKind("Y", StationKind::Depot, false, true));
+        assert(doc.railwayNetwork.getStation("Y")->isPassengerStation());
+    }
+
     // 13. 弱化信号场显示样式、站名自动防重叠排版、沿区间延长线移动车站工具验证
     {
         // 13.1 验证独立信号场样式缩小柔化与普通站区分
@@ -2624,14 +2843,33 @@ int main(int argc, char* argv[]) {
         const auto origHandedness = cfg.defaultDoubleTrackHandedness();
 
         SettingsDialog dlg(&win);
-        auto* rules = dlg.nimbyTagRulesTable();
-        assert(rules && rules->columnCount() == 4 && rules->rowCount() >= 5);
+        auto* rules = dlg.nimbyTagRulesTree();
+        assert(rules && rules->columnCount() == 3 && rules->topLevelItemCount() == 1);
         assert(rules->editTriggers() == QAbstractItemView::NoEditTriggers);
-        QStringList paths;
-        for (int row = 0; row < rules->rowCount(); ++row)
-            paths << rules->item(row, 1)->text();
-        assert(paths.contains(QStringLiteral("netdia / station / signalbox")));
-        assert(paths.contains(QStringLiteral("netdia / station / depot")));
+        auto* root = rules->topLevelItem(0);
+        assert(root->text(0) == "topodia" && root->isExpanded());
+        const auto& docs = railweave::import::builtInTopoDiaTagRuleDocs();
+        assert(docs.size() >= 5);
+        for (const auto& doc : docs) {
+            auto* node = rules->invisibleRootItem();
+            for (const auto& part : QString::fromStdString(doc.tagPath).split('/')) {
+                int i = 0;
+                while (i < node->childCount() && node->child(i)->text(0) != part.trimmed()) ++i;
+                node = node->child(i);
+                assert(node);
+            }
+            assert(node->text(1) == QString::fromStdString(doc.effect));
+            if (doc.tagPath == "topodia / station / depot") {
+                assert(node->text(1).contains(QStringLiteral("导入为列车所")));
+                assert(!node->text(1).contains(QStringLiteral("候选")));
+            }
+            assert(node->text(2).contains(QString::fromStdString(doc.status)));
+        }
+        for (const auto* name : {"signalbox", "depot", "level", "ignore"}) {
+            auto items = rules->findItems(name, Qt::MatchExactly | Qt::MatchRecursive);
+            assert(items.size() == 1 && items.first()->parent()->text(0) == "station");
+            assert(items.first()->parent()->parent() == root);
+        }
         assert(dlg.doubleTrackHandednessCombo() != nullptr);
         assert(dlg.doubleTrackHandednessCombo()->count() == 2);
         assert(dlg.doubleTrackHandednessCombo()->findData(
@@ -3854,7 +4092,7 @@ int main(int argc, char* argv[]) {
         }
 
         const QString savedProjPath =
-            QtSessionBridge::toQString((tempDir / "editor_defaults.ndproj").string());
+            QtSessionBridge::toQString((tempDir / "editor_defaults.tdproj").string());
         assert(bu->saveAs(savedProjPath).success);
 
         // 变更全局偏好后再加载存档，验证存档自带默认类型与默认等级覆盖全局设置并自动恢复
@@ -3956,12 +4194,19 @@ int main(int argc, char* argv[]) {
         QApplication::processEvents();
         assert(bu->document().railwayNetwork.getStation(branchedSbId)->isSignalBox());
 
-        // 18.12 导入NimbyRails存档菜单入口、NetDia 标题、图标与双分页预览弹窗冒烟验证
-        assert(wUi.windowTitle().startsWith(QStringLiteral("NetDia - ")));
+        // 18.12 导入NimbyRails存档菜单入口、TopoDia 标题、图标与双分页预览弹窗冒烟验证
+        assert(wUi.windowTitle().startsWith(QStringLiteral("TopoDia - ")));
+        const auto projectFilter =
+            QStringLiteral("TopoDia 工程 (*.tdproj);;JSON 文件 (*.json);;所有文件 (*.*)");
+        assert(GuiFileFilters::kProjectOpen() == projectFilter);
+        assert(GuiFileFilters::kProjectSave() == projectFilter);
+        testAboutTopoDia(wUi);
         assert(!IconFactory::makeAppIcon().isNull());
         assert(!wUi.windowIcon().isNull());
         {
-            const QString testIco = QtSessionBridge::toQString((tempDir / "netdia_test.ico").string());
+            const QFileInfo appIco(QString::fromUtf8(TOPODIA_APP_ICON_PATH));
+            assert(appIco.isFile() && appIco.size() > 4096);
+            const QString testIco = QtSessionBridge::toQString((tempDir / "topodia_test.ico").string());
             assert(IconFactory::writeAppIcoFile(testIco));
             QFile icoFile(testIco);
             assert(icoFile.open(QIODevice::ReadOnly));
@@ -4299,7 +4544,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
     // 19. Stage 8 M3: 后台目录监听、顶部非侵入横幅与增量差异同步 UI 完整闭环
     {
         assert(isSupportEditionEnabled());

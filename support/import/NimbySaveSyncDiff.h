@@ -138,7 +138,8 @@ public:
         const NimbyStationImportOptions& stationOpts = {},
         const NimbyTimetableImportOptions& timetableOpts = {},
         const std::string& savePath = {},
-        const NimbySyncNumberingOptions& numbering = {});
+        const NimbySyncNumberingOptions& numbering = {},
+        const std::unordered_map<core::StationID, bool>& stationOverrides = {});
 
     /// 勾选、人工绑定或号段规则变化后，仅重算班次和号码。
     static void refreshDispatchPlan(const core::ProjectDocument& doc, NimbySyncDiffPlan& plan,

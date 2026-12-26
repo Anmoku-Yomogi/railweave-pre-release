@@ -15,7 +15,7 @@ namespace railweave::import {
 /// 去除首尾 ASCII 空白字符（空格、制表符、回车、换行）。
 std::string trimAscii(const std::string& s);
 
-/// 基于 NIMBY 16 进制对象 ID 生成稳定的 NetDia 车站 ID（如 "nimby_2000004fc0001"）。
+/// 基于 NIMBY 16 进制对象 ID 生成稳定的 TopoDia 车站 ID（如 "nimby_2000004fc0001"）。
 core::StationID makeStableStationId(const std::string& nimbyHexId);
 
 /// 从运行线名称与代号推导运行图短名称（优先短代号，否则取前至多 4 个 UTF-8 字符）。

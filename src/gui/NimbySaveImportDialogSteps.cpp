@@ -350,9 +350,10 @@ void NimbySaveImportDialog::refreshConfirmDiffPage() {
         if (!item.alreadyExists && item.selectedForImport) {
             ++addStCnt;
             if (addStCnt <= kMaxTreeDetailRows) {
-                addConfirmTreeRow(addStNode, q(item.mainName),
+                addConfirmTreeRow(addStNode, item.targetKind == core::StationKind::Depot
+                                      ? QStringLiteral("[库] ") + q(item.mainName) : q(item.mainName),
                                   QStringLiteral("Lv.%1 (%2轨) %3").arg(item.targetLevel)
-                                      .arg(item.platformCount).arg(q(item.netDiaTagSummary)),
+                                      .arg(item.platformCount).arg(q(item.topoDiaTagSummary)),
                                   item.shortName.empty() ? QStringLiteral("坐标 (%1, %2)")
                                                                .arg(item.finalPos.x, 0, 'f', 0)
                                                                .arg(item.finalPos.y, 0, 'f', 0)
@@ -367,7 +368,7 @@ void NimbySaveImportDialog::refreshConfirmDiffPage() {
                         : (item.isUnnamedPlaceholder ? QStringLiteral("未命名占位站（未勾选）")
                                                      : QStringLiteral("用户未勾选"));
                 addConfirmTreeRow(skipStNode, q(item.mainName), reason,
-                                  item.netDiaTagSummary.empty() ? q(item.rawName) : q(item.netDiaTagSummary));
+                                  item.topoDiaTagSummary.empty() ? q(item.rawName) : q(item.topoDiaTagSummary));
             }
         }
     }

@@ -239,7 +239,7 @@ QString NimbySaveExportDialog::buildDefaultTargetPath(const QString& sourceSaveP
     const QString dirPath = fi.absolutePath();
     const QString stem = fi.completeBaseName();
     const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmm"));
-    const QString fileName = QStringLiteral("%1_netdia_%2.nimbyrails5").arg(stem, stamp);
+    const QString fileName = QStringLiteral("%1_topodia_%2.nimbyrails5").arg(stem, stamp);
     return QDir(dirPath).filePath(fileName);
 }
 

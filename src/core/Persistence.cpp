@@ -222,6 +222,7 @@ const char* stationKindToString(StationKind kind) {
     switch (kind) {
         case StationKind::Station: return "Station";
         case StationKind::SignalBox: return "SignalBox";
+        case StationKind::Depot: return "Depot";
     }
     return "Station";
 }
@@ -229,6 +230,7 @@ const char* stationKindToString(StationKind kind) {
 bool stringToStationKind(const std::string& s, StationKind& out) {
     if (s == "Station") { out = StationKind::Station; return true; }
     if (s == "SignalBox") { out = StationKind::SignalBox; return true; }
+    if (s == "Depot") { out = StationKind::Depot; return true; }
     return false;
 }
 
@@ -507,6 +509,13 @@ JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
         o["notes"] = JsonValue(st.notes);
         o["kind"] = JsonValue(stationKindToString(st.kind));
         writeStationYard(o, st);
+        if (st.depotDataJson && !st.depotDataJson->empty()) {
+            JsonValue depotObj;
+            std::string parseErr;
+            if (JsonValue::parse(*st.depotDataJson, depotObj, parseErr) && depotObj.isObject()) {
+                o["depotData"] = std::move(depotObj);
+            }
+        }
         if (!st.forbiddenTransitions.empty()) {
             std::vector<SectionTransition> sortedTrans = st.forbiddenTransitions;
             std::sort(sortedTrans.begin(), sortedTrans.end(),
@@ -854,7 +863,7 @@ OperationResult<void> ProjectWriter::saveToFile(const ProjectDocument& doc,
 }
 
 std::string ProjectWriter::recoveryFilePath(const std::string& projectFilePath) {
-    return projectFilePath + ".ndrecovery";
+    return projectFilePath + ".tdrecovery";
 }
 
 OperationResult<void> ProjectWriter::saveRecoverySnapshot(const ProjectDocument& doc,
@@ -912,7 +921,7 @@ OperationResult<int> ProjectParser::migrateJsonIfNeeded(JsonValue& root) {
         return OperationResult<int>::fail(
             "UNSUPPORTED_FUTURE_SCHEMA",
             "Schema version " + std::to_string(version) +
-                " was created by a newer version of NetDia.");
+                " was created by a newer version of TopoDia.");
     }
 
     // 预留逐级向后兼容迁移入口：
@@ -985,6 +994,9 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
             }
             st.notes = getString(item, "notes");
             readStationYard(item, st);
+            if (const auto* ddVal = item.find("depotData"); ddVal && ddVal->isObject()) {
+                st.depotDataJson = ddVal->dump(0);
+            }
             if (const auto* kVal = item.find("kind"); kVal && kVal->isString()) {
                 StationKind kind = StationKind::Station;
                 if (!stringToStationKind(kVal->asString(), kind)) {

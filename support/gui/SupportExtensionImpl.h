@@ -9,6 +9,12 @@ class AssistFixDialog;
 class SupportExtensionImpl final : public SupportExtension {
     QPointer<AssistFixDialog> assistDialog_;
 public:
+    import::NimbyStationImportOptions::StationTagEvaluator
+    createCustomStationTagEvaluator() const override;
+    QWidget* createCustomTagRulesSettingsSection(
+        QWidget* parent, std::function<void()>& commit, std::function<void()>& reset) override;
+    bool openCustomTagMappingDialog(
+        QWidget* parent, const std::vector<import::NimbyRawTag>& availableTags = {}) override;
     QWidget* openNonModalConflictAssistFix(
         const SupportAssistFixHost& host, const logic::GlobalConflict& conflict,
         const logic::ConflictCheckOptions& checkOpts) override;

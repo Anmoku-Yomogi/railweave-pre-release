@@ -40,6 +40,7 @@ public:
         double hitCollectMs = 0.0;
         double labelLayoutMs = 0.0;
         int visibleRuns = 0;
+        int effectiveTrainLabelRows = 0;
         int candidateSegments = 0;
         int totalNumberCandidates = 0;
         int placedLabels = 0;
@@ -108,7 +109,7 @@ public:
     bool hasRelatedTrains() const;
     bool isRelatedTrain(const core::TrainID& trainId) const;
     void setTrainLabelMode(int mode); // 0 自动，1 仅选中或悬停，2 隐藏
-    void setTrainLabelRows(int rows); // 每侧 1–4 行
+    void setTrainLabelRows(int rows); // 0 自动，每侧 1–4 行
     void setExternalLabelMode(int mode); // 0 仅选中或悬停，1 全部
     void setStopNodeMode(int mode); // 0 仅交互时显示，1 仅选中车次显示，2 全部显示，3 始终隐藏
     void setCrossMidnightStyle(logic::CrossMidnightStyle style);
@@ -117,6 +118,8 @@ public:
     void setConflictAnalysis(bool enabled, const std::vector<logic::GlobalConflict>& conflicts);
     void setShowSignalBoxes(bool show);
     bool showSignalBoxes() const;
+    void setShowDepots(bool show);
+    bool showDepots() const;
     void setShowExternalLabels(bool show);
     bool showExternalLabels() const;
     void setTimeRange(core::ServiceTime start, core::ServiceTime end);

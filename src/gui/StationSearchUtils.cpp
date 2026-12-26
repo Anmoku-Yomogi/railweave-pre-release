@@ -27,6 +27,7 @@ namespace railweave::gui {
 QString formatStationSearchLabel(const core::Station& st,
                                  const core::StationLevelConfig* levelConfig) {
     QString label = QtSessionBridge::toQString(st.name);
+    if (st.isDepot()) label.prepend(QStringLiteral("[库] "));
     if (st.isSignalBox()) {
         label = QStringLiteral("[信] ") + label;
     }
@@ -35,6 +36,8 @@ QString formatStationSearchLabel(const core::Station& st,
     }
     if (st.isSignalBox()) {
         label += QStringLiteral(" [信号场]");
+    } else if (st.isDepot()) {
+        label += QStringLiteral(" [列车所]");
     } else if (levelConfig) {
         label += QStringLiteral(" [Lv%1 %2]")
                      .arg(st.level)
@@ -309,7 +312,7 @@ void StationPickerDialog::repopulateTable() {
                                          QtSessionBridge::toQString(st.notes),
                                          QtSessionBridge::toQString(st.id))
                                     .toLower();
-            if (!hay.contains(keyword)) {
+            if (!hay.contains(keyword) && !(st.isDepot() && QStringLiteral("[库] 列车所").contains(keyword))) {
                 continue;
             }
         }
@@ -337,13 +340,13 @@ void StationPickerDialog::repopulateTable() {
         const int r = static_cast<int>(i);
         const QString idQ = QtSessionBridge::toQString(st->id);
 
-        const QString dispName = st->isSignalBox()
+        const QString dispName = st->isDepot() ? QStringLiteral("[库] ") + QtSessionBridge::toQString(st->name) : st->isSignalBox()
                                      ? QStringLiteral("[信] %1").arg(QtSessionBridge::toQString(st->name))
                                      : QtSessionBridge::toQString(st->name);
         auto* nameItem = new QTableWidgetItem(dispName);
         nameItem->setData(Qt::UserRole, idQ);
         auto* shortItem = new QTableWidgetItem(QtSessionBridge::toQString(st->shortName));
-        const QString lvlText = st->isSignalBox()
+        const QString lvlText = st->isDepot() ? tr("列车所") : st->isSignalBox()
                                     ? QStringLiteral("信号场")
                                     : QStringLiteral("Lv%1 (%2)")
                                           .arg(st->level)

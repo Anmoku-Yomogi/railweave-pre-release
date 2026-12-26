@@ -387,6 +387,11 @@ DiagramDisplayData projectTrains(const ProjectDocument& doc, const DiagramAxis& 
     }
     const int64_t totalRun = std::max<int64_t>(1, cumRuns.back());
 
+    auto isRowVisible = [&](const DiagramStationRow& row) {
+        return (!row.isSignalBox || opts.showSignalBoxes) &&
+               (!row.isDepot || opts.showDepots);
+    };
+
     std::vector<std::size_t> visibleIndices;
     visibleIndices.reserve(nStations);
     for (std::size_t i = 0; i < nStations; ++i) {
@@ -399,11 +404,12 @@ DiagramDisplayData projectTrains(const ProjectDocument& doc, const DiagramAxis& 
             row.shortName = st->shortName;
             row.level = st->level;
             row.isSignalBox = st->isSignalBox();
+            row.isDepot = st->isDepot();
         } else {
             row.stationName = row.stationId;
         }
         row.cumulativeRunSeconds = cumRuns[i];
-        if (opts.showSignalBoxes || !row.isSignalBox) {
+        if (isRowVisible(row)) {
             visibleIndices.push_back(i);
         }
         if (opts.proportionalY) {
@@ -435,9 +441,9 @@ DiagramDisplayData projectTrains(const ProjectDocument& doc, const DiagramAxis& 
         }
     }
 
-    // 折叠信号场仅影响展示，不改变投影和时刻表的物理索引。跨多跳时优先标示
+    // 折叠信号场/列车所仅影响展示，不改变投影和时刻表的物理索引。跨多跳时优先标示
     // 可切换的实际区间，其次为非默认网。保留区间 ID 供画布点选时定位。
-    if (!opts.showSignalBoxes) {
+    if (visibleIndices.size() < nStations) {
         auto priority = [](const DiagramStationRow& row) {
             if (row.nextHopHasParallelNets) return 2;
             if (row.nextHopSectionNetId == RailwayNetwork::kDefaultNetId) return 0;
@@ -461,14 +467,14 @@ DiagramDisplayData projectTrains(const ProjectDocument& doc, const DiagramAxis& 
         }
     }
 
-    if (!opts.proportionalY && !opts.showSignalBoxes && visibleIndices.size() >= 2) {
+    if (!opts.proportionalY && visibleIndices.size() < nStations && visibleIndices.size() >= 2) {
         const std::size_t visN = visibleIndices.size();
         for (std::size_t k = 0; k < visN; ++k) {
             data.stationRows[visibleIndices[k]].yNormalized =
                 static_cast<double>(k) / static_cast<double>(visN - 1);
         }
         for (std::size_t i = 0; i < nStations; ++i) {
-            if (!data.stationRows[i].isSignalBox) {
+            if (isRowVisible(data.stationRows[i])) {
                 continue;
             }
             auto nextIt = std::lower_bound(visibleIndices.begin(), visibleIndices.end(), i);
@@ -1101,6 +1107,7 @@ TrainSchedulePlan DiagramService::buildDefaultSchedulePlan(const ProjectDocument
 
         const Station* st = doc.railwayNetwork.getStation(rule.stationId);
         const bool isSignalBox = (st != nullptr && st->isSignalBox());
+        const bool isIntermediateDepot = (st != nullptr && st->isDepot() && i > 0 && i + 1 < n);
 
         auto it = recByOcc.find(rule.occurrenceId);
         if (isSignalBox) {
@@ -1116,15 +1123,17 @@ TrainSchedulePlan DiagramService::buildDefaultSchedulePlan(const ProjectDocument
             rule.trackId = r->trackId;
             if (i == 0 || i + 1 == n) {
                 rule.stopType = StopType::Stop;
+            } else if (r->stopType == StopType::None) {
+                rule.stopType = isIntermediateDepot ? StopType::Pass : StopType::Stop;
             } else {
-                rule.stopType = (r->stopType == StopType::None) ? StopType::Stop : r->stopType;
+                rule.stopType = r->stopType;
             }
             if (rule.stopType == StopType::Stop && r->arrivalTime && r->departureTime &&
                 r->departureTime->seconds >= r->arrivalTime->seconds && i > 0 && i + 1 < n) {
                 rule.customDwellSeconds = r->departureTime->seconds - r->arrivalTime->seconds;
             }
         } else {
-            rule.stopType = StopType::Stop;
+            rule.stopType = isIntermediateDepot ? StopType::Pass : StopType::Stop;
         }
         plan.stationRules.push_back(std::move(rule));
     }
@@ -1145,6 +1154,10 @@ void DiagramService::applyStopPresetToPlan(const ProjectDocument& doc,
         }
         if (i == 0 || i + 1 == n) {
             rule.stopType = StopType::Stop;
+            continue;
+        }
+        if (st && st->isDepot()) {
+            rule.stopType = StopType::Pass;
             continue;
         }
         if (presetMode == 0) {
@@ -1195,6 +1208,7 @@ OperationResult<Schedule> DiagramService::generateScheduleFromPlan(const Project
         const auto& occ = train.route.occurrences[i];
         const Station* st = doc.railwayNetwork.getStation(occ.stationId);
         const bool isSignalBox = (st != nullptr && st->isSignalBox());
+        const bool isIntermediateDepot = (st != nullptr && st->isDepot() && i > 0 && i + 1 < n);
         if (isSignalBox && (i == 0 || i + 1 == n)) {
             return OperationResult<Schedule>::fail(
                 "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
@@ -1211,7 +1225,7 @@ OperationResult<Schedule> DiagramService::generateScheduleFromPlan(const Project
         } else {
             rules[i].occurrenceId = occ.occurrenceId;
             rules[i].stationId = occ.stationId;
-            rules[i].stopType = isSignalBox ? StopType::Pass : StopType::Stop;
+            rules[i].stopType = (isSignalBox || isIntermediateDepot) ? StopType::Pass : StopType::Stop;
         }
         if (isSignalBox) {
             if (rules[i].stopType == StopType::Stop) {

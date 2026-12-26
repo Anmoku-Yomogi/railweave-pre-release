@@ -107,6 +107,7 @@ public:
     QLineEdit* pathEdit() const { return editPath_; }
     QLabel* loadErrorLabel() const { return lblLoadError_; }
     QPushButton* stationTagFilterButton() const { return btnStationTagFilter_; }
+    QPushButton* customTagRulesButton() const { return btnCustomTagRules_; }
     QMenu* stationTagFilterMenu() const { return stationTagMenu_; }
     QLabel* stationFilterMatchLabel() const { return lblStationFilterMatch_; }
     QTreeWidget* diffConfirmTree() const { return diffConfirmTree_; }
@@ -266,7 +267,7 @@ protected:
     QCheckBox* chkSkipUnnamed_ = nullptr;
     QCheckBox* chkAutoInferLevel_ = nullptr;
     QCheckBox* chkImportStationYards_ = nullptr;
-    QCheckBox* chkApplyNetDiaTags_ = nullptr;
+    QCheckBox* chkApplyTopoDiaTags_ = nullptr;
     QCheckBox* chkImportTrackSections_ = nullptr;
     QCheckBox* chkIncludePlannedTracks_ = nullptr;
     QCheckBox* chkImportTrackWaypoints_ = nullptr;
@@ -281,6 +282,7 @@ protected:
     QPushButton* btnSelectVisible_ = nullptr;
     QPushButton* btnUnselectVisible_ = nullptr;
     QPushButton* btnUnselectDepots_ = nullptr;
+    QPushButton* btnCustomTagRules_ = nullptr;
     QTableWidget* table_ = nullptr;
 
     // Tab 2：列车与时刻表

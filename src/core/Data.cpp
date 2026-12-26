@@ -415,10 +415,39 @@ std::vector<StationTrackID> RailwayNetwork::getReachableTracks(
     return result;
 }
 
+StationTrackCapabilities defaultTrackCapabilitiesForKind(StationKind kind) {
+    if (kind == StationKind::Depot) {
+        return StationTrackCapabilities{false, false, true, true};
+    }
+    return StationTrackCapabilities{true, false, false, false};
+}
+
+bool isTrackCapabilityCompatibleForStop(StationKind kind,
+                                        const StationTrackCapabilities& caps,
+                                        StopType stopType) {
+    switch (stopType) {
+        case StopType::None:
+            return true;
+        case StopType::Pass:
+            return caps.canPassThrough;
+        case StopType::Stop:
+            switch (kind) {
+                case StationKind::Station:
+                    return caps.canStopPassenger;
+                case StationKind::Depot:
+                    return caps.canStoreTrain || caps.canTurnback || caps.canStopPassenger;
+                case StationKind::SignalBox:
+                    return false;
+            }
+            return false;
+    }
+    return false;
+}
+
 bool RailwayNetwork::isNodeTransitionAllowed(const StationID& nodeId,
                                              const SectionID& inSecId,
                                              const SectionID& outSecId,
-                                             bool allowSameSectionTurnback,
+                                             NodeTransitionPurpose purpose,
                                              bool ignoreDirection) const {
     const Station* st = getStation(nodeId);
     const Section* inSec = getSection(inSecId);
@@ -434,22 +463,131 @@ bool RailwayNetwork::isNodeTransitionAllowed(const StationID& nodeId,
         !(ignoreDirection && canSectionEnterStation(*outSec, nodeId))) {
         return false;
     }
-    if (inSecId == outSecId && !allowSameSectionTurnback) return false;
-    if (st->isSignalBox() && !allowSignalBoxTurnback_) {
-        auto neighbor = [&](const Section& sec) -> const StationID& {
-            return sec.startStationId == nodeId ? sec.endStationId : sec.startStationId;
-        };
-        if (neighbor(*inSec) == neighbor(*outSec)) return false;
+    if (inSecId == outSecId && purpose != NodeTransitionPurpose::ExplicitTurnback) {
+        return false;
     }
-    if (st->hasStationYard())
-        return !getReachableTracks(nodeId, inSecId, outSecId, false, false, ignoreDirection,
-                                   allowSameSectionTurnback).empty();
-    for (const auto& t : st->forbiddenTransitions) {
-        if (t.fromSectionId == inSecId && t.toSectionId == outSecId) {
+
+    auto neighbor = [&](const Section& sec) -> const StationID& {
+        return sec.startStationId == nodeId ? sec.endStationId : sec.startStationId;
+    };
+    auto checkForbidden = [&]() {
+        for (const auto& t : st->forbiddenTransitions) {
+            if (t.fromSectionId == inSecId && t.toSectionId == outSecId) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (st->isSignalBox()) {
+        if (!allowSignalBoxTurnback_ && neighbor(*inSec) == neighbor(*outSec)) {
             return false;
         }
+        return checkForbidden();
     }
-    return true;
+
+    if (st->isDepot()) {
+        if (purpose == NodeTransitionPurpose::AutoTransit) {
+            if (!st->hasStationYard()) {
+                return false;
+            }
+            if (neighbor(*inSec) == neighbor(*outSec)) {
+                return false;
+            }
+            return !getReachableTracks(nodeId, inSecId, outSecId, false, true, ignoreDirection,
+                                       false)
+                        .empty();
+        }
+        const bool allowCrossNeighborTurnback =
+            (purpose == NodeTransitionPurpose::ExplicitTurnback);
+        if (st->hasStationYard()) {
+            return !getReachableTracks(nodeId, inSecId, outSecId, false, false, ignoreDirection,
+                                       allowCrossNeighborTurnback)
+                        .empty();
+        }
+        return checkForbidden();
+    }
+
+    // StationKind::Station
+    if (st->hasStationYard()) {
+        return !getReachableTracks(nodeId, inSecId, outSecId, false, false, ignoreDirection,
+                                   purpose == NodeTransitionPurpose::ExplicitTurnback)
+                    .empty();
+    }
+    return checkForbidden();
+}
+
+bool RailwayNetwork::isNodeTransitionAllowed(const StationID& nodeId,
+                                             const SectionID& inSecId,
+                                             const SectionID& outSecId,
+                                             bool allowSameSectionTurnback,
+                                             bool ignoreDirection) const {
+    return isNodeTransitionAllowed(
+        nodeId, inSecId, outSecId,
+        allowSameSectionTurnback ? NodeTransitionPurpose::ExplicitTurnback
+                                 : NodeTransitionPurpose::AutoTransit,
+        ignoreDirection);
+}
+
+NodeTransitionPurpose deduceRouteNodeTransitionPurpose(
+    const RailwayNetwork& net,
+    const TrainRoute& route,
+    std::size_t occIndex,
+    bool isExplicitTurnback,
+    std::optional<StationKind> overrideNodeKind) {
+    if (occIndex == 0 || occIndex + 1 >= route.occurrences.size() ||
+        occIndex >= route.sectionIds.size()) {
+        return NodeTransitionPurpose::AutoTransit;
+    }
+
+    const auto& occ = route.occurrences[occIndex];
+    const SectionID& inSecId = route.sectionIds[occIndex - 1];
+    const SectionID& outSecId = route.sectionIds[occIndex];
+    const Station* st = net.getStation(occ.stationId);
+    const StationKind effectiveKind =
+        overrideNodeKind.value_or(st ? st->kind : StationKind::Station);
+
+    if (inSecId == outSecId || isExplicitTurnback) {
+        return NodeTransitionPurpose::ExplicitTurnback;
+    }
+
+    const bool isAnchor =
+        !occ.occurrenceId.empty() &&
+        std::find(route.anchorOccurrenceIds.begin(), route.anchorOccurrenceIds.end(),
+                  occ.occurrenceId) != route.anchorOccurrenceIds.end();
+
+    if (isAnchor) {
+        const StationID& prevSt = route.occurrences[occIndex - 1].stationId;
+        const StationID& nextSt = route.occurrences[occIndex + 1].stationId;
+        if (!prevSt.empty() && prevSt == nextSt) {
+            return NodeTransitionPurpose::ExplicitTurnback;
+        }
+        if (st && st->yard.isConfigured()) {
+            bool inSides[2]{false, false};
+            bool outSides[2]{false, false};
+            for (const auto& link : st->yard.links) {
+                if (link.side != StationThroatSide::Left && link.side != StationThroatSide::Right) {
+                    continue;
+                }
+                const int sIdx = static_cast<int>(link.side);
+                if (link.sectionId == inSecId) inSides[sIdx] = true;
+                if (link.sectionId == outSecId) outSides[sIdx] = true;
+            }
+            const bool hasOpposite = (inSides[0] && outSides[1]) || (inSides[1] && outSides[0]);
+            const bool hasSameSide = (inSides[0] && outSides[0]) || (inSides[1] && outSides[1]);
+            if (hasSameSide && !hasOpposite) {
+                return NodeTransitionPurpose::ExplicitTurnback;
+            }
+        }
+        return NodeTransitionPurpose::ExplicitPass;
+    }
+
+    if (effectiveKind == StationKind::Depot) {
+        return NodeTransitionPurpose::AutoTransit;
+    }
+
+    // 未填 anchorOccurrenceIds 的旧普通站/信号场路径保持既有兼容判定。
+    return NodeTransitionPurpose::ExplicitTurnback;
 }
 
 OperationResult<void> RailwayNetwork::addSection(Section section) {

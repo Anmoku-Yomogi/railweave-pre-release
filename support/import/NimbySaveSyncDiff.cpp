@@ -41,6 +41,35 @@ std::string makeUndirectedNetEdgeKey(const StationID& a,
     return makeUndirectedEdgeKey(a, b) + '\0' + effNet;
 }
 
+// 同步拆分区间的 ID 可能不同于首次导入，用实际路网按站对和复线网定位咽喉。
+void bindNewDepotYards(RailwayNetwork& network, const NimbyImportPlan& plan,
+                       const SectionNetID& defaultNet, MacroCommand* command = nullptr) {
+    std::vector<std::vector<SectionID>> ids(plan.plannedSections.size());
+    for (const auto& item : plan.items) {
+        if (item.alreadyExists || item.targetKind != StationKind::Depot || item.yard.tracks.empty())
+            continue;
+        const auto* station = network.getStation(item.targetStationId);
+        if (!station || !station->isDepot()) continue;
+        Station depot = *station;
+        depot.yard.layers = item.yard.layers;
+        depot.yard.tracks = item.yard.tracks;
+        for (const auto& throat : item.yard.throats) {
+            auto& sections = ids.at(throat.first);
+            if (!sections.empty()) continue;
+            const auto& edge = plan.plannedSections.at(throat.first);
+            const auto& net = edge.targetNetId.empty() ? defaultNet : edge.targetNetId;
+            for (const auto* sec : network.getSectionsBetween(edge.stationAId, edge.stationBId)) {
+                if ((sec->sectionNetId.empty() ? defaultNet : sec->sectionNetId) == net)
+                    sections.push_back(sec->id);
+            }
+            std::sort(sections.begin(), sections.end());
+        }
+        NimbySaveStationImporter::bindStationYard(depot, item.yard, ids, network);
+        network.updateStation(depot);
+        if (command) command->addCommand(std::make_unique<ModifyStationCommand>(std::move(depot)));
+    }
+}
+
 std::vector<StationID> extractAnchorStationIds(const TrainRoute& route) {
     std::unordered_map<OccurrenceID, StationID> occToStation;
     occToStation.reserve(route.occurrences.size());
@@ -151,6 +180,7 @@ void appendSectionSplitWithShadowLines(
     const std::string& insertedStationShortName,
     const Point2D& insertedStationPos,
     int insertedStationLevel,
+    StationKind insertedStationKind,
     const SectionID& leftSectionId,
     const SectionID& rightSectionId,
     const LayoutID& activeLayoutId,
@@ -160,6 +190,7 @@ void appendSectionSplitWithShadowLines(
         midStation.id = insertedStationId;
         midStation.name = insertedStationName;
         midStation.shortName = insertedStationShortName;
+        midStation.kind = insertedStationKind;
         midStation.level = std::clamp(insertedStationLevel, StationLevelConfig::kMinLevel,
                                       StationLevelConfig::kMaxLevel);
         newStations.emplace(midStation.id, midStation);
@@ -668,7 +699,8 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
     const NimbyStationImportOptions& stationOpts,
     const NimbyTimetableImportOptions& timetableOpts,
     const std::string& savePath,
-    const NimbySyncNumberingOptions& numbering) {
+    const NimbySyncNumberingOptions& numbering,
+    const std::unordered_map<StationID, bool>& stationOverrides) {
     NimbySyncDiffPlan plan;
     plan.savePath = savePath;
     plan.saveRelease = parsedSave.saveRelease;
@@ -678,8 +710,19 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
     }
 
     // 1. 车站与轨道预演计划
-    plan.stationPlan =
-        NimbySaveStationImporter::buildImportPlan(doc, activeLayoutId, parsedSave, stationOpts);
+    plan.stationPlan = NimbySaveStationImporter::buildImportPlan(
+        doc, activeLayoutId, parsedSave.stations, stationOpts, parsedSave.tags);
+    // 手动勾选优先于标签的默认跳过，在规划区间前应用，避免补选的车站断开。
+    for (auto& item : plan.stationPlan.items) {
+        if (item.alreadyExists || item.topoDiaTagSummary.empty()) continue;
+        const auto it = stationOverrides.find(item.targetStationId);
+        if (it == stationOverrides.end() || it->second == item.selectedForImport) continue;
+        item.selectedForImport = it->second;
+        if (it->second) ++plan.stationPlan.selectedImportCount;
+        else --plan.stationPlan.selectedImportCount;
+    }
+    NimbySaveStationImporter::rebuildPlannedSections(doc, activeLayoutId, parsedSave.trackNodes,
+        stationOpts, plan.stationPlan, &parsedSave.timetables, &parsedSave.signals);
 
     std::unordered_set<StationID> seenStationIds;
     std::unordered_set<StationID> newlyAddedStationIds;
@@ -687,7 +730,7 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
 
     for (std::size_t idx = 0; idx < plan.stationPlan.items.size(); ++idx) {
         const auto& stItem = plan.stationPlan.items[idx];
-        if (!stItem.alreadyExists && !stItem.selectedForImport) {
+        if (!stItem.alreadyExists && !stItem.selectedForImport && stItem.topoDiaTagSummary.empty()) {
             continue;
         }
         seenStationIds.insert(stItem.targetStationId);
@@ -745,10 +788,12 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
             }
         } else {
             diffItem.category = SyncDiffCategory::Added;
-            diffItem.selected = true;
+            diffItem.selected = stItem.selectedForImport;
             diffItem.changeSummary = "新增车站";
-            newlyAddedStationIds.insert(stItem.targetStationId);
-            newlyAddedStationNames.emplace(stItem.targetStationId, stItem.mainName);
+            if (diffItem.selected) {
+                newlyAddedStationIds.insert(stItem.targetStationId);
+                newlyAddedStationNames.emplace(stItem.targetStationId, stItem.mainName);
+            }
             ++plan.addedStationCount;
         }
         plan.stationItems.push_back(std::move(diffItem));
@@ -884,6 +929,8 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
             }
         }
     }
+    if (stationOpts.importStationYards && stationOpts.importTrackSections)
+        bindNewDepotYards(previewNet, plan.stationPlan, defaultSyncNetId);
     plan.previewSectionNetById.reserve(previewNet.sections().size());
     for (const auto& [secId, sec] : previewNet.sections()) {
         plan.previewSectionNetById.emplace(
@@ -1280,6 +1327,7 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
             st.id = sItem.stationId;
             st.name = sItem.newName;
             st.shortName = sItem.newShortName;
+            if (ps) st.kind = ps->targetKind;
             st.level = std::clamp(sItem.newLevel, StationLevelConfig::kMinLevel,
                                   StationLevelConfig::kMaxLevel);
             newStations.emplace(st.id, st);
@@ -1347,7 +1395,8 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
              createdBySplitStations.count(prop.insertedStationId) == 0);
         appendSectionSplitWithShadowLines(
             doc, shadowLines, *oldSec, prop.insertedStationId, needCreateStation, newStations,
-            prop.insertedStationName, shortName, pos, targetLevel, leftSecId, rightSecId,
+            prop.insertedStationName, shortName, pos, targetLevel,
+            ps ? ps->targetKind : StationKind::Station, leftSecId, rightSecId,
             activeLayoutId, *macro);
         if (needCreateStation) {
             addedIds.push_back(prop.insertedStationId);
@@ -1404,12 +1453,30 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
                 netsToCreate.insert(edgeNetId);
             }
         }
+        const bool bindDepots = stationOpts.importStationYards &&
+            std::any_of(newStations.begin(), newStations.end(), [](const auto& entry) {
+                return entry.second.isDepot();
+            });
+        RailwayNetwork yardPreview;
+        if (bindDepots) {
+            yardPreview = doc.railwayNetwork;
+            for (const auto& entry : newStations) yardPreview.addStation(entry.second);
+            for (const auto& sb : diffPlan.stationPlan.plannedSignalBoxes) {
+                if (sb.alreadyExists || !activeStationIds.count(sb.signalBoxId)) continue;
+                Station station;
+                station.id = sb.signalBoxId;
+                station.name = sb.name;
+                station.kind = StationKind::SignalBox;
+                yardPreview.addStation(std::move(station));
+            }
+        }
         for (const SectionNetID& newNetId : netsToCreate) {
             SectionNet sn;
             sn.id = newNetId;
             sn.name = NimbyTrackVoronoiBuilder::parallelSectionNetDisplayName(newNetId);
             sn.isDoubleLine = true;
             sn.isDefault = false;
+            if (bindDepots) yardPreview.addSectionNet(sn);
             macro->addCommand(std::make_unique<CreateSectionNetCommand>(std::move(sn)));
         }
 
@@ -1477,7 +1544,7 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
                 sec.name = baseName;
                 sec.startStationId = edge.stationAId;
                 sec.endStationId = edge.stationBId;
-                sec.direction = SectionDirection::Bidirectional;
+                sec.direction = edge.inferredDirection;
                 sec.sectionNetId = edgeNetId;
 
                 actualSections.emplace(secId, sec);
@@ -1488,13 +1555,22 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
 
         // 包含拆分后区间。已有普通站即使改名或调级也不重写用户进路。
         NimbyTransitionIndex transitions(defaultNetId);
-        for (const auto& [_, sec] : actualSections) transitions.record(sec);
-        for (const auto& [id, st] : newStations) {
+        for (const auto& [id, sec] : actualSections) {
+            transitions.record(sec);
+            if (bindDepots && !yardPreview.getSection(id)) yardPreview.addSection(sec);
+        }
+        for (auto& [id, st] : newStations) {
             auto it = plannedStationById.find(id);
             if (it == plannedStationById.end()) continue;
             const auto& ps = *it->second;
+            if (bindDepots && st.isDepot() && !ps.yard.tracks.empty()) {
+                transitions.resolveRules(st, ps.forbiddenLegPairs, ps.forbiddenNetLegTransitions);
+                yardPreview.updateStation(st);
+                continue;
+            }
             transitions.appendRules(*macro, st, ps.forbiddenLegPairs, ps.forbiddenNetLegTransitions);
         }
+        if (bindDepots) bindNewDepotYards(yardPreview, diffPlan.stationPlan, defaultNetId, macro.get());
 
         if (stationOpts.autoCreateSignalBoxes) {
             for (const auto& psb : diffPlan.stationPlan.plannedSignalBoxes) {

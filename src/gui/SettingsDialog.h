@@ -4,6 +4,7 @@
 #include "gui/AppSettings.h"
 
 #include <QDialog>
+#include <functional>
 #include <optional>
 
 class QCheckBox;
@@ -11,6 +12,7 @@ class QComboBox;
 class QDoubleSpinBox;
 class QSpinBox;
 class QTableWidget;
+class QTreeWidget;
 
 namespace railweave::gui {
 
@@ -40,8 +42,10 @@ public:
     QSpinBox* lodMidMaxZoomSpin() const { return lodMidMaxZoomSpin_; }
     QSpinBox* lodNearMaxZoomSpin() const { return lodNearMaxZoomSpin_; }
     QSpinBox* lodSignalBoxMinZoomSpin() const { return lodSignalBoxMinZoomSpin_; }
+    QSpinBox* lodDepotMinZoomSpin() const { return lodDepotMinZoomSpin_; }
     QCheckBox* lodAutoPromoteJunctionsCheck() const { return lodAutoPromoteJunctionsCheck_; }
-    QTableWidget* nimbyTagRulesTable() const { return nimbyTagRulesTable_; }
+    QTreeWidget* nimbyTagRulesTree() const { return nimbyTagRulesTree_; }
+    QWidget* customTagRulesSection() const { return customTagRulesSection_; }
     QTableWidget* shortcutTable() const { return shortcutTable_; }
 
 private slots:
@@ -76,9 +80,13 @@ private:
     QSpinBox* lodMidMaxZoomSpin_ = nullptr;
     QSpinBox* lodNearMaxZoomSpin_ = nullptr;
     QSpinBox* lodSignalBoxMinZoomSpin_ = nullptr;
+    QSpinBox* lodDepotMinZoomSpin_ = nullptr;
     QCheckBox* lodAutoPromoteJunctionsCheck_ = nullptr;
 
-    QTableWidget* nimbyTagRulesTable_ = nullptr;
+    QTreeWidget* nimbyTagRulesTree_ = nullptr;
+    QWidget* customTagRulesSection_ = nullptr;
+    std::function<void()> commitCustomTagRules_;
+    std::function<void()> resetCustomTagRules_;
     QTableWidget* shortcutTable_ = nullptr;
 };
 

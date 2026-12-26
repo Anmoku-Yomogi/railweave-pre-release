@@ -302,8 +302,8 @@ void NimbySaveImportDialog::refreshTable() {
         } else {
             statusText = QStringLiteral("增量新增");
         }
-        if (!item.netDiaTagSummary.empty()) {
-            statusText = QtSessionBridge::toQString(item.netDiaTagSummary);
+        if (!item.topoDiaTagSummary.empty()) {
+            statusText = QtSessionBridge::toQString(item.topoDiaTagSummary);
             if (table_->columnWidth(1) < 230) table_->setColumnWidth(1, 230);
         }
         auto* statusItem = new QTableWidgetItem(statusText);
@@ -321,6 +321,8 @@ void NimbySaveImportDialog::refreshTable() {
                 : QStringLiteral("Lv.%1 (默认)").arg(item.targetLevel);
         auto* levelItem = new QTableWidgetItem(item.hasTagLevel
             ? QStringLiteral("Lv.%1 (标签)").arg(item.targetLevel) : levelText);
+        if (item.targetKind == core::StationKind::Depot)
+            levelItem->setText(QStringLiteral("列车所 (%1轨)").arg(item.platformCount));
         auto* coordItem = new QTableWidgetItem(
             QStringLiteral("(%1, %2)")
                 .arg(item.finalPos.x, 0, 'f', 1)
@@ -372,7 +374,7 @@ void NimbySaveImportDialog::onTableItemChangedImpl(QTableWidgetItem* item) {
     if (bridge_ && hasLoadedSave_) {
         import::NimbySaveStationImporter::rebuildPlannedSections(
             bridge_->document(), bridge_->activeLayoutId(), parseResult_.trackNodes,
-            currentOptions(), plan_, &parseResult_.timetables);
+            currentOptions(), plan_, &parseResult_.timetables, &parseResult_.trackSignals());
         hasEffectiveNetwork_ = false;
         if (chkImportTimetables_ && chkImportTimetables_->isChecked()) {
             refreshEffectiveNetworkAndTimetables();
@@ -902,7 +904,7 @@ void NimbySaveImportDialog::onUnselectDepotsImpl() {
     for (auto& item : plan_.items) {
         if (item.alreadyExists) continue;
         const QString rawNm = QtSessionBridge::toQString(item.rawName);
-        if (item.isDepotCandidate || isDepotLikeStationName(rawNm)) {
+        if (item.targetKind == core::StationKind::Depot || item.isDepotCandidate || isDepotLikeStationName(rawNm)) {
             manualCheckOverrides_.insert(QtSessionBridge::toQString(item.nimbyId), false);
         }
     }
@@ -910,17 +912,21 @@ void NimbySaveImportDialog::onUnselectDepotsImpl() {
 }
 
 QString NimbySaveImportDialog::yardAndTagSummary() const {
-    int yards = 0, tags = 0, selected = 0;
+    int yards = 0, tags = 0, selected = 0, depots = 0, signalBoxes = 0;
     for (const auto& item : plan_.items) {
         if (item.alreadyExists) continue;
-        if (!item.netDiaTagSummary.empty()) {
+        if (!item.topoDiaTagSummary.empty()) {
             ++tags;
-            if (item.selectedForImport) ++selected;
+            if (item.selectedForImport) {
+                ++selected;
+                if (item.targetKind == core::StationKind::Depot) ++depots;
+                if (item.targetKind == core::StationKind::SignalBox) ++signalBoxes;
+            }
         }
         if (item.selectedForImport && !item.yard.tracks.empty()) ++yards;
     }
-    return QStringLiteral("生成站内股道 %1 站 · netdia 标签命中 %2 站（选中 %3 站）")
-        .arg(yards).arg(tags).arg(selected);
+    return QStringLiteral("生成站内股道 %1 站 · 标签命中 %2 站（选中 %3 站，列车所 %4，信号场 %5）")
+        .arg(yards).arg(tags).arg(selected).arg(depots).arg(signalBoxes);
 }
 
 void NimbySaveImportDialog::updateSummaryLabels() {

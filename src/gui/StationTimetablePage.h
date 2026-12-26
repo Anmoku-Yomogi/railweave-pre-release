@@ -109,7 +109,6 @@ public:
         QString lineData{};
         QStringList selectedCorridors;
         QString typeData;
-        int periodIndex = 0;
         bool showPass = false;
         bool hideTerminal = false;
         int scrollX = 0;
@@ -120,7 +119,6 @@ public:
     void setFullscreenMode(bool fullscreen);
     bool isFullscreenMode() const { return fullscreenMode_; }
     QComboBox* lineFilterCombo() const { return lineFilterCombo_; }
-    QComboBox* periodFilterCombo() const { return periodFilterCombo_; }
     QToolButton* corridorFilterButton() const { return corridorFilterBtn_; }
     QMenu* corridorFilterMenu() const { return corridorFilterMenu_; }
     QCheckBox* hideTerminalCheck() const { return hideTerminalCheck_; }
@@ -178,7 +176,6 @@ private:
     void updateCorridorMenu(const QList<QPair<QString, QString>>& options);
     QComboBox* typeFilterCombo_ = nullptr;
     bool fullscreenMode_ = false;
-    QComboBox* periodFilterCombo_ = nullptr;
     QPushButton* fullscreenBtn_ = nullptr;
     QCheckBox* showPassCheck_ = nullptr;
     QScrollArea* scrollArea_ = nullptr;

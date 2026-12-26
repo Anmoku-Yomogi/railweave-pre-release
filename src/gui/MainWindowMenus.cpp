@@ -17,8 +17,11 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QContextMenuEvent>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFrame>
 #include <QGraphicsItem>
+#include <QHBoxLayout>
 #include <QInputDialog>
 #include <QMessageBox>
 #include <QLabel>
@@ -26,6 +29,7 @@
 #include <QMenuBar>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPushButton>
 #include <QSignalBlocker>
 #include <QStatusBar>
 #include <QToolBar>
@@ -129,7 +133,7 @@ void MainWindow::syncLeftRailToolSlot(EditorTool tool) {
     const bool isSelectGrp =
         (tool == EditorTool::Select || tool == EditorTool::SlideAlongSection);
     const bool isStationGrp =
-        (tool == EditorTool::AddStation || tool == EditorTool::AddSignalBox ||
+        (tool == EditorTool::AddStation || tool == EditorTool::AddSignalBox || tool == EditorTool::AddDepot ||
          tool == EditorTool::SplitSection);
     const bool isSectionGrp =
         (tool == EditorTool::QuickSection || tool == EditorTool::AddSection);
@@ -160,6 +164,7 @@ void MainWindow::syncLeftRailToolSlot(EditorTool tool) {
     if (btnSlotStation_) {
         IconId ic = IconId::AddStation;
         if (tool == EditorTool::AddSignalBox) ic = IconId::AddSignalBox;
+        if (tool == EditorTool::AddDepot) ic = IconId::AddDepot;
         else if (tool == EditorTool::SplitSection) ic = IconId::SplitSection;
         btnSlotStation_->setIcon(IconFactory::make(ic, normalCol, activeCol));
     }
@@ -211,6 +216,64 @@ void MainWindow::updateFormattingActionsState() {
     if (btnFmtAlign_) btnFmtAlign_->setEnabled(multiSt);
     if (btnFmtDistribute_) btnFmtDistribute_->setEnabled(multiSt);
     if (btnFmtTidy_) btnFmtTidy_->setEnabled(true);
+}
+
+void MainWindow::showAboutTopoDia() {
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("aboutTopoDiaDialog"));
+    dialog.setWindowTitle(QStringLiteral("关于 TopoDia"));
+    const auto icon = IconFactory::makeAppIcon();
+    dialog.setWindowIcon(icon);
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(24, 22, 24, 18);
+    layout->setSpacing(16);
+
+    auto* header = new QHBoxLayout;
+    header->setSpacing(14);
+    auto* logo = new QLabel(&dialog);
+    logo->setObjectName(QStringLiteral("aboutLogo"));
+    logo->setPixmap(icon.pixmap(QSize(64, 64), dialog.devicePixelRatioF()));
+    header->addWidget(logo);
+    auto* identity = new QVBoxLayout;
+    auto* title = new QLabel(QStringLiteral("TopoDia"), &dialog);
+    title->setStyleSheet(QStringLiteral("font-size: 24px; font-weight: bold;"));
+    identity->addWidget(title);
+    auto* versionRow = new QHBoxLayout;
+    versionRow->addWidget(new QLabel(QStringLiteral(TOPODIA_APP_VERSION), &dialog));
+    const bool support = isSupportEditionEnabled();
+    auto* edition = new QLabel(support ? QStringLiteral("Support 版") : QStringLiteral("Free 版"),
+                               &dialog);
+    edition->setStyleSheet(QStringLiteral("border-radius: 5px; padding: 3px 9px; font-weight: bold; "
+                                         "color: %1; background: %2;")
+                               .arg(support ? QStringLiteral("#0F766E") : QStringLiteral("#0369A1"),
+                                    support ? QStringLiteral("#CCFBF1") : QStringLiteral("#E0F2FE")));
+    versionRow->addWidget(edition);
+    versionRow->addStretch();
+    identity->addLayout(versionRow);
+    header->addLayout(identity, 1);
+    layout->addLayout(header);
+
+    auto* description = new QLabel(
+        QStringLiteral("桌面端铁路网络拓扑规划、列车时刻表编排与运行图绘制编辑器。"), &dialog);
+    description->setWordWrap(true);
+    layout->addWidget(description);
+    auto* licenses = new QLabel(QStringLiteral(
+        "<b>开源组件与许可</b><br><br>"
+        "界面动态链接 Qt 6 Widgets（LGPLv3 / BSD 等开源许可）。"
+        "TopoDia 还使用了 Zstd 等开源组件。<br>"
+        "完整许可文本与源码获取说明随安装包提供。"), &dialog);
+    licenses->setWordWrap(true);
+    licenses->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    licenses->setStyleSheet(QStringLiteral("background: palette(alternate-base); color: palette(text);"
+                                          "border: 1px solid palette(midlight); border-radius: 8px;"
+                                          "padding: 14px;"));
+    layout->addWidget(licenses);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    buttons->button(QDialogButtonBox::Close)->setText(QStringLiteral("关闭"));
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    dialog.setMinimumWidth(460);
+    dialog.exec();
 }
 
 void MainWindow::setupActionsMenusAndBars() {
@@ -316,10 +379,10 @@ void MainWindow::setupActionsMenusAndBars() {
         QMap<QString, core::StationID> choices;
         for (const auto& [id, station] : network.stations()) {
             if (!station.isSignalBox())
-                choices.insert(QString::fromStdString(station.name + "  [" + id + "]"), id);
+                choices.insert(formatStationLabel(network, id, true) + QString::fromStdString("  [" + id + "]"), id);
         }
         if (choices.isEmpty()) {
-            QMessageBox::information(this, tr("站内股道管理"), tr("请先创建普通车站。"));
+            QMessageBox::information(this, tr("站内股道管理"), tr("请先创建普通车站或列车所。"));
             return;
         }
         bool ok = false;
@@ -332,7 +395,7 @@ void MainWindow::setupActionsMenusAndBars() {
     manageMenu->addAction(IconFactory::make(IconId::DrawerLines), QStringLiteral("逻辑线路管理"),
                           this, [this]() { openSecondaryDrawer(DrawerPage::Lines); });
     manageMenu->addAction(IconFactory::make(IconId::DrawerSectionNets),
-                          QStringLiteral("SectionNet 集合"), this,
+                          QStringLiteral("平行线网管理"), this,
                           [this]() { openSecondaryDrawer(DrawerPage::SectionNets); });
     manageMenu->addSeparator();
     manageMenu->addAction(IconFactory::make(IconId::DrawerLayouts),
@@ -597,6 +660,31 @@ void MainWindow::setupActionsMenusAndBars() {
         updateRenderOpts([on](RenderOptions& opts) { opts.abbreviateSignalBoxNames = on; });
     });
 
+    actShowDepots_ = viewMenu_->addAction(QStringLiteral("显示列车所"));
+    actShowDepots_->setCheckable(true);
+    actShowDepots_->setChecked(true);
+    actShowDepots_->setProperty("stayOpen", true);
+    connect(actShowDepots_, &QAction::toggled, this, [updateRenderOpts](bool on) {
+        updateRenderOpts([on](RenderOptions& opts) { opts.showDepots = on; });
+    });
+
+    actShowDepotNames_ = viewMenu_->addAction(QStringLiteral("显示列车所名"));
+    actShowDepotNames_->setCheckable(true);
+    actShowDepotNames_->setChecked(true);
+    actShowDepotNames_->setProperty("stayOpen", true);
+    connect(actShowDepotNames_, &QAction::toggled, this, [updateRenderOpts](bool on) {
+        updateRenderOpts([on](RenderOptions& opts) { opts.showDepotNames = on; });
+    });
+
+    actAbbreviateDepotNames_ =
+        viewMenu_->addAction(QStringLiteral("省略列车所名称 (仅显示 [库])"));
+    actAbbreviateDepotNames_->setCheckable(true);
+    actAbbreviateDepotNames_->setChecked(false);
+    actAbbreviateDepotNames_->setProperty("stayOpen", true);
+    connect(actAbbreviateDepotNames_, &QAction::toggled, this, [updateRenderOpts](bool on) {
+        updateRenderOpts([on](RenderOptions& opts) { opts.abbreviateDepotNames = on; });
+    });
+
     viewMenu_->addSeparator();
     lineFilterMenu_ = new StayOpenMenu(QStringLiteral("线路显示筛选"), viewMenu_);
     viewMenu_->addMenu(lineFilterMenu_);
@@ -679,6 +767,11 @@ void MainWindow::setupActionsMenusAndBars() {
     menuBar()->addAction(actSettings_);
     shortcutActions_.insert(QStringLiteral("edit.settings"), actSettings_);
 
+    auto* helpMenu = menuBar()->addMenu(QStringLiteral("帮助(&H)"));
+    auto* about = helpMenu->addAction(QStringLiteral("关于 TopoDia(&A)…"),
+                                      this, &MainWindow::showAboutTopoDia);
+    about->setObjectName(QStringLiteral("actionAboutTopoDia"));
+
     // ========================================================================
     // 2. 左侧工具栏重构：顶底强分区 + 折叠子工具组 + 2 字微标签 + 沉底总览独立槽
     // ========================================================================
@@ -722,6 +815,10 @@ void MainWindow::setupActionsMenusAndBars() {
         makeTool(IconId::AddSignalBox, QStringLiteral("添加信号场"),
                  QStringLiteral("添加信号场 — 在画布单击放置咽喉/线路所信号场"),
                  EditorTool::AddSignalBox);
+    actAddDepot_ =
+        makeTool(IconId::AddDepot, QStringLiteral("放置列车所"),
+                 QStringLiteral("放置列车所 — 在画布单击放置列车所"),
+                 EditorTool::AddDepot);
     actSplitSection_ =
         makeTool(IconId::SplitSection, QStringLiteral("在线插站拆分"),
                  QStringLiteral("在线插站拆分 — 点击既有区间插入车站并自动拆分"),
@@ -803,7 +900,7 @@ void MainWindow::setupActionsMenusAndBars() {
     btnSlotStation_ = makeGroupSlot(
         IconId::AddStation, QStringLiteral("车站"),
         QStringLiteral("车站创建工具 — 点击展开：添加车站、添加信号场、在线插站拆分"),
-        {actAddStation_, actAddSignalBox_, actSplitSection_});
+        {actAddStation_, actAddSignalBox_, actAddDepot_, actSplitSection_});
     btnSlotSection_ = makeGroupSlot(
         IconId::QuickSection, QStringLiteral("区间"),
         QStringLiteral("区间编辑工具 — 点击展开：快速区间、添加区间"),
@@ -865,7 +962,7 @@ void MainWindow::setupActionsMenusAndBars() {
         moreMenu->addAction(IconFactory::make(ic), text, this,
                             [this, page]() { openSecondaryDrawer(page); });
     };
-    addMorePage(IconId::DrawerSectionNets, QStringLiteral("SectionNet 集合"),
+    addMorePage(IconId::DrawerSectionNets, QStringLiteral("平行线网管理"),
                 DrawerPage::SectionNets);
     addMorePage(IconId::DrawerLayouts, QStringLiteral("多布局与视图显示"), DrawerPage::Layouts);
     addMorePage(IconId::DrawerHistory, QStringLiteral("撤销 / 重做历史"), DrawerPage::History);
@@ -880,7 +977,7 @@ void MainWindow::setupActionsMenusAndBars() {
     moreBtn->setIconSize(QSize(16, 16));
     moreBtn->setText(QStringLiteral("更多"));
     moreBtn->setIcon(IconFactory::make(IconId::DrawerLayouts, railNormal, railActive));
-    moreBtn->setToolTip(QStringLiteral("更多管理抽屉 — 展开 SectionNet、多布局、历史与列车管理"));
+    moreBtn->setToolTip(QStringLiteral("更多管理抽屉 — 展开平行线网、多布局、历史与列车管理"));
     moreBtn->setPopupMode(QToolButton::InstantPopup);
     moreBtn->setMenu(moreMenu);
     btnOverviewMore_ = moreBtn;
@@ -978,6 +1075,9 @@ void MainWindow::syncViewMenuFromRenderOptions() {
     syncAct(actShowSignalBoxes_, opts.showSignalBoxes);
     syncAct(actShowSignalBoxNames_, opts.showSignalBoxNames);
     syncAct(actAbbreviateSignalBoxNames_, opts.abbreviateSignalBoxNames);
+    syncAct(actShowDepots_, opts.showDepots);
+    syncAct(actShowDepotNames_, opts.showDepotNames);
+    syncAct(actAbbreviateDepotNames_, opts.abbreviateDepotNames);
     syncAct(actAdaptiveLod_, opts.adaptiveLod);
     syncAct(actScaleStationByLevel_, opts.scaleStationByLevel);
     syncAct(actColorByLine_, opts.coloringMode == RenderOptions::ColoringMode::ByLine);

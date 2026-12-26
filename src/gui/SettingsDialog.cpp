@@ -1,5 +1,6 @@
 #include "gui/SettingsDialog.h"
-#include "import/NimbyNetDiaTagRules.h"
+#include "import/NimbyTopoDiaTagRules.h"
+#include "gui/SupportExtension.h"
 
 #include <QGroupBox>
 
@@ -18,6 +19,7 @@
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTableWidget>
+#include <QTreeWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -217,6 +219,9 @@ void SettingsDialog::buildUi() {
     lodSignalBoxMinZoomSpin_ = makeZoomPctSpinBox(
         lodTab, 5, 500, QStringLiteral("信号场站名开始显示的缩放百分比"));
 
+    lodDepotMinZoomSpin_ = makeZoomPctSpinBox(
+        lodTab, 5, 500, QStringLiteral("列车所开始显示的缩放百分比"));
+
     connect(lodOverviewMaxZoomSpin_, qOverload<int>(&QSpinBox::valueChanged), this,
             [this](int overviewPct) {
                 if (!lodMidMaxZoomSpin_) return;
@@ -249,6 +254,7 @@ void SettingsDialog::buildUi() {
     lodForm->addRow(QStringLiteral("中景阶段上限缩放 (<):"), lodMidMaxZoomSpin_);
     lodForm->addRow(QStringLiteral("近景阶段上限缩放 (<):"), lodNearMaxZoomSpin_);
     lodForm->addRow(QStringLiteral("信号场站名显示阈值 (≥):"), lodSignalBoxMinZoomSpin_);
+    lodForm->addRow(QStringLiteral("列车所显示缩放阈值 (≥):"), lodDepotMinZoomSpin_);
     lodForm->addRow(QString(), lodAutoPromoteJunctionsCheck_);
     lodLayout->addLayout(lodForm);
     lodLayout->addStretch(1);
@@ -293,41 +299,54 @@ void SettingsDialog::buildUi() {
     nimbyTagTab->setObjectName(QStringLiteral("nimbyTagRulesTab"));
     auto* tagLayout = new QVBoxLayout(nimbyTagTab);
     auto* intro = new QLabel(QStringLiteral(
-        "导入时只识别根标签 netdia 下的子标签。路径关键字不区分英文大小写，其他标签不受影响。"),
+        "内置规则只识别根标签 topodia 下的子标签。路径关键字不区分英文大小写。"),
         nimbyTagTab);
     intro->setWordWrap(true);
     tagLayout->addWidget(intro);
 
-    const auto& docs = import::builtInNetDiaTagRuleDocs();
-    nimbyTagRulesTable_ = new QTableWidget(static_cast<int>(docs.size()), 4, nimbyTagTab);
-    auto* rules = nimbyTagRulesTable_;
-    rules->setObjectName(QStringLiteral("nimbyTagRulesTable"));
-    rules->setHorizontalHeaderLabels({QStringLiteral("作用对象"), QStringLiteral("标签路径"),
-                                     QStringLiteral("导入效果"), QStringLiteral("说明/状态")});
+    const auto& docs = import::builtInTopoDiaTagRuleDocs();
+    nimbyTagRulesTree_ = new QTreeWidget(nimbyTagTab);
+    auto* rules = nimbyTagRulesTree_;
+    rules->setObjectName(QStringLiteral("nimbyTagRulesTree"));
+    rules->setHeaderLabels({QStringLiteral("标签层级结构"), QStringLiteral("导入效果"),
+                            QStringLiteral("适用范围 / 状态")});
     rules->setEditTriggers(QAbstractItemView::NoEditTriggers);
     rules->setWordWrap(true);
     rules->setTextElideMode(Qt::ElideNone);
     rules->setAlternatingRowColors(true);
-    rules->verticalHeader()->hide();
-    rules->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    rules->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    for (int i = 0; i < rules->rowCount(); ++i) {
-        const auto& doc = docs[static_cast<std::size_t>(i)];
-        int col = 0;
-        for (const auto* field : {&doc.scope, &doc.tagPath, &doc.effect, &doc.status})
-            rules->setItem(i, col++, new QTableWidgetItem(QString::fromStdString(*field)));
+    rules->setIndentation(20);
+    rules->header()->setStretchLastSection(false);
+    rules->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    rules->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    rules->setColumnWidth(2, 210);
+    auto heading = rules->font();
+    heading.setBold(true);
+    for (const auto& doc : docs) {
+        auto* node = rules->invisibleRootItem();
+        for (const auto& part : QString::fromStdString(doc.tagPath).split('/')) {
+            if (node != rules->invisibleRootItem()) node->setFont(0, heading);
+            const auto name = part.trimmed();
+            int i = 0;
+            while (i < node->childCount() && node->child(i)->text(0) != name) ++i;
+            node = i < node->childCount() ? node->child(i)
+                                         : new QTreeWidgetItem(node, QStringList{name});
+        }
+        node->setText(1, QString::fromStdString(doc.effect));
+        node->setText(2, QString::fromStdString(doc.scope + " / " + doc.status));
     }
-    connect(rules->horizontalHeader(), &QHeaderView::sectionResized,
-            rules, &QTableWidget::resizeRowsToContents);
-    rules->resizeRowsToContents();
+    rules->expandAll();
     tagLayout->addWidget(rules, 1);
+    if (auto* extension = activeSupportExtension()) {
+        customTagRulesSection_ = extension->createCustomTagRulesSettingsSection(
+            nimbyTagTab, commitCustomTagRules_, resetCustomTagRules_);
+        if (customTagRulesSection_) tagLayout->addWidget(customTagRulesSection_, 1);
+    }
 
     auto* examples = new QGroupBox(QStringLiteral("快速上手示例"), nimbyTagTab);
     auto* exampleLayout = new QVBoxLayout(examples);
     auto* help = new QLabel(QStringLiteral(
-        "在 NIMBY Rails 中新建根标签 netdia，在其下新建 station，再添加 signalbox、depot 或 level。"
-        "例如，在 level 下新建 8，把这个子标签分配给车站，即可按 8 级导入。\n"
-        "Free 版使用内置固定规则。后续版本将在 Support 版开放自定义标签映射。"), examples);
+        "在 NIMBY Rails 中新建根标签 topodia，在其下新建 station，再添加 signalbox、depot 或 level。"
+        "例如，在 level 下新建 8，把这个子标签分配给车站，即可按 8 级导入。"), examples);
     help->setWordWrap(true);
     exampleLayout->addWidget(help);
     tagLayout->addWidget(examples);
@@ -410,6 +429,10 @@ void SettingsDialog::loadFromSettings() {
         lodSignalBoxMinZoomSpin_->setValue(
             static_cast<int>(std::lround(lodCfg.signalBoxMinZoom * 100.0)));
     }
+    if (lodDepotMinZoomSpin_) {
+        lodDepotMinZoomSpin_->setValue(
+            static_cast<int>(std::lround(lodCfg.depotMinZoom * 100.0)));
+    }
     if (lodAutoPromoteJunctionsCheck_) {
         lodAutoPromoteJunctionsCheck_->setChecked(lodCfg.autoPromoteJunctions);
     }
@@ -439,6 +462,7 @@ void SettingsDialog::loadFromSettings() {
 }
 
 void SettingsDialog::onResetAllDefaults() {
+    if (resetCustomTagRules_) resetCustomTagRules_();
     defaultDwellSpin_->setValue(60);
     crossMidnightCombo_->setCurrentIndex(0);
     showSecondsCheck_->setChecked(false);
@@ -478,6 +502,10 @@ void SettingsDialog::onResetAllDefaults() {
     if (lodSignalBoxMinZoomSpin_) {
         lodSignalBoxMinZoomSpin_->setValue(
             static_cast<int>(std::lround(defLod.signalBoxMinZoom * 100.0)));
+    }
+    if (lodDepotMinZoomSpin_) {
+        lodDepotMinZoomSpin_->setValue(
+            static_cast<int>(std::lround(defLod.depotMinZoom * 100.0)));
     }
     if (lodAutoPromoteJunctionsCheck_) {
         lodAutoPromoteJunctionsCheck_->setChecked(defLod.autoPromoteJunctions);
@@ -565,6 +593,9 @@ void SettingsDialog::onSaveClicked() {
         if (lodSignalBoxMinZoomSpin_) {
             lodCfg.signalBoxMinZoom = static_cast<double>(lodSignalBoxMinZoomSpin_->value()) / 100.0;
         }
+        if (lodDepotMinZoomSpin_) {
+            lodCfg.depotMinZoom = static_cast<double>(lodDepotMinZoomSpin_->value()) / 100.0;
+        }
         if (lodAutoPromoteJunctionsCheck_) {
             lodCfg.autoPromoteJunctions = lodAutoPromoteJunctionsCheck_->isChecked();
         }
@@ -577,6 +608,7 @@ void SettingsDialog::onSaveClicked() {
         }
     }
     s.save();
+    if (commitCustomTagRules_) commitCustomTagRules_();
     accept();
 }
 

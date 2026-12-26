@@ -164,6 +164,7 @@ public:
     QWidget* paramContentWidget() const { return paramContentWidget_; }
     QCheckBox* templateOnlyCheck() const { return templateOnlyCheck_; }
     QCheckBox* syncWithBaseCheck() const { return syncWithBaseCheck_; }
+    QAction* showDepotsAction() const { return showDepotsAction_; }
     QCheckBox* showSignalBoxesCheck() const { return showSignalBoxesCheck_; }
     QCheckBox* showExternalLabelsCheck() const { return showExternalLabelsCheck_; }
     QCheckBox* parallelNetsCheckBox() const { return parallelNetsCheck_; }
@@ -303,8 +304,9 @@ private:
         double zoomX, zoomY, panX, panY;
     };
     struct FocusSnapshot : ConflictOriginSnapshot {
+        bool showDepots = true;
         std::vector<std::pair<QCheckBox*, bool>> displayOptions;
-        int trainLabelMode, trainLabelRows, externalLabelMode, stopNodeMode;
+        int trainLabelMode, trainLabelRows = 0, externalLabelMode, stopNodeMode;
         TrainFilterCriteria axisFilter, scheduleFilter;
         QString stationSearch;
         int stopFilter;
@@ -439,6 +441,7 @@ private:
     QCheckBox* proportionalYCheck_ = nullptr;
     QCheckBox* minuteLabelsCheck_ = nullptr;
     QCheckBox* conflictCheck_ = nullptr;
+    QAction* showDepotsAction_ = nullptr;
     QCheckBox* showSignalBoxesCheck_ = nullptr;
     QCheckBox* showExternalLabelsCheck_ = nullptr;
     QToolButton* zoomOutBtn_ = nullptr;

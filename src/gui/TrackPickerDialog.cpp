@@ -46,6 +46,11 @@ TrackPickerDialog::TrackPickerDialog(
             if (opt.capabilities.canPassThrough) badges += QStringLiteral("通 ");
             if (opt.capabilities.canTurnback) badges += QStringLiteral("折 ");
             if (opt.capabilities.canStoreTrain) badges += QStringLiteral("存 ");
+            if (st->isDepot()) {
+                const bool compatible = core::isTrackCapabilityCompatibleForStop(st->kind, opt.capabilities, type);
+                badges += !compatible ? tr("能力不匹配") :
+                          type == core::StopType::Pass ? tr("可通过") : tr("可作业停车");
+            }
             QString status = window ? QStringLiteral("空闲") : QStringLiteral("时刻未定");
             if (opt.releaseTimeSeconds) {
                 QStringList names;

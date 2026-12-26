@@ -225,6 +225,7 @@ public:
             auto span = m->stationRowSpan(n);
             QRect full(r.left(), r.top() - span.offset * r.height(), r.width(), r.height() * span.rowCount);
             const auto& station = m->stations()[i];
+            if (station.isDepot) p->fillRect(r, QColor("#E5EEF5"));
             if (!station.isSignalBox) {
                 p->setPen(QColor("#94A3B8"));
                 centered(p, QRect(r.right() - 17, r.y(), 18, r.height()), field == M::Arrival ? "到" : "发");
@@ -1174,9 +1175,10 @@ void LineTimetableWidget::restore() {
         emit hint("原车次或停站已隐藏、被筛选或移除，已定位至最近可用单元格", false);
 }
 void LineTimetableWidget::refresh(const core::ProjectDocument& doc, const logic::DiagramAxis& axis,
-                                  const logic::DiagramDisplayData& data, bool show) {
+                                  const logic::DiagramDisplayData& data, bool show, bool showDepots) {
     display = &data;
     state.signalsVisible = show;
+    state.depotsVisible = showDepots;
     updateWindow();
     if (auto edit = table->findChild<QLineEdit*>("axisTimeEditor"))
         edit->close();
@@ -1200,7 +1202,8 @@ void LineTimetableWidget::updateView(bool save, bool sourceChanged) {
     for (int r = 0; r < m->rowCount(); ++r) {
         table->setRowHeight(r, heights[state.density] - (m->isMetadataRow(r) ? 3 : 0));
         table->setRowHidden(r,
-                            !state.signalsVisible && m->headerData(r, Qt::Vertical, M::SignalBox).toBool());
+                            (!state.signalsVisible && m->headerData(r, Qt::Vertical, M::SignalBox).toBool()) ||
+                            (!state.depotsVisible && m->headerData(r, Qt::Vertical, M::Depot).toBool()));
     }
     table->doItemsLayout();
     if (auto* hdr = dynamic_cast<TrainHeaderView*>(table->horizontalHeader())) {

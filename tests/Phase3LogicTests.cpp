@@ -925,9 +925,171 @@ void testExplicitReverseSectionPriority() {
     assert(routeRes.value.route.sectionIds == std::vector<SectionID>{"sec_b_b"});
 }
 
+void testDepotRoutingAndRouteServiceConsistency() {
+    using Side = StationThroatSide;
+    RailwayNetwork net;
+    addStationChecked(net, "A", "甲站", 5);
+    addStationChecked(net, "B", "乙站", 5);
+    addStationChecked(net, "C", "丙站", 4);
+    addStationChecked(net, "E", "丁站", 4);
+
+    Station depot{"D", "车辆段", "段", 0, "", StationKind::Depot};
+    assert(net.addStation(depot).success);
+
+    // Shorter path A - D - B (2 hops) vs longer bypass A - C - E - B (3 hops)
+    addSectionChecked(net, "s_ad", "A", "D", SectionDirection::Bidirectional);
+    addSectionChecked(net, "s_db", "D", "B", SectionDirection::Bidirectional);
+    addSectionChecked(net, "s_ac", "A", "C", SectionDirection::Bidirectional);
+    addSectionChecked(net, "s_ce", "C", "E", SectionDirection::Bidirectional);
+    addSectionChecked(net, "s_eb", "E", "B", SectionDirection::Bidirectional);
+
+    // 1. Auto-routing avoids empty Depot D and takes 3-hop bypass A -> C -> E -> B
+    {
+        PathFinder::RouteRequest req;
+        req.origin = "A";
+        req.destination = "B";
+        auto res = PathFinder::findRoutes(net, req);
+        assert(res.success && !res.value.empty());
+        assert((extractStations(res.value[0].route) ==
+                std::vector<StationID>{"A", "C", "E", "B"}));
+        assert(res.value[0].route.anchorOccurrenceIds ==
+               (std::vector<OccurrenceID>{"occ_1", "occ_4"}));
+    }
+
+    // 2. Explicit ViaKind::Mandatory through empty Depot succeeds & records Depot in anchorOccurrenceIds
+    {
+        PathFinder::RouteRequest req;
+        req.origin = "A";
+        req.vias = {{"D", ViaKind::Mandatory, std::nullopt}};
+        req.destination = "B";
+        auto res = PathFinder::findRoutes(net, req);
+        assert(res.success && !res.value.empty());
+        const auto& route = res.value[0].route;
+        assert((extractStations(route) == std::vector<StationID>{"A", "D", "B"}));
+        assert(route.anchorOccurrenceIds == (std::vector<OccurrenceID>{"occ_1", "occ_2", "occ_3"}));
+        assertRouteValidNoBlocking(net, route);
+
+        // Removing D from anchorOccurrenceIds makes RouteService::validateRoute reject it
+        TrainRoute unanchored = route;
+        unanchored.anchorOccurrenceIds = {"occ_1", "occ_3"};
+        const auto errs = RouteService::validateRoute(net, unanchored);
+        bool sawForbidden = false;
+        for (const auto& vr : errs) {
+            if (vr.errorCode == "NODE_TRANSITION_FORBIDDEN") sawForbidden = true;
+        }
+        assert(sawForbidden);
+
+        // reverseRoute preserves anchorOccurrenceIds and succeeds for anchored Depot
+        auto rev = RouteService::reverseRoute(net, route);
+        assert(rev.success);
+        assert((extractStations(rev.value) == std::vector<StationID>{"B", "D", "A"}));
+        assert(rev.value.anchorOccurrenceIds ==
+               (std::vector<OccurrenceID>{"occ_1", "occ_2", "occ_3"}));
+        assertRouteValidNoBlocking(net, rev.value);
+
+        // reverseRoute rejects unanchored Depot without through track
+        auto revFail = RouteService::reverseRoute(net, unanchored);
+        assert(!revFail.success && revFail.errorCode == "NODE_TURN_FORBIDDEN");
+    }
+
+    // 3. Depot as origin/destination and ViaKind::Turnback
+    {
+        PathFinder::RouteRequest outReq;
+        outReq.origin = "D";
+        outReq.destination = "B";
+        auto outRes = PathFinder::findRoutes(net, outReq);
+        assert(outRes.success && !outRes.value.empty());
+        assert((extractStations(outRes.value[0].route) == std::vector<StationID>{"D", "B"}));
+        assertRouteValidNoBlocking(net, outRes.value[0].route);
+
+        PathFinder::RouteRequest tbReq;
+        tbReq.origin = "A";
+        tbReq.vias = {{"D", ViaKind::Turnback, std::nullopt}};
+        tbReq.destination = "C";
+        auto tbRes = PathFinder::findRoutes(net, tbReq);
+        assert(tbRes.success && !tbRes.value.empty());
+        assert((extractStations(tbRes.value[0].route) ==
+                std::vector<StationID>{"A", "D", "A", "C"}));
+        assertRouteValidNoBlocking(net, tbRes.value[0].route,
+                                   {tbRes.value[0].route.occurrences[1].occurrenceId});
+    }
+
+    // 4. Configure yard on Depot with connected canPassThrough track -> auto-routing transits D
+    {
+        Station dYard = *net.getStation("D");
+        dYard.yard.layers = {{"L0", "库区", 0, ""}};
+        dYard.yard.tracks = {
+            {"T_store", "L0", "1", "存车1", 0, defaultTrackCapabilitiesForKind(StationKind::Depot)},
+            {"T_pass", "L0", "2", "通过线", 1, {false, true, false, false}},
+        };
+        dYard.yard.attachments = {{"s_ad", "L0", Side::Left, 0}, {"s_db", "L0", Side::Right, 0}};
+        dYard.yard.links = {
+            {"s_ad", "T_store", Side::Left}, {"s_db", "T_store", Side::Right},
+            {"s_ad", "T_pass", Side::Left}, {"s_db", "T_pass", Side::Right},
+        };
+        assert(net.updateStation(dYard).success);
+
+        PathFinder::RouteRequest req;
+        req.origin = "A";
+        req.destination = "B";
+        auto res = PathFinder::findRoutes(net, req);
+        assert(res.success && !res.value.empty());
+        assert((extractStations(res.value[0].route) == std::vector<StationID>{"A", "D", "B"}));
+        // Auto-transited D is NOT an anchor, yet still passes validation via canPassThrough track
+        assert(res.value[0].route.anchorOccurrenceIds ==
+               (std::vector<OccurrenceID>{"occ_1", "occ_3"}));
+        assertRouteValidNoBlocking(net, res.value[0].route);
+    }
+
+    // 5. buildFromStations, alignAndDiff, replaceSegment preserve & remap anchorOccurrenceIds
+    {
+        // Remove through track so D requires explicit anchor
+        Station dNoPass = *net.getStation("D");
+        dNoPass.yard.tracks.pop_back();
+        dNoPass.yard.links.resize(2);
+        assert(net.updateStation(dNoPass).success);
+
+        auto built = RouteService::buildFromStations(net, {"A", "D", "B"});
+        assert(built.success);
+        assert(built.value.route.anchorOccurrenceIds ==
+               (std::vector<OccurrenceID>{"occ_1", "occ_2", "occ_3"}));
+        assertRouteValidNoBlocking(net, built.value.route);
+
+        // alignAndDiff remaps anchorOccurrenceIds to matched old IDs
+        TrainRoute oldRoute = built.value.route;
+        oldRoute.occurrences[0].occurrenceId = "keep_a";
+        oldRoute.occurrences[1].occurrenceId = "keep_d";
+        oldRoute.occurrences[2].occurrenceId = "keep_b";
+        oldRoute.anchorOccurrenceIds = {"keep_a", "keep_d", "keep_b"};
+
+        TrainRoute newRoute = built.value.route;
+        RouteService::alignAndDiff(oldRoute, newRoute);
+        assert(newRoute.anchorOccurrenceIds ==
+               (std::vector<OccurrenceID>{"keep_a", "keep_d", "keep_b"}));
+        assertRouteValidNoBlocking(net, newRoute);
+
+        // replaceSegment replacing A->C->E->B segment with A->D(anchor)->B preserves D anchor
+        auto longBuilt = RouteService::buildFromStations(net, {"A", "B"});
+        assert(longBuilt.success);
+        assert((extractStations(longBuilt.value.route) ==
+                std::vector<StationID>{"A", "C", "E", "B"}));
+        RouteService::RouteDiff diff;
+        auto repRes = RouteService::replaceSegment(
+            net, longBuilt.value.route,
+            longBuilt.value.route.occurrences.front().occurrenceId,
+            longBuilt.value.route.occurrences.back().occurrenceId,
+            built.value.route, diff);
+        assert(repRes.success);
+        assert((extractStations(repRes.value) == std::vector<StationID>{"A", "D", "B"}));
+        assert(repRes.value.anchorOccurrenceIds.size() == 3);
+        assertRouteValidNoBlocking(net, repRes.value);
+    }
+}
+
 }  // namespace
 
 int main() {
+    testDepotRoutingAndRouteServiceConsistency();
     testSingleAndDoubleTrackAndTieBreaking();
     testRoundTripLoopAndTriangleAndBranches();
     testYenDeduplicationAndKWayMerge();

@@ -366,6 +366,14 @@ void FloatingPropertyDrawer::buildStationPage() {
     form->addRow(QStringLiteral("咽喉联锁:"), stInterlockingLabel_);
     form->addRow(QString(), stEditInterlockingBtn_);
     form->addRow(QString(), stConvertKindBtn_);
+    stDepotConversionBtn_ = new QPushButton(page);
+    form->addRow(QString(), stDepotConversionBtn_);
+    connect(stDepotConversionBtn_, &QPushButton::clicked, this, [this]() {
+        if (!bridge_ || !scene_) return;
+        const auto* st = bridge_->document().railwayNetwork.getStation(currentStationId_);
+        if (st) scene_->convertStationKind(currentStationId_, st->isDepot()
+            ? core::StationKind::Station : core::StationKind::Depot, true);
+    });
     form->addRow(QStringLiteral("备注:"), stNotesEdit_);
     form->addRow(QStringLiteral("坐标:"), posRow);
     form->addRow(QStringLiteral("标签偏移:"), labelRow);
@@ -551,7 +559,7 @@ void FloatingPropertyDrawer::buildSectionPage() {
     form->addRow(QStringLiteral("方向:"), dirRow);
     form->addRow(QStringLiteral("基准耗时:"), secRunTimeEdit_);
     form->addRow(QStringLiteral("追踪间隔:"), secHeadwayEdit_);
-    form->addRow(QStringLiteral("SectionNet:"), secNetCombo_);
+    form->addRow(QStringLiteral("所属线网:"), secNetCombo_);
     form->addRow(QStringLiteral("平行偏移:"), secOffsetSpin_);
     form->addRow(QStringLiteral("线条颜色:"), secColorBtn_);
     form->addRow(QStringLiteral("线形:"), secCurveInfoLabel_);
@@ -849,7 +857,7 @@ void FloatingPropertyDrawer::buildSectionNetPage() {
     netNameEdit_->setMinimumWidth(0);
     netDoubleCheck_ = new QCheckBox(QStringLiteral("开启复线模式 (isDoubleLine)"), page);
     netCountLabel_ = new QLabel(page);
-    auto* delNetBtn = new QPushButton(QStringLiteral("删除此 SectionNet"), page);
+    auto* delNetBtn = new QPushButton(QStringLiteral("删除此平行线网"), page);
     delNetBtn->setProperty("danger", true);
 
     form->addRow(QStringLiteral("集合名称:"), netNameEdit_);
@@ -1128,7 +1136,8 @@ void FloatingPropertyDrawer::populateStationPage(const core::StationID& id) {
     const bool isSb = st->isSignalBox();
 
     if (stKindBadgeLabel_) {
-        stKindBadgeLabel_->setVisible(isSb);
+        stKindBadgeLabel_->setVisible(!st->isPassengerStation());
+        if (st->isDepot()) stKindBadgeLabel_->setText(tr("[库] 列车所 · 存车与折返"));
         if (isSb) {
             stKindBadgeLabel_->setText(
                 QStringLiteral("[信] 独立信号场 · 禁止停站与作为起终点，仅用于咽喉分歧/进路联锁"));
@@ -1163,7 +1172,7 @@ void FloatingPropertyDrawer::populateStationPage(const core::StationID& id) {
             isSb ? QStringLiteral("升级为普通车站") : QStringLiteral("降级为信号场"));
         stConvertKindBtn_->setToolTip(
             isSb ? QStringLiteral("将该独立信号场转换为普通车站（恢复停站与等级配置）")
-                 : QStringLiteral("将普通车站转换为独立信号场（自动检查车次始发/停站冲突）"));
+                 : QStringLiteral("转换为独立信号场（自动检查车次始发/停站冲突）"));
     }
 
     stNameEdit_->setText(QtSessionBridge::toQString(st->name));
@@ -1177,7 +1186,8 @@ void FloatingPropertyDrawer::populateStationPage(const core::StationID& id) {
             QStringLiteral("%1 - %2").arg(i).arg(QtSessionBridge::toQString(cfg.getName(i))), i);
     }
     stLevelCombo_->setCurrentIndex(std::clamp(st->level, 0, 10));
-    stLevelCombo_->setEnabled(!isSb);
+    stLevelCombo_->setEnabled(st->isPassengerStation());
+    stDepotConversionBtn_->setText(st->isDepot() ? tr("转为普通车站") : tr("转为列车所"));
 
     if (const auto* lay = bridge_->activeLayout()) {
         auto it = lay->stationLayouts.find(id);
@@ -1540,7 +1550,7 @@ void FloatingPropertyDrawer::populateSectionNetPage(const core::SectionNetID& id
     netDoubleCheck_->setChecked(sn->isDoubleLine);
     netCountLabel_->setText(QStringLiteral("%1 条区间").arg(net.getSectionsInNet(id).size()));
     populating_ = false;
-    openWithTitle(QStringLiteral("SectionNet 属性"), 4);
+    openWithTitle(QStringLiteral("平行线网属性"), 4);
 }
 
 }  // namespace railweave::gui

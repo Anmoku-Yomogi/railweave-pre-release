@@ -228,6 +228,8 @@ bool StationTrackEditorDialog::removeLayer(const StationLayerID& id) {
 
 bool StationTrackEditorDialog::addTrack(StationTrack track) {
     auto& yard = draftStation_.yard;
+    if (track.id.empty() && track.capabilities == StationTrackCapabilities{})
+        track.capabilities = core::defaultTrackCapabilitiesForKind(draftStation_.kind);
     if (track.id.empty()) track.id = freshId();
     if (track.layerId.empty()) track.layerId = layer_;
     if (yard.findTrack(track.id) || !yard.findLayer(track.layerId) ||
@@ -409,10 +411,11 @@ bool StationTrackEditorDialog::applyStandardDoubleTrack4Preset() {
         t.id = freshId();
         t.layerId = layer_;
         t.code = std::to_string(i + 1);
-        t.name = main ? "正线" : "到发";
+        t.name = draftStation_.isDepot() ? "存车折返" : main ? "正线" : "到发";
         t.order = i;
         t.direction = forward ? StationTrackDirection::LeftToRight : StationTrackDirection::RightToLeft;
-        t.capabilities = {!main, main, !main, false};
+        t.capabilities = draftStation_.isDepot() ? core::defaultTrackCapabilitiesForKind(draftStation_.kind)
+                                                 : StationTrackCapabilities{!main, main, !main, false};
         draftStation_.yard.tracks.push_back(t);
         for (auto side : {Side::Left, Side::Right}) {
             const auto ends = ports(side);
@@ -499,7 +502,8 @@ void StationTrackEditorDialog::buildUi() {
         ->setObjectName("btnFlipLayer");
     auto* presets = new QHBoxLayout;
     root->insertLayout(1, presets);
-    standard_ = button(presets, tr("标准双线 4 股道（2 正线 + 2 到发）"),
+    standard_ = button(presets, draftStation_.isDepot() ? tr("列车所 4 股道（存车 + 折返）")
+                                                     : tr("标准双线 4 股道（2 正线 + 2 到发）"),
                        &StationTrackEditorDialog::applyStandardDoubleTrack4Preset);
     button(presets, tr("当前层全连通"), &StationTrackEditorDialog::applyConnectAllInLayerPreset);
     button(presets, tr("按序直连"), &StationTrackEditorDialog::applyStraightPreset);
@@ -695,7 +699,7 @@ void StationTrackEditorDialog::refresh() {
     QScopedValueRollback<bool> guard(refreshing_, true);
     const auto& yard = draftStation_.yard;
     setWindowTitle(tr("%1 · 站内股道   %2 层 / %3 条股道 / %4 条连线")
-                   .arg(QString::fromStdString(draftStation_.name)).arg(yard.layers.size())
+                   .arg((draftStation_.isDepot() ? tr("[库] ") : QString{}) + QString::fromStdString(draftStation_.name)).arg(yard.layers.size())
                    .arg(yard.tracks.size()).arg(yard.links.size()));
     undoButton_->setEnabled(!undo_.empty());
     redoButton_->setEnabled(!redo_.empty());

@@ -15,6 +15,7 @@ enum class IconId {
     BranchStation,
     BranchStationChain,
     AddSignalBox,
+    AddDepot,
     AddSection,
     QuickSection,
     BuildLine,
@@ -76,7 +77,7 @@ public:
                       const QColor& normalColor = QColor("#334155"),
                       const QColor& onColor = QColor("#FFFFFF"));
 
-    /// 生成 NetDia 清新浅色系应用图标（含多尺寸位图，用于主窗口/任务栏）。
+    /// 生成 TopoDia 的 T 形路网与运行线图标（含多尺寸位图，用于主窗口/任务栏）。
     static QIcon makeAppIcon();
 
     /// 将当前应用图标导出为 Windows 多分辨率 .ico 文件（16~256 px PNG 帧封装）。

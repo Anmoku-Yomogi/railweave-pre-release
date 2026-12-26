@@ -571,7 +571,7 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
                            targetConflict.type == GlobalConflictType::SingleTrackHeadOn &&
                            rec.stopType == StopType::Pass && rec.departureTime.has_value()) {
                     const Station* holdSt = doc.railwayNetwork.getStation(rec.stationId);
-                    if (!holdSt || !holdSt->isSignalBox()) {
+                    if (!holdSt || (!holdSt->isSignalBox() && !holdSt->isDepot())) {
                         // 策略 4a: 单线对向冲突时将前方通过站改为技术停车待避并顺延后续
                         Schedule mod = yieldTrain.schedule;
                         auto& modRec = mod.records[holdIdx];

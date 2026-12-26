@@ -1,4 +1,4 @@
-#include "import/NimbyNetDiaTagRules.h"
+#include "import/NimbyTopoDiaTagRules.h"
 #include "import/NimbySaveStationImporter.h"
 
 #include <algorithm>
@@ -33,19 +33,19 @@ std::string pathText(const std::vector<std::string>& parts) {
 
 }  // namespace
 
-const std::vector<NetDiaTagRuleDoc>& builtInNetDiaTagRuleDocs() {
-    static const std::vector<NetDiaTagRuleDoc> docs{
-        {"车站", "netdia / station / signalbox", "将新车站导入为独立信号场。", "Free 内置"},
-        {"车站", "netdia / station / depot", "标记为列车所候选，供存车或折返规划参考。", "Free 内置"},
-        {"车站", "netdia / station / level / <0..10>", "指定车站等级，优先于站台数量推算。", "Free 内置"},
-        {"车站", "netdia / station / ignore", "默认取消勾选，仍可手动选中。", "Free 内置"},
-        {"列车与线路", "netdia / train / type / <种别名>", "按种别名归类车种。",
+const std::vector<TopoDiaTagRuleDoc>& builtInTopoDiaTagRuleDocs() {
+    static const std::vector<TopoDiaTagRuleDoc> docs{
+        {"车站", "topodia / station / signalbox", "将新车站导入为独立信号场。", "Free 内置"},
+        {"车站", "topodia / station / depot", "将新车站导入为列车所，自动为站台股道配置存车和折返能力。", "Free 内置"},
+        {"车站", "topodia / station / level / <0..10>", "指定车站等级，优先于站台数量推算。", "Free 内置"},
+        {"车站", "topodia / station / ignore", "默认取消勾选，仍可手动选中。", "Free 内置"},
+        {"列车与线路", "topodia / train / type / <种别名>", "按种别名归类车种。",
          "预留规则。存档中的线路标签字段尚未核实，暂不自动归类。"}
     };
     return docs;
 }
 
-std::vector<std::vector<std::string>> extractNetDiaTagSegments(
+std::vector<std::vector<std::string>> extractTopoDiaTagSegments(
     const std::vector<NimbyRawTag>& allTags, const std::vector<uint64_t>& entityTagIds) {
     if (entityTagIds.empty()) return {};
     std::unordered_map<uint64_t, const NimbyRawTag*> index;
@@ -60,17 +60,17 @@ std::vector<std::vector<std::string>> extractNetDiaTagSegments(
             parts.push_back(trim(it->second->name));
             id = it->second->parentId;
         }
-        if (id || parts.empty() || lower(parts.back()) != "netdia") continue;
+        if (id || parts.empty() || lower(parts.back()) != "topodia") continue;
         std::reverse(parts.begin(), parts.end());
         paths.push_back(std::move(parts));
     }
     return paths;
 }
 
-NetDiaStationTagResult evaluateStationNetDiaTags(
+TopoDiaStationTagResult evaluateStationTopoDiaTags(
     const std::vector<NimbyRawTag>& allTags, const std::vector<uint64_t>& stationTagIds) {
-    NetDiaStationTagResult result;
-    for (const auto& p : extractNetDiaTagSegments(allTags, stationTagIds)) {
+    TopoDiaStationTagResult result;
+    for (const auto& p : extractTopoDiaTagSegments(allTags, stationTagIds)) {
         if (p.size() < 3 || lower(p[1]) != "station") continue;
         const auto rule = lower(p[2]);
         if (p.size() == 3 && rule == "signalbox") result.asSignalBox = true;
@@ -89,17 +89,18 @@ NetDiaStationTagResult evaluateStationNetDiaTags(
         if (!result.summaryText.empty()) result.summaryText += " · ";
         result.summaryText += text;
     };
-    if (result.asSignalBox) add("独立信号场（netdia标签）");
-    if (result.asDepotCandidate) add("列车所候选（存车/折返）");
+    if (result.asSignalBox) add("独立信号场（topodia标签）");
+    if (result.asDepotCandidate)
+        add(result.asSignalBox ? "已忽略互斥的 depot 标签" : "列车所（存车/折返）");
     if (result.overrideLevel) add("等级 " + std::to_string(*result.overrideLevel));
     if (result.defaultIgnore) add("默认跳过");
     return result;
 }
 
-NetDiaTrainTagResult evaluateTrainNetDiaTags(
+TopoDiaTrainTagResult evaluateTrainTopoDiaTags(
     const std::vector<NimbyRawTag>& allTags, const std::vector<uint64_t>& tagIds) {
-    NetDiaTrainTagResult result;
-    for (const auto& p : extractNetDiaTagSegments(allTags, tagIds)) {
+    TopoDiaTrainTagResult result;
+    for (const auto& p : extractTopoDiaTagSegments(allTags, tagIds)) {
         if (p.size() != 4 || lower(p[1]) != "train" || lower(p[2]) != "type" || p[3].empty())
             continue;
         result.overrideTrainTypeName = p[3];

@@ -241,7 +241,7 @@ std::vector<MeetingAnalysisRow> MeetingAnalyzer::analyzeCorridor(
                         for (std::size_t step = 0; step <= k; ++step) {
                             const std::size_t s = k - step;
                             const Station* candSt = doc.railwayNetwork.getStation(stationIds[s]);
-                            if (candSt && candSt->isSignalBox()) {
+                            if (candSt && (candSt->isSignalBox() || candSt->isDepot())) {
                                 continue;
                             }
                             const int lv = candSt ? candSt->level : 0;
@@ -272,7 +272,7 @@ std::vector<MeetingAnalysisRow> MeetingAnalyzer::analyzeCorridor(
                         // 向右侧（>= k + 1）寻找最近合规车站：让反向列车在此等待正向列车通过
                         for (std::size_t s = k + 1; s < nStations; ++s) {
                             const Station* candSt = doc.railwayNetwork.getStation(stationIds[s]);
-                            if (candSt && candSt->isSignalBox()) {
+                            if (candSt && (candSt->isSignalBox() || candSt->isDepot())) {
                                 continue;
                             }
                             const int lv = candSt ? candSt->level : 0;
@@ -337,7 +337,7 @@ std::vector<MeetingAnalysisRow> MeetingAnalyzer::analyzeCorridor(
             // 2. 车站合法会车（StationMeet）与站内同向越行（SameDirOvertake）
             for (std::size_t s = 0; s < nStations; ++s) {
                 const Station* midSt = doc.railwayNetwork.getStation(stationIds[s]);
-                if (midSt && midSt->isSignalBox()) {
+                if (midSt && (midSt->isSignalBox() || midSt->isDepot())) {
                     continue;
                 }
                 const bool adjSingle =

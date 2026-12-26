@@ -134,7 +134,7 @@ struct NimbyPlannedRouteLeg {
     int64_t dispatchOffsetAt(std::size_t idx) const { return plannedDispatches[idx].offsetSec; }
 };
 
-/// 单条 NIMBY 运行线在 NetDia 中的种别与车次导入预览项。
+/// 单条 NIMBY 运行线在 TopoDia 中的种别与车次导入预览项。
 struct NimbyPlannedTimetableLine {
     std::size_t rawIndex = 0;
     std::string scheduleId;

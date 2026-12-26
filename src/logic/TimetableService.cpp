@@ -208,6 +208,14 @@ core::Schedule TimetableService::initializeSchedule(const core::ProjectDocument&
             sched.records.push_back(std::move(rec));
             continue;
         }
+        if (st && st->isDepot() && !isFirst && !isLast) {
+            rec.stopType = (mode == ScheduleInitMode::Blank || mode == ScheduleInitMode::EndpointsOnly)
+                               ? core::StopType::None
+                               : core::StopType::Pass;
+            normalizeRecord(rec, false, false);
+            sched.records.push_back(std::move(rec));
+            continue;
+        }
 
         switch (mode) {
             case ScheduleInitMode::Blank:
@@ -1143,8 +1151,13 @@ std::vector<core::ValidationResult> TimetableService::validateTrainTimetable(
             if (!track) {
                 report(Severity::Structural, "SCHEDULE_UNKNOWN_TRACK", "指定股道不存在");
             } else {
-                if (rec.stopType == core::StopType::Stop && !track->capabilities.canStopPassenger)
-                    report(Severity::Structural, "TRACK_CAPABILITY_NO_STOP", "停站车次不可使用无办客能力的股道");
+                if (rec.stopType == core::StopType::Stop &&
+                    !core::isTrackCapabilityCompatibleForStop(st->kind, track->capabilities,
+                                                              core::StopType::Stop)) {
+                    report(Severity::Structural, "TRACK_CAPABILITY_NO_STOP",
+                           st->isDepot() ? "列车所停靠车次不可使用无存车/折返/办客能力的股道"
+                                         : "停站车次不可使用无办客能力的股道");
+                }
                 if (rec.stopType == core::StopType::Pass && !track->capabilities.canPassThrough)
                     report(Severity::BusinessWarning, "TRACK_CAPABILITY_NO_PASS", "股道未启用正线通过能力");
                 if (st->hasStationYard()) {
@@ -1384,7 +1397,9 @@ std::vector<StationTimetableEntry> StationTimetableService::queryStation(
             for (;;) {
                 const auto& candidate = records[index].stationId;
                 const auto* st = doc.railwayNetwork.getStation(candidate);
-                if (!st || !st->isSignalBox()) {
+                const bool isEndpoint = (index == 0 || index + 1 == records.size());
+                const bool skip = st && (st->isSignalBox() || (st->isDepot() && !isEndpoint));
+                if (!skip) {
                     id = candidate;
                     name = st ? st->name : candidate;
                     return;
@@ -1392,9 +1407,10 @@ std::vector<StationTimetableEntry> StationTimetableService::queryStation(
                 if (forward ? index + 1 == records.size() : index == 0) break;
                 index = forward ? index + 1 : index - 1;
             }
-            // Only signal boxes on this side. Keep the nearest one as the boundary.
+            // Only signal boxes / intermediate depots on this side. Keep the nearest one as the boundary.
             id = records[adjacent].stationId;
-            name = doc.railwayNetwork.getStation(id)->name;
+            const auto* adjSt = doc.railwayNetwork.getStation(id);
+            name = adjSt ? adjSt->name : id;
         };
 
         int visitCount = 0;

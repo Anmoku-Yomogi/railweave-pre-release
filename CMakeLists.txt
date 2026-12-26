@@ -1,15 +1,15 @@
 cmake_minimum_required(VERSION 3.16)
-project(NetDia VERSION 0.4.0 LANGUAGES CXX)
+project(TopoDia VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(NETDIA_ENABLE_SUPPORT "Build Support Edition extensions when support/ is present" ON)
-if(NETDIA_ENABLE_SUPPORT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/support/CMakeLists.txt")
-    set(NETDIA_SUPPORT_ACTIVE ON)
+option(TOPODIA_ENABLE_SUPPORT "Build Support Edition extensions when support/ is present" ON)
+if(TOPODIA_ENABLE_SUPPORT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/support/CMakeLists.txt")
+    set(TOPODIA_SUPPORT_ACTIVE ON)
 else()
-    set(NETDIA_SUPPORT_ACTIVE OFF)
+    set(TOPODIA_SUPPORT_ACTIVE OFF)
 endif()
 
 function(railweave_apply_warnings target_name)
@@ -84,8 +84,8 @@ add_library(railweave_import STATIC
     src/import/NimbyBinaryUtils.h
     src/import/NimbyImportCommon.cpp
     src/import/NimbyImportCommon.h
-    src/import/NimbyNetDiaTagRules.cpp
-    src/import/NimbyNetDiaTagRules.h
+    src/import/NimbyTopoDiaTagRules.cpp
+    src/import/NimbyTopoDiaTagRules.h
     src/import/NimbyRouteRemapper.cpp
     src/import/NimbyRouteRemapper.h
     src/import/NimbySaveRawParser.cpp
@@ -214,6 +214,7 @@ add_library(railweave_gui STATIC
 )
 
 set_target_properties(railweave_gui PROPERTIES AUTOMOC ON)
+target_compile_definitions(railweave_gui PUBLIC TOPODIA_APP_VERSION="beta-1.1.0-pre9")
 target_link_libraries(railweave_gui PUBLIC
     railweave_app
     railweave_import
@@ -222,38 +223,40 @@ target_link_libraries(railweave_gui PUBLIC
 railweave_apply_warnings(railweave_gui)
 
 # 3b. Support Edition 扩展模块（按开关与目录存在性条件加载，单向依赖 railweave_*）
-if(NETDIA_SUPPORT_ACTIVE)
-    message(STATUS "NetDia build mode: Support Edition (NETDIA_ENABLE_SUPPORT=ON)")
+if(TOPODIA_SUPPORT_ACTIVE)
+    message(STATUS "TopoDia build mode: Support Edition (TOPODIA_ENABLE_SUPPORT=ON)")
     add_subdirectory(support)
 else()
-    message(STATUS "NetDia build mode: Free Edition (NETDIA_ENABLE_SUPPORT=OFF)")
+    message(STATUS "TopoDia build mode: Free Edition (TOPODIA_ENABLE_SUPPORT=OFF)")
 endif()
 
-# 3c. NetDia 可执行程序（Free 与 Support 双模式均完整构建）
-set(NETDIA_EXE_SOURCES
+# 3c. TopoDia 可执行程序（Free 与 Support 双模式均完整构建）
+set(TOPODIA_EXE_SOURCES
     src/main.cpp
 )
 if(WIN32)
-    list(APPEND NETDIA_EXE_SOURCES src/netdia.rc)
+    list(APPEND TOPODIA_EXE_SOURCES src/topodia.rc)
+    set_source_files_properties(src/topodia.rc PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/topodia.ico")
 endif()
 
-add_executable(NetDia WIN32
-    ${NETDIA_EXE_SOURCES}
+add_executable(TopoDia WIN32
+    ${TOPODIA_EXE_SOURCES}
 )
-target_link_libraries(NetDia PRIVATE railweave_gui)
-if(NETDIA_SUPPORT_ACTIVE)
-    target_sources(NetDia PRIVATE $<TARGET_OBJECTS:netdia_support_bootstrap>)
-    target_link_libraries(NetDia PRIVATE netdia_support_gui)
-    target_compile_definitions(NetDia PRIVATE NETDIA_SUPPORT_ENABLED=1)
+target_link_libraries(TopoDia PRIVATE railweave_gui)
+if(TOPODIA_SUPPORT_ACTIVE)
+    target_sources(TopoDia PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
+    target_link_libraries(TopoDia PRIVATE topodia_support_gui)
+    target_compile_definitions(TopoDia PRIVATE TOPODIA_SUPPORT_ENABLED=1)
 
     # 同步产出纯净 Free 版可执行程序，便于开发期同时启动对比测试 Free 与 Support 双版本
-    add_executable(NetDiaFree WIN32
-        ${NETDIA_EXE_SOURCES}
+    add_executable(TopoDiaFree WIN32
+        ${TOPODIA_EXE_SOURCES}
     )
-    target_link_libraries(NetDiaFree PRIVATE railweave_gui)
-    railweave_apply_warnings(NetDiaFree)
+    target_link_libraries(TopoDiaFree PRIVATE railweave_gui)
+    railweave_apply_warnings(TopoDiaFree)
 endif()
-railweave_apply_warnings(NetDia)
+railweave_apply_warnings(TopoDia)
 
 # 4. 单元测试与 GUI 冒烟测试
 enable_testing()
@@ -291,9 +294,9 @@ add_test(NAME DiagramServiceTests COMMAND diagram_service_tests)
 
 add_executable(nimby_save_import_tests tests/NimbySaveImportTests.cpp)
 target_link_libraries(nimby_save_import_tests PRIVATE railweave_import)
-if(NETDIA_SUPPORT_ACTIVE)
-    target_link_libraries(nimby_save_import_tests PRIVATE netdia_support_import)
-    target_compile_definitions(nimby_save_import_tests PRIVATE NETDIA_SUPPORT_ENABLED=1)
+if(TOPODIA_SUPPORT_ACTIVE)
+    target_link_libraries(nimby_save_import_tests PRIVATE topodia_support_import)
+    target_compile_definitions(nimby_save_import_tests PRIVATE TOPODIA_SUPPORT_ENABLED=1)
 endif()
 target_compile_definitions(nimby_save_import_tests PRIVATE
     RAILWEAVE_NIMBY_TEST_SAVE="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5"
@@ -305,13 +308,14 @@ add_test(NAME NimbySaveImportTests COMMAND nimby_save_import_tests)
 # 4b. GUI 冒烟测试（Free 与 Support 双模式均运行；Support 下额外挂载 SupportExtension 并执行 Support 断言）
 add_executable(phase2_gui_smoke_test tests/Phase2GuiSmokeTest.cpp)
 target_link_libraries(phase2_gui_smoke_test PRIVATE railweave_gui)
-if(NETDIA_SUPPORT_ACTIVE)
-    target_sources(phase2_gui_smoke_test PRIVATE $<TARGET_OBJECTS:netdia_support_bootstrap>)
-    target_link_libraries(phase2_gui_smoke_test PRIVATE netdia_support_gui)
-    target_compile_definitions(phase2_gui_smoke_test PRIVATE NETDIA_SUPPORT_ENABLED=1)
+if(TOPODIA_SUPPORT_ACTIVE)
+    target_sources(phase2_gui_smoke_test PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
+    target_link_libraries(phase2_gui_smoke_test PRIVATE topodia_support_gui)
+    target_compile_definitions(phase2_gui_smoke_test PRIVATE TOPODIA_SUPPORT_ENABLED=1)
 endif()
 target_compile_definitions(phase2_gui_smoke_test PRIVATE
-    RAILWEAVE_KYUSHU_SAMPLE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/samples/kyushu_station_lines.ndproj"
+    RAILWEAVE_KYUSHU_SAMPLE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/samples/kyushu_station_lines.tdproj"
+    TOPODIA_APP_ICON_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/topodia.ico"
 )
 railweave_apply_warnings(phase2_gui_smoke_test)
 add_test(NAME Phase2GuiSmokeTest COMMAND phase2_gui_smoke_test)
@@ -319,10 +323,10 @@ set_tests_properties(Phase2GuiSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=
 
 add_executable(phase34_gui_smoke_test tests/Phase34GuiSmokeTest.cpp)
 target_link_libraries(phase34_gui_smoke_test PRIVATE railweave_gui)
-if(NETDIA_SUPPORT_ACTIVE)
-    target_sources(phase34_gui_smoke_test PRIVATE $<TARGET_OBJECTS:netdia_support_bootstrap>)
-    target_link_libraries(phase34_gui_smoke_test PRIVATE netdia_support_gui)
-    target_compile_definitions(phase34_gui_smoke_test PRIVATE NETDIA_SUPPORT_ENABLED=1)
+if(TOPODIA_SUPPORT_ACTIVE)
+    target_sources(phase34_gui_smoke_test PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
+    target_link_libraries(phase34_gui_smoke_test PRIVATE topodia_support_gui)
+    target_compile_definitions(phase34_gui_smoke_test PRIVATE TOPODIA_SUPPORT_ENABLED=1)
 endif()
 railweave_apply_warnings(phase34_gui_smoke_test)
 add_test(NAME Phase34GuiSmokeTest COMMAND phase34_gui_smoke_test)
@@ -330,32 +334,32 @@ set_tests_properties(Phase34GuiSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM
 
 add_executable(phase5_workbench_smoke_test tests/Phase5WorkbenchSmokeTest.cpp)
 target_link_libraries(phase5_workbench_smoke_test PRIVATE railweave_gui)
-if(NETDIA_SUPPORT_ACTIVE)
-    target_sources(phase5_workbench_smoke_test PRIVATE $<TARGET_OBJECTS:netdia_support_bootstrap>)
-    target_link_libraries(phase5_workbench_smoke_test PRIVATE netdia_support_gui)
-    target_compile_definitions(phase5_workbench_smoke_test PRIVATE NETDIA_SUPPORT_ENABLED=1)
+if(TOPODIA_SUPPORT_ACTIVE)
+    target_sources(phase5_workbench_smoke_test PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
+    target_link_libraries(phase5_workbench_smoke_test PRIVATE topodia_support_gui)
+    target_compile_definitions(phase5_workbench_smoke_test PRIVATE TOPODIA_SUPPORT_ENABLED=1)
 endif()
 railweave_apply_warnings(phase5_workbench_smoke_test)
 add_test(NAME Phase5WorkbenchSmokeTest COMMAND phase5_workbench_smoke_test)
 set_tests_properties(Phase5WorkbenchSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 # 4c. Support 专项测试
-if(NETDIA_SUPPORT_ACTIVE)
+if(TOPODIA_SUPPORT_ACTIVE)
 add_executable(stage6_assist_logic_tests tests/Stage6AssistLogicTests.cpp)
-target_link_libraries(stage6_assist_logic_tests PRIVATE railweave_logic netdia_support_logic)
+target_link_libraries(stage6_assist_logic_tests PRIVATE railweave_logic topodia_support_logic)
 railweave_apply_warnings(stage6_assist_logic_tests)
 add_test(NAME Stage6AssistLogicTests COMMAND stage6_assist_logic_tests)
 
 add_executable(stage56_gui_smoke_test tests/Stage56GuiSmokeTest.cpp)
-target_sources(stage56_gui_smoke_test PRIVATE $<TARGET_OBJECTS:netdia_support_bootstrap>)
-target_link_libraries(stage56_gui_smoke_test PRIVATE railweave_gui netdia_support_gui)
-target_compile_definitions(stage56_gui_smoke_test PRIVATE NETDIA_SUPPORT_ENABLED=1)
+target_sources(stage56_gui_smoke_test PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
+target_link_libraries(stage56_gui_smoke_test PRIVATE railweave_gui topodia_support_gui)
+target_compile_definitions(stage56_gui_smoke_test PRIVATE TOPODIA_SUPPORT_ENABLED=1)
 railweave_apply_warnings(stage56_gui_smoke_test)
 add_test(NAME Stage56GuiSmokeTest COMMAND stage56_gui_smoke_test)
 set_tests_properties(Stage56GuiSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(nimby_save_writeback_tests tests/NimbySaveWriteBackTests.cpp)
-target_link_libraries(nimby_save_writeback_tests PRIVATE railweave_import netdia_support_import netdia_support_logic)
+target_link_libraries(nimby_save_writeback_tests PRIVATE railweave_import topodia_support_import topodia_support_logic)
 target_compile_definitions(nimby_save_writeback_tests PRIVATE
     RAILWEAVE_NIMBY_TEST_SAVE="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5"
     RAILWEAVE_NIMBY_ZSTD_HINT="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/src/libzstd.dll"

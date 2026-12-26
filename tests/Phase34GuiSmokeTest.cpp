@@ -14,6 +14,7 @@
 #include "gui/QtSessionBridge.h"
 #include "gui/RouteOverlay.h"
 #include "gui/RoutePanel.h"
+#include "gui/StationTrackEditorDialog.h"
 #include "gui/TimetableEditorDialog.h"
 #include "gui/TrainPanels.h"
 #include "logic/PathFinder.h"
@@ -249,6 +250,35 @@ int main(int argc, char* argv[]) {
                                                                    ScheduleInitMode::AllStop),
                          false)
                .success);
+    {
+        assert(win.scene()->convertStationKind("st_A", StationKind::Depot, false));
+        routePanel->refresh();
+        for (auto* combo : {routePanel->originStationCombo(), routePanel->destStationCombo(),
+                            routePanel->viaStationCombo()}) {
+            const int idx = combo->findData(QStringLiteral("st_A"));
+            assert(idx >= 0 && combo->itemText(idx).startsWith(QStringLiteral("[库]")));
+        }
+        StationTrackEditorDialog yard(win.bridge(), "st_A");
+        assert(yard.windowTitle().contains(QStringLiteral("[库]")));
+        assert(yard.applyStandardDoubleTrack4Preset());
+        for (const auto& t : yard.draftStation().yard.tracks)
+            assert(t.capabilities == defaultTrackCapabilitiesForKind(StationKind::Depot));
+        assert(yard.localUndo() && yard.addTrack({}));
+        const auto track = yard.draftStation().yard.tracks.front();
+        const auto caps = track.capabilities;
+        assert(caps.canStoreTrain && caps.canTurnback && !caps.canStopPassenger && !caps.canPassThrough);
+        assert(yard.applyConnectAllInLayerPreset() && yard.commitChanges());
+        TimetableEditorDialog depotEditor(win.bridge(), "tr_smoke", &win);
+        auto* table = depotEditor.scheduleTable();
+        assert(table->item(0, 1)->text().startsWith(QStringLiteral("[库]")));
+        auto* stops = qobject_cast<QComboBox*>(table->cellWidget(0, 3));
+        assert(stops && stops->findData(static_cast<int>(StopType::Stop)) >= 0);
+        assert(table->item(0, 5)->flags() & Qt::ItemIsEditable);
+        assert(depotEditor.selectTrackForRow(0, track.id));
+        assert(depotEditor.draftSchedule().records.front().trackId == track.id);
+        depotEditor.discardUnsavedChanges();
+        assert(win.bridge()->undo().success && win.bridge()->undo().success);
+    }
     Schedule sched = win.bridge()->document().trains.at("tr_smoke").schedule;
     sched.records[0].departureTime = ServiceTime{9 * 3600};
     sched.records[3].arrivalTime = ServiceTime{9 * 3600 + 30 * 60};
@@ -295,7 +325,7 @@ int main(int argc, char* argv[]) {
     // 6. 保存与重加载闭环验证
     QTemporaryDir tmpDir;
     assert(tmpDir.isValid());
-    const QString savePath = tmpDir.filePath(QStringLiteral("phase34_gui_smoke.ndproj"));
+    const QString savePath = tmpDir.filePath(QStringLiteral("phase34_gui_smoke.tdproj"));
     assert(win.bridge()->saveAs(savePath).success);
 
     MainWindow winReloaded;
@@ -467,9 +497,9 @@ int main(int argc, char* argv[]) {
         assert(win.bridge()->undo().success);  // 撤销 sb_cd 插入
     }
 
-    // 9. NetDia 主窗口标题与多层级车次号段树形弹窗验证
+    // 9. TopoDia 主窗口标题与多层级车次号段树形弹窗验证
     {
-        assert(win.windowTitle().startsWith(QStringLiteral("NetDia - ")));
+        assert(win.windowTitle().startsWith(QStringLiteral("TopoDia - ")));
         TrainNumberRange kRoot{"nr_gui_k", "快速列车", "K", 1, 999, 1, 0,
                                std::string("tt_local"), std::nullopt};
         TrainNumberRange kChild{"nr_gui_kf", "快速", "K", 1, 199, 1, 0,

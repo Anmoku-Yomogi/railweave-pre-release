@@ -2511,6 +2511,114 @@ StationDowngradeImpact inspectStationDowngradeImpact(const ProjectDocument& doc,
     return impact;
 }
 
+StationKindConversionImpact inspectStationKindConversionImpact(
+    const ProjectDocument& doc,
+    const StationID& stationId,
+    StationKind targetKind) {
+    StationKindConversionImpact impact;
+    const Station* st = doc.railwayNetwork.getStation(stationId);
+    if (!st) {
+        return impact;
+    }
+
+    auto neighborOf = [&](const Section& sec) -> const StationID& {
+        return sec.startStationId == stationId ? sec.endStationId : sec.startStationId;
+    };
+    auto isAllowedAsDepot = [&](const SectionID& inSecId,
+                                const SectionID& outSecId,
+                                NodeTransitionPurpose purpose) -> bool {
+        const Section* inSec = doc.railwayNetwork.getSection(inSecId);
+        const Section* outSec = doc.railwayNetwork.getSection(outSecId);
+        if (!inSec || !outSec) {
+            return false;
+        }
+        if (!doc.railwayNetwork.canSectionEnterStation(*inSec, stationId) ||
+            !doc.railwayNetwork.canSectionLeaveStation(*outSec, stationId)) {
+            return false;
+        }
+        if (inSecId == outSecId && purpose != NodeTransitionPurpose::ExplicitTurnback) {
+            return false;
+        }
+        if (purpose == NodeTransitionPurpose::AutoTransit) {
+            if (!st->yard.isConfigured()) {
+                return false;
+            }
+            if (neighborOf(*inSec) == neighborOf(*outSec)) {
+                return false;
+            }
+            return !doc.railwayNetwork
+                        .getReachableTracks(stationId, inSecId, outSecId, false, true, false, false)
+                        .empty();
+        }
+        if (st->yard.isConfigured()) {
+            return !doc.railwayNetwork
+                        .getReachableTracks(stationId, inSecId, outSecId, false, false, false,
+                                            purpose == NodeTransitionPurpose::ExplicitTurnback)
+                        .empty();
+        }
+        for (const auto& t : st->forbiddenTransitions) {
+            if (t.fromSectionId == inSecId && t.toSectionId == outSecId) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    for (const auto& [trainId, train] : doc.trains) {
+        bool isEndpoint = false;
+        if (!train.route.occurrences.empty() &&
+            (train.route.occurrences.front().stationId == stationId ||
+             train.route.occurrences.back().stationId == stationId)) {
+            isEndpoint = true;
+            if (targetKind == StationKind::SignalBox) {
+                impact.endpointTrainIds.push_back(trainId);
+            }
+        }
+
+        bool hasStop = false;
+        bool hasTrackRef = false;
+        for (const auto& rec : train.schedule.records) {
+            if (rec.stationId != stationId) continue;
+            if (rec.stopType == StopType::Stop) hasStop = true;
+            if (rec.trackId && !rec.trackId->empty()) hasTrackRef = true;
+        }
+        if (targetKind == StationKind::SignalBox) {
+            if (!isEndpoint && hasStop) {
+                impact.stoppingTrainIds.push_back(trainId);
+            }
+            if (hasTrackRef) {
+                impact.trackReferenceTrainIds.push_back(trainId);
+            }
+        }
+
+        if (targetKind == StationKind::Depot &&
+            train.route.occurrences.size() >= 3 &&
+            train.route.sectionIds.size() + 1 == train.route.occurrences.size()) {
+            bool hasIllegalTransit = false;
+            for (std::size_t i = 1; i + 1 < train.route.occurrences.size(); ++i) {
+                if (train.route.occurrences[i].stationId != stationId) continue;
+                const SectionID& inSecId = train.route.sectionIds[i - 1];
+                const SectionID& outSecId = train.route.sectionIds[i];
+                const NodeTransitionPurpose purpose = deduceRouteNodeTransitionPurpose(
+                    doc.railwayNetwork, train.route, i, false, StationKind::Depot);
+                if (!isAllowedAsDepot(inSecId, outSecId, purpose)) {
+                    hasIllegalTransit = true;
+                    break;
+                }
+            }
+            if (hasIllegalTransit) {
+                impact.illegalTransitTrainIds.push_back(trainId);
+            }
+        }
+    }
+
+    std::sort(impact.endpointTrainIds.begin(), impact.endpointTrainIds.end());
+    std::sort(impact.stoppingTrainIds.begin(), impact.stoppingTrainIds.end());
+    std::sort(impact.illegalTransitTrainIds.begin(), impact.illegalTransitTrainIds.end());
+    std::sort(impact.trackReferenceTrainIds.begin(), impact.trackReferenceTrainIds.end());
+    return impact;
+}
+
 OperationResult<std::unique_ptr<MacroCommand>> buildConvertStationKindCommand(
     const ProjectDocument& doc,
     const StationID& stationId,
@@ -2528,7 +2636,8 @@ OperationResult<std::unique_ptr<MacroCommand>> buildConvertStationKindCommand(
     }
 
     if (targetKind == StationKind::Station) {
-        auto macro = std::make_unique<MacroCommand>("将信号场升级为车站");
+        auto macro = std::make_unique<MacroCommand>(
+            st->isDepot() ? "将列车所转换为车站" : "将信号场升级为车站");
         Station updated = *st;
         updated.kind = StationKind::Station;
         updated.level = std::clamp(upgradedStationLevel, StationLevelConfig::kMinLevel,
@@ -2537,7 +2646,27 @@ OperationResult<std::unique_ptr<MacroCommand>> buildConvertStationKindCommand(
         return OperationResult<std::unique_ptr<MacroCommand>>::ok(std::move(macro));
     }
 
-    const StationDowngradeImpact impact = inspectStationDowngradeImpact(doc, stationId);
+    if (targetKind == StationKind::Depot) {
+        const StationKindConversionImpact impact =
+            inspectStationKindConversionImpact(doc, stationId, StationKind::Depot);
+        if (!impact.illegalTransitTrainIds.empty()) {
+            return OperationResult<std::unique_ptr<MacroCommand>>::fail(
+                "DEPOT_AUTO_TRANSIT_CONFLICT",
+                "Cannot convert node to Depot: existing train(s) automatically transit through "
+                "this node without a connected pass-through track.");
+        }
+
+        auto macro = std::make_unique<MacroCommand>(
+            st->isSignalBox() ? "将信号场转换为列车所" : "将车站转换为列车所");
+        Station updated = *st;
+        updated.kind = StationKind::Depot;
+        macro->addCommand(std::make_unique<ModifyStationCommand>(std::move(updated)));
+        return OperationResult<std::unique_ptr<MacroCommand>>::ok(std::move(macro));
+    }
+
+    // targetKind == StationKind::SignalBox (Station -> SignalBox / Depot -> SignalBox)
+    const StationKindConversionImpact impact =
+        inspectStationKindConversionImpact(doc, stationId, StationKind::SignalBox);
     if (!impact.endpointTrainIds.empty()) {
         return OperationResult<std::unique_ptr<MacroCommand>>::fail(
             "SIGNAL_BOX_ENDPOINT_CONFLICT",
@@ -2549,19 +2678,33 @@ OperationResult<std::unique_ptr<MacroCommand>> buildConvertStationKindCommand(
             "Station has stopping trains that must be converted to Pass before downgrading.");
     }
 
-    auto macro = std::make_unique<MacroCommand>("将车站降级为信号场");
-    for (const auto& tid : impact.stoppingTrainIds) {
+    auto macro = std::make_unique<MacroCommand>(
+        st->isDepot() ? "将列车所转换为信号场" : "将车站降级为信号场");
+
+    std::unordered_set<TrainID> affectedTrainSet;
+    affectedTrainSet.insert(impact.stoppingTrainIds.begin(), impact.stoppingTrainIds.end());
+    affectedTrainSet.insert(impact.trackReferenceTrainIds.begin(),
+                            impact.trackReferenceTrainIds.end());
+    std::vector<TrainID> affectedTrains(affectedTrainSet.begin(), affectedTrainSet.end());
+    std::sort(affectedTrains.begin(), affectedTrains.end());
+
+    for (const auto& tid : affectedTrains) {
         auto it = doc.trains.find(tid);
         if (it == doc.trains.end()) continue;
         Schedule nextSched = it->second.schedule;
         bool changed = false;
         for (auto& rec : nextSched.records) {
-            if (rec.stationId == stationId && rec.stopType == StopType::Stop) {
+            if (rec.stationId != stationId) continue;
+            if (rec.stopType == StopType::Stop) {
                 rec.stopType = StopType::Pass;
                 if (!rec.departureTime.has_value() && rec.arrivalTime.has_value()) {
                     rec.departureTime = rec.arrivalTime;
                 }
                 rec.arrivalTime = std::nullopt;
+                changed = true;
+            }
+            if (rec.trackId.has_value()) {
+                rec.trackId.reset();
                 changed = true;
             }
         }
@@ -2573,6 +2716,9 @@ OperationResult<std::unique_ptr<MacroCommand>> buildConvertStationKindCommand(
     Station updated = *st;
     updated.kind = StationKind::SignalBox;
     updated.level = 0;
+    updated.yard = StationYardLayout{};
+    updated.platformAppearances.clear();
+    updated.depotDataJson.reset();
     updated.forbiddenTransitions.erase(
         std::remove_if(updated.forbiddenTransitions.begin(), updated.forbiddenTransitions.end(),
                        [](const SectionTransition& t) {

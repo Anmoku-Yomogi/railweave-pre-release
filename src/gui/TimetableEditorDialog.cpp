@@ -110,8 +110,7 @@ QString contrastTextColor(const QColor& bg) {
 }
 
 QString stationName(const core::ProjectDocument& doc, const core::ScheduleRecord& rec) {
-    const auto* st = doc.railwayNetwork.getStation(rec.stationId);
-    return QtSessionBridge::toQString(st ? st->name : rec.stationId);
+    return formatStationLabel(doc.railwayNetwork, rec.stationId, true);
 }
 
 QString times(const core::ScheduleRecord& rec) {
@@ -842,9 +841,7 @@ void TimetableEditorDialog::refresh() {
 
         const core::Station* st = doc.railwayNetwork.getStation(rec.stationId);
         const bool isSignalBox = (st && st->isSignalBox());
-        const QString baseName = st ? QtSessionBridge::toQString(st->name)
-                                    : QtSessionBridge::toQString(rec.stationId);
-        const QString stName = isSignalBox ? QStringLiteral("[信] %1").arg(baseName) : baseName;
+        const QString stName = formatStationLabel(doc.railwayNetwork, rec.stationId, true);
         const QColor sbRowBg(QStringLiteral("#F0FDFA"));
 
         // Col 0: 序
@@ -1650,8 +1647,8 @@ void TimetableEditorDialog::onEditTrainNumberRange() {
                            .arg(draftSchedule_.records.size());
     } else if (train.route.occurrences.size() >= 2) {
         routeSummary = QStringLiteral("%1 → %2 · 共 %3 站")
-                           .arg(formatStationLabel(doc.railwayNetwork, train.route.occurrences.front().stationId, false),
-                                formatStationLabel(doc.railwayNetwork, train.route.occurrences.back().stationId, false))
+                           .arg(formatStationLabel(doc.railwayNetwork, train.route.occurrences.front().stationId, true),
+                                formatStationLabel(doc.railwayNetwork, train.route.occurrences.back().stationId, true))
                            .arg(train.route.occurrences.size());
     }
 
@@ -1935,9 +1932,7 @@ bool TimetableEditorDialog::rightClickToggleStopPass(int row) {
 
     const core::StationID stId = sched.records[idx].stationId;
     draftSchedule_ = std::move(sched);
-    const auto* st = doc.railwayNetwork.getStation(stId);
-    const QString stName = st ? QtSessionBridge::toQString(st->name)
-                              : QtSessionBridge::toQString(stId);
+    const QString stName = formatStationLabel(doc.railwayNetwork, stId, true);
     markDraftDirty(
         QStringLiteral("已切换 %1 为「%2」").arg(stName, stopTypeDisplayText(targetType)));
     return true;
@@ -2212,9 +2207,7 @@ void TimetableEditorDialog::onPasteTsv() {
         for (int r = 0; r < previewTable->rowCount(); ++r) {
             const int i = destinations[r];
             const auto& rec = recs[i];
-            const core::Station* st = doc.railwayNetwork.getStation(rec.stationId);
-            const QString stName = st ? QtSessionBridge::toQString(st->name)
-                                      : QtSessionBridge::toQString(rec.stationId);
+            const QString stName = formatStationLabel(doc.railwayNetwork, rec.stationId, true);
             previewTable->setItem(r, 0, new QTableWidgetItem(QString::number(i + 1)));
             previewTable->setItem(r, 1, new QTableWidgetItem(stName));
             previewTable->setItem(r, 2, new QTableWidgetItem(stopTypeDisplayText(rec.stopType)));

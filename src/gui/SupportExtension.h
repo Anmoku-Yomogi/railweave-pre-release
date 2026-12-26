@@ -2,6 +2,7 @@
 
 #include "app/Commands.h"
 #include "core/Data.h"
+#include "import/NimbySaveStationImporter.h"
 #include "logic/ConflictChecker.h"
 
 #include <QObject>
@@ -18,10 +19,6 @@
 class QFrame;
 class QLabel;
 class QWidget;
-
-namespace railweave::import {
-struct NimbySaveParseResult;
-}  // namespace railweave::import
 
 namespace railweave::gui {
 
@@ -81,6 +78,13 @@ public:
 class SupportExtension {
 public:
     virtual ~SupportExtension() = default;
+
+    virtual import::NimbyStationImportOptions::StationTagEvaluator
+    createCustomStationTagEvaluator() const { return {}; }
+    virtual QWidget* createCustomTagRulesSettingsSection(
+        QWidget*, std::function<void()>&, std::function<void()>&) { return nullptr; }
+    virtual bool openCustomTagMappingDialog(
+        QWidget*, const std::vector<import::NimbyRawTag>& = {}) { return false; }
 
     virtual bool openStationPlatformAppearanceDialog(
         const core::Station&, std::vector<core::StationPlatformAppearance>&, QWidget*) {

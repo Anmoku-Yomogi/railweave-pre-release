@@ -19,7 +19,7 @@ struct LineFilter {
 struct LineLayout {
     LinePreferences prefs;
     LinePreferences::Density density = LinePreferences::Standard;
-    bool expanded = true, signalsVisible = true;
+    bool expanded = true, signalsVisible = true, depotsVisible = true;
     QHash<QString, LinePreferences::Rule> overrides;
     QSet<QString> unfolded;
     LineFilter filter;
@@ -42,6 +42,7 @@ public:
         TrainId = Qt::UserRole,
         Occurrence,
         SignalBox,
+        Depot,
         FieldType,
         StationId,
         Conflict,

@@ -724,9 +724,86 @@ void testNimbyWriteBackCompatibleFixes() {
     }
 }
 
+void testDepotExcludedFromMeetingAndAssistHold() {
+    std::cout << "[Test] MeetingAnalyzer & AssistScheduler skip Depot...\n";
+    ProjectDocument doc;
+    auto& net = doc.railwayNetwork;
+
+    SectionNet snet{"net_s", "Single", false, false};
+    assert(net.addSectionNet(snet).success);
+    assert(net.addStation(makeStation("st_A", "甲站", 5)).success);
+    Station dep = makeStation("st_Dep", "车辆段", 8);
+    dep.kind = StationKind::Depot;
+    assert(net.addStation(dep).success);
+    assert(net.addStation(makeStation("st_C", "丙站", 5)).success);
+
+    assert(net.addSection(makeSection("s_AD", "net_s", "st_A", "st_Dep",
+                                      SectionDirection::Bidirectional, 300)).success);
+    assert(net.addSection(makeSection("s_DC", "net_s", "st_Dep", "st_C",
+                                      SectionDirection::Bidirectional, 300)).success);
+
+    doc.trainTypes["tt_exp"] = makeTrainType("tt_exp", "特快", 5, 4);
+    doc.trainTypes["tt_loc"] = makeTrainType("tt_loc", "普通", 1, 0);
+
+    const std::vector<StationID> fwdSt = {"st_A", "st_Dep", "st_C"};
+    const std::vector<SectionID> fwdSec = {"s_AD", "s_DC"};
+    const std::vector<TraversalDirection> fwdDir = {
+        TraversalDirection::StartToEnd, TraversalDirection::StartToEnd};
+    const std::vector<StationID> revSt = {"st_C", "st_Dep", "st_A"};
+    const std::vector<SectionID> revSec = {"s_DC", "s_AD"};
+    const std::vector<TraversalDirection> revDir = {
+        TraversalDirection::EndToStart, TraversalDirection::EndToStart};
+
+    // Opposite trains collide in s_AD; revTrain passes st_Dep at 08:12 before entering s_AD
+    doc.trains["t_fwd"] = makeCustomTrain(
+        "t_fwd", "Z1", "tt_exp", fwdSt, fwdSec, fwdDir,
+        {stopRec(std::nullopt, 8 * 3600 + 600),
+         passRec(8 * 3600 + 900),
+         stopRec(8 * 3600 + 1200, std::nullopt)});
+    doc.trains["t_rev"] = makeCustomTrain(
+        "t_rev", "K2", "tt_loc", revSt, revSec, revDir,
+        {stopRec(std::nullopt, 8 * 3600 + 420),
+         passRec(8 * 3600 + 720),
+         stopRec(8 * 3600 + 1020, std::nullopt)});
+
+    // 1. MeetingAnalyzer must NOT recommend st_Dep as candidate holding station
+    const auto rows = MeetingAnalyzer::analyzeCorridor(
+        doc, fwdSt, fwdSec, 0);
+    assert(!rows.empty());
+    bool sawCollision = false;
+    for (const auto& r : rows) {
+        if (r.kind == MeetingEventKind::SectionCollision) {
+            sawCollision = true;
+            for (const auto& cand : r.candidateStations) {
+                assert(cand.stationId != "st_Dep");
+            }
+        }
+        assert(r.stationId != "st_Dep");
+    }
+    assert(sawCollision);
+
+    // 2. AssistScheduler must NOT convert Pass at st_Dep into Stop for holding
+    ConflictCheckOptions opts;
+    opts.defaultMinHeadwaySeconds = 180;
+    const auto conflicts = ConflictChecker::checkAll(doc, opts);
+    assert(!conflicts.empty());
+    const auto fixes = AssistScheduler::generateConflictFixes(
+        doc, conflicts[0], {"t_fwd"}, opts, false);
+    assert(!fixes.empty());
+    for (const auto& f : fixes) {
+        for (const auto& ed : f.edits) {
+            if (ed.trainId == "t_rev") {
+                assert(ed.updatedSchedule.records[1].stationId == "st_Dep");
+                assert(ed.updatedSchedule.records[1].stopType == StopType::Pass);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
+    testDepotExcludedFromMeetingAndAssistHold();
     testRunTimeCalibrator();
     testConflictCheckerAllFourAndIncremental();
     testMeetingAnalyzer();

@@ -31,6 +31,7 @@ enum class EditorTool {
     SlideAlongSection,
     AddStation,
     AddSignalBox,
+    AddDepot,
     AddSection,
     QuickSection,
     Pan,
@@ -228,6 +229,10 @@ public:
         return branchingFromStation_.has_value() &&
                branchingKind_ == core::StationKind::SignalBox;
     }
+    bool isBranchingDepot() const {
+        return branchingFromStation_.has_value() &&
+               branchingKind_ == core::StationKind::Depot;
+    }
     bool convertStationKind(const core::StationID& stationId,
                             core::StationKind targetKind,
                             bool interactive = true,
@@ -252,6 +257,7 @@ public:
     bool quickModifySectionsBetween(const core::StationID& fromId, const core::StationID& toId);
     void startBuildLineWithStation(const core::StationID& stationId);
     core::StationID createSignalBoxAt(const QPointF& scenePos, bool openInlineRename = false);
+    core::StationID createDepotAt(const QPointF& scenePos, bool openInlineRename = false);
     core::StationID splitSectionsWithSignalBox(
         const std::vector<core::SectionID>& sectionIds,
         const std::optional<QPointF>& explicitPos = std::nullopt);
@@ -314,6 +320,8 @@ private:
     QPainterPath buildSectionsPreviewPainterPath(
         const std::vector<core::SectionID>& sectionIds,
         const std::vector<core::StationID>& fallbackStations) const;
+    void setLinePreview(const QPainterPath& path, bool hover);
+    void clearLinePreview(bool hover);
     void updateBuildLineHoverPreview(const core::StationID* hoverTargetId);
     void updateExtendLineHoverPreview(const core::StationID* hoverTargetId);
     void finishBuildLine(const std::optional<QString>& overrideName = std::nullopt);
@@ -433,6 +441,8 @@ private:
     std::vector<core::StationID> buildingLineStations_;
     std::vector<core::SectionID> buildingLineSections_;
     std::vector<std::size_t> buildingLineHopCounts_;
+    QGraphicsPathItem* previewLineHaloPath_ = nullptr;
+    QGraphicsPathItem* previewLineHoverHaloPath_ = nullptr;
     QGraphicsPathItem* previewLinePath_ = nullptr;
     QGraphicsPathItem* previewLineHoverPath_ = nullptr;
     std::optional<core::StationID> hoveredBuildLineTargetId_;

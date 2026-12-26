@@ -35,7 +35,8 @@ public:
         const std::vector<NimbyRawTrackNode>& trackNodes,
         const NimbyStationImportOptions& options,
         NimbyImportPlan& plan,
-        const NimbyRawTimetableBundle* timetables = nullptr);
+        const NimbyRawTimetableBundle* timetables = nullptr,
+        const std::vector<NimbyRawTrackSignal>* trackSignals = nullptr);
 };
 
 }  // namespace railweave::import

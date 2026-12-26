@@ -221,31 +221,12 @@ bool isTransitionAllowedAtNode(const RailwayNetwork& net,
                                const StationID& nodeId,
                                const SectionID& inSecId,
                                const SectionID& outSecId,
-                               bool ignoreDir) {
-    if (!ignoreDir) {
-        return net.isNodeTransitionAllowed(nodeId, inSecId, outSecId, false);
-    }
-    const Station* st = net.getStation(nodeId);
-    const Section* inSec = net.getSection(inSecId);
-    const Section* outSec = net.getSection(outSecId);
-    if (!st || !inSec || !outSec || inSecId == outSecId) {
-        return false;
-    }
-    const bool inTouches =
-        (inSec->startStationId == nodeId || inSec->endStationId == nodeId) &&
-        inSec->startStationId != inSec->endStationId;
-    const bool outTouches =
-        (outSec->startStationId == nodeId || outSec->endStationId == nodeId) &&
-        outSec->startStationId != outSec->endStationId;
-    if (!inTouches || !outTouches) {
-        return false;
-    }
-    for (const auto& t : st->forbiddenTransitions) {
-        if (t.fromSectionId == inSecId && t.toSectionId == outSecId) {
-            return false;
-        }
-    }
-    return true;
+                               bool ignoreDir,
+                               bool atStop) {
+    const auto* station = atStop ? net.getStation(nodeId) : nullptr;
+    const auto purpose = station && station->isDepot()
+        ? NodeTransitionPurpose::ExplicitTurnback : NodeTransitionPurpose::AutoTransit;
+    return net.isNodeTransitionAllowed(nodeId, inSecId, outSecId, purpose, ignoreDir);
 }
 
 std::string makeSegmentStateKey(const std::string& a, const std::string& b) {
@@ -401,7 +382,7 @@ bool bfsShortestSegmentRoute(const RailwayNetwork& net,
                 continue;
             }
             if (!cur.inSecId.empty() &&
-                !isTransitionAllowedAtNode(net, cur.stationId, cur.inSecId, sec->id, ignoreDir)) {
+                !isTransitionAllowedAtNode(net, cur.stationId, cur.inSecId, sec->id, ignoreDir, cur.stationId == stA)) {
                 continue;
             }
             const SectionNetID secNet = normalizeSectionNetId(sec->sectionNetId);
@@ -599,7 +580,7 @@ bool NimbyRouteRemapper::buildLegRouteAndSchedule(const RailwayNetwork& net,
                 const bool dirOk = isSectionDirAllowed(*sec, stA, stB);
                 if (!ignoreDir && !dirOk) continue;
                 if (!prevSecId.empty() &&
-                    !isTransitionAllowedAtNode(net, stA, prevSecId, sec->id, ignoreDir)) {
+                    !isTransitionAllowedAtNode(net, stA, prevSecId, sec->id, ignoreDir, true)) {
                     continue;
                 }
                 const bool dirBlocked = !dirOk;
@@ -778,6 +759,27 @@ bool NimbyRouteRemapper::buildLegRouteAndSchedule(const RailwayNetwork& net,
             rec.stopType = StopType::Pass;
             rec.arrivalTime = std::nullopt;
             rec.departureTime = std::nullopt;
+        }
+        // 列车所停靠优先绑定原股道，自动穿行只能选择可达的通过线。
+        if (const auto* st = net.getStation(rec.stationId); st && st->isDepot() && st->hasStationYard()) {
+            std::optional<SectionID> in, out;
+            if (!isFirst) in = fullRoute.sectionIds[i - 1];
+            if (!isLast) out = fullRoute.sectionIds[i];
+            const auto ids = net.getReachableTracks(st->id, in, out, false,
+                                                    rec.stopType == StopType::Pass, usedFallback);
+            const StationTrack* chosen = nullptr;
+            for (const auto& id : ids) {
+                const auto* track = st->yard.findTrack(id);
+                if (!track || !isTrackCapabilityCompatibleForStop(st->kind, track->capabilities,
+                                                                  rec.stopType)) continue;
+                if (!chosen || rec.trackId == id) chosen = track;
+            }
+            if (!chosen) {
+                outErrorReason = "列车所无可达的适用股道：" + st->name;
+                return false;
+            }
+            rec.trackId = chosen->id;
+            rec.platform = chosen->displayLabel();
         }
         TimetableService::normalizeRecord(rec, isFirst, isLast);
         baseSched.records.push_back(std::move(rec));

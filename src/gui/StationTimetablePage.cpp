@@ -448,17 +448,9 @@ void StationTimetablePage::buildUi() {
     hideTerminalCheck_ = new QCheckBox(QStringLiteral("不显示终着"), this);
     hideTerminalCheck_->setObjectName("stationHideTerminalCheck");
     hideTerminalCheck_->setToolTip(QStringLiteral("勾选后隐藏在本站终到的车次"));
-    periodFilterCombo_ = new QComboBox(this);
-    periodFilterCombo_->setMaximumWidth(145);
-    periodFilterCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    periodFilterCombo_->setMinimumContentsLength(4);
-    periodFilterCombo_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-    periodFilterCombo_->setObjectName("stationPeriodFilter");
-    periodFilterCombo_->addItems({"全部时段", "早高峰 (06-09)", "白天 (09-17)", "晚高峰 (17-20)", "夜间 (20-06)"});
     fullscreenBtn_ = new QPushButton(this);
     fullscreenBtn_->setObjectName("stationFullscreenBtn");
     setFullscreenMode(false);
-    connect(periodFilterCombo_, &QComboBox::currentIndexChanged, this, &StationTimetablePage::onFilterChanged);
     connect(fullscreenBtn_, &QPushButton::clicked, this, [this] {
         emit fullscreenToggleRequested(!fullscreenMode_);
     });
@@ -525,7 +517,6 @@ void StationTimetablePage::updateFilterLayout() {
     filters->addWidget(corridorFilterBtn_, wide ? 0 : 1);
     if (!wide) filters = addRow();
     filters->addWidget(typeFilterCombo_, wide ? 0 : 1);
-    filters->addWidget(periodFilterCombo_, wide ? 0 : 1);
     if (!wide) filters = addRow();
     filters->addWidget(showPassCheck_);
     filters->addWidget(hideTerminalCheck_);
@@ -703,8 +694,7 @@ void StationTimetablePage::updateLineFilterOptions(const core::ProjectDocument& 
         return a->name == b->name ? a->id < b->id : a->name < b->name;
     });
     auto stationName = [&](const core::StationID& id) {
-        const auto* st = network.getStation(id);
-        return QtSessionBridge::toQString(st ? st->name : id);
+        return formatStationLabel(network, id, true);
     };
     for (const auto* line : lines) {
         std::vector<core::StationID> ids;
@@ -762,7 +752,7 @@ void StationTimetablePage::populateTable(const core::ProjectDocument& doc) {
     }
 
     const core::Station* station = doc.railwayNetwork.getStation(stId);
-    const QString stationName = station ? QtSessionBridge::toQString(station->name) : stIdQ;
+    const QString stationName = station ? formatStationLabel(doc.railwayNetwork, station->id, true) : stIdQ;
 
     const QString filterTypeId = typeFilterCombo_->currentData().toString();
     const auto allEntries = logic::StationTimetableService::queryStation(doc, stId);
@@ -818,8 +808,6 @@ void StationTimetablePage::populateTable(const core::ProjectDocument& doc) {
     if (!filterTypeId.isEmpty()) {
         headerParts << typeFilterCombo_->currentText();
     }
-    const int period = periodFilterCombo_->currentIndex();
-    if (period > 0) headerParts << periodFilterCombo_->currentText();
     headerParts << QStringLiteral("时刻表");
     const QString headerTitle = headerParts.join(QLatin1Char(' '));
 
@@ -848,9 +836,6 @@ void StationTimetablePage::populateTable(const core::ProjectDocument& doc) {
 
         const bool isTerminalArrival = !e.departureTime;
         const auto& dispTime = isTerminalArrival ? e.arrivalTime : e.departureTime;
-        const int hour = ((dispTime->seconds % 86400 + 86400) % 86400) / 3600;
-        const int bucket = hour < 6 || hour >= 20 ? 4 : hour < 9 ? 1 : hour < 17 ? 2 : 3;
-        if (period && period != bucket) continue;
 
         StationTimetableCell cell;
         cell.trainId = QtSessionBridge::toQString(e.trainId);
@@ -882,6 +867,13 @@ void StationTimetablePage::populateTable(const core::ProjectDocument& doc) {
         cell.typeColor = color;
 
         QString destName = QtSessionBridge::toQString(e.destinationName).trimmed();
+        if (trIt != doc.trains.end()) {
+            const auto& train = trIt->second;
+            if (!train.route.occurrences.empty())
+                destName = formatStationLabel(doc.railwayNetwork, train.route.occurrences.back().stationId, true);
+            else if (!train.schedule.records.empty())
+                destName = formatStationLabel(doc.railwayNetwork, train.schedule.records.back().stationId, true);
+        }
         if (isTerminalArrival && (destName.isEmpty() || destName == stationName)) {
             destName = QStringLiteral("终到");
         }
@@ -937,7 +929,7 @@ void StationTimetablePage::setFullscreenMode(bool fullscreen) {
 
 StationTimetablePage::StationViewState StationTimetablePage::viewState() const {
     return {selectedStationId(), lineFilterCombo_->currentData().toString(), selectedCorridorKeys(),
-            typeFilterCombo_->currentData().toString(), periodFilterCombo_->currentIndex(),
+            typeFilterCombo_->currentData().toString(),
             showPassCheck_->isChecked(), hideTerminalCheck_->isChecked(), scrollArea_->horizontalScrollBar()->value(),
             scrollArea_->verticalScrollBar()->value()};
 }
@@ -947,7 +939,6 @@ void StationTimetablePage::restoreViewState(const StationViewState& state) {
     ScopedBoolGuard guard(populating_);
     stationCombo_->setCurrentIndex(stationCombo_->findData(QtSessionBridge::toQString(state.stationId)));
     typeFilterCombo_->setCurrentIndex(std::max(0, typeFilterCombo_->findData(state.typeData)));
-    periodFilterCombo_->setCurrentIndex(state.periodIndex);
     showPassCheck_->setChecked(state.showPass);
     hideTerminalCheck_->setChecked(state.hideTerminal);
     lastCorridorStationId_ = selectedStationId();

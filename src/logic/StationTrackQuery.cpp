@@ -35,14 +35,18 @@ std::vector<ReachableTrackOption> StationTrackQuery::queryReachableTracks(
     const core::OccurrenceID& excludeOcc, bool includeIncompatible) {
     const auto* station = doc.railwayNetwork.getStation(id);
     if (!station || !station->hasStationYard()) return {};
-    const bool stop = type == core::StopType::Stop;
-    const bool pass = type == core::StopType::Pass;
+    const bool requirePassengerStop =
+        !includeIncompatible && type == core::StopType::Stop && station->isPassengerStation();
+    const bool requirePassThrough = !includeIncompatible && type == core::StopType::Pass;
     std::vector<ReachableTrackOption> options;
     std::unordered_map<core::StationTrackID, std::size_t> index;
     for (const auto& key : doc.railwayNetwork.getReachableTracks(
-             id, in, out, !includeIncompatible && stop, !includeIncompatible && pass, false)) {
+             id, in, out, requirePassengerStop, requirePassThrough, false)) {
         const auto* t = station->yard.findTrack(key);
         if (!t) continue;
+        const bool compatible =
+            core::isTrackCapabilityCompatibleForStop(station->kind, t->capabilities, type);
+        if (!includeIncompatible && !compatible) continue;
         index.emplace(key, options.size());
         auto& opt = options.emplace_back();
         opt.trackId = key;
@@ -54,8 +58,7 @@ std::vector<ReachableTrackOption> StationTrackQuery::queryReachableTracks(
         opt.direction = t->direction;
         opt.endKind = t->endKind;
         opt.capabilities = t->capabilities;
-        opt.capabilityCompatible = (!stop || t->capabilities.canStopPassenger) &&
-                                   (!pass || t->capabilities.canPassThrough);
+        opt.capabilityCompatible = compatible;
     }
     if (!target || options.empty()) return options;
     const auto [a, b] = *target;

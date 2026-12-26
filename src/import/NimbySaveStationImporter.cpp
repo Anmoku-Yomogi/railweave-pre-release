@@ -1,7 +1,7 @@
 #include "import/NimbySaveStationImporter.h"
 
 #include "import/NimbyImportCommon.h"
-#include "import/NimbyNetDiaTagRules.h"
+#include "import/NimbyTopoDiaTagRules.h"
 #include "import/NimbySaveRawParser.h"
 #include "import/NimbyStationLayoutPlanner.h"
 #include "import/NimbyTrackVoronoiBuilder.h"
@@ -84,9 +84,11 @@ void mergeYardLayers(StationYardLayout& yard, StationLayerID keep, StationLayerI
         [&](const auto& l) { return l.id == other; }), yard.layers.end());
 }
 
-void bindStationYard(Station& st, const NimbyPlannedStationYard& planned,
-                     const std::vector<std::vector<SectionID>>& sectionIds,
-                     RailwayNetwork& preview) {
+}  // namespace
+
+void NimbySaveStationImporter::bindStationYard(
+    Station& st, const NimbyPlannedStationYard& planned,
+    const std::vector<std::vector<SectionID>>& sectionIds, RailwayNetwork& preview) {
     auto& yard = st.yard;
     auto banned = [&](const SectionID& in, const SectionID& out) {
         const auto& rules = st.forbiddenTransitions;
@@ -160,7 +162,7 @@ void bindStationYard(Station& st, const NimbyPlannedStationYard& planned,
         track.code = std::string(turnback ? "R" : "P") + std::to_string(track.order + 1);
         track.id = "nimby_aux_" + track.code;
         track.name = turnback ? "折返线" : "通过线";
-        track.capabilities = {false, !turnback, turnback, false};
+        track.capabilities = {false, !turnback, turnback, turnback && st.isDepot()};
         if (turnback)
             track.endKind = first.side == Side::Left ? StationTrackEndKind::DeadEndRight
                                                      : StationTrackEndKind::DeadEndLeft;
@@ -179,10 +181,23 @@ void bindStationYard(Station& st, const NimbyPlannedStationYard& planned,
         return preview.canSectionEnterStation(*preview.getSection(yard.attachments[index].sectionId), st.id);
     };
     std::set<std::size_t> singleBypassPorts;
-    for (const auto& [a, b, physicalTrackCount] : planned.bypasses) {
+    for (const auto& [a, b, physicalTrackCount, oneWay] : planned.bypasses) {
         auto indices = attachments[a];
         if (indices.empty() || attachments[b].empty()) continue;
         if (planned.throats.at(a).side == planned.throats.at(b).side) continue;
+        if (oneWay) {
+            for (auto i : indices) {
+                if (!incoming(i)) continue;
+                for (auto j : attachments[b]) {
+                    const auto& in = yard.attachments[i].sectionId;
+                    const auto& out = yard.attachments[j].sectionId;
+                    if (banned(in, out) || !preview.canSectionLeaveStation(*preview.getSection(out), st.id))
+                        continue;
+                    supplement({i, j}, false, directionFrom(planned.throats.at(a).side));
+                }
+            }
+            continue;
+        }
         bool conflict = false;
         for (const auto& i : sectionIds[a]) for (const auto& j : sectionIds[b])
             if (banned(i, j) || banned(j, i)) conflict = true;
@@ -203,9 +218,10 @@ void bindStationYard(Station& st, const NimbyPlannedStationYard& planned,
         supplement(indices, false);
     }
 
+    // 列车所仅允许上面识别出的物理旁路，不推断跨侧通过线。
     // 仅补齐跨侧直通。没有共享站台的同侧邻站或平行束不应凭空互通。
     preview.updateStation(st);
-    for (std::size_t i = 0; i < yard.attachments.size(); ++i) {
+    for (std::size_t i = 0; !st.isDepot() && i < yard.attachments.size(); ++i) {
         const auto& a = yard.attachments[i];
         const auto* in = preview.getSection(a.sectionId);
         if (!in || !preview.canSectionEnterStation(*in, st.id)) continue;
@@ -215,6 +231,9 @@ void bindStationYard(Station& st, const NimbyPlannedStationYard& planned,
             if (a.side == b.side || !out || !preview.canSectionLeaveStation(*out, st.id) ||
                 banned(a.sectionId, b.sectionId) ||
                 preview.isNodeTransitionAllowed(st.id, a.sectionId, b.sectionId, false)) continue;
+            // 已有贯通股道或物理通过线仅被信号限向，不能用辅助线补出反向通路。
+            if (!preview.getReachableTracks(st.id, a.sectionId, b.sectionId, false, false, true).empty())
+                continue;
             const bool split = in->direction != SectionDirection::Bidirectional &&
                                out->direction != SectionDirection::Bidirectional &&
                                !singleBypassPorts.count(i) && !singleBypassPorts.count(j);
@@ -243,13 +262,11 @@ void bindStationYard(Station& st, const NimbyPlannedStationYard& planned,
              preview.getReachableTracks(st.id, id, std::nullopt).empty()) ||
             (preview.canSectionLeaveStation(*sec, st.id) &&
              preview.getReachableTracks(st.id, std::nullopt, id).empty())) {
-            supplement({i}, false);
+            supplement({i}, st.isDepot());
             preview.updateStation(st);
         }
     }
 }
-
-}  // namespace
 
 std::pair<std::string, std::string> NimbySaveStationImporter::splitStationNameAndAlias(
     const std::string& rawName) {
@@ -310,11 +327,19 @@ NimbyImportPlan NimbySaveStationImporter::buildImportPlan(
     for (auto& item : plan.items) {
         if (item.rawIndex < rawStations.size()) {
             item.tagIds = rawStations[item.rawIndex].tagIds;
-            if (!options.applyNetDiaTags || item.alreadyExists || tags.empty()) continue;
-            const auto rules = evaluateStationNetDiaTags(tags, item.tagIds);
-            item.netDiaTagSummary = rules.summaryText;
-            item.isDepotCandidate = rules.asDepotCandidate;
-            if (rules.asSignalBox) item.targetKind = StationKind::SignalBox;
+            if (item.alreadyExists || tags.empty()) continue;
+            auto rules = options.applyTopoDiaTags ? evaluateStationTopoDiaTags(tags, item.tagIds)
+                                                  : TopoDiaStationTagResult{};
+            if (options.customStationTagEvaluator)
+                rules = options.customStationTagEvaluator(tags, item.tagIds, rules);
+            item.topoDiaTagSummary = rules.summaryText;
+            item.isDepotCandidate = rules.asDepotCandidate && !rules.asSignalBox;
+            if (rules.asSignalBox) {
+                item.targetKind = StationKind::SignalBox;
+            } else if (item.isDepotCandidate) {
+                item.targetKind = StationKind::Depot;
+                item.targetLevel = 0;
+            }
             item.hasTagLevel = rules.overrideLevel.has_value();
             if (rules.overrideLevel) item.targetLevel = *rules.overrideLevel;
             if (rules.defaultIgnore && item.selectedForImport) {
@@ -333,7 +358,7 @@ NimbyImportPlan NimbySaveStationImporter::buildImportPlan(
     const NimbyStationImportOptions& options) {
     NimbyImportPlan plan = buildImportPlan(doc, activeLayoutId, parseResult.stations, options, parseResult.tags);
     rebuildPlannedSections(doc, activeLayoutId, parseResult.trackNodes, options, plan,
-                           &parseResult.timetables);
+                           &parseResult.timetables, &parseResult.signals);
     return plan;
 }
 
@@ -343,9 +368,10 @@ void NimbySaveStationImporter::rebuildPlannedSections(
     const std::vector<NimbyRawTrackNode>& trackNodes,
     const NimbyStationImportOptions& options,
     NimbyImportPlan& plan,
-    const NimbyRawTimetableBundle* timetables) {
+    const NimbyRawTimetableBundle* timetables,
+    const std::vector<NimbyRawTrackSignal>* trackSignals) {
     NimbyTrackVoronoiBuilder::rebuildPlannedSections(
-        doc, activeLayoutId, trackNodes, options, plan, timetables);
+        doc, activeLayoutId, trackNodes, options, plan, timetables, trackSignals);
 }
 
 std::unique_ptr<MacroCommand> NimbySaveStationImporter::buildImportStationsCommand(
@@ -557,7 +583,7 @@ std::unique_ptr<MacroCommand> NimbySaveStationImporter::buildImportCommand(
             sec.name = baseName;
             sec.startStationId = edge.stationAId;
             sec.endStationId = edge.stationBId;
-            sec.direction = SectionDirection::Bidirectional;
+            sec.direction = edge.inferredDirection;
             sec.sectionNetId = edgeNetId;
             record(sec);
             macro->addCommand(std::make_unique<CreateSectionCommand>(

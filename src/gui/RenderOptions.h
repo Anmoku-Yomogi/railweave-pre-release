@@ -15,7 +15,7 @@
 namespace railweave::gui {
 
 inline int stationReachHighlightMaxHops(const core::Station& station) {
-    if (station.isSignalBox()) return 2;
+    if (!station.isPassengerStation()) return 2;
     return station.level >= 10 ? 8 : 2 + std::max(0, station.level) / 2;
 }
 
@@ -23,7 +23,8 @@ enum class StationVisualTier {
     T1_Hub = 1,
     T2_Backbone = 2,
     T3_Regular = 3,
-    T4_SignalBox = 4
+    T4_SignalBox = 4,
+    T5_Depot = 5
 };
 
 struct LodThresholds {
@@ -44,6 +45,7 @@ struct LodDisplayConfig {
     double midMaxZoom = LodThresholds::kMidMaxZoom;              ///< 中景与近景分界缩放比例
     double nearMaxZoom = 1.0;                                    ///< 近景与全显分界缩放比例（≥此比例显示全部普通站名）
     double signalBoxMinZoom = LodThresholds::kSignalBoxMinZoom;  ///< 信号场站名开始显示的缩放比例
+    double depotMinZoom = LodThresholds::kSignalBoxMinZoom;  ///< 列车所站名开始显示的缩放比例
     bool autoPromoteJunctions = true;  ///< 换乘站 (>=2条线) 自动归入枢纽、分叉站 (>=3邻站) 自动归入骨干
 
     void normalize() {
@@ -56,6 +58,7 @@ struct LodDisplayConfig {
         const double minNear = std::min(5.0, midMaxZoom + 0.05);
         nearMaxZoom = std::clamp(nearMaxZoom, minNear, 5.0);
         signalBoxMinZoom = std::clamp(signalBoxMinZoom, 0.05, 5.0);
+        depotMinZoom = std::clamp(depotMinZoom, 0.05, 5.0);
     }
 
     bool operator==(const LodDisplayConfig& o) const {
@@ -66,6 +69,7 @@ struct LodDisplayConfig {
                std::abs(midMaxZoom - o.midMaxZoom) < 1e-6 &&
                std::abs(nearMaxZoom - o.nearMaxZoom) < 1e-6 &&
                std::abs(signalBoxMinZoom - o.signalBoxMinZoom) < 1e-6 &&
+               std::abs(depotMinZoom - o.depotMinZoom) < 1e-6 &&
                autoPromoteJunctions == o.autoPromoteJunctions;
     }
 
@@ -113,6 +117,9 @@ struct RenderOptions {
     bool showSignalBoxes = true;
     bool showSignalBoxNames = true;
     bool abbreviateSignalBoxNames = false;
+    bool showDepots = true;
+    bool showDepotNames = true;
+    bool abbreviateDepotNames = false;
     bool adaptiveLod = true;
     LodDisplayConfig lodConfig;
     std::unordered_set<core::SectionNetID> hiddenNets;
@@ -133,6 +140,9 @@ struct RenderOptions {
                showSignalBoxes == o.showSignalBoxes &&
                showSignalBoxNames == o.showSignalBoxNames &&
                abbreviateSignalBoxNames == o.abbreviateSignalBoxNames &&
+               showDepots == o.showDepots &&
+               showDepotNames == o.showDepotNames &&
+               abbreviateDepotNames == o.abbreviateDepotNames &&
                adaptiveLod == o.adaptiveLod &&
                lodConfig == o.lodConfig &&
                hiddenNets == o.hiddenNets &&

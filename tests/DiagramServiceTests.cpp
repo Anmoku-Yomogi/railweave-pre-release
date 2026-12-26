@@ -914,9 +914,175 @@ void testParallelNetsSymmetryAndInvert() {
            (std::vector<SectionID>{"sec_ZA", "sec_n2_AB", "sec_n2_BC"}));
 }
 
+void testDepotVisibilityMatrixAndSchedulePlanPreset() {
+    ProjectDocument doc;
+    auto& net = doc.railwayNetwork;
+    assert(net.addSectionNet({"net_alt", "辅线网", true, false}).success);
+
+    assert(net.addStation(makeSt("st_A", "甲站", 5)).success);
+    Station sb = makeSt("sb_1", "一号信号场", 0);
+    sb.kind = StationKind::SignalBox;
+    assert(net.addStation(sb).success);
+
+    Station dep = makeSt("dep_1", "甲车辆段", 8);
+    dep.kind = StationKind::Depot;
+    dep.yard.layers = {{"L0", "存车场", 0, ""}};
+    dep.yard.tracks = {
+        {"T_store", "L0", "1", "存车1", 0, {false, false, true, true}},
+        {"T_pass", "L0", "2", "通过线", 1, {false, true, false, false}},
+    };
+    assert(net.addStation(dep).success);
+    assert(net.addStation(makeSt("st_B", "乙站", 5)).success);
+
+    // Run times: A->SB = 120s, SB->D = 180s, D->B = 300s (total 600s)
+    assert(net.addSection(makeSec("s_a_sb", RailwayNetwork::kDefaultNetId, "st_A", "sb_1",
+                                  SectionDirection::Bidirectional, 120)).success);
+    assert(net.addSection(makeSec("s_sb_d", RailwayNetwork::kDefaultNetId, "sb_1", "dep_1",
+                                  SectionDirection::Bidirectional, 180)).success);
+    assert(net.addSection(makeSec("s_sb_d_alt", "net_alt", "sb_1", "dep_1",
+                                  SectionDirection::Bidirectional, 180)).success);
+    assert(net.addSection(makeSec("s_d_b", RailwayNetwork::kDefaultNetId, "dep_1", "st_B",
+                                  SectionDirection::Bidirectional, 300)).success);
+
+    dep.yard.attachments = {{"s_sb_d", "L0", StationThroatSide::Left, 0},
+                            {"s_d_b", "L0", StationThroatSide::Right, 0}};
+    dep.yard.links = {
+        {"s_sb_d", "T_store", StationThroatSide::Left},
+        {"s_d_b", "T_store", StationThroatSide::Right},
+        {"s_sb_d", "T_pass", StationThroatSide::Left},
+        {"s_d_b", "T_pass", StationThroatSide::Right},
+    };
+    assert(net.updateStation(dep).success);
+
+    Line line;
+    line.id = "L_dep";
+    line.name = "含库干线";
+    line.stationIds = {"st_A", "sb_1", "dep_1", "st_B"};
+    line.sectionIds = {"s_a_sb", "s_sb_d", "s_d_b"};
+    assert(net.addLine(line).success);
+
+    auto axisRes = DiagramService::buildAxisFromLine(net, "L_dep");
+    assert(axisRes.success);
+    const DiagramAxis& axis = axisRes.value;
+
+    auto near = [](double a, double b) { return std::abs(a - b) < 1e-6; };
+
+    // 1. All 4 combinations of (showSignalBoxes, showDepots) in equal-spacing & proportional modes
+    // 1a. (true, true)
+    {
+        DiagramRenderOptions eqOpts;
+        eqOpts.proportionalY = false;
+        eqOpts.showSignalBoxes = true;
+        eqOpts.showDepots = true;
+        auto dEq = DiagramService::buildDisplayData(doc, axis, eqOpts);
+        assert(dEq.stationRows.size() == 4);
+        assert(!dEq.stationRows[0].isSignalBox && !dEq.stationRows[0].isDepot);
+        assert(dEq.stationRows[1].isSignalBox && !dEq.stationRows[1].isDepot);
+        assert(!dEq.stationRows[2].isSignalBox && dEq.stationRows[2].isDepot);
+        assert(near(dEq.stationRows[0].yNormalized, 0.0));
+        assert(near(dEq.stationRows[1].yNormalized, 1.0 / 3.0));
+        assert(near(dEq.stationRows[2].yNormalized, 2.0 / 3.0));
+        assert(near(dEq.stationRows[3].yNormalized, 1.0));
+    }
+    // 1b. (false, true): visible = {0, 2, 3} -> y = {0, 0.2, 0.5, 1.0}
+    {
+        DiagramRenderOptions opts;
+        opts.proportionalY = false;
+        opts.showSignalBoxes = false;
+        opts.showDepots = true;
+        auto d = DiagramService::buildDisplayData(doc, axis, opts);
+        assert(d.stationRows.size() == 4);
+        assert(near(d.stationRows[0].yNormalized, 0.0));
+        assert(near(d.stationRows[1].yNormalized, 0.5 * (120.0 / 300.0)));
+        assert(near(d.stationRows[2].yNormalized, 0.5));
+        assert(near(d.stationRows[3].yNormalized, 1.0));
+        assert(d.stationRows[0].nextHopHasParallelNets);
+        assert(d.stationRows[0].nextHopSectionId == "s_sb_d");
+    }
+    // 1c. (true, false): visible = {0, 1, 3} -> y = {0, 0.5, 0.5 + 0.5*(180/480), 1.0}
+    {
+        DiagramRenderOptions opts;
+        opts.proportionalY = false;
+        opts.showSignalBoxes = true;
+        opts.showDepots = false;
+        auto d = DiagramService::buildDisplayData(doc, axis, opts);
+        assert(d.stationRows.size() == 4);
+        assert(near(d.stationRows[0].yNormalized, 0.0));
+        assert(near(d.stationRows[1].yNormalized, 0.5));
+        assert(near(d.stationRows[2].yNormalized, 0.5 + 0.5 * (180.0 / 480.0)));
+        assert(near(d.stationRows[3].yNormalized, 1.0));
+    }
+    // 1d. (false, false): consecutive hidden SB + Depot -> visible = {0, 3} -> interpolated across 600s
+    {
+        DiagramRenderOptions opts;
+        opts.proportionalY = false;
+        opts.showSignalBoxes = false;
+        opts.showDepots = false;
+        auto d = DiagramService::buildDisplayData(doc, axis, opts);
+        assert(d.stationRows.size() == 4);
+        assert(near(d.stationRows[0].yNormalized, 0.0));
+        assert(near(d.stationRows[1].yNormalized, 120.0 / 600.0));
+        assert(near(d.stationRows[2].yNormalized, 300.0 / 600.0));
+        assert(near(d.stationRows[3].yNormalized, 1.0));
+        assert(d.stationRows[0].nextHopHasParallelNets);
+        assert(d.stationRows[0].nextHopSectionId == "s_sb_d");
+
+        opts.proportionalY = true;
+        auto dProp = DiagramService::buildDisplayData(doc, axis, opts);
+        assert(near(dProp.stationRows[1].yNormalized, 120.0 / 600.0));
+        assert(near(dProp.stationRows[2].yNormalized, 300.0 / 600.0));
+    }
+
+    // 2. Schedule plan & stop presets: never auto-stop intermediate Depot, keep explicit operational Stop + trackId
+    TrainType tt;
+    tt.id = "tt_local";
+    tt.name = "各停";
+    tt.diaName = "各";
+    tt.defaultStopLevel = 0;
+    doc.trainTypes[tt.id] = tt;
+
+    Train tr;
+    tr.id = "tr_plan";
+    tr.trainNumber = "K88";
+    tr.trainTypeId = "tt_local";
+    tr.route.occurrences = {{"o0", "st_A"}, {"o1", "sb_1"}, {"o2", "dep_1"}, {"o3", "st_B"}};
+    tr.route.sectionIds = {"s_a_sb", "s_sb_d", "s_d_b"};
+    tr.route.directions.assign(3, TraversalDirection::StartToEnd);
+
+    // Empty schedule -> default plan sets intermediate Depot to Pass
+    auto plan = DiagramService::buildDefaultSchedulePlan(doc, tr);
+    assert(plan.stationRules[0].stopType == StopType::Stop);
+    assert(plan.stationRules[1].stopType == StopType::Pass);
+    assert(plan.stationRules[2].stopType == StopType::Pass);
+    assert(plan.stationRules[3].stopType == StopType::Stop);
+
+    // Apply all-stop (0) and level-based (1/2) presets -> intermediate Depot stays Pass!
+    for (int preset : {0, 1, 2, 3}) {
+        DiagramService::applyStopPresetToPlan(doc, plan, preset, 0);
+        assert(plan.stationRules[2].stopType == StopType::Pass);
+    }
+
+    // User explicitly sets operational Stop + trackId on intermediate Depot -> preserved!
+    tr.schedule.id = "sc_plan";
+    tr.schedule.records = {
+        {"o0", "st_A", {}, ServiceTime(28800), StopType::Stop, ""},
+        {"o1", "sb_1", {}, ServiceTime(28920), StopType::Pass, ""},
+        {"o2", "dep_1", ServiceTime(29100), ServiceTime(29220), StopType::Stop, "1", "T_store"},
+        {"o3", "st_B", ServiceTime(29520), {}, StopType::Stop, ""},
+    };
+    auto explicitPlan = DiagramService::buildDefaultSchedulePlan(doc, tr);
+    assert(explicitPlan.stationRules[2].stopType == StopType::Stop);
+    assert(explicitPlan.stationRules[2].trackId == std::optional<StationTrackID>("T_store"));
+    auto genRes = DiagramService::generateScheduleFromPlan(doc, tr, explicitPlan);
+    assert(genRes.success);
+    assert(genRes.value.records[2].stopType == StopType::Stop);
+    assert(genRes.value.records[2].trackId == std::optional<StationTrackID>("T_store"));
+}
+
 }  // namespace
 
 int main() {
+    testDepotVisibilityMatrixAndSchedulePlanPreset();
     testRelatedTrains();
     testConflictLevels();
     testAxisModesAndOppositeTrackRule();

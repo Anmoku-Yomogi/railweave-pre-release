@@ -237,6 +237,43 @@ bool tryReadTypedObjectId(const uint8_t* raw,
     return true;
 }
 
+void parseTrackSignalsFromPayload(const uint8_t* raw, std::size_t size,
+                                  std::vector<NimbyRawTrackSignal>& out) {
+    constexpr std::size_t recordSize = 41;
+    std::unordered_set<uint64_t> seen;
+    out.clear();
+    for (std::size_t i = 0; size - i >= recordSize;) {
+        const auto* anchor = static_cast<const uint8_t*>(
+            std::memchr(raw + i + 7, 0x08, size - (i + 7)));
+        if (!anchor) break;
+        const auto start = static_cast<std::size_t>(anchor - raw) - 7;
+        if (size - start < recordSize) break;
+        i = start + 1;
+
+        NimbyRawTrackSignal signal;
+        std::size_t p = 0;
+        if (!tryReadTypedObjectId(raw, size, start, binary::kTypeSignal, signal.signalId, p) ||
+            p != start + 8 || raw[p] > 1 || raw[p + 1] != 0) continue;
+        signal.kind = static_cast<NimbySignalKind>(raw[p + 2] | (raw[p + 3] << 8));
+        if (signal.kind != NimbySignalKind::BlockSignal &&
+            signal.kind != NimbySignalKind::PathSignal &&
+            signal.kind != NimbySignalKind::BlockBalise) continue;
+        if (!tryReadTypedObjectId(raw, size, p + 4, kTypeTrack, signal.trackId, p) ||
+            p != start + 20) continue;
+        signal.t = readF64LE(raw + p);
+        if (!std::isfinite(signal.t) || signal.t < 0.0 || signal.t > 1.0) continue;
+        p += 8;
+        if (raw[p] != 1 && raw[p] != 0xff) continue;
+        signal.direction = raw[p++] == 1 ? 1 : -1;
+        if (raw[p] != 1 && raw[p] != 0xff) continue;
+        if (seen.insert(signal.signalId).second) out.push_back(signal);
+        i = start + recordSize;
+    }
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+        return a.signalId < b.signalId;
+    });
+}
+
 void parseTrackNodesFromPayload(const uint8_t* raw,
                                 std::size_t size,
                                 std::vector<NimbyRawTrackNode>& outNodes,
@@ -813,11 +850,6 @@ OperationResult<NimbySaveParseResult> NimbySaveRawParser::parseDecompressedPaylo
         res.stations = parseHeuristicStations(raw, size);
     }
 
-    if (res.stations.empty()) {
-        return OperationResult<NimbySaveParseResult>::fail(
-            "NO_STATIONS_FOUND", "未能从该存档中解析出任何有效车站。");
-    }
-
     std::sort(res.stations.begin(), res.stations.end(),
               [](const NimbyRawStation& a, const NimbyRawStation& b) {
                   const std::string ka = toLowerAscii(a.rawName);
@@ -829,6 +861,11 @@ OperationResult<NimbySaveParseResult> NimbySaveRawParser::parseDecompressedPaylo
     parseTagsFromPayload(raw, size, res.tags);
     parseTrackNodesFromPayload(raw, size, res.trackNodes, res.builtTrackNodeCount,
                                res.plannedTrackNodeCount);
+    parseTrackSignalsFromPayload(raw, size, res.signals);
+    if (res.stations.empty() && res.signals.empty()) {
+        return OperationResult<NimbySaveParseResult>::fail(
+            "NO_STATIONS_FOUND", "未能从该存档中解析出任何有效车站。");
+    }
     NimbySaveTimetableImporter::parseTimetablePayload(raw, size, res.timetables);
     return OperationResult<NimbySaveParseResult>::ok(std::move(res));
 }
@@ -872,6 +909,11 @@ OperationResult<NimbySaveParseResult> NimbySaveRawParser::parseSaveBytes(
     auto parsed = parseDecompressedPayload(decompBytes.data(), decompBytes.size(), releaseStr);
     if (!parsed.success) {
         return parsed;
+    }
+    // 解压片段可以仅含信号，但完整存档仍须提供车站。
+    if (parsed.value.stations.empty()) {
+        return OperationResult<NimbySaveParseResult>::fail(
+            "NO_STATIONS_FOUND", "未能从该存档中解析出任何有效车站。");
     }
     parsed.value.fileSizeBytes = size;
     return parsed;

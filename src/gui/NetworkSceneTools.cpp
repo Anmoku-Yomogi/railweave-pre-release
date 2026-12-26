@@ -325,10 +325,7 @@ bool NetworkScene::undoLastBuildLineSegment() {
         if (!buildingLineSections_.empty()) buildingLineSections_.pop_back();
         if (buildingLineStations_.size() > 1) buildingLineStations_.pop_back();
     }
-    if (previewLinePath_) {
-        previewLinePath_->setPath(buildSectionsPreviewPainterPath(
-            buildingLineSections_, buildingLineStations_));
-    }
+    setLinePreview(buildSectionsPreviewPainterPath(buildingLineSections_, buildingLineStations_), false);
     updateBuildLineHoverPreview(hoveredBuildLineTargetId_ ? &*hoveredBuildLineTargetId_ : nullptr);
     emit buildLineStateChanged();
     return true;
@@ -343,12 +340,37 @@ void NetworkScene::cancelBuildLine() {
     setToolMode(EditorTool::Select);
 }
 
-void NetworkScene::updateBuildLineHoverPreview(const core::StationID* hoverTargetId) {
-    if (previewLineHoverPath_) {
-        removeItem(previewLineHoverPath_);
-        delete previewLineHoverPath_;
-        previewLineHoverPath_ = nullptr;
+void NetworkScene::clearLinePreview(bool hover) {
+    auto*& line = hover ? previewLineHoverPath_ : previewLinePath_;
+    auto*& halo = hover ? previewLineHoverHaloPath_ : previewLineHaloPath_;
+    delete line;
+    delete halo;
+    line = halo = nullptr;
+}
+
+void NetworkScene::setLinePreview(const QPainterPath& path, bool hover) {
+    auto*& line = hover ? previewLineHoverPath_ : previewLinePath_;
+    auto*& halo = hover ? previewLineHoverHaloPath_ : previewLineHaloPath_;
+    if (line) {
+        line->setPath(path);
+        halo->setPath(path);
+        return;
     }
+    QPen glow(hover ? QColor(16, 185, 129, 78) : QColor(37, 99, 235, 72),
+              hover ? 10.5 : 11.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    glow.setCosmetic(true);
+    halo = addPath(path, glow);
+    halo->setZValue(hover ? 5.9 : 5.8);
+    QPen stroke(QColor(hover ? "#059669" : "#2563EB"), hover ? 3.6 : 4.2,
+                Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    stroke.setCosmetic(true);
+    if (hover) stroke.setDashPattern({6, 4});
+    line = addPath(path, stroke);
+    line->setZValue(hover ? 6.2 : 6.0);
+}
+
+void NetworkScene::updateBuildLineHoverPreview(const core::StationID* hoverTargetId) {
+    clearLinePreview(true);
     if (!bridge_ || toolMode_ != EditorTool::BuildLine || buildingLineStations_.empty() ||
         !hoverTargetId || hoverTargetId->empty()) {
         return;
@@ -371,10 +393,7 @@ void NetworkScene::updateBuildLineHoverPreview(const core::StationID* hoverTarge
             return;
         }
         const auto hp = buildSectionsPreviewPainterPath(seg->route.sectionIds, routeStations(*seg));
-        QPen hPen(QColor("#10B981"), 3.5, Qt::DotLine);
-        hPen.setCosmetic(true);
-        previewLineHoverPath_ = addPath(hp, hPen);
-        previewLineHoverPath_->setZValue(6.2);
+        setLinePreview(hp, true);
 
         const auto* stTarget = bridge_->document().railwayNetwork.getStation(*hoverTargetId);
         emit reachabilityHintChanged(
@@ -387,11 +406,7 @@ void NetworkScene::updateBuildLineHoverPreview(const core::StationID* hoverTarge
 }
 
 void NetworkScene::updateExtendLineHoverPreview(const core::StationID* hoverTargetId) {
-    if (previewLineHoverPath_) {
-        removeItem(previewLineHoverPath_);
-        delete previewLineHoverPath_;
-        previewLineHoverPath_ = nullptr;
-    }
+    clearLinePreview(true);
     if (!bridge_ || toolMode_ != EditorTool::ExtendLine || !extendingLineId_ ||
         !hoverTargetId || hoverTargetId->empty()) {
         return;
@@ -416,10 +431,7 @@ void NetworkScene::updateExtendLineHoverPreview(const core::StationID* hoverTarg
 
     const auto hp = buildSectionsPreviewPainterPath(cand->route.route.sectionIds,
                                                     routeStations(cand->route));
-    QPen hPen(QColor("#10B981"), 3.5, Qt::DotLine);
-    hPen.setCosmetic(true);
-    previewLineHoverPath_ = addPath(hp, hPen);
-    previewLineHoverPath_->setZValue(6.2);
+    setLinePreview(hp, true);
 
     emit reachabilityHintChanged(
         QStringLiteral("延长预览（%1）→ %2（新增 %3 区间），左键确认并入，右键或 Esc 退出")
@@ -475,16 +487,8 @@ void NetworkScene::clearTransientPreviews() {
     hoveredBuildLineTargetId_.reset();
     extendingLineId_.reset();
     hoveredExtendLineTargetId_.reset();
-    if (previewLinePath_) {
-        removeItem(previewLinePath_);
-        delete previewLinePath_;
-        previewLinePath_ = nullptr;
-    }
-    if (previewLineHoverPath_) {
-        removeItem(previewLineHoverPath_);
-        delete previewLineHoverPath_;
-        previewLineHoverPath_ = nullptr;
-    }
+    clearLinePreview(false);
+    clearLinePreview(true);
     if (wasBranching) {
         emit branchingStateChanged(false);
     }
@@ -522,11 +526,12 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
 
     if (branchingFromStation_) {
         if (event->button() == Qt::RightButton) {
+            const bool depotMode = isBranchingDepot();
             const bool sbMode = (branchingKind_ == core::StationKind::SignalBox);
             clearTransientPreviews();
             suppressNextContextMenu_ = true;
             emit reachabilityHintChanged(
-                sbMode ? QStringLiteral("已结束新建信号场") : QStringLiteral("已结束新建车站"),
+                depotMode ? tr("已结束新建列车所") : sbMode ? QStringLiteral("已结束新建信号场") : QStringLiteral("已结束新建车站"),
                 false);
             event->accept();
             return;
@@ -679,7 +684,7 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
         }
         const QPointF sp = constrainStationDragPosition(event->scenePos());
 
-        if (toolMode_ != EditorTool::AddStation && toolMode_ != EditorTool::AddSignalBox &&
+        if (toolMode_ != EditorTool::AddStation && toolMode_ != EditorTool::AddSignalBox && toolMode_ != EditorTool::AddDepot &&
             toolMode_ != EditorTool::Pan && toolMode_ != EditorTool::QuickSection &&
             toolMode_ != EditorTool::SlideAlongSection &&
             !hasInteractiveItemAt(event->scenePos())) {
@@ -803,6 +808,12 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
 
         if (toolMode_ == EditorTool::AddSignalBox) {
             createSignalBoxAt(sp, true);
+            event->accept();
+            return;
+        }
+
+        if (toolMode_ == EditorTool::AddDepot) {
+            createDepotAt(sp, true);
             event->accept();
             return;
         }
@@ -943,8 +954,7 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
                 buildingLineStations_.push_back(clickedId);
                 QPainterPath p;
                 p.moveTo(stItem->pos());
-                previewLinePath_ = addPath(p, QPen(QColor("#F59E0B"), 4.0, Qt::DashLine));
-                previewLinePath_->setZValue(6.0);
+                setLinePreview(p, false);
                 emit buildLineStateChanged();
                 event->accept();
                 return;
@@ -1020,10 +1030,7 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
                 buildingLineHopCounts_.push_back(1);
             }
 
-            if (previewLinePath_) {
-                previewLinePath_->setPath(buildSectionsPreviewPainterPath(
-                    buildingLineSections_, buildingLineStations_));
-            }
+            setLinePreview(buildSectionsPreviewPainterPath(buildingLineSections_, buildingLineStations_), false);
             updateBuildLineHoverPreview(nullptr);
             emit buildLineStateChanged();
             event->accept();
@@ -1112,7 +1119,7 @@ void NetworkScene::mouseMoveEvent(QGraphicsSceneMouseEvent* event) {
         const double distPx = std::hypot(sp.x() - origin.x(), sp.y() - origin.y());
         const bool isSbBranch = (branchingKind_ == core::StationKind::SignalBox);
         const QString prefix =
-            isSbBranch ? (branchingContinuous_ ? QStringLiteral("连续引出信号场")
+            isBranchingDepot() ? tr("引出列车所") : isSbBranch ? (branchingContinuous_ ? QStringLiteral("连续引出信号场")
                                                : QStringLiteral("从此站引出新信号场"))
                        : (branchingContinuous_ ? QStringLiteral("连续新建车站")
                                                : QStringLiteral("从此站引出新车站"));
@@ -1395,7 +1402,7 @@ void NetworkScene::keyPressEvent(QKeyEvent* event) {
                 std::vector<core::Station> changed;
                 for (const auto& sid : selSt) {
                     const core::Station* orig = net.getStation(sid);
-                    if (!orig || orig->isSignalBox()) continue;
+                    if (!orig || !orig->isPassengerStation()) continue;
                     const int targetLvl = std::clamp(
                         absLvl.has_value() ? *absLvl : (orig->level + *deltaLvl),
                         core::StationLevelConfig::kMinLevel,
@@ -1494,15 +1501,17 @@ void NetworkScene::startBranchNewStationFrom(const core::StationID& stationId,
     }
 
     const QPointF initialTarget(p.x() + 120.0, p.y());
+    const bool depot = kind == core::StationKind::Depot;
     const bool isSb = (kind == core::StationKind::SignalBox);
-    const QColor lineCol = isSb ? QColor("#0F766E") : QColor("#2563EB");
+    const QColor lineCol = depot ? QColor("#365B78") : isSb ? QColor("#0F766E") : QColor("#2563EB");
     previewLine_ = addLine(QLineF(p, initialTarget), QPen(lineCol, 2.0, Qt::DashLine));
     previewLine_->setZValue(5.0);
 
-    if (isSb) {
+    if (isSb || depot) {
         QPolygonF diamond;
         diamond << QPointF(0.0, -7.0) << QPointF(7.0, 0.0)
                 << QPointF(0.0, 7.0) << QPointF(-7.0, 0.0);
+        if (depot) diamond = QPolygonF(QRectF(-6, -6, 12, 12));
         previewSignalBoxDot_ = addPolygon(diamond, QPen(lineCol, 2.0),
                                           QBrush(QColor(204, 251, 241, 230)));
         previewSignalBoxDot_->setPos(initialTarget);
@@ -1517,7 +1526,7 @@ void NetworkScene::startBranchNewStationFrom(const core::StationID& stationId,
 
     emit branchingStateChanged(true);
     const QString prefix =
-        isSb ? (continuous ? QStringLiteral("连续引出信号场")
+        depot ? tr("引出列车所") : isSb ? (continuous ? QStringLiteral("连续引出信号场")
                            : QStringLiteral("从此站引出新信号场"))
              : (continuous ? QStringLiteral("连续新建车站")
                            : QStringLiteral("从此站引出新车站"));
@@ -1540,9 +1549,10 @@ core::StationID NetworkScene::branchNewStationFrom(const core::StationID& fromSt
     const QPointF sp =
         alreadySnapped ? targetScenePos
                        : snapBranchPositionSmart(fromStationId, targetScenePos, false);
+    const bool depot = kind == core::StationKind::Depot;
     const bool isSb = (kind == core::StationKind::SignalBox);
     const core::StationID newId =
-        bridge_->session().generateId(isSb ? "sb" : "st");
+        bridge_->session().generateId(depot ? "depot" : isSb ? "sb" : "st");
 
     core::SectionNetID netId = activeNetId_;
     const core::SectionNet* chosenNet = net.getSectionNet(netId);
@@ -1559,17 +1569,17 @@ core::StationID NetworkScene::branchNewStationFrom(const core::StationID& fromSt
     }
 
     auto macro = std::make_unique<app::MacroCommand>(
-        isSb ? "从此站引出信号场" : "从此站引出新车站");
+        depot ? "引出列车所" : isSb ? "从此站引出信号场" : "从此站引出新车站");
 
     core::Station st;
     st.id = newId;
     st.kind = kind;
-    if (isSb) {
+    if (isSb || depot) {
         int sbCount = 0;
         for (const auto& [_, existing] : net.stations()) {
-            if (existing.isSignalBox()) ++sbCount;
+            if (existing.kind == kind) ++sbCount;
         }
-        st.name = "信号场 " + std::to_string(sbCount + 1);
+        st.name = std::string(depot ? "列车所 " : "信号场 ") + std::to_string(sbCount + 1);
         st.level = 0;
     } else {
         st.name = "新车站 " + std::to_string(net.stations().size() + 1);
@@ -1641,15 +1651,15 @@ bool NetworkScene::convertStationKind(const core::StationID& stationId,
     const core::Station* st = doc.railwayNetwork.getStation(stationId);
     if (!st || st->kind == targetKind) return false;
 
-    if (targetKind == core::StationKind::Station) {
-        auto cmdRes = app::buildConvertStationKindCommand(
-            doc, stationId, core::StationKind::Station, defaultNewStationLevel_, false);
-        if (!cmdRes.success) return false;
-        return bridge_->execute(std::move(cmdRes.value), false).success;
+    const auto impact = app::inspectStationKindConversionImpact(doc, stationId, targetKind);
+    if (!impact.illegalTransitTrainIds.empty()) {
+        const QString msg = tr("有 %1 趟列车自动穿行此站。转为列车所前，请先配置连通的通过线或调整车次径路。")
+                                .arg(impact.illegalTransitTrainIds.size());
+        if (interactive) QMessageBox::warning(views().isEmpty() ? nullptr : views().first()->window(),
+                                              tr("无法转为列车所"), msg);
+        emit reachabilityHintChanged(msg, true);
+        return false;
     }
-
-    const app::StationDowngradeImpact impact =
-        app::inspectStationDowngradeImpact(doc, stationId);
     if (!impact.endpointTrainIds.empty()) {
         QStringList trainNums;
         const std::size_t limit = std::min<std::size_t>(impact.endpointTrainIds.size(), 6);
@@ -1678,24 +1688,27 @@ bool NetworkScene::convertStationKind(const core::StationID& stationId,
     }
 
     bool convertStops = autoConvertStops;
-    if (!impact.stoppingTrainIds.empty() && !convertStops) {
-        if (!interactive) return false;
-        QWidget* parentWidget = views().isEmpty() ? nullptr : views().first()->window();
-        const auto ans = QMessageBox::question(
-            parentWidget, QStringLiteral("降级为信号场"),
-            QStringLiteral("有 %1 趟列车在该站办理客运/技术停靠（Stop）。\n信号场不允许安排停站，是否将这些车次在此站的记录自动转为「通过 (Pass)」并完成降级？")
-                .arg(impact.stoppingTrainIds.size()),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
-        if (ans != QMessageBox::Yes) return false;
+    if (targetKind == core::StationKind::SignalBox &&
+        (!impact.stoppingTrainIds.empty() || !impact.trackReferenceTrainIds.empty() || st->hasStationYard())) {
+        if (!interactive && !autoConvertStops) return false;
+        if (interactive) {
+            QWidget* parentWidget = views().isEmpty() ? nullptr : views().first()->window();
+            const auto ans = QMessageBox::question(
+                parentWidget, tr("转为信号场"),
+                tr("将清空站内股道及车次股道引用，并将 %1 趟列车的中途停车改为通过。此操作可单步撤销。继续吗？")
+                    .arg(impact.stoppingTrainIds.size()),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (ans != QMessageBox::Yes) return false;
+        }
         convertStops = true;
     }
 
     auto cmdRes = app::buildConvertStationKindCommand(
-        doc, stationId, core::StationKind::SignalBox, 0, convertStops);
+        doc, stationId, targetKind, targetKind == core::StationKind::Station ? defaultNewStationLevel_ : 0, convertStops);
     if (!cmdRes.success) {
         if (interactive) {
             QWidget* parentWidget = views().isEmpty() ? nullptr : views().first()->window();
-            QMessageBox::warning(parentWidget, QStringLiteral("降级失败"),
+            QMessageBox::warning(parentWidget, QStringLiteral("类型转换失败"),
                                  QtSessionBridge::toQString(cmdRes.errorMessage));
         }
         return false;
@@ -1779,11 +1792,11 @@ bool NetworkScene::resolveQuickSectionConflict(const core::StationID& fromId,
     const bool needsDouble = quickSectionType_ == QuickSectionType::DoubleTrack;
     QDialog dlg(views().isEmpty() ? nullptr : views().first()->window());
     dlg.setObjectName("quickSectionNetConflictDialog");
-    dlg.setWindowTitle(QStringLiteral("需要独立平行线网 (SectionNet)"));
+    dlg.setWindowTitle(QStringLiteral("需要独立平行线网"));
     dlg.setMinimumWidth(440);
     auto* form = new QFormLayout(&dlg);
     auto* reason = new QLabel(QStringLiteral("当前线网「%1」在 %2 与 %3 之间无法继续新建%4。"
-        "创建复复线或平行轨道需要使用独立的平行 SectionNet。")
+        "创建复复线或平行轨道需要使用独立的平行线网。")
         .arg(QtSessionBridge::toQString(currentNet.name), QtSessionBridge::toQString(net.getStation(fromId)->name),
              QtSessionBridge::toQString(net.getStation(toId)->name), quickSectionTypeLabel(quickSectionType_)), &dlg);
     reason->setTextFormat(Qt::PlainText);
@@ -1964,8 +1977,7 @@ void NetworkScene::startBuildLineWithStation(const core::StationID& stationId) {
     buildingLineStations_.push_back(stationId);
     QPainterPath p;
     p.moveTo(stationCurrentPos(stationId));
-    previewLinePath_ = addPath(p, QPen(QColor("#F59E0B"), 4.0, Qt::DashLine));
-    previewLinePath_->setZValue(6.0);
+    setLinePreview(p, false);
     emit buildLineStateChanged();
 }
 
@@ -2102,6 +2114,31 @@ core::StationID NetworkScene::createSignalBoxAt(const QPointF& scenePos, bool op
     sb.level = 0;
     auto cmd = std::make_unique<app::CreateStationCommand>(
         std::move(sb), bridge_->activeLayoutId(), core::Point2D{sp.x(), sp.y()});
+    if (bridge_->execute(std::move(cmd), false).success) {
+        selectEntities({newId}, {});
+        if (openInlineRename) {
+            requestInlineRenameStation(newId);
+        }
+        return newId;
+    }
+    return {};
+}
+
+core::StationID NetworkScene::createDepotAt(const QPointF& scenePos, bool openInlineRename) {
+    if (!bridge_) return {};
+    const QPointF sp = constrainStationDragPosition(scenePos);
+    int depotCount = 0;
+    for (const auto& [_, st] : bridge_->document().railwayNetwork.stations()) {
+        if (st.isDepot()) ++depotCount;
+    }
+    const core::StationID newId = bridge_->session().generateId("depot");
+    core::Station depot;
+    depot.id = newId;
+    depot.kind = core::StationKind::Depot;
+    depot.name = "列车所 " + std::to_string(depotCount + 1);
+    depot.level = 0;
+    auto cmd = std::make_unique<app::CreateStationCommand>(
+        std::move(depot), bridge_->activeLayoutId(), core::Point2D{sp.x(), sp.y()});
     if (bridge_->execute(std::move(cmd), false).success) {
         selectEntities({newId}, {});
         if (openInlineRename) {

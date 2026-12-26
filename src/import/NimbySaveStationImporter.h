@@ -3,9 +3,11 @@
 #include "app/Commands.h"
 #include "core/Data.h"
 #include "import/NimbySaveTimetableImporter.h"
+#include "import/NimbyTopoDiaTagRules.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <tuple>
@@ -36,7 +38,7 @@ struct NimbyRawStation {
     double lat = 0.0;
     int platformTrackNodeCount = 0;  ///< NIMBY 站台轨道端点节点数（每条站台轨占 2 个节点）
     int platformCount = 0;           ///< 推算站台股道数 = platformTrackNodeCount / 2
-    int suggestedLevel = -1;         ///< 推算 NetDia 车站等级 = clamp(platformCount - 1, 0, 10)；-1 表示不可用
+    int suggestedLevel = -1;         ///< 推算 TopoDia 车站等级 = clamp(platformCount - 1, 0, 10)；-1 表示不可用
     std::vector<uint64_t> tagIds;    ///< 车站挂载的 NIMBY 标签 ID 列表（去重保序）
 };
 
@@ -59,6 +61,28 @@ struct NimbyRawTrackNode {
     uint16_t platformIndex = 0;   ///< NIMBY 站台编号（由原始 uvarint platIdx / 2 解码）
 };
 
+enum class NimbySignalKind : uint16_t {
+    BlockSignal = 0,
+    PathSignal = 6,
+    BlockBalise = 8,
+};
+
+/// 存档中的 0x8 轨道信号。方向直接对应连接端口，与轨道记录头的 tdir 无关。
+struct NimbyRawTrackSignal {
+    uint64_t signalId = 0;
+    uint64_t trackId = 0;
+    NimbySignalKind kind = NimbySignalKind::BlockSignal;
+    double t = 0.0;
+    int8_t direction = 0;  ///< +1 = connA -> connB，-1 = connB -> connA
+
+    bool isOneWayEnforcing() const {
+        return kind == NimbySignalKind::BlockSignal;
+    }
+};
+
+// GUI 包含本头文件时可能已定义同名 Qt 关键字宏。
+#pragma push_macro("signals")
+#undef signals
 /// `.nimbyrails5` 存档读取摘要与车站/轨道集合。
 struct NimbySaveParseResult {
     std::string saveRelease;
@@ -71,7 +95,11 @@ struct NimbySaveParseResult {
     std::size_t builtTrackNodeCount = 0;
     std::size_t plannedTrackNodeCount = 0;
     NimbyRawTimetableBundle timetables;
+    std::vector<NimbyRawTrackSignal> signals;
+
+    const std::vector<NimbyRawTrackSignal>& trackSignals() const { return signals; }
 };
+#pragma pop_macro("signals")
 
 /// 导入规划参数（控制统一放大倍率、最小车站间距、增量对齐及轨道生成区间策略）。
 struct NimbyStationImportOptions {
@@ -95,7 +123,11 @@ struct NimbyStationImportOptions {
     int maxParallelCorridorPairs = 3;         ///< 单站对最多拆分的平行复线组数（默认 3 组 = 6 线）
     bool autoLayoutLabels = true;
     bool importStationYards = true;
-    bool applyNetDiaTags = true;
+    bool applyTopoDiaTags = true;
+    using StationTagEvaluator = std::function<TopoDiaStationTagResult(
+        const std::vector<NimbyRawTag>&, const std::vector<uint64_t>&,
+        const TopoDiaStationTagResult&)>;
+    StationTagEvaluator customStationTagEvaluator;
 };
 
 /// 按平行复线网细分的禁行进路项。
@@ -122,6 +154,7 @@ struct NimbyPlannedStationYard {
     struct Bypass {
         std::size_t a, b;
         int physicalTrackCount = 1;
+        bool oneWay = false;  ///< 单向时仅允许从 a 到 b
     };
     std::vector<Bypass> bypasses;
 };
@@ -148,7 +181,7 @@ struct NimbyPlannedStation {
     core::StationKind targetKind = core::StationKind::Station;
     bool isDepotCandidate = false;
     bool hasTagLevel = false;
-    std::string netDiaTagSummary;
+    std::string topoDiaTagSummary;
     NimbyPlannedStationYard yard;
 };
 
@@ -161,13 +194,14 @@ struct NimbyPlannedSectionEdge {
     int physicalTrackCount = 0;      ///< Voronoi 边界跨越的物理平行股道数
     double physicalLengthMeters = 0.0;
     std::vector<core::Point2D> waypoints;  ///< 按 stationA -> stationB 排序的场景路径点
-    bool alreadyConnected = false;   ///< 既有 NetDia 路网中两站之间（同网）已存在区间（增量跳过）
+    bool alreadyConnected = false;   ///< 既有 TopoDia 路网中两站之间（同网）已存在区间（增量跳过）
     int corridorBundleIndex = 0;     ///< 平行复线束下标（0=DefaultNet, 1=nimby_net_2, 2=nimby_net_3）
     core::SectionNetID targetNetId;  ///< 目标 SectionNet ID（空则默认 RailwayNetwork::kDefaultNetId）
     uint16_t representativeLevelCode = 0;         ///< 该束代表轨道高程/层编码
     std::vector<uint64_t> corridorTrackNodeIds;   ///< 归属本束走廊的物理轨道节点 TrackID 列表
     std::vector<uint64_t> endpointPlatformTracksA;  ///< A 端关联的站台轨道 TrackID 列表
     std::vector<uint64_t> endpointPlatformTracksB;  ///< B 端关联的站台轨道 TrackID 列表
+    core::SectionDirection inferredDirection = core::SectionDirection::Bidirectional;
 };
 
 /// 轨道节点与站台到平行复线网（SectionNet）的归属索引，供时刻表精准配轨使用。
@@ -273,6 +307,11 @@ struct NimbyImportPlan {
 /// 纯 C++17 NIMBY Rails 存档车站与轨道直读及增量导入器（零 Qt 依赖）。
 class NimbySaveStationImporter {
 public:
+    /// 首次导入和增量同步共用。以实际创建的区间 ID 接入站场咽喉和物理旁路。
+    static void bindStationYard(core::Station& station, const NimbyPlannedStationYard& planned,
+                                const std::vector<std::vector<core::SectionID>>& sectionIds,
+                                core::RailwayNetwork& preview);
+
     /// 自动识别并拆分 `主站名/副站名` 与 `主站名 - 副站名`。
     static std::pair<std::string, std::string> splitStationNameAndAlias(
         const std::string& rawName);
@@ -280,7 +319,7 @@ public:
     /// 判断站名是否为 NIMBY 自动编号/未命名占位名称。
     static bool isPlaceholderStationName(const std::string& name);
 
-    /// 基于 NIMBY ID 生成稳定的 NetDia 车站 ID（例如 "nimby_2000004fc0001"）。
+    /// 基于 NIMBY ID 生成稳定的 TopoDia 车站 ID（例如 "nimby_2000004fc0001"）。
     static core::StationID makeStableStationId(const std::string& nimbyHexId);
 
     /// 动态加载 libzstd 并解压单个 Zstd 帧。
@@ -328,7 +367,8 @@ public:
         const std::vector<NimbyRawTrackNode>& trackNodes,
         const NimbyStationImportOptions& options,
         NimbyImportPlan& plan,
-        const NimbyRawTimetableBundle* timetables = nullptr);
+        const NimbyRawTimetableBundle* timetables = nullptr,
+        const std::vector<NimbyRawTrackSignal>* trackSignals = nullptr);
 
     /// 为选中的增量车站构建单步可撤销 MacroCommand（仅创建车站）。
     static std::unique_ptr<app::MacroCommand> buildImportStationsCommand(

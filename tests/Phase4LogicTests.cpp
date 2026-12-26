@@ -1112,7 +1112,173 @@ static void testTrackQueryAndConflicts() {
     assert(overlaps().empty());
 }
 
+static void testDepotTrackQueryTimetableAndStationQuery() {
+    using Side = StationThroatSide;
+    auto doc = makeSampleDoc();
+    auto& net = doc.railwayNetwork;
+
+    Station depot{"sDepot", "车辆段", "段", 9, "", StationKind::Depot};
+    depot.yard.layers = {{"L0", "存车场", 0, ""}};
+    depot.yard.tracks = {
+        {"T_store", "L0", "1", "存车1", 0, {false, false, true, true}},
+        {"T_pass", "L0", "2", "通过线", 1, {false, true, false, false}},
+    };
+    assert(net.addStation(depot).success);
+
+    // Normal station sB with a storage-only track (canStopPassenger = false)
+    Station stB = *net.getStation("sB");
+    stB.yard.layers = {{"L0", "地面", 0, ""}};
+    stB.yard.tracks = {
+        {"B_pass_stop", "L0", "1", "办客1", 0, {true, false, false, false}},
+        {"B_store", "L0", "2", "存车2", 1, {false, false, true, true}},
+    };
+    assert(net.updateStation(stB).success);
+
+    auto addBi = [&](const std::string& id, const std::string& u, const std::string& v) {
+        Section s;
+        s.id = s.name = id;
+        s.startStationId = u;
+        s.endStationId = v;
+        s.direction = SectionDirection::Bidirectional;
+        s.sectionNetId = RailwayNetwork::kDefaultNetId;
+        assert(net.addSection(s).success);
+    };
+    addBi("s_AD", "sA", "sDepot");
+    addBi("s_DB", "sDepot", "sB");
+    addBi("s_BC", "sB", "sC");
+
+    depot.yard.attachments = {{"s_AD", "L0", Side::Left, 0}, {"s_DB", "L0", Side::Right, 0}};
+    depot.yard.links = {
+        {"s_AD", "T_store", Side::Left}, {"s_DB", "T_store", Side::Right},
+        {"s_AD", "T_pass", Side::Left}, {"s_DB", "T_pass", Side::Right},
+    };
+    assert(net.updateStation(depot).success);
+
+    stB.yard.attachments = {{"s_DB", "L0", Side::Left, 0}, {"s_BC", "L0", Side::Right, 0}};
+    stB.yard.links = {
+        {"s_DB", "B_pass_stop", Side::Left}, {"s_BC", "B_pass_stop", Side::Right},
+        {"s_DB", "B_store", Side::Left}, {"s_BC", "B_store", Side::Right},
+    };
+    assert(net.updateStation(stB).success);
+
+    // 1. StationTrackQuery: Depot allows storage/turnback track on Stop, filters pure pass-through;
+    // Station still rejects non-passenger storage track on Stop.
+    auto depotStopOpts = StationTrackQuery::queryReachableTracks(
+        doc, "sDepot", "s_AD", "s_DB", StopType::Stop, {}, {}, {}, false);
+    assert(depotStopOpts.size() == 1 && depotStopOpts[0].trackId == "T_store" &&
+           depotStopOpts[0].capabilityCompatible);
+
+    auto depotStopAll = StationTrackQuery::queryReachableTracks(
+        doc, "sDepot", "s_AD", "s_DB", StopType::Stop, {}, {}, {}, true);
+    assert(depotStopAll.size() == 2);
+    for (const auto& opt : depotStopAll) {
+        if (opt.trackId == "T_store") assert(opt.capabilityCompatible);
+        if (opt.trackId == "T_pass") assert(!opt.capabilityCompatible);
+    }
+
+    auto stBStopOpts = StationTrackQuery::queryReachableTracks(
+        doc, "sB", "s_DB", "s_BC", StopType::Stop, {}, {}, {}, false);
+    assert(stBStopOpts.size() == 1 && stBStopOpts[0].trackId == "B_pass_stop");
+
+    // 2. initializeSchedule: AllStop & ByStationLevel never auto-stop intermediate Depot,
+    // while allowing endpoint Depot to Stop; switchStopType allows Stop/Pass/None on Depot.
+    TrainRoute midDepotRoute;
+    midDepotRoute.occurrences = {{"o1", "sA"}, {"o2", "sDepot"}, {"o3", "sB"}, {"o4", "sC"}};
+    midDepotRoute.sectionIds = {"s_AD", "s_DB", "s_BC"};
+    midDepotRoute.directions.assign(3, TraversalDirection::StartToEnd);
+
+    const auto allStopSched = TimetableService::initializeSchedule(
+        doc, midDepotRoute, "tt_local", ScheduleInitMode::AllStop, "sc_all");
+    assert(allStopSched.records[0].stopType == StopType::Stop);
+    assert(allStopSched.records[1].stopType == StopType::Pass);
+    assert(allStopSched.records[2].stopType == StopType::Stop);
+    assert(allStopSched.records[3].stopType == StopType::Stop);
+
+    const auto byLevelSched = TimetableService::initializeSchedule(
+        doc, midDepotRoute, "tt_express", ScheduleInitMode::ByStationLevel, "sc_lv");
+    assert(byLevelSched.records[1].stopType == StopType::Pass);
+
+    TrainRoute originDepotRoute;
+    originDepotRoute.occurrences = {{"d1", "sDepot"}, {"d2", "sB"}, {"d3", "sC"}};
+    originDepotRoute.sectionIds = {"s_DB", "s_BC"};
+    originDepotRoute.directions.assign(2, TraversalDirection::StartToEnd);
+    const auto originDepotSched = TimetableService::initializeSchedule(
+        doc, originDepotRoute, "tt_express", ScheduleInitMode::ByStationLevel, "sc_orig");
+    assert(originDepotSched.records[0].stopType == StopType::Stop);
+
+    ScheduleRecord swRec = allStopSched.records[1];
+    assert(TimetableService::switchStopType(net, swRec, StopType::Stop, false, false).success);
+    assert(swRec.stopType == StopType::Stop);
+    assert(TimetableService::switchStopType(net, swRec, StopType::Pass, false, false).success);
+    assert(swRec.stopType == StopType::Pass);
+
+    // 3. validateTrainTimetable: Depot stopping on T_store is valid; on T_pass fails TRACK_CAPABILITY_NO_STOP;
+    // Normal station sB stopping on B_store still fails TRACK_CAPABILITY_NO_STOP.
+    Train tr;
+    tr.id = "T_dep";
+    tr.trainNumber = "DJ10";
+    tr.trainTypeId = "tt_local";
+    tr.route = midDepotRoute;
+    tr.schedule.id = "sc_dep";
+    tr.schedule.records = {
+        {"o1", "sA", {}, ServiceTime(100), StopType::Stop, ""},
+        {"o2", "sDepot", ServiceTime(200), ServiceTime(260), StopType::Stop, "", "T_store"},
+        {"o3", "sB", ServiceTime(360), ServiceTime(420), StopType::Stop, "", "B_pass_stop"},
+        {"o4", "sC", ServiceTime(520), {}, StopType::Stop, ""},
+    };
+    doc.trains[tr.id] = tr;
+
+    auto hasIssue = [&](const Train& t, const std::string& code) {
+        for (const auto& v : TimetableService::validateTrainTimetable(doc, t)) {
+            if (v.errorCode == code) return true;
+        }
+        return false;
+    };
+    assert(!hasIssue(tr, "TRACK_CAPABILITY_NO_STOP"));
+    tr.schedule.records[1].trackId = "T_pass";
+    assert(hasIssue(tr, "TRACK_CAPABILITY_NO_STOP"));
+    tr.schedule.records[1].trackId = "T_store";
+    tr.schedule.records[2].trackId = "B_store";
+    assert(hasIssue(tr, "TRACK_CAPABILITY_NO_STOP"));
+    tr.schedule.records[2].trackId = "B_pass_stop";
+
+    // 4. StationTimetableService: direct query of Depot works; neighbors skip intermediate Depot
+    // but keep endpoint Depot!
+    Train trOut;
+    trOut.id = "T_out";
+    trOut.trainNumber = "DJ12";
+    trOut.trainTypeId = "tt_local";
+    trOut.route = originDepotRoute;
+    trOut.schedule.id = "sc_out";
+    trOut.schedule.records = {
+        {"d1", "sDepot", {}, ServiceTime(600), StopType::Stop, "", "T_store"},
+        {"d2", "sB", ServiceTime(700), ServiceTime(760), StopType::Stop, "", "B_pass_stop"},
+        {"d3", "sC", ServiceTime(860), {}, StopType::Stop, ""},
+    };
+    doc.trains[trOut.id] = trOut;
+
+    const auto depotEntries = StationTimetableService::queryStation(doc, "sDepot");
+    assert(depotEntries.size() == 2);
+
+    const auto stAEntries = StationTimetableService::queryStation(doc, "sA");
+    assert(stAEntries.size() == 1);
+    assert(stAEntries[0].nextStationId == "sB");  // skips intermediate sDepot
+
+    const auto stBEntries = StationTimetableService::queryStation(doc, "sB");
+    assert(stBEntries.size() == 2);
+    for (const auto& e : stBEntries) {
+        if (e.trainId == "T_dep") {
+            assert(e.prevStationId == "sA");      // skips intermediate sDepot
+            assert(e.nextStationId == "sC");
+        } else if (e.trainId == "T_out") {
+            assert(e.prevStationId == "sDepot");  // preserves real origin Depot
+            assert(e.nextStationId == "sC");
+        }
+    }
+}
+
 int main() {
+    testDepotTrackQueryTimetableAndStationQuery();
     testSchedulePreviewConflictDiffAndRuns();
     testTrackQueryAndConflicts();
     testTimeParserAndFormatter();

@@ -260,7 +260,7 @@ void testJsonAndPersistenceRoundTrip() {
     const fs::path tempDir = fs::temp_directory_path() / "railweave_phase1_test";
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
-    const std::string projPath = (tempDir / "demo.ndproj").string();
+    const std::string projPath = (tempDir / "demo.tdproj").string();
 
     // 第一次保存
     assert(ProjectWriter::saveToFile(doc, projPath).success);
@@ -275,6 +275,7 @@ void testJsonAndPersistenceRoundTrip() {
     // 恢复快照机制
     assert(!ProjectWriter::hasRecoverySnapshot(projPath));
     assert(ProjectWriter::saveRecoverySnapshot(doc, projPath).success);
+    assert(std::filesystem::exists(projPath + ".tdrecovery"));
     assert(ProjectWriter::hasRecoverySnapshot(projPath));
     assert(ProjectWriter::removeRecoverySnapshot(projPath).success);
     assert(!ProjectWriter::hasRecoverySnapshot(projPath));
@@ -554,7 +555,7 @@ void testLineReverseSectionsAndStationLockPersistence() {
     const fs::path tempDir = fs::temp_directory_path() / "railweave_phase1_rev_lock_test";
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
-    const std::string projPath = (tempDir / "mix.ndproj").string();
+    const std::string projPath = (tempDir / "mix.tdproj").string();
     assert(ProjectWriter::saveToFile(doc, projPath).success);
     auto loadedRes = ProjectParser::loadFromFile(projPath);
     fs::remove_all(tempDir);
@@ -900,7 +901,172 @@ static void testStationYard() {
     for (const auto& l : cleaned.links) assert(l.sectionId != "R1");
 }
 
+void testDepotCorePersistenceAndValidation() {
+    using Side = StationThroatSide;
+    using namespace railweave::persistence;
+    using namespace railweave::validation;
+
+    // 1. Default capabilities & compatibility helper
+    const auto depotCaps = defaultTrackCapabilitiesForKind(StationKind::Depot);
+    assert(!depotCaps.canStopPassenger && !depotCaps.canPassThrough &&
+           depotCaps.canTurnback && depotCaps.canStoreTrain);
+    const auto stationCaps = defaultTrackCapabilitiesForKind(StationKind::Station);
+    assert(stationCaps.canStopPassenger && !stationCaps.canPassThrough &&
+           !stationCaps.canTurnback && !stationCaps.canStoreTrain);
+
+    assert(isTrackCapabilityCompatibleForStop(StationKind::Depot, depotCaps, StopType::Stop));
+    assert(!isTrackCapabilityCompatibleForStop(StationKind::Depot, {false, true, false, false}, StopType::Stop));
+    assert(isTrackCapabilityCompatibleForStop(StationKind::Depot, {false, true, false, false}, StopType::Pass));
+    assert(!isTrackCapabilityCompatibleForStop(StationKind::Station, depotCaps, StopType::Stop));
+    assert(isTrackCapabilityCompatibleForStop(StationKind::Station, stationCaps, StopType::Stop));
+    assert(!isTrackCapabilityCompatibleForStop(StationKind::SignalBox, stationCaps, StopType::Stop));
+    assert(isTrackCapabilityCompatibleForStop(StationKind::SignalBox, {false, false, false, false}, StopType::None));
+
+    // 2. Round-trip persistence: Depot kind, depotDataJson, and explicit canStopPassenger=false
+    ProjectDocument doc;
+    auto& net = doc.railwayNetwork;
+    Station a{"A", "甲站", "甲", 4, ""};
+    Station b{"B", "乙站", "乙", 4, ""};
+    Station d{"D", "甲车辆段", "段", 0, "", StationKind::Depot};
+    d.depotDataJson = R"({"capacity":12,"fleet":{"emu":true,"tags":["night","maint"]}})";
+    d.yard.layers = {{"L0", "存车场", 0, ""}};
+    d.yard.tracks = {
+        {"T_store", "L0", "1", "存车线1", 0, defaultTrackCapabilitiesForKind(StationKind::Depot)},
+        {"T_pass", "L0", "2", "通过线", 1, {false, true, false, false}},
+        {"T_disc", "L0", "3", "断开通过线", 2, {false, true, false, false}},
+        {"T_both", "L0", "4", "折返通过线", 3, {false, true, true, false}},
+    };
+    assert(net.addStation(a).success);
+    assert(net.addStation(b).success);
+    assert(net.addStation(d).success);
+    assert(net.addSection({"s_ad", "AD", "A", "D", Duration(180), SectionDirection::Bidirectional,
+                           RailwayNetwork::kDefaultNetId, std::nullopt}).success);
+    assert(net.addSection({"s_db", "DB", "D", "B", Duration(180), SectionDirection::Bidirectional,
+                           RailwayNetwork::kDefaultNetId, std::nullopt}).success);
+    assert(net.addSectionNet({"net_alt", "双线网", true, false}).success);
+    assert(net.addSection({"s_ad_f", "AD_F", "A", "D", Duration(180), SectionDirection::ForwardOnly,
+                           "net_alt", std::nullopt}).success);
+    assert(net.addSection({"s_ad_b", "AD_B", "A", "D", Duration(180), SectionDirection::BackwardOnly,
+                           "net_alt", std::nullopt}).success);
+
+    d.yard.attachments = {{"s_ad", "L0", Side::Left, 0}, {"s_db", "L0", Side::Right, 0},
+                          {"s_ad_f", "L0", Side::Left, 1}, {"s_ad_b", "L0", Side::Left, 2}};
+    d.yard.links = {
+        {"s_ad", "T_store", Side::Left}, {"s_db", "T_store", Side::Right},
+        {"s_ad", "T_disc", Side::Left},
+        {"s_ad_f", "T_both", Side::Left}, {"s_ad_b", "T_both", Side::Left},
+        {"s_ad", "T_both", Side::Left},
+    };
+    assert(net.updateStation(d).success);
+
+    const auto ser = ProjectWriter::serializeToString(doc, 2);
+    assert(ser.success);
+    assert(ser.value.find("\"kind\": \"Depot\"") != std::string::npos);
+    assert(ser.value.find("\"depotData\"") != std::string::npos);
+    assert(ser.value.find("\"canStopPassenger\": false") != std::string::npos);
+
+    const auto parsed = ProjectParser::parseFromString(ser.value, false);
+    assert(parsed.success);
+    const Station* rd = parsed.value.document.railwayNetwork.getStation("D");
+    assert(rd && rd->isDepot() && !rd->isSignalBox() && !rd->isPassengerStation());
+    assert(rd->hasStationYard() && rd->hasInterlockingRules());
+    assert(rd->depotDataJson.has_value());
+    assert(rd->yard.tracks[0].capabilities == defaultTrackCapabilitiesForKind(StationKind::Depot));
+    assert(!rd->yard.tracks[0].capabilities.canStopPassenger);
+    assert(rd->yard.tracks[1].capabilities.canPassThrough && !rd->yard.tracks[1].capabilities.canStopPassenger);
+
+    // Re-serialize to confirm depotDataJson is lossless
+    const auto ser2 = ProjectWriter::serializeToString(parsed.value.document, 2);
+    assert(ser2.success && ser2.value == ser.value);
+
+    // Empty depotDataJson omitted from JSON
+    const Station* ra = parsed.value.document.railwayNetwork.getStation("A");
+    assert(ra && ra->isPassengerStation() && !ra->depotDataJson.has_value());
+
+    // Legacy missing kind defaults to Station; unknown kind fails INVALID_STATION_KIND
+    std::string missingKindJson = ser.value;
+    const std::string kindToken = "\"kind\": \"Depot\",";
+    const auto pos = missingKindJson.find(kindToken);
+    assert(pos != std::string::npos);
+    missingKindJson.erase(pos, kindToken.size());
+    const auto parsedLegacy = ProjectParser::parseFromString(missingKindJson, false);
+    assert(parsedLegacy.success);
+    assert(parsedLegacy.value.document.railwayNetwork.getStation("D")->kind == StationKind::Station);
+
+    std::string badKindJson = ser.value;
+    badKindJson.replace(pos, kindToken.size(), "\"kind\": \"Spaceport\",");
+    const auto parsedBad = ProjectParser::parseFromString(badKindJson, false);
+    assert(!parsedBad.success && parsedBad.errorCode == "INVALID_STATION_KIND");
+
+    // 3. Depot transition semantics:
+    // 3a. Storage-only & disconnected pass-through track reject AutoTransit, accept ExplicitPass
+    assert(!net.isNodeTransitionAllowed("D", "s_ad", "s_db", NodeTransitionPurpose::AutoTransit));
+    assert(net.isNodeTransitionAllowed("D", "s_ad", "s_db", NodeTransitionPurpose::ExplicitPass));
+    assert(net.isNodeTransitionAllowed("D", "s_ad", "s_ad", NodeTransitionPurpose::ExplicitTurnback));
+    // Same-neighbor turnback via T_both (canPassThrough + canTurnback) must still be rejected by AutoTransit
+    assert(!net.isNodeTransitionAllowed("D", "s_ad_f", "s_ad_b", NodeTransitionPurpose::AutoTransit));
+    assert(net.isNodeTransitionAllowed("D", "s_ad_f", "s_ad_b", NodeTransitionPurpose::ExplicitTurnback));
+
+    // 3b. Empty Depot (no yard) has hasInterlockingRules() == true, rejects AutoTransit, allows ExplicitPass/Turnback
+    Station dEmpty{"D_EMPTY", "空库", "空", 0, "", StationKind::Depot};
+    assert(dEmpty.hasInterlockingRules());
+    assert(net.addStation(dEmpty).success);
+    assert(net.addSection({"s_ae", "AE", "A", "D_EMPTY", Duration(120), SectionDirection::Bidirectional,
+                           RailwayNetwork::kDefaultNetId, std::nullopt}).success);
+    assert(net.addSection({"s_eb", "EB", "D_EMPTY", "B", Duration(120), SectionDirection::Bidirectional,
+                           RailwayNetwork::kDefaultNetId, std::nullopt}).success);
+    assert(!net.isNodeTransitionAllowed("D_EMPTY", "s_ae", "s_eb", NodeTransitionPurpose::AutoTransit));
+    assert(net.isNodeTransitionAllowed("D_EMPTY", "s_ae", "s_eb", NodeTransitionPurpose::ExplicitPass));
+    assert(net.isNodeTransitionAllowed("D_EMPTY", "s_ae", "s_ae", NodeTransitionPurpose::ExplicitTurnback));
+
+    // 3c. Connected canPassThrough track allows AutoTransit
+    d.yard.links.push_back({"s_ad", "T_pass", Side::Left});
+    d.yard.links.push_back({"s_db", "T_pass", Side::Right});
+    assert(net.updateStation(d).success);
+    assert(net.isNodeTransitionAllowed("D", "s_ad", "s_db", NodeTransitionPurpose::AutoTransit));
+
+    // 4. Validation: unanchored empty depot -> NODE_TRANSITION_FORBIDDEN; anchored -> OK; endpoint + Stop -> OK
+    doc.trainTypes["TT"] = {"TT", "回送", "回", std::nullopt, 0, 0, 1.0, "#334155", LineStyleEnum::Solid};
+    Train tr;
+    tr.id = "T_unanchored";
+    tr.trainNumber = "DJ1";
+    tr.trainTypeId = "TT";
+    tr.route = {{{"o1", "A"}, {"o2", "D_EMPTY"}, {"o3", "B"}},
+                {"s_ae", "s_eb"},
+                {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd},
+                {"o1", "o3"}};
+    tr.schedule = {"sc1", {{"o1", "A", {}, ServiceTime(100), StopType::Stop, ""},
+                           {"o2", "D_EMPTY", {}, ServiceTime(200), StopType::Pass, ""},
+                           {"o3", "B", ServiceTime(300), {}, StopType::Stop, ""}}};
+    doc.trains[tr.id] = tr;
+    auto issues = ProjectValidator::validateStructural(doc);
+    bool hasForbidden = false;
+    for (const auto& it : issues) {
+        if (it.errorCode == "NODE_TRANSITION_FORBIDDEN") hasForbidden = true;
+    }
+    assert(hasForbidden);
+
+    // Anchor D_EMPTY and allow Stop at Depot endpoint
+    doc.trains[tr.id].route.anchorOccurrenceIds = {"o1", "o2", "o3"};
+    doc.trains[tr.id].schedule.records[1] = {"o2", "D_EMPTY", ServiceTime(190), ServiceTime(210), StopType::Stop, ""};
+    Train trOut;
+    trOut.id = "T_out";
+    trOut.trainNumber = "DJ2";
+    trOut.trainTypeId = "TT";
+    trOut.route = {{{"e1", "D_EMPTY"}, {"e2", "B"}}, {"s_eb"}, {TraversalDirection::StartToEnd}, {"e1", "e2"}};
+    trOut.schedule = {"sc2", {{"e1", "D_EMPTY", {}, ServiceTime(100), StopType::Stop, ""},
+                              {"e2", "B", ServiceTime(200), {}, StopType::Stop, ""}}};
+    doc.trains[trOut.id] = trOut;
+    issues = ProjectValidator::validateStructural(doc);
+    for (const auto& it : issues) {
+        assert(it.errorCode != "NODE_TRANSITION_FORBIDDEN");
+        assert(it.errorCode != "SIGNAL_BOX_ENDPOINT_FORBIDDEN");
+        assert(it.errorCode != "SIGNAL_BOX_STOP_FORBIDDEN");
+    }
+}
+
 int main() {
+    testDepotCorePersistenceAndValidation();
     testStationYard();
     testTimeAndLevelConfig();
     testNetworkAndSectionNetRules();

@@ -1219,7 +1219,8 @@ void SchedulingWorkbench::populatePlanTable() {
         const QString stName = st ? QtSessionBridge::toQString(st->name)
                                   : QtSessionBridge::toQString(rule.stationId);
         QString stDisplay = stName;
-        if (isSb) {
+        if (st && st->isDepot()) stDisplay = tr("[库] %1").arg(stName);
+        else if (isSb) {
             stDisplay = QStringLiteral("[信] %1  [信号场]").arg(stName);
         } else if (st) {
             const QString levelName = QtSessionBridge::toQString(

@@ -316,7 +316,7 @@ void RoutePanel::buildUi() {
     netForm->addRow(QStringLiteral("仅限路网:"), allowedNetCombo_);
     cLayout->addLayout(netForm);
 
-    cLayout->addWidget(new QLabel(QStringLiteral("禁用路网 (SectionNet):"), constraintPanel_));
+    cLayout->addWidget(new QLabel(QStringLiteral("禁用线网:"), constraintPanel_));
     forbiddenNetsList_ = new QListWidget(constraintPanel_);
     forbiddenNetsList_->setMaximumHeight(64);
     cLayout->addWidget(forbiddenNetsList_);

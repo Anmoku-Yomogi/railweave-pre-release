@@ -248,9 +248,12 @@ void NimbySaveSyncDialog::rebuildSyncDiffPlan() {
 
     const auto opts = currentOptions();
     const auto ttOpts = currentTimetableOptions();
+    std::unordered_map<core::StationID, bool> stationOverrides;
+    for (auto it = diffStationOverrides_.cbegin(); it != diffStationOverrides_.cend(); ++it)
+        stationOverrides.emplace(QtSessionBridge::fromQString(it.key()), it.value());
     diffPlan_ = import::NimbySaveSyncDiff::buildSyncDiffPlan(
         bridge_->document(), bridge_->activeLayoutId(), parseResult_, opts, ttOpts,
-        QtSessionBridge::fromQString(loadedSavePath_), diffPlan_.numberingOptions);
+        QtSessionBridge::fromQString(loadedSavePath_), diffPlan_.numberingOptions, stationOverrides);
 
     for (auto& sItem : diffPlan_.stationItems) {
         if (sItem.category == import::SyncDiffCategory::Unchanged) {
@@ -404,6 +407,10 @@ void NimbySaveSyncDialog::refreshTable() {
                 statusText = (ps && ps->isUnnamedPlaceholder)
                                  ? QStringLiteral("新增（未命名占位）")
                                  : QStringLiteral("新增");
+                if (ps && !ps->topoDiaTagSummary.empty()) {
+                    statusText += QStringLiteral(" · ") + QtSessionBridge::toQString(ps->topoDiaTagSummary);
+                    if (table_->columnWidth(1) < 230) table_->setColumnWidth(1, 230);
+                }
                 statusColor = QColor("#059669");
                 rowBg = QColor("#F0FDF4");
                 break;
@@ -426,6 +433,7 @@ void NimbySaveSyncDialog::refreshTable() {
                 break;
         }
         auto* statusItem = new QTableWidgetItem(statusText);
+        statusItem->setToolTip(statusText);
         statusItem->setForeground(statusColor);
 
         const bool isRemoved = (sItem.category == import::SyncDiffCategory::RemovedInSave);
@@ -435,7 +443,11 @@ void NimbySaveSyncDialog::refreshTable() {
             QtSessionBridge::toQString(isRemoved ? sItem.oldShortName : sItem.newShortName));
 
         QString levelText;
-        if (isRemoved) {
+        if (ps && ps->targetKind == core::StationKind::Depot) {
+            levelText = QStringLiteral("列车所");
+        } else if (ps && ps->targetKind == core::StationKind::SignalBox) {
+            levelText = QStringLiteral("独立信号场");
+        } else if (isRemoved) {
             levelText = QStringLiteral("Lv.%1").arg(sItem.oldLevel);
         } else if (sItem.category == import::SyncDiffCategory::Modified &&
                    sItem.oldLevel != sItem.newLevel) {
@@ -863,6 +875,11 @@ void NimbySaveSyncDialog::onTableItemChangedImpl(QTableWidgetItem* item) {
     const bool checked = (item->checkState() == Qt::Checked);
     sItem.selected = checked;
     diffStationOverrides_.insert(QtSessionBridge::toQString(sItem.stationId), checked);
+    if (sItem.stationPlanIndex < plan_.items.size() &&
+        !plan_.items[sItem.stationPlanIndex].topoDiaTagSummary.empty()) {
+        rebuildSyncDiffPlan();
+        return;
+    }
     updateSummaryLabels();
 }
 
@@ -918,8 +935,7 @@ void NimbySaveSyncDialog::onSelectAllVisibleNewImpl() {
         sItem.selected = true;
         diffStationOverrides_.insert(QtSessionBridge::toQString(sItem.stationId), true);
     }
-    refreshTable();
-    updateSummaryLabels();
+    rebuildSyncDiffPlan();
 }
 
 void NimbySaveSyncDialog::onUnselectAllVisibleNewImpl() {
@@ -937,8 +953,7 @@ void NimbySaveSyncDialog::onUnselectAllVisibleNewImpl() {
         sItem.selected = false;
         diffStationOverrides_.insert(QtSessionBridge::toQString(sItem.stationId), false);
     }
-    refreshTable();
-    updateSummaryLabels();
+    rebuildSyncDiffPlan();
 }
 
 void NimbySaveSyncDialog::onUnselectDepotsImpl() {
@@ -955,8 +970,7 @@ void NimbySaveSyncDialog::onUnselectDepotsImpl() {
             diffStationOverrides_.insert(QtSessionBridge::toQString(sItem.stationId), false);
         }
     }
-    refreshTable();
-    updateSummaryLabels();
+    rebuildSyncDiffPlan();
 }
 
 void NimbySaveSyncDialog::onTtSelectAllVisibleImpl() {
@@ -1136,7 +1150,8 @@ void NimbySaveSyncDialog::updateSummaryLabels() {
                 .arg(diffPlan_.addedSectionPairCount)
                 .arg(selSplits).arg(diffPlan_.splitProposals.size())
                 .arg(chkImportTrackSections_->isChecked()
-                         ? diffPlan_.stationPlan.plannedSignalBoxCount : 0));
+                         ? diffPlan_.stationPlan.plannedSignalBoxCount : 0)
+                + QStringLiteral(" · ") + yardAndTagSummary());
     }
     if (lblTtScopeSummary_) {
         if (!chkImportTimetables_->isChecked()) {
@@ -1229,11 +1244,14 @@ void NimbySaveSyncDialog::refreshConfirmDiffPage() {
     int addStCnt = 0, modStCnt = 0, delStCnt = 0, skipStCnt = 0;
     for (const auto& s : diffPlan_.stationItems) {
         if (s.category == import::SyncDiffCategory::Added) {
+            const auto& station = diffPlan_.stationPlan.items.at(s.stationPlanIndex);
+            const auto summary = q(station.topoDiaTagSummary);
             if (s.selected) {
                 ++addStCnt;
                 if (addStCnt <= kMaxSyncTreeDetailRows) {
-                    addConfirmTreeRow(addStNode, q(s.newName),
-                                      QStringLiteral("新增 · Lv.%1").arg(s.newLevel),
+                    addConfirmTreeRow(addStNode, station.targetKind == core::StationKind::Depot
+                                          ? QStringLiteral("[库] ") + q(s.newName) : q(s.newName),
+                                      QStringLiteral("新增 · Lv.%1 %2").arg(s.newLevel).arg(summary).trimmed(),
                                       s.newShortName.empty() ? QStringLiteral("新增车站")
                                                              : QStringLiteral("副站名：%1").arg(q(s.newShortName)));
                 }
@@ -1241,7 +1259,7 @@ void NimbySaveSyncDialog::refreshConfirmDiffPage() {
                 ++skipStCnt;
                 if (skipStCnt <= kMaxSyncTreeDetailRows) {
                     addConfirmTreeRow(skipStNode, q(s.newName), QStringLiteral("未勾选新增"),
-                                      QStringLiteral("用户取消勾选"));
+                                      summary.isEmpty() ? QStringLiteral("用户取消勾选") : summary);
                 }
             }
         } else if (s.category == import::SyncDiffCategory::Modified) {
@@ -1296,6 +1314,8 @@ void NimbySaveSyncDialog::refreshConfirmDiffPage() {
             ++skipStCnt;
         }
     }
+    grpAdded->setText(1, yardAndTagSummary());
+    grpAdded->setToolTip(1, yardAndTagSummary());
     if (addStCnt > kMaxSyncTreeDetailRows) {
         addConfirmTreeRow(addStNode, QStringLiteral("... 其余 %1 座新增车站").arg(addStCnt - kMaxSyncTreeDetailRows),
                           QString(), QString());

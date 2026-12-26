@@ -145,7 +145,7 @@ CreateSectionDialog::CreateSectionDialog(const core::RailwayNetwork& net,
     runTimeEdit_ = new QLineEdit(this);
     runTimeEdit_->setPlaceholderText(QStringLiteral("可选，格式 mm:ss，如 05:00"));
 
-    form->addRow(QStringLiteral("所属 SectionNet:"), netCombo_);
+    form->addRow(QStringLiteral("所属线网:"), netCombo_);
     form->addRow(QStringLiteral("区间名称:"), nameEdit_);
     form->addRow(QStringLiteral("基准运行时间:"), runTimeEdit_);
     mainLayout->addLayout(form);

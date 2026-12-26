@@ -96,6 +96,7 @@ private:
     QLabel* stKindBadgeLabel_ = nullptr;
     QLabel* stInterlockingLabel_ = nullptr;
     QPushButton* stEditInterlockingBtn_ = nullptr;
+    QPushButton* stDepotConversionBtn_ = nullptr;
     QPushButton* stConvertKindBtn_ = nullptr;
     QLineEdit* stNameEdit_ = nullptr;
     QLineEdit* stShortEdit_ = nullptr;

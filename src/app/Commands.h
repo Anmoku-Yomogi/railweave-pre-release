@@ -709,7 +709,19 @@ struct StationDowngradeImpact {
 StationDowngradeImpact inspectStationDowngradeImpact(const core::ProjectDocument& doc,
                                                      const core::StationID& stationId);
 
-/// 将信号场升级为普通车站，或在受控前提下将普通车站降级为信号场。
+struct StationKindConversionImpact {
+    std::vector<core::TrainID> endpointTrainIds;       // 以该节点为始发/终到站的车次（转信号场时阻断）
+    std::vector<core::TrainID> stoppingTrainIds;       // 中途停靠该节点的车次（转信号场时可转为通过）
+    std::vector<core::TrainID> illegalTransitTrainIds; // 非锚点穿行且转库后无法通过 AutoTransit 的车次（转库时阻断）
+    std::vector<core::TrainID> trackReferenceTrainIds; // 时刻表引用该节点股道 trackId 的车次（转信号场时清理）
+};
+
+StationKindConversionImpact inspectStationKindConversionImpact(
+    const core::ProjectDocument& doc,
+    const core::StationID& stationId,
+    core::StationKind targetKind);
+
+/// 支持普通车站、独立信号场、列车所三类节点六方向安全互转（一步可撤销）。
 core::OperationResult<std::unique_ptr<MacroCommand>> buildConvertStationKindCommand(
     const core::ProjectDocument& doc,
     const core::StationID& stationId,

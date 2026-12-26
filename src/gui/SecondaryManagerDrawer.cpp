@@ -137,7 +137,7 @@ QString drawerTitleFor(DrawerPage page) {
         case DrawerPage::Stations: return QStringLiteral("车站管理");
         case DrawerPage::Sections: return QStringLiteral("区间管理");
         case DrawerPage::Lines: return QStringLiteral("逻辑线路管理");
-        case DrawerPage::SectionNets: return QStringLiteral("SectionNet 集合");
+        case DrawerPage::SectionNets: return QStringLiteral("平行线网管理");
         case DrawerPage::Layouts: return QStringLiteral("多布局与视图显示");
         case DrawerPage::Validation: return QStringLiteral("分级工程校验");
         case DrawerPage::History: return QStringLiteral("撤销 / 重做历史");
@@ -399,7 +399,7 @@ void SecondaryManagerDrawer::buildSectionNetsPage() {
 
     auto* topRow = new QHBoxLayout();
     topRow->setSpacing(6);
-    auto* addBtn = new QPushButton(QStringLiteral("+ 新建 SectionNet"), page);
+    auto* addBtn = new QPushButton(QStringLiteral("+ 新建平行线网"), page);
     clearNetHighlightBtn_ = new QPushButton(QStringLiteral("取消聚焦"), page);
     clearNetHighlightBtn_->setToolTip(QStringLiteral("清除当前区间网高亮并恢复默认全部显示"));
     clearNetHighlightBtn_->setEnabled(false);
@@ -415,7 +415,7 @@ void SecondaryManagerDrawer::buildSectionNetsPage() {
     connect(addBtn, &QPushButton::clicked, this, [this]() {
         if (!bridge_) return;
         bool ok = false;
-        const QString name = QInputDialog::getText(this, QStringLiteral("新建 SectionNet"),
+        const QString name = QInputDialog::getText(this, QStringLiteral("新建平行线网"),
                                                    QStringLiteral("集合名称:"), QLineEdit::Normal,
                                                    QString(), &ok);
         if (!ok || name.trimmed().isEmpty()) return;
@@ -517,7 +517,7 @@ void SecondaryManagerDrawer::buildLayoutsPage() {
     coloringCombo_ = new QComboBox(styleGroup);
     coloringCombo_->addItem(QStringLiteral("按逻辑线路着色"),
                             static_cast<int>(RenderOptions::ColoringMode::ByLine));
-    coloringCombo_->addItem(QStringLiteral("按 SectionNet 着色"),
+    coloringCombo_->addItem(QStringLiteral("按平行线网着色"),
                             static_cast<int>(RenderOptions::ColoringMode::BySectionNet));
     coloringCombo_->addItem(QStringLiteral("统一样式着色"),
                             static_cast<int>(RenderOptions::ColoringMode::Uniform));
@@ -527,6 +527,9 @@ void SecondaryManagerDrawer::buildLayoutsPage() {
     abbreviateSignalBoxCheck_ =
         new QCheckBox(QStringLiteral("省略信号场名称 (仅显示 [信])"), styleGroup);
     abbreviateSignalBoxCheck_->setChecked(false);
+    abbreviateDepotCheck_ =
+        new QCheckBox(QStringLiteral("省略列车所名称 (仅显示 [库])"), styleGroup);
+    abbreviateDepotCheck_->setChecked(false);
     adaptiveLodCheck_ =
         new QCheckBox(QStringLiteral("自适应缩放显示 (LOD 与标签防重叠)"), styleGroup);
     adaptiveLodCheck_->setChecked(true);
@@ -539,13 +542,14 @@ void SecondaryManagerDrawer::buildLayoutsPage() {
     styleForm->addRow(QStringLiteral("着色:"), coloringCombo_);
     styleForm->addRow(QString(), scaleByLevelCheck_);
     styleForm->addRow(QString(), abbreviateSignalBoxCheck_);
+    styleForm->addRow(QString(), abbreviateDepotCheck_);
     styleForm->addRow(QString(), adaptiveLodCheck_);
     styleForm->addRow(QString(), showGridCheck_);
     styleForm->addRow(QString(), snapGridCheck_);
     styleForm->addRow(QStringLiteral("间距:"), gridSizeSpin_);
     mainLayout->addWidget(styleGroup);
 
-    mainLayout->addWidget(new QLabel(QStringLiteral("SectionNet 视图过滤:"), page));
+    mainLayout->addWidget(new QLabel(QStringLiteral("按平行线网过滤:"), page));
     netFilterList_ = new QListWidget(page);
     netFilterList_->setMaximumHeight(95);
     mainLayout->addWidget(netFilterList_);
@@ -648,6 +652,8 @@ void SecondaryManagerDrawer::buildLayoutsPage() {
     connect(scaleByLevelCheck_, &QCheckBox::toggled, this,
             &SecondaryManagerDrawer::applyRenderOptions);
     connect(abbreviateSignalBoxCheck_, &QCheckBox::toggled, this,
+            &SecondaryManagerDrawer::applyRenderOptions);
+    connect(abbreviateDepotCheck_, &QCheckBox::toggled, this,
             &SecondaryManagerDrawer::applyRenderOptions);
     connect(adaptiveLodCheck_, &QCheckBox::toggled, this,
             &SecondaryManagerDrawer::applyRenderOptions);
@@ -815,14 +821,14 @@ void SecondaryManagerDrawer::refreshStations() {
         const QString nameQ = QtSessionBridge::toQString(st->name);
         const QString shortQ = QtSessionBridge::toQString(st->shortName);
         if (!filter.isEmpty() && !nameQ.toLower().contains(filter) &&
-            !shortQ.toLower().contains(filter)) {
+            !shortQ.toLower().contains(filter) && !(st->isDepot() && tr("[库] 列车所").contains(filter))) {
             continue;
         }
         const QString kindTag = st->isSignalBox() ? QStringLiteral("[信] ") : QString();
         const QString lockTag = st->hasInterlockingRules()
                                     ? QStringLiteral(" [限%1]").arg(st->forbiddenTransitions.size())
                                     : QString();
-        const QString text = st->isSignalBox()
+        const QString text = st->isDepot() ? tr("[库] %1  [列车所]%2").arg(nameQ, lockTag) : st->isSignalBox()
                                  ? QStringLiteral("%1%2  [信号场]%3")
                                        .arg(kindTag, nameQ, lockTag)
                                  : QStringLiteral("%1  [Lv%2 %3]%4")
@@ -1042,7 +1048,7 @@ void SecondaryManagerDrawer::refreshLayouts() {
         for (const auto& [sid, st] : doc.railwayNetwork.stations()) {
             auto it = nl->stationLayouts.find(sid);
             if (it == nl->stationLayouts.end() || !it->second.visible) {
-                const QString tag = st.isSignalBox() ? QStringLiteral("[信号场]") : QStringLiteral("[车站]");
+                const QString tag = st.isDepot() ? tr("[库]") : st.isSignalBox() ? QStringLiteral("[信号场]") : QStringLiteral("[车站]");
                 auto* item = new QListWidgetItem(
                     QStringLiteral("%1 %2").arg(tag, QtSessionBridge::toQString(st.name)),
                     missingEntitiesList_);
@@ -1087,6 +1093,8 @@ void SecondaryManagerDrawer::applyRenderOptions() {
     opts.scaleStationByLevel = scaleByLevelCheck_->isChecked();
     opts.abbreviateSignalBoxNames =
         abbreviateSignalBoxCheck_ && abbreviateSignalBoxCheck_->isChecked();
+    opts.abbreviateDepotNames =
+        abbreviateDepotCheck_ && abbreviateDepotCheck_->isChecked();
     opts.adaptiveLod = !adaptiveLodCheck_ || adaptiveLodCheck_->isChecked();
     opts.hiddenNets.clear();
     for (int i = 0; i < netFilterList_->count(); ++i) {
@@ -1111,6 +1119,10 @@ void SecondaryManagerDrawer::syncRenderOptionsToUi() {
     if (abbreviateSignalBoxCheck_) {
         QSignalBlocker b(abbreviateSignalBoxCheck_);
         abbreviateSignalBoxCheck_->setChecked(opts.abbreviateSignalBoxNames);
+    }
+    if (abbreviateDepotCheck_) {
+        QSignalBlocker b(abbreviateDepotCheck_);
+        abbreviateDepotCheck_->setChecked(opts.abbreviateDepotNames);
     }
     if (scaleByLevelCheck_) {
         QSignalBlocker b(scaleByLevelCheck_);

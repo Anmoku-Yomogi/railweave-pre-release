@@ -202,6 +202,15 @@ struct UndirCsrEdge {
     double weightM = 0.0;
 };
 
+constexpr uint8_t kSigFwd = 1;
+constexpr uint8_t kSigBwd = 2;
+
+SectionDirection sectionDirection(uint8_t mask) {
+    if (mask == kSigFwd) return SectionDirection::ForwardOnly;
+    if (mask == kSigBwd) return SectionDirection::BackwardOnly;
+    return SectionDirection::Bidirectional;
+}
+
 struct TrackCsrGraph {
     std::unordered_map<uint64_t, int> idToFiltered;
     std::vector<int> filteredToOrig;
@@ -211,6 +220,19 @@ struct TrackCsrGraph {
 
     std::vector<int> nodeStation;
     std::vector<bool> isTruePlatform;
+    std::vector<uint8_t> nodeSignalMask;
+
+    // 将节点局部方向换算为沿指定入口行进的正向/反向。
+    uint8_t orientedSignals(int u, int pIn) const {
+        if (nodeSignalMask.empty()) return 0;
+        const auto mask = nodeSignalMask[u];
+        if (pIn == 0) return mask;
+        return ((mask & kSigFwd) << 1) | ((mask & kSigBwd) >> 1);
+    }
+
+    bool nodeAllowsTraversal(int u, int pIn) const {
+        return orientedSignals(u, pIn) != kSigBwd;
+    }
     std::vector<PortRawEdge> rawEdges;
     std::vector<int> undirDeg;
     std::vector<int> portHead;
@@ -1050,6 +1072,7 @@ bool includeParallelThroughTracks(const TrackCsrGraph& g,
                                   const std::vector<NimbyRawTrackNode>& tracks,
                                   const std::vector<JunctionCluster>& clusters,
                                   const Pass2Result& pass,
+                                  bool splitCorridors,
                                   std::vector<int>& owners) {
     const int stationCount = static_cast<int>(g.stationPlatNodes.size());
     std::map<int, std::map<int, int>> neighbors;
@@ -1080,8 +1103,12 @@ bool includeParallelThroughTracks(const TrackCsrGraph& g,
             for (const auto& [b, countB] : legs) {
                 if (a >= b) continue;
                 auto it = pass.crossings.find((static_cast<uint64_t>(a) << 32) | b);
-                if (it == pass.crossings.end() ||
-                    it->second.count + std::min(countA, countB) < 3) continue;
+                if (it == pass.crossings.end()) continue;
+                const bool repairBrokenDouble =
+                    (it->second.count == 1 && countA == 1 && countB == 1);
+                const bool mergeMultiCorridor =
+                    splitCorridors && (it->second.count + std::min(countA, countB) >= 3);
+                if (!repairBrokenDouble && !mergeMultiCorridor) continue;
                 std::set<int> cuts;
                 for (auto index : it->second.rawEdgeIndices) {
                     const auto& e = g.rawEdges[index];
@@ -1239,7 +1266,7 @@ Pass2Result runPass2PruneAndDeriveInterlocking(
         collectCrossings(out.finalDijk.dist, out.finalDijk.owner);
     }
 
-    if (splitCorridors && includeParallelThroughTracks(g, trackNodes, clusters, out, combinedOwner)) {
+    if (includeParallelThroughTracks(g, trackNodes, clusters, out, splitCorridors, combinedOwner)) {
         out.finalDijk = runTwoPortDijkstra(g, combinedOwner);
         collectCrossings(out.finalDijk.dist, out.finalDijk.owner);
     }
@@ -1509,6 +1536,49 @@ struct CorridorDisjointPath {
     double lateralOffsetMeters = 0.0;
     uint64_t tieBreakTrackId = 0;
 };
+
+// 从唯一跨界边向两侧走到第一个分岔或站场。会让线上的出站信号不能决定正线方向。
+SectionDirection singleTrackDirection(const TrackCsrGraph& g, const Pass2Result& pass,
+                                      const PortRawEdge& crossing, int ownerA) {
+    uint8_t mask = 0;
+    auto trace = [&](int u, int boundaryPort) {
+        const bool towardA = pass.cellOwner[u] == ownerA;
+        for (std::size_t step = 0; step < g.fn; ++step) {
+            if (g.isTruePlatform[u] || g.nodeStation[u] >= 0 || pass.combinedOwner[u] >= 0) break;
+            const int inPort = 2 * u + boundaryPort;
+            if (g.portHead[inPort + 1] - g.portHead[inPort] != 1) break;
+            // 单线侧唯一接入时，道岔主干仍是必经段。计入信号后才检查另一侧分岔。
+            const int outward = 1 - boundaryPort;
+            mask |= g.orientedSignals(u, towardA ? outward : boundaryPort);
+            const int outPort = 2 * u + outward;
+            if (g.portHead[outPort + 1] - g.portHead[outPort] != 1) break;
+            const int next = g.portCsr[g.portHead[outPort]].toState;
+            if (pass.cellOwner[next / 2] != pass.cellOwner[u]) break;
+            u = next / 2;
+            boundaryPort = next % 2;
+        }
+    };
+    trace(crossing.u, crossing.pu);
+    trace(crossing.v, crossing.pv);
+    return sectionDirection(mask);
+}
+
+SectionDirection bundleDirection(const TrackCsrGraph& g, const CorridorDisjointPath& path,
+                                 bool swapAB) {
+    uint8_t mask = 0;
+    int previous = path.srcTermNode;
+    for (int u : path.intermediateNodes) {
+        if (!g.isTruePlatform[u] && g.undirDeg[u] <= 2) {
+            for (int i = g.portHead[2*u]; i < g.portHead[2*u + 2]; ++i) {
+                const auto& e = g.portCsr[i];
+                if (e.toState / 2 == previous)
+                    mask |= g.orientedSignals(u, e.fromPortAtU ^ int(swapAB));
+            }
+        }
+        previous = u;
+    }
+    return sectionDirection(mask);
+}
 
 struct CorridorTimetableLookup {
     std::unordered_set<uint64_t> allViaTrackIds;
@@ -2441,8 +2511,12 @@ void planStationYard(int owner, NimbyPlannedStation& station,
             }
             if (left != right)
                 track.endKind = left ? StationTrackEndKind::DeadEndRight : StationTrackEndKind::DeadEndLeft;
-            track.capabilities.canTurnback = true;
-            track.capabilities.canPassThrough = left && right;
+            if (station.targetKind == StationKind::Depot) {
+                track.capabilities = core::defaultTrackCapabilitiesForKind(StationKind::Depot);
+            } else {
+                track.capabilities.canTurnback = true;
+                track.capabilities.canPassThrough = left && right;
+            }
             yard.tracks.push_back(std::move(track));
         }
     }
@@ -2454,30 +2528,67 @@ void planStationYard(int owner, NimbyPlannedStation& station,
         if (it != legs.end())
             for (int s : states) exits[s].insert(it->second);
     }
-    // 每个入口状态只访问一次，分别从两端统计不经站台能到达的独立出口数。
-    std::map<std::pair<std::size_t, std::size_t>, int> bypassExits;
+    // 同一端口可能仅允许到达或出发。并集计算物理条数，正向可达性决定通行方向。
+    struct BypassExits {
+        std::set<int> ports;
+        bool forward = false;
+    };
+    std::map<std::pair<std::size_t, std::size_t>, BypassExits> bypassExits;
     for (const auto& [leg, edgeIndex] : legs) {
         const auto& edge = plan.plannedSections[edgeIndex];
+        // 1. 纯物理道岔连通：收集咽喉可达站台端与物理通过线端口数（不被咽喉交叉渡线对向单向信号截断）。
         std::set<End> ends;
-        std::deque<int> queue;
-        if (auto b = boundary.find(leg); b != boundary.end())
-            queue.assign(b->second.begin(), b->second.end());
-        std::unordered_set<int> visited;
-        while (!queue.empty()) {
-            const int s = queue.front();
-            queue.pop_front();
-            if (!visited.insert(s).second) continue;
-            if (g.isTruePlatform[s/2]) {
-                if (auto it = ports.find(s); it != ports.end()) ends.insert(it->second);
-                continue;
+        {
+            std::deque<int> queue;
+            if (auto b = boundary.find(leg); b != boundary.end())
+                queue.assign(b->second.begin(), b->second.end());
+            std::unordered_set<int> visited;
+            while (!queue.empty()) {
+                const int s = queue.front();
+                queue.pop_front();
+                if (!visited.insert(s).second) continue;
+                if (g.isTruePlatform[s/2]) {
+                    if (auto it = ports.find(s); it != ports.end()) ends.insert(it->second);
+                    continue;
+                }
+                const int out = s ^ 1;
+                if (auto it = exits.find(out); it != exits.end()) {
+                    for (auto other : it->second) {
+                        if (edgeIndex == other) continue;
+                        auto& bypass = bypassExits[{edgeIndex, other}];
+                        bypass.ports.insert(out);
+                        if (g.nodeSignalMask.empty()) bypass.forward = true;
+                    }
+                }
+                for (int i = g.portHead[out]; i < g.portHead[out+1]; ++i) {
+                    const int next = g.portCsr[i].toState;
+                    if (cells[next/2] == owner) queue.push_back(next);
+                }
             }
-            const int out = s ^ 1;
-            if (auto it = exits.find(out); it != exits.end())
-                for (auto other : it->second)
-                    if (edgeIndex != other) ++bypassExits[{edgeIndex, other}];
-            for (int i = g.portHead[out]; i < g.portHead[out+1]; ++i) {
-                const int next = g.portCsr[i].toState;
-                if (cells[next/2] == owner) queue.push_back(next);
+        }
+        // 2. 正向信号检查：判定无站台物理通过线在该方向上是否受信号放行。
+        if (!g.nodeSignalMask.empty()) {
+            std::deque<int> queue;
+            if (auto b = boundary.find(leg); b != boundary.end())
+                queue.assign(b->second.begin(), b->second.end());
+            std::unordered_set<int> visited;
+            while (!queue.empty()) {
+                const int s = queue.front();
+                queue.pop_front();
+                if (!visited.insert(s).second) continue;
+                if (g.isTruePlatform[s/2]) continue;
+                if (!g.nodeAllowsTraversal(s / 2, s % 2)) continue;
+                const int out = s ^ 1;
+                if (auto it = exits.find(out); it != exits.end()) {
+                    for (auto other : it->second) {
+                        if (edgeIndex == other) continue;
+                        bypassExits[{edgeIndex, other}].forward = true;
+                    }
+                }
+                for (int i = g.portHead[out]; i < g.portHead[out+1]; ++i) {
+                    const int next = g.portCsr[i].toState;
+                    if (cells[next/2] == owner) queue.push_back(next);
+                }
             }
         }
 
@@ -2512,20 +2623,24 @@ void planStationYard(int owner, NimbyPlannedStation& station,
         throat.side = votes < 0 ? YardSide::Left : YardSide::Right;
         for (const auto& [idx, side] : ends) {
             const auto& track = yard.tracks[idx];
-            if (side == throat.side)
+            if (side == throat.side) {
                 throat.trackIds.push_back(track.id);
-            else
+            } else {
                 throat.oppositeTrackIds.push_back(track.id);
+            }
         }
     }
-    for (const auto& [pair, count] : bypassExits) {
+    for (const auto& [pair, exitsAB] : bypassExits) {
         const auto [a, b] = pair;
-        if (a >= b) continue;
+        if (!exitsAB.forward) continue;
         const auto reverse = bypassExits.find({b, a});
-        const int tracks = std::min({count, reverse == bypassExits.end() ? 1 : reverse->second,
+        const bool both = reverse != bypassExits.end() && reverse->second.forward;
+        if (both && a >= b) continue;
+        const int tracks = std::min({static_cast<int>(exitsAB.ports.size()),
+                                     reverse == bypassExits.end() ? 1 : static_cast<int>(reverse->second.ports.size()),
                                      plan.plannedSections[a].physicalTrackCount,
                                      plan.plannedSections[b].physicalTrackCount});
-        yard.bypasses.push_back({a, b, tracks});
+        yard.bypasses.push_back({a, b, tracks, !both});
     }
 }
 
@@ -2581,7 +2696,6 @@ void buildPlannedSectionEdgesAndInterlocking(
 
     // 记录每条跨越边界的原始物理边所属的目标平行网，供阶段 5b 信号场按束推导禁行进路
     std::vector<SectionNetID> rawEdgeBundleNet(g.rawEdges.size());
-    std::unordered_map<int, std::unordered_map<int, std::vector<SectionNetID>>> ownerLegNets;
 
     std::vector<int> visitStamp(g.fn, 0);
     std::vector<int> localIdxOf(g.fn, -1);
@@ -2767,6 +2881,10 @@ void buildPlannedSectionEdgesAndInterlocking(
                 edge.physicalTrackCount = cross.count;
             }
             edge.physicalLengthMeters = cross.bestDistM;
+            if (cross.count == 1 && !g.nodeSignalMask.empty()) {
+                edge.inferredDirection = singleTrackDirection(
+                    g, pass2, g.rawEdges[cross.rawEdgeIndices.front()], ownerA);
+            }
             if (!disjointPaths.empty()) {
                 edge.representativeLevelCode = disjointPaths.front().representativeLevelCode;
                 std::unordered_set<uint64_t> seenCorridorTids;
@@ -2819,8 +2937,6 @@ void buildPlannedSectionEdgesAndInterlocking(
             for (std::size_t reIdx : cross.rawEdgeIndices) {
                 rawEdgeBundleNet[reIdx] = edge.targetNetId;
             }
-            ownerLegNets[cross.pairA][cross.pairB].push_back(edge.targetNetId);
-            ownerLegNets[cross.pairB][cross.pairA].push_back(edge.targetNetId);
             plan.corridorIndex.stationPairNets[pairIndexKey].push_back(edge.targetNetId);
             for (uint64_t tid : edge.corridorTrackNodeIds) {
                 plan.corridorIndex.trackIdToNetId[tid] = edge.targetNetId;
@@ -2882,6 +2998,9 @@ void buildPlannedSectionEdgesAndInterlocking(
             edge.corridorBundleIndex = candidate.netOrder[bIdx];
             edge.targetNetId = netId;
             edge.physicalTrackCount = pathEnd - pathStart;
+            if (edge.physicalTrackCount == 1 && !g.nodeSignalMask.empty()) {
+                edge.inferredDirection = bundleDirection(g, disjointPaths[pathStart], swapAB);
+            }
 
             double minLenM = kInf;
             int repPathIdx = pathStart;
@@ -2980,8 +3099,6 @@ void buildPlannedSectionEdgesAndInterlocking(
                 }
             }
 
-            ownerLegNets[cross.pairA][cross.pairB].push_back(edge.targetNetId);
-            ownerLegNets[cross.pairB][cross.pairA].push_back(edge.targetNetId);
             pairNets[edge.corridorBundleIndex] = edge.targetNetId;
             for (uint64_t tid : edge.corridorTrackNodeIds) {
                 plan.corridorIndex.trackIdToNetId[tid] = edge.targetNetId;
@@ -3078,41 +3195,49 @@ void buildPlannedSectionEdgesAndInterlocking(
             nodeNetBoundaryEntries[ov][{ou, netId}].push_back(re.v * 2 + re.pv);
         }
 
+        using Leg = std::pair<int, SectionNetID>;
+        std::unordered_map<StationID, int> owners;
+        for (std::size_t i = 0; i < nStations; ++i)
+            owners[activeEntities[i].targetId] = static_cast<int>(i);
+        for (const auto& sb : pass2.rawSbList)
+            owners[activeEntities[sb.entityIdx].targetId] = sb.sbOwner;
+        std::unordered_map<int, std::map<Leg, std::size_t>> edgeByLeg;
+        for (std::size_t i = 0; i < plan.plannedSections.size(); ++i) {
+            const auto& edge = plan.plannedSections[i];
+            const auto a = owners.at(edge.stationAId), b = owners.at(edge.stationBId);
+            edgeByLeg[a][{b, edge.targetNetId}] = i;
+            edgeByLeg[b][{a, edge.targetNetId}] = i;
+        }
+
         auto infer = [&](int owner, const auto& legs, auto& node) {
             const bool ordinary = owner < static_cast<int>(nStations);
-            std::vector<std::pair<int, SectionNetID>> netLegs;
+            std::vector<Leg> netLegs;
             std::unordered_set<int> validLegSet(legs.begin(), legs.end());
-            auto legNetIt = ownerLegNets.find(owner);
-            if (legNetIt != ownerLegNets.end()) {
-                for (int leg : legs) {
-                    auto lnIt = legNetIt->second.find(leg);
-                    if (lnIt != legNetIt->second.end()) {
-                        std::vector<SectionNetID> nets = lnIt->second;
-                        std::sort(nets.begin(), nets.end());
-                        nets.erase(std::unique(nets.begin(), nets.end()), nets.end());
-                        for (const auto& nid : nets) {
-                            netLegs.emplace_back(leg, nid);
-                        }
-                    } else {
-                        netLegs.emplace_back(leg, defaultTargetNetId);
-                    }
-                }
-            }
-
             std::set<std::tuple<int, SectionNetID, int, SectionNetID>> allowedFine;
             std::unordered_set<uint64_t> allowedCoarse;
-
-            const auto entries = nodeNetBoundaryEntries.find(owner);
-            std::unordered_set<int> physicalLegs;
-            for (const auto& [legA, netA] : netLegs) {
-                if (entries == nodeNetBoundaryEntries.end()) continue;
-                auto startIt = entries->second.find({legA, netA});
-                if (startIt == entries->second.end() || startIt->second.empty()) continue;
-                physicalLegs.insert(legA);
-
+            std::set<Leg> canEnter, canLeave;
+            std::set<int> enteringNeighbors, leavingNeighbors;
+            for (const auto& [leg, index] : edgeByLeg[owner]) {
+                if (!validLegSet.count(leg.first)) continue;
+                netLegs.push_back(leg);
+                const auto& edge = plan.plannedSections[index];
+                const bool atA = owners.at(edge.stationAId) == owner;
+                if (edge.inferredDirection != (atA ? SectionDirection::ForwardOnly
+                                                   : SectionDirection::BackwardOnly)) {
+                    canEnter.insert(leg);
+                    enteringNeighbors.insert(leg.first);
+                }
+                if (edge.inferredDirection != (atA ? SectionDirection::BackwardOnly
+                                                   : SectionDirection::ForwardOnly)) {
+                    canLeave.insert(leg);
+                    leavingNeighbors.insert(leg.first);
+                }
+            }
+            auto findExits = [&](int legA, const std::vector<int>& starts, bool respectSignals) {
+                std::set<Leg> exits;
                 std::unordered_set<int> visitedStates;
                 std::deque<int> bfsQ;
-                for (int stState : startIt->second) {
+                for (int stState : starts) {
                     if (visitedStates.insert(stState).second) {
                         bfsQ.push_back(stState);
                     }
@@ -3122,6 +3247,7 @@ void buildPlannedSectionEdgesAndInterlocking(
                     bfsQ.pop_front();
                     const int u = curState / 2;
                     const int pIn = curState % 2;
+                    if (respectSignals && !g.nodeAllowsTraversal(u, pIn)) continue;
                     const int sOut = u * 2 + (1 - pIn);
                     const int eStart = g.portHead[static_cast<std::size_t>(sOut)];
                     const int eEnd = g.portHead[static_cast<std::size_t>(sOut) + 1];
@@ -3142,13 +3268,31 @@ void buildPlannedSectionEdgesAndInterlocking(
                                 cIt != crossingEdgeNetMap.end()) {
                                 netB = cIt->second;
                             }
-                            allowedFine.emplace(legA, netA, vCellOwner, netB);
-                            const uint64_t pk =
-                                (static_cast<uint64_t>(static_cast<uint32_t>(legA)) << 32) |
-                                static_cast<uint64_t>(static_cast<uint32_t>(vCellOwner));
-                            allowedCoarse.insert(pk);
+                            if (canLeave.count({vCellOwner, netB}))
+                                exits.emplace(vCellOwner, netB);
                         }
                     }
+                }
+                return exits;
+            };
+
+            const auto entries = nodeNetBoundaryEntries.find(owner);
+            std::unordered_set<int> physicalLegs;
+            for (const auto& [legA, netA] : netLegs) {
+                if (entries == nodeNetBoundaryEntries.end()) continue;
+                auto startIt = entries->second.find({legA, netA});
+                if (startIt == entries->second.end() || startIt->second.empty()) continue;
+                physicalLegs.insert(legA);
+                if (!canEnter.count({legA, netA})) continue;
+                // 普通站按道岔物理连通推导进路，区间方向仍由 canEnter / canLeave 限制。
+                auto exits = findExits(legA, startIt->second, !ordinary);
+                // 蓝图或不完整信号可能封死整个入口。仅该入口回退，区间本身仍限向。
+                if (!ordinary && exits.empty() && !g.nodeSignalMask.empty())
+                    exits = findExits(legA, startIt->second, false);
+                for (const auto& [legB, netB] : exits) {
+                    allowedFine.emplace(legA, netA, legB, netB);
+                    allowedCoarse.insert((static_cast<uint64_t>(legA) << 32) |
+                                         static_cast<uint32_t>(legB));
                 }
             }
 
@@ -3162,10 +3306,11 @@ void buildPlannedSectionEdgesAndInterlocking(
 
             // 输出粗粒度禁行站对（兼容既有诊断/测试）
             for (int legA : legs) {
+                if (!enteringNeighbors.count(legA)) continue;
                 const int ea = resolveEntityIdx(legA);
                 if (ea < 0) continue;
                 for (int legB : legs) {
-                    if (legA == legB) continue;
+                    if (legA == legB || !leavingNeighbors.count(legB)) continue;
                     if (ordinary && (!physicalLegs.count(legA) || !physicalLegs.count(legB))) continue;
                     const int eb = resolveEntityIdx(legB);
                     if (eb < 0 || ea == eb) continue;
@@ -3182,10 +3327,11 @@ void buildPlannedSectionEdgesAndInterlocking(
 
             // 输出细粒度按平行复线网禁行进路表（供 buildImportCommand 精准写入 SectionTransition）
             for (const auto& [legA, netA] : netLegs) {
+                if (!canEnter.count({legA, netA})) continue;
                 const int ea = resolveEntityIdx(legA);
                 if (ea < 0) continue;
                 for (const auto& [legB, netB] : netLegs) {
-                    if (legA == legB) continue;
+                    if (legA == legB || !canLeave.count({legB, netB})) continue;
                     const int eb = resolveEntityIdx(legB);
                     if (eb < 0 || ea == eb) continue;
                     if (ordinary && (!hasEntry(legA, netA) || !hasEntry(legB, netB))) continue;
@@ -3210,40 +3356,22 @@ void buildPlannedSectionEdgesAndInterlocking(
             }
         }
         for (int owner = 0; owner < static_cast<int>(nStations); ++owner) {
-            auto it = ownerLegNets.find(owner);
-            if (it == ownerLegNets.end()) continue;
+            auto it = edgeByLeg.find(owner);
+            if (it == edgeByLeg.end() || it->second.size() < 3) continue;
             auto station = stationById.find(activeEntities[static_cast<std::size_t>(owner)].targetId);
             if (station == stationById.end()) continue;
             std::vector<int> legs;
-            std::size_t totalNetLegs = 0;
-            for (const auto& [leg, nets] : it->second) {
-                legs.push_back(leg);
-                totalNetLegs += std::set<SectionNetID>(nets.begin(), nets.end()).size();
-            }
-            if (totalNetLegs < 3) continue;
-            std::sort(legs.begin(), legs.end());
+            for (const auto& [leg, index] : it->second)
+                if (legs.empty() || legs.back() != leg.first) legs.push_back(leg.first);
             infer(owner, legs, *station->second);
         }
 
         if (options.importStationYards) {
-            using Leg = std::pair<int, SectionNetID>;
-            std::vector<std::map<Leg, std::size_t>> legs(nStations);
-            std::unordered_map<StationID, int> owners;
-            for (std::size_t i = 0; i < nStations; ++i)
-                owners[activeEntities[i].targetId] = static_cast<int>(i);
-            for (const auto& sb : pass2.rawSbList)
-                owners[activeEntities[sb.entityIdx].targetId] = sb.sbOwner;
-            for (std::size_t i = 0; i < plan.plannedSections.size(); ++i) {
-                const auto& edge = plan.plannedSections[i];
-                const auto a = owners.at(edge.stationAId), b = owners.at(edge.stationBId);
-                if (a < static_cast<int>(nStations)) legs[a][{b, edge.targetNetId}] = i;
-                if (b < static_cast<int>(nStations)) legs[b][{a, edge.targetNetId}] = i;
-            }
             for (std::size_t i = 0; i < nStations; ++i) {
                 auto& station = *stationById.at(activeEntities[i].targetId);
                 if (station.targetKind == StationKind::SignalBox) continue;
                 planStationYard(static_cast<int>(i), station, g, trackNodes, pass2.cellOwner,
-                                nodeNetBoundaryEntries[static_cast<int>(i)], legs[i], plan);
+                                nodeNetBoundaryEntries[static_cast<int>(i)], edgeByLeg[static_cast<int>(i)], plan);
                 if (station.alreadyExists) station.yard = {};
             }
         }
@@ -3327,7 +3455,8 @@ void NimbyTrackVoronoiBuilder::rebuildPlannedSections(
     const std::vector<NimbyRawTrackNode>& trackNodes,
     const NimbyStationImportOptions& options,
     NimbyImportPlan& plan,
-    const NimbyRawTimetableBundle* timetables) {
+    const NimbyRawTimetableBundle* timetables,
+    const std::vector<NimbyRawTrackSignal>* trackSignals) {
     plan.plannedSections.clear();
     plan.plannedNewSectionPairCount = 0;
     plan.plannedNewSectionEntityCount = 0;
@@ -3404,6 +3533,17 @@ void NimbyTrackVoronoiBuilder::rebuildPlannedSections(
     if (!buildTrackCsrAndAbsorbPlatforms(trackNodes, options, nimbyStationToIdx, nStations,
                                          cosScale, graph)) {
         return;
+    }
+
+    if (trackSignals && !trackSignals->empty()) {
+        graph.nodeSignalMask.assign(graph.fn, 0);
+        for (const auto& signal : *trackSignals) {
+            if (!signal.isOneWayEnforcing()) continue;
+            const auto it = graph.idToFiltered.find(signal.trackId);
+            if (it == graph.idToFiltered.end()) continue;
+            if (signal.direction == 1) graph.nodeSignalMask[it->second] |= kSigFwd;
+            if (signal.direction == -1) graph.nodeSignalMask[it->second] |= kSigBwd;
+        }
     }
 
     // 阶段 2：Pass 1 仅从车站出发做 2-Port Dijkstra

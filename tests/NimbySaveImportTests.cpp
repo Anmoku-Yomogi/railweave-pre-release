@@ -3,10 +3,13 @@
 #include "app/TrainCommands.h"
 #include "core/Persistence.h"
 #include "core/Validation.h"
+#include "logic/TimetableService.h"
+#include "import/NimbyBinaryUtils.h"
 #include "import/NimbyRouteRemapper.h"
-#include "import/NimbyNetDiaTagRules.h"
+#include "import/NimbyTopoDiaTagRules.h"
 #include "import/NimbySaveStationImporter.h"
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
+#include "support/import/NimbyCustomTagRules.h"
 #include "support/import/NimbySaveSyncDiff.h"
 #endif
 #include "import/NimbyZstdCodec.h"
@@ -14,6 +17,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -31,21 +35,29 @@ using namespace railweave::validation;
 
 namespace {
 
-void testNetDiaTagRules() {
+void testTopoDiaTagRules() {
     NimbySaveParseResult save;
-    save.tags = {{1, 0, " NetDia "}, {2, 1, "STATION"}, {3, 2, "SignalBox"},
+    save.tags = {{1, 0, " TopoDia "}, {2, 1, "STATION"}, {3, 2, "SignalBox"},
                  {4, 2, "depot"}, {5, 2, "level"}, {6, 5, "7"}, {7, 2, "ignore"},
                  {8, 0, "我的标签"}, {9, 8, "station"}, {10, 9, "signalbox"}, {11, 0, "depot"},
-                 {12, 5, "11"}, {13, 5, "8x"}, {14, 15, "netdia"}, {15, 14, "station"},
+                 {12, 5, "11"}, {13, 5, "8x"}, {14, 15, "topodia"}, {15, 14, "station"},
                  {16, 1, "Train"}, {17, 16, "Type"}, {18, 17, "  JR快车 "}, {19, 5, "0"},
-                 {20, 99, "netdia"}, {21, 8, "netdia"}, {22, 21, "station"}, {23, 22, "depot"}};
-    const auto rules = evaluateStationNetDiaTags(save.tags, {3, 4, 6, 7});
+                 {20, 99, "topodia"}, {21, 8, "topodia"}, {22, 21, "station"}, {23, 22, "depot"}};
+    const auto rules = evaluateStationTopoDiaTags(save.tags, {3, 4, 6, 7});
     assert(rules.asSignalBox && rules.asDepotCandidate && rules.defaultIgnore);
     assert(rules.overrideLevel == 7 && rules.matchedPaths.size() == 4);
-    assert(evaluateStationNetDiaTags(save.tags, {19}).overrideLevel == 0);
-    assert(evaluateStationNetDiaTags(save.tags, {10, 11, 12, 13, 23}).matchedPaths.empty());
-    assert(extractNetDiaTagSegments(save.tags, {10, 11, 14, 15, 20, 23, 999}).empty());
-    assert(evaluateTrainNetDiaTags(save.tags, {18}).overrideTrainTypeName == "JR快车");
+    assert(evaluateStationTopoDiaTags(save.tags, {19}).overrideLevel == 0);
+    assert(evaluateStationTopoDiaTags(save.tags, {10, 11, 12, 13, 23}).matchedPaths.empty());
+    assert(extractTopoDiaTagSegments(save.tags, {10, 11, 14, 15, 20, 23, 999}).empty());
+    assert(evaluateTrainTopoDiaTags(save.tags, {18}).overrideTrainTypeName == "JR快车");
+
+    // 仅替换根标签，原本有效的车站和列车路径均应失效。
+    auto legacyTags = save.tags;
+    legacyTags.front().name = "net" "dia";
+    assert(extractTopoDiaTagSegments(legacyTags, {3, 4, 6, 7, 18}).empty());
+    assert(evaluateStationTopoDiaTags(legacyTags, {3, 4, 6, 7}).matchedPaths.empty());
+    assert(evaluateTrainTopoDiaTags(legacyTags, {18}).matchedPaths.empty());
+
     save.stations = {
         {"0x2000000010001", "信号站", "信号站", "", false, 0, 0, 0, 0, 2, 1, 0, {3, 6}},
         {"0x2000000020001", "列车所", "列车所", "", false, 1000, 0, 0, 0, 2, 1, 0, {4, 7}}
@@ -56,14 +68,115 @@ void testNetDiaTagRules() {
     assert(plan.selectedImportCount == 1 && plan.items[0].targetLevel == 7);
     assert(plan.items[0].targetKind == StationKind::SignalBox);
     assert(plan.items[1].isDepotCandidate && !plan.items[1].selectedForImport);
-    assert(!plan.items[1].netDiaTagSummary.empty());
+    assert(!plan.items[1].topoDiaTagSummary.empty());
     const auto preview = NimbySaveStationImporter::buildEffectiveNetworkPreview(session.document(), lid, plan);
     assert(preview.getStation(plan.items[0].targetStationId)->isSignalBox());
     NimbyStationImportOptions opts;
-    opts.applyNetDiaTags = false;
+    opts.applyTopoDiaTags = false;
     const auto plain = NimbySaveStationImporter::buildImportPlan(session.document(), lid, save, opts);
     assert(plain.selectedImportCount == 2 && plain.items[0].targetKind == StationKind::Station);
+    assert(plain.items[1].targetKind == StationKind::Station);
+    save.stations[0].tagIds = {4, 3, 6};
+    save.stations[1].tagIds = {4};
+    opts.applyTopoDiaTags = true;
+    opts.importTrackSections = false;
+    const auto tagged = NimbySaveStationImporter::buildImportPlan(session.document(), lid, save, opts);
+    const auto& signal = tagged.items.at(0);
+    assert(signal.targetKind == StationKind::SignalBox && !signal.isDepotCandidate);
+    assert(signal.topoDiaTagSummary.find("已忽略互斥的 depot 标签") != std::string::npos);
+    const auto& depot = tagged.items.at(1);
+    assert(depot.targetKind == StationKind::Depot && depot.targetLevel == 0);
+    assert(depot.topoDiaTagSummary == "列车所（存车/折返）");
+    const auto view = NimbySaveStationImporter::buildEffectiveNetworkPreview(
+        session.document(), lid, tagged, opts);
+    assert(view.getStation(depot.targetStationId)->isDepot());
+    assert(session.execute(NimbySaveStationImporter::buildImportStationsCommand(
+        session.document(), lid, tagged, 2), false).success);
+    const auto* created = session.document().railwayNetwork.getStation(depot.targetStationId);
+    assert(created && created->isDepot() && !created->hasStationYard());
 }
+
+#ifdef TOPODIA_SUPPORT_ENABLED
+void testCustomStationTagRules() {
+    using Mode = CustomStationTagMatchMode;
+    using Action = CustomStationTagAction;
+    NimbySaveParseResult save;
+    save.tags = {{1, 0, "topodia"}, {2, 1, "station"}, {3, 2, "depot"}, {4, 2, "signalbox"},
+                 {5, 2, "level"}, {6, 5, "3"}, {7, 0, " My Tags "}, {8, 7, " Hub "},
+                 {9, 7, "车辆段"}, {10, 7, "施工"}, {11, 12, "A"}, {12, 11, "B"},
+                 {13, 99, "Hub"}, {14, 0, "hub"}};
+    const std::vector<CustomStationTagRule> rules{
+        {"off", false, Mode::LeafName, "hub", Action::SetDepot, 0, ""},
+        {"signal", true, Mode::FullPath, " my TAGS \\ hub ", Action::SetSignalBox, 0, "注释\n测试"},
+        {"depot", true, Mode::LeafName, "车辆段", Action::SetDepot, 0, ""},
+        {"level", true, Mode::LeafName, " HUB ", Action::SetLevel, 8, ""},
+        {"other", true, Mode::FullPath, "my tags/hub", Action::SetLevel, 1, ""},
+        {"skip", true, Mode::LeafName, "施工", Action::DefaultIgnore, 0, ""}};
+    const auto paths = extractAllTagSegments(save.tags, {8, 11, 12, 13, 88});
+    assert(paths.size() == 1 && paths[0].size() == 2 && paths[0].back() == "Hub");
+    assert(!matchesCustomStationTagRule(rules[0], paths));
+    assert(matchesCustomStationTagRule(rules[1], paths));
+    assert(matchesCustomStationTagRule(rules[3], paths));
+    assert(matchesCustomStationTagRule(rules[4], paths));
+    assert(!matchesCustomStationTagRule(rules[1], {{"Hub"}}));
+    auto invalidLeaf = rules[1];
+    invalidLeaf.matchMode = Mode::LeafName;
+    assert(!matchesCustomStationTagRule(invalidLeaf, paths));
+    const auto choices = customTagChoices(save.tags, Mode::LeafName);
+    assert(std::count(choices.begin(), choices.end(), "Hub") == 1);
+    assert(std::find(choices.begin(), choices.end(), "hub") == choices.end());
+    const auto json = serializeCustomTagRulesJson(rules);
+    std::vector<CustomStationTagRule> roundTrip;
+    std::string error;
+    assert(parseCustomTagRulesJson(json, roundTrip, &error) && error.empty());
+    assert(serializeCustomTagRulesJson(roundTrip) == json);
+    assert(!parseCustomTagRulesJson("[{}]", roundTrip, &error) && !error.empty());
+    assert(serializeCustomTagRulesJson(roundTrip) == json);
+    const auto builtIn = evaluateStationTopoDiaTags(save.tags, {3, 4, 6});
+    const auto result = evaluateCustomAndBuiltInStationTags(rules, save.tags, {9, 8, 10}, builtIn);
+    assert(result.asSignalBox && !result.asDepotCandidate && result.overrideLevel == 8);
+    assert(result.defaultIgnore && result.summaryText.find("自定义") != std::string::npos);
+    assert(result.summaryText.find("互斥") == std::string::npos);
+    assert(std::find(result.matchedPaths.begin(), result.matchedPaths.end(), "My Tags / Hub")
+           != result.matchedPaths.end());
+    const auto mixed = evaluateCustomAndBuiltInStationTags(rules, save.tags, {9}, builtIn);
+    assert(mixed.asDepotCandidate && !mixed.asSignalBox && mixed.overrideLevel == 3);
+    assert(mixed.summaryText.find("topodia") != std::string::npos);
+    auto high = rules[3];
+    high.targetLevel = 12;
+    assert(evaluateCustomAndBuiltInStationTags({high}, save.tags, {8}, {}).overrideLevel == 10);
+
+    save.stations = {
+        {"0x2000000010001", "甲站", "甲站", "", false, 0, 0, 0, 0, 2, 1, 0, {3, 8}},
+        {"0x2000000020001", "乙站", "乙站", "", false, 1000, 0, 0, 0, 2, 1, 0, {9}},
+        {"0x2000000030001", "丙站", "丙站", "", false, 2000, 0, 0, 0, 2, 1, 0, {10, 14}}};
+    ProjectSession session;
+    const auto lid = session.activeLayoutId();
+    const auto& doc = session.document();
+    NimbyStationImportOptions options;
+    options.customStationTagEvaluator = [&](const auto& tags, const auto& ids, const auto& base) {
+        return evaluateCustomAndBuiltInStationTags(roundTrip, tags, ids, base);
+    };
+    for (bool builtIns : {true, false}) {
+        options.applyTopoDiaTags = builtIns;
+        const auto diff = NimbySaveSyncDiff::buildSyncDiffPlan(doc, lid, save, options);
+        const auto& items = diff.stationPlan.items;
+        assert(diff.stationPlan.selectedImportCount == 2 && diff.stationItems.size() == 3);
+        assert(items[0].targetKind == StationKind::SignalBox && items[0].targetLevel == 8);
+        assert(items[1].targetKind == StationKind::Depot && items[1].targetLevel == 0);
+        assert(!diff.stationItems[2].selected && !items[2].selectedForImport && items[2].targetLevel == 8);
+        const auto manual = NimbySaveSyncDiff::buildSyncDiffPlan(
+            doc, lid, save, options, {}, {}, {}, {{items[2].targetStationId, true}});
+        assert(manual.stationItems[2].selected && manual.stationPlan.selectedImportCount == 3);
+        auto cmd = NimbySaveSyncDiff::buildIncrementalSyncCommand(doc, lid, diff, options);
+        assert(session.execute(std::move(cmd), false).success);
+        assert(doc.railwayNetwork.getStation(items[0].targetStationId)->isSignalBox());
+        assert(doc.railwayNetwork.getStation(items[1].targetStationId)->isDepot());
+        assert(!doc.railwayNetwork.getStation(items[2].targetStationId));
+        assert(session.undo().success && doc.railwayNetwork.stations().empty());
+    }
+}
+#endif
 
 void checkYardTransitions(const RailwayNetwork& net, const Station& st) {
     auto neighbor = [&](const Section& sec) {
@@ -122,6 +235,113 @@ void checkBypassTracks(const RailwayNetwork& net, const Station& st, int pairs, 
     assert(counts[Direction::Bidirectional] == singles);
 }
 
+// 复用三站轨道样本，分别检查有无独立旁路时的停靠与自动穿行。
+void checkDepotImport(NimbySaveParseResult save, bool bypass, uint64_t rawPlatform) {
+    save.tags = {{1, 0, "topodia"}, {2, 1, "station"}, {3, 2, "depot"}};
+    save.stations[1].tagIds = {3};
+    ProjectSession session;
+    const auto lid = session.activeLayoutId();
+    const auto& doc = session.document();
+    const auto plan = NimbySaveStationImporter::buildImportPlan(doc, lid, save);
+    const auto hub = NimbySaveStationImporter::makeStableStationId(save.stations[1].nimbyId);
+    const auto preview = NimbySaveStationImporter::buildEffectiveNetworkPreview(doc, lid, plan);
+    assert(preview.getStation(hub)->isDepot() && preview.getStation(hub)->hasStationYard());
+    NimbyStationImportOptions noYard;
+    noYard.importStationYards = false;
+    const auto bare = NimbySaveStationImporter::buildEffectiveNetworkPreview(doc, lid, plan, noYard);
+    assert(bare.getStation(hub)->isDepot() && !bare.getStation(hub)->hasStationYard());
+    assert(session.execute(NimbySaveStationImporter::buildImportCommand(doc, lid, plan), false).success);
+    const auto& net = doc.railwayNetwork;
+    const auto& depot = *net.getStation(hub);
+    assert(depot.isDepot() && depot.yard == preview.getStation(hub)->yard);
+    bool hasPass = false, transit = false;
+    for (const auto& track : depot.yard.tracks) {
+        const auto& caps = track.capabilities;
+        assert(!caps.canStopPassenger);
+        if (caps.canPassThrough) {
+            assert(!caps.canStoreTrain && !caps.canTurnback);
+            hasPass = true;
+        } else {
+            assert(caps.canStoreTrain && caps.canTurnback);
+        }
+    }
+    const auto& storage = plan.corridorIndex.stationRawTrackToYardTrackId.at(
+        NimbyTrackCorridorIndex::yardTrackKey(hub, rawPlatform));
+    assert(depot.yard.findTrack(storage)->capabilities.canStoreTrain);
+    for (const auto& a : depot.yard.attachments)
+        for (const auto& b : depot.yard.attachments)
+            transit |= net.isNodeTransitionAllowed(hub, a.sectionId, b.sectionId,
+                                                   NodeTransitionPurpose::AutoTransit);
+    assert(hasPass == bypass && transit == bypass);
+
+#ifdef TOPODIA_SUPPORT_ENABLED
+    {
+        auto custom = save;
+        custom.tags = {{3, 0, "我的车辆段"}};
+        NimbyStationImportOptions options;
+        options.applyTopoDiaTags = false;
+        options.customStationTagEvaluator = [](const auto& tags, const auto& ids, const auto& base) {
+            return evaluateCustomAndBuiltInStationTags(
+                {{"a", true, CustomStationTagMatchMode::FullPath, "我的车辆段",
+                  CustomStationTagAction::SetDepot, 0, ""}}, tags, ids, base);
+        };
+        ProjectSession sync;
+        const auto& emptyDoc = sync.document();
+        const auto layout = sync.activeLayoutId();
+        const auto diff = NimbySaveSyncDiff::buildSyncDiffPlan(emptyDoc, layout, custom, options);
+        const auto mapped = NimbySaveStationImporter::buildEffectiveNetworkPreview(
+            emptyDoc, layout, diff.stationPlan, options);
+        assert(mapped.getStation(hub)->isDepot() && mapped.getStation(hub)->yard == depot.yard);
+        auto command = NimbySaveSyncDiff::buildIncrementalSyncCommand(emptyDoc, layout, diff, options);
+        assert(sync.execute(std::move(command), false).success);
+        const auto* synced = emptyDoc.railwayNetwork.getStation(hub);
+        assert(synced && synced->isDepot() && synced->yard == depot.yard);
+        assert(sync.undo().success && emptyDoc.railwayNetwork.stations().empty());
+    }
+#endif
+
+    NimbyRawLineTimetable line;
+    line.name = "列车所测试";
+    line.scheduleId = "0x6000000010001";
+    line.stops = {{save.stations[0].nimbyId, 0, 0, 0},
+                  {save.stations[2].nimbyId, 660, 660, 0}};
+    NimbyTimetableImportOptions opts;
+    opts.createTemplateTrains = false;
+    opts.expandScheduledDispatches = false;
+    auto remap = [&] {
+        save.timetables.lineTimetables = {line};
+        return NimbySaveTimetableImporter::buildTimetablePlan(
+            doc, net, save.timetables, opts, {}, {}, &plan.corridorIndex);
+    };
+    const auto express = remap();
+    assert(express.routableLineCount == (bypass ? 1 : 0));
+    if (bypass) {
+        const auto& pass = express.items.at(0).legs.at(0).baseSchedule.records.at(1);
+        assert(pass.stationId == hub && pass.stopType == StopType::Pass && pass.trackId);
+        assert(depot.yard.findTrack(*pass.trackId)->capabilities.canPassThrough);
+        return;
+    }
+    line.stops.insert(line.stops.begin() + 1, {save.stations[1].nimbyId, 300, 360, rawPlatform});
+    const auto tt = remap();
+    assert(tt.routableLineCount == 1);
+    const auto& leg = tt.items.at(0).legs.at(0);
+    assert(leg.route.anchorOccurrenceIds.size() == 3);
+    assert(leg.baseSchedule.records.at(1).trackId == storage);
+    auto cmd = std::make_unique<MacroCommand>("depot timetable");
+    NimbySaveTimetableImporter::appendImportCommands(doc, tt, opts, *cmd, nullptr, nullptr, nullptr);
+    assert(session.execute(std::move(cmd), false).success && doc.trains.size() == 1);
+    assert(ProjectValidator::validateAll(doc, false).empty());
+    assert(railweave::logic::TimetableService::validateTrainTimetable(
+        doc, doc.trains.begin()->second).empty());
+    const auto allStops = line.stops;
+    for (int start : {0, 1}) {
+        line.stops.assign(allStops.begin() + start, allStops.begin() + start + 2);
+        const auto endpoint = remap();
+        assert(endpoint.routableLineCount == 1);
+        assert(endpoint.items.at(0).legs.at(0).baseSchedule.records.at(1 - start).trackId == storage);
+    }
+}
+
 void testLayeredStationYards() {
     NimbySaveParseResult save;
     save.stations = {
@@ -154,6 +374,11 @@ void testLayeredStationYards() {
         add(base+4, lane, 6000, base+3, base+5, 0);
         add(base+5, lane, 8000, base+4, 0, c);
     }
+    auto single = save;
+    single.stations.resize(3);
+    single.trackNodes.resize(6);
+    single.builtTrackNodeCount = single.trackNodes.size();
+    checkDepotImport(single, false, 102);
     add(500, 4, 3900, 0, 501, b);
     add(501, 4, 4100, 500, 502, b);
     add(502, 4, 8000, 501, 0, d);
@@ -470,6 +695,17 @@ void assertFourTrackSides(const ProjectDocument& doc, const LayoutID& layoutId,
     assert(offsets.at("nimby_net_2") == std::multiset<double>({4, 12}));
 }
 
+void reportSignalDirections(const char* sample, const NimbySaveParseResult& parsed,
+                            const NimbyImportPlan& plan) {
+    const auto oneWay = std::count_if(plan.plannedSections.begin(), plan.plannedSections.end(),
+        [](const auto& edge) {
+            return edge.physicalTrackCount == 1 &&
+                   edge.inferredDirection != SectionDirection::Bidirectional;
+        });
+    std::cout << "[" << sample << "] signals=" << parsed.signals.size()
+              << " oneWaySingles=" << oneWay << "/" << plan.plannedSingleTrackPairs << std::endl;
+}
+
 void testRealNimbySaveFileIfPresent() {
 #ifdef RAILWEAVE_NIMBY_TEST_SAVE
     const fs::path savePath = fs::u8path(RAILWEAVE_NIMBY_TEST_SAVE);
@@ -487,6 +723,7 @@ void testRealNimbySaveFileIfPresent() {
     assert(parsed.value.verifiedRegistry);
     assert(parsed.value.saveRelease == "1.19.10");
     assert(parsed.value.stations.size() == 1562);
+    assert(parsed.value.signals.size() > 15000);
 
     bool foundKurume = false;
     bool foundTsutsuji = false;
@@ -609,6 +846,7 @@ void testRealNimbySaveFileIfPresent() {
 
         const auto fullPlan = NimbySaveStationImporter::buildImportPlan(
             trackSession.document(), trackSession.activeLayoutId(), parsed.value, fullOpts);
+        reportSignalDirections("Kyushu", parsed.value, fullPlan);
         std::cout << "[RealSave Plan] pairs=" << fullPlan.plannedNewSectionPairCount
                   << " single=" << fullPlan.plannedSingleTrackPairs
                   << " double=" << fullPlan.plannedDoubleTrackPairs
@@ -1015,7 +1253,7 @@ void testRealNimbySaveFileIfPresent() {
         auto bpPlan = fullPlan;
         NimbySaveStationImporter::rebuildPlannedSections(
             trackSession.document(), trackSession.activeLayoutId(), parsed.value.trackNodes,
-            fullOpts, bpPlan, &parsed.value.timetables);
+            fullOpts, bpPlan, &parsed.value.timetables, &parsed.value.signals);
         int bpDeadLegs = 0;
         for (const auto& psb : bpPlan.plannedSignalBoxes) {
             std::set<StationID> legs;
@@ -1327,6 +1565,154 @@ void testRealNimbySaveFileIfPresent() {
 #endif
 }
 
+void testTrackSignalParsingAndDirectionImport() {
+    using Kind = NimbySignalKind;
+    using Dir = SectionDirection;
+    constexpr uint64_t sig = 0x8000000000000ULL, track = 0x1000000000000ULL;
+    std::vector<uint8_t> bytes;
+    auto writeId = [&](uint64_t id) {
+        const auto encoded = binary::encodeUvarint(id << 1);
+        assert(encoded.size() == 8);
+        bytes.insert(bytes.end(), encoded.begin(), encoded.end());
+    };
+    auto record = [&](int id, uint8_t kind, double t, uint8_t direction) {
+        writeId(sig + id);
+        bytes.insert(bytes.end(), {1, 0, kind, 0});
+        writeId(track + id);
+        uint64_t bits = 0;
+        std::memcpy(&bits, &t, sizeof(bits));
+        for (int i = 0; i < 8; ++i) bytes.push_back(static_cast<uint8_t>(bits >> (8*i)));
+        bytes.push_back(direction);
+        bytes.push_back(0xff);
+        bytes.insert(bytes.end(), 11, 0);
+    };
+    record(3, 8, 1, 1);
+    record(1, 0, 0, 1);
+    record(2, 6, 0.375, 0xff);
+    record(1, 6, 0.5, 0xff);
+    record(4, 2, 0, 1);
+    record(5, 0, 1.125, 1);
+    record(6, 0, 0, 0);
+    record(7, 0, 0, 1);
+    bytes.pop_back();  // 尾部不足 12 字节
+    const auto parsed = NimbySaveStationImporter::parseDecompressedPayload(bytes.data(), bytes.size());
+    assert(parsed.success && parsed.value.signals.size() == 3);
+    auto checkSignal = [&](int id, Kind kind, double t, int direction) {
+        const auto& s = parsed.value.signals[id - 1];
+        assert(s.signalId == sig + id && s.trackId == track + id);
+        assert(s.kind == kind && s.t == t && s.direction == direction);
+        assert(s.isOneWayEnforcing() == (kind == Kind::BlockSignal));
+    };
+    checkSignal(1, Kind::BlockSignal, 0, 1);
+    checkSignal(2, Kind::PathSignal, 0.375, -1);
+    checkSignal(3, Kind::BlockBalise, 1, 1);
+
+    constexpr uint64_t a = 0x2000000010001ULL, b = 0x2000000020001ULL, c = 0x2000000030001ULL;
+    NimbySaveParseResult save;
+    save.stations = {
+        {"0x2000000010001", "甲站", "甲站", "", false, 14500000, 3900000, 130.25, 33, 2, 1, 0, {}},
+        {"0x2000000020001", "乙站", "乙站", "", false, 14508000, 3900000, 130.33, 33, 2, 1, 0, {}},
+    };
+    auto add = [&](uint64_t id, int x, uint64_t prev, uint64_t next, uint64_t station = 0,
+                   int y = 0, uint64_t parent = 0, uint8_t side = 0) {
+        NimbyRawTrackNode n;
+        n.trackId = id;
+        n.mercatorX = 14500000 + x;
+        n.mercatorY = 3900000 + y;
+        n.connA = prev;
+        n.connB = next;
+        n.stationId = station;
+        n.branchParentId = parent;
+        n.branchSide = side;
+        save.trackNodes.push_back(n);
+        save.builtTrackNodeCount = save.trackNodes.size();
+    };
+    add(1, 0, 0, 2, a);
+    add(2, 200, 1, 3);
+    add(3, 400, 2, 4);
+    add(4, 4000, 3, 5);
+    add(5, 7600, 4, 6);
+    add(6, 7800, 5, 7);
+    add(7, 8000, 6, 0, b);
+    auto checkSingle = [&](Dir expected) {
+        ProjectSession session;
+        const auto lid = session.activeLayoutId();
+        const auto plan = NimbySaveStationImporter::buildImportPlan(session.document(), lid, save);
+        assert(plan.plannedSections.size() == 1);
+        const auto& edge = plan.plannedSections.front();
+        assert(edge.physicalTrackCount == 1 && edge.inferredDirection == expected);
+        assert(session.execute(NimbySaveStationImporter::buildImportCommand(
+            session.document(), lid, plan), false).success);
+        const auto& net = session.document().railwayNetwork;
+        assert(net.sections().size() == 1 && net.sections().begin()->second.direction == expected);
+        for (const auto& [id, st] : net.stations()) {
+            assert(!st.yard.tracks.empty());
+            for (const auto& t : st.yard.tracks) {
+                assert(t.endKind != StationTrackEndKind::Through);
+                assert(t.direction == StationTrackDirection::Bidirectional);
+            }
+        }
+    };
+    save.signals = {{1, 4, Kind::BlockSignal, 0.5, 1}};
+    checkSingle(Dir::ForwardOnly);
+    // 反向进路信号机（PathSignal）允许从背面通行，不得抵消或阻断单向信号
+    save.signals.push_back({2, 4, Kind::PathSignal, 0.5, -1});
+    checkSingle(Dir::ForwardOnly);
+    save.signals = {{1, 4, Kind::BlockSignal, 0.5, 1}, {2, 4, Kind::BlockSignal, 0.5, -1}};
+    checkSingle(Dir::Bidirectional);
+    save.signals = {{2, 4, Kind::BlockSignal, 0.5, -1}};
+    checkSingle(Dir::BackwardOnly);
+    save.signals = {{2, 4, Kind::PathSignal, 0.5, -1}};
+    checkSingle(Dir::Bidirectional);
+    save.signals = {{3, 4, Kind::BlockBalise, 0.5, 1}};
+    checkSingle(Dir::Bidirectional);
+    // 两端的会让线均在道岔外侧，站台及到发线信号不应影响中间干线。
+    add(8, 0, 0, 9, a, 10);
+    add(9, 200, 8, 0, 0, 10, 3, 1);
+    add(10, 7800, 0, 11, 0, 10, 5, 2);
+    add(11, 8000, 10, 0, b, 10);
+    for (uint64_t u : {1, 2, 6, 7}) save.signals.push_back({10 + u, u, Kind::BlockSignal, 0.5, 1});
+    checkSingle(Dir::Bidirectional);
+    // 两端道岔的单线侧各有一个连接，站台侧各有两个。主干信号对两条支路都有效。
+    save.signals = {{1, 5, Kind::BlockSignal, 0.5, 1}};
+    checkSingle(Dir::ForwardOnly);
+    save.signals = {{2, 3, Kind::BlockSignal, 0.5, -1}};
+    checkSingle(Dir::BackwardOnly);
+
+    // 甲为双向主线，乙只能进场，丙只能出场。两条分支之间没有直接进路。
+    save.trackNodes.resize(7);
+    save.stations.push_back(
+        {"0x2000000030001", "丙站", "丙站", "", false, 14506000, 3903000, 130.31, 33.03, 2, 1, 0, {}});
+    add(8, 5000, 0, 9, 0, 1500, 4, 2);
+    add(9, 6000, 8, 0, c, 3000);
+    save.signals = {{1, 5, Kind::BlockSignal, 0.5, -1}, {2, 8, Kind::BlockSignal, 0.5, 1}};
+    ProjectSession session;
+    const auto lid = session.activeLayoutId();
+    const auto plan = NimbySaveStationImporter::buildImportPlan(session.document(), lid, save);
+    assert(plan.plannedSignalBoxes.size() == 1 && plan.plannedSections.size() == 3);
+    const auto& box = plan.plannedSignalBoxes.front();
+    assert(box.forbiddenLegPairs.size() == 1 && box.forbiddenNetLegTransitions.size() == 1);
+    assert(session.execute(NimbySaveStationImporter::buildImportCommand(
+        session.document(), lid, plan), false).success);
+    const auto& net = session.document().railwayNetwork;
+    const auto& hub = box.signalBoxId;
+    auto leg = [&](int index) {
+        const auto id = NimbySaveStationImporter::makeStableStationId(save.stations[index].nimbyId);
+        const auto sections = net.getSectionsBetween(hub, id);
+        assert(sections.size() == 1);
+        return sections.front();
+    };
+    const auto *main = leg(0), *in = leg(1), *out = leg(2);
+    assert(main->direction == Dir::Bidirectional);
+    assert(net.canSectionEnterStation(*in, hub) && !net.canSectionLeaveStation(*in, hub));
+    assert(net.canSectionLeaveStation(*out, hub) && !net.canSectionEnterStation(*out, hub));
+    assert(net.isNodeTransitionAllowed(hub, in->id, main->id));
+    assert(net.isNodeTransitionAllowed(hub, main->id, out->id));
+    assert(!net.isNodeTransitionAllowed(hub, main->id, in->id));
+    assert(!net.isNodeTransitionAllowed(hub, out->id, main->id));
+    assert(!net.isNodeTransitionAllowed(hub, in->id, out->id));
+}
+
 void testSyntheticPlanATrackGraphAndWaypoints() {
     using namespace railweave::persistence;
 
@@ -1589,7 +1975,7 @@ void testYJunctionSignalBoxAndInterlocking() {
     assert(session.execute(std::move(cmd), false).success);
     check();
     assert(session.undo().success && session.document().railwayNetwork.stations().empty());
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
     NimbyTimetableImportOptions tt;
     tt.importTimetables = false;
     auto sync = [&] {
@@ -1865,6 +2251,8 @@ void testLongExpressPassingTrackEdgeAbsorbed() {
     for (const auto& link : yard.links)
         if (link.trackId == pass->id) sides.insert(link.side);
     assert(sides.size() == 2);
+
+    checkDepotImport(parsed, true, 0x100000ULL + 11);
 
     // 只保留旁路端点，在一侧复制一个复线束。三个束均不挂站台。
     auto bypass = plan;
@@ -2462,7 +2850,7 @@ void performInitialM2FullImport(ProjectSession& session,
         ProjectValidator::validateAll(session.document(), false)));
 }
 
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
 void testSyncPreservesNumbersAndResolvesTies() {
     ProjectSession session;
     const auto layout = session.activeLayoutId();
@@ -2735,7 +3123,7 @@ void testM2FullImportPopulatesNimbySourceAndBaselines() {
     assert(line1DispatchIndices.size() == 4);
 }
 
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
 void testM2SecondSyncProducesZeroDuplicates() {
     ProjectSession session;
     NimbyStationImportOptions stOpts;
@@ -3849,7 +4237,7 @@ void testMultiTrackTimetableCorridorRemapping() {
         assertLineAllOnNet("0x6000000500001", "nimby_net_2");
     }
 
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
     // 2. 经由 NimbySaveSyncDiff 增量同步（含预览/实际 SectionID 偏移重映射）后，快车仍稳定保留在 nimby_net_2
     {
         auto makeTrack = [](uint64_t tid, double mx, double my, uint64_t cA, uint64_t cB,
@@ -4186,6 +4574,125 @@ void testSyntheticCrossovers() {
     }
 }
 
+void testSingleSideBranchOnDoubleTrackMergesThroughLine() {
+    NimbySaveParseResult parsed;
+    parsed.saveRelease = "1.19.10";
+    parsed.stations = {
+        {"0x2000000010001", "倉敷", "倉敷", "", false, 1000, 0, 0.009, 0, 4, 2, 1, {}},
+        {"0x2000000020001", "岡山", "岡山", "", false, 5000, 0, 0.045, 0, 4, 2, 1, {}},
+        {"0x2000000030001", "基地", "基地", "", false, 5200, -500, 0.047, -0.0045, 2, 1, 0, {}},
+    };
+    constexpr uint64_t stA = 0x2000000010001ULL;
+    constexpr uint64_t stB = 0x2000000020001ULL;
+    constexpr uint64_t stC = 0x2000000030001ULL;
+    constexpr uint64_t t1 = 0x1000000010000ULL;
+    constexpr uint64_t t2 = 0x1000000020000ULL;
+
+    // 第 1 股正线（在距岡山 413m 处单侧引出基地联络线形成信号场 S）
+    parsed.trackNodes.push_back(makeTrack(t1 + 1, 1000, 0, 0, t1 + 2, stA));
+    parsed.trackNodes.push_back(makeTrack(t1 + 2, 2800, 0, t1 + 1, t1 + 3));
+    parsed.trackNodes.push_back(makeTrack(t1 + 3, 4587, 0, t1 + 2, t1 + 4));
+    parsed.trackNodes.push_back(makeTrack(t1 + 4, 4850, 0, t1 + 3, t1 + 5));
+    parsed.trackNodes.push_back(makeTrack(t1 + 5, 5000, 0, t1 + 4, 0, stB));
+    parsed.trackNodes.push_back(makeTrack(t1 + 11, 4800, -200, t1 + 12, 0, 0, t1 + 3, 2));
+    parsed.trackNodes.push_back(makeTrack(t1 + 12, 5200, -500, t1 + 11, 0, stC));
+
+    // 第 2 股平行正线（距第 1 股 5m、高度平行，无野外分岔直通倉敷—岡山）
+    parsed.trackNodes.push_back(makeTrack(t2 + 1, 1000, 5, 0, t2 + 2, stA));
+    parsed.trackNodes.push_back(makeTrack(t2 + 2, 2800, 5, t2 + 1, t2 + 3));
+    parsed.trackNodes.push_back(makeTrack(t2 + 3, 4587, 5, t2 + 2, t2 + 4));
+    parsed.trackNodes.push_back(makeTrack(t2 + 4, 4850, 5, t2 + 3, t2 + 5));
+    parsed.trackNodes.push_back(makeTrack(t2 + 5, 5000, 5, t2 + 4, 0, stB));
+    parsed.builtTrackNodeCount = parsed.trackNodes.size();
+
+    const StationID idA = NimbySaveStationImporter::makeStableStationId("0x2000000010001");
+    const StationID idB = NimbySaveStationImporter::makeStableStationId("0x2000000020001");
+    const StationID idC = NimbySaveStationImporter::makeStableStationId("0x2000000030001");
+
+    for (const bool splitCorridors : {true, false}) {
+        ProjectSession session;
+        const auto lid = session.activeLayoutId();
+        NimbyStationImportOptions opts;
+        opts.importTrackSections = true;
+        opts.autoCreateSignalBoxes = true;
+        opts.splitMultiTrackCorridors = splitCorridors;
+        const auto plan = NimbySaveStationImporter::buildImportPlan(
+            session.document(), lid, parsed, opts);
+        assert(plan.plannedSignalBoxes.size() == 1);
+        const StationID idS = plan.plannedSignalBoxes.front().signalBoxId;
+
+        auto findPlannedPhysical = [&](const StationID& x, const StationID& y) -> int {
+            int total = 0;
+            for (const auto& edge : plan.plannedSections) {
+                if ((edge.stationAId == x && edge.stationBId == y) ||
+                    (edge.stationAId == y && edge.stationBId == x)) {
+                    total += edge.physicalTrackCount;
+                }
+            }
+            return total;
+        };
+        assert(findPlannedPhysical(idA, idB) == 0);
+        assert(findPlannedPhysical(idA, idS) == 2);
+        assert(findPlannedPhysical(idS, idB) == 2);
+        assert(findPlannedPhysical(idS, idC) == 1);
+
+        assert(session.execute(NimbySaveStationImporter::buildImportCommand(
+                                   session.document(), lid, plan, opts),
+                               false)
+                   .success);
+        const auto& net = session.document().railwayNetwork;
+        assert(net.getStation(idS) && net.getStation(idS)->isSignalBox());
+        assert(net.getSectionsBetween(idA, idB).empty());
+
+        const auto secsAS = net.getSectionsBetween(idA, idS);
+        const auto secsSB = net.getSectionsBetween(idS, idB);
+        const auto secsSC = net.getSectionsBetween(idS, idC);
+        assert(secsAS.size() == 2 && secsSB.size() == 2 && secsSC.size() == 1);
+        assert(secsSC.front()->direction == SectionDirection::Bidirectional);
+
+        int enterFromA = 0, leaveToA = 0;
+        for (const auto* s : secsAS) {
+            assert(s->direction != SectionDirection::Bidirectional);
+            if (net.canSectionEnterStation(*s, idS)) ++enterFromA;
+            if (net.canSectionLeaveStation(*s, idS)) ++leaveToA;
+        }
+        assert(enterFromA == 1 && leaveToA == 1);
+
+        int enterFromB = 0, leaveToB = 0;
+        for (const auto* s : secsSB) {
+            assert(s->direction != SectionDirection::Bidirectional);
+            if (net.canSectionEnterStation(*s, idS)) ++enterFromB;
+            if (net.canSectionLeaveStation(*s, idS)) ++leaveToB;
+        }
+        assert(enterFromB == 1 && leaveToB == 1);
+
+        // 核验信号场进路：正线 A <-> B 合法直通，无错误折返，支线仅沿顺向道岔可达。
+        const Section* secFromA = nullptr;
+        const Section* secToA = nullptr;
+        for (const auto* s : secsAS) {
+            if (net.canSectionEnterStation(*s, idS)) secFromA = s;
+            if (net.canSectionLeaveStation(*s, idS)) secToA = s;
+        }
+        const Section* secFromB = nullptr;
+        const Section* secToB = nullptr;
+        for (const auto* s : secsSB) {
+            if (net.canSectionEnterStation(*s, idS)) secFromB = s;
+            if (net.canSectionLeaveStation(*s, idS)) secToB = s;
+        }
+        const Section* secSC = secsSC.front();
+        assert(secFromA && secToA && secFromB && secToB && secSC);
+        assert(net.isNodeTransitionAllowed(idS, secFromA->id, secToB->id));
+        assert(net.isNodeTransitionAllowed(idS, secFromB->id, secToA->id));
+        assert(!net.isNodeTransitionAllowed(idS, secFromA->id, secToA->id));
+        assert(!net.isNodeTransitionAllowed(idS, secFromB->id, secToB->id));
+        assert(!net.isNodeTransitionAllowed(idS, secSC->id, secSC->id));
+        assert(net.isNodeTransitionAllowed(idS, secFromA->id, secSC->id));
+        assert(net.isNodeTransitionAllowed(idS, secSC->id, secToA->id));
+        assert(!net.isNodeTransitionAllowed(idS, secFromB->id, secSC->id));
+        assert(!net.isNodeTransitionAllowed(idS, secSC->id, secToB->id));
+    }
+}
+
 void testShikokuCrossover() {
 #ifdef RAILWEAVE_NIMBY_TEST_SAVE
     const auto path = fs::u8path(RAILWEAVE_NIMBY_TEST_SAVE).parent_path() /
@@ -4197,7 +4704,70 @@ void testShikokuCrossover() {
 #endif
     const auto parsed = NimbySaveStationImporter::parseSaveFile(path.u8string(), hint);
     assert(parsed.success);
+    assert(parsed.value.signals.size() > 8000);
+    for (auto kind : {NimbySignalKind::BlockSignal, NimbySignalKind::PathSignal,
+                      NimbySignalKind::BlockBalise}) {
+        assert(std::any_of(parsed.value.signals.begin(), parsed.value.signals.end(),
+                           [kind](const auto& s) { return s.kind == kind; }));
+    }
     checkCrossover(parsed.value, true);
+
+    // 回归验证：倉敷—岡山山阳新干线单侧基地分岔不得拆成两条双向单线。
+    ProjectSession session;
+    NimbyStationImportOptions opts;
+    const auto plan = NimbySaveStationImporter::buildImportPlan(
+        session.document(), session.activeLayoutId(), parsed.value, opts);
+    StationID kurashikiId;
+    StationID okayamaId;
+    StationID okayamaSbId;
+    StationID depotId;
+    reportSignalDirections("Shikoku", parsed.value, plan);
+    for (const auto& item : plan.items) {
+        if (item.mainName == "倉敷") kurashikiId = item.targetStationId;
+        if (item.mainName == "岡山") okayamaId = item.targetStationId;
+        if (item.mainName == "岡山新幹線基地") depotId = item.targetStationId;
+    }
+    for (const auto& sb : plan.plannedSignalBoxes) {
+        if (sb.name == "岡山信号场") okayamaSbId = sb.signalBoxId;
+    }
+    assert(!kurashikiId.empty() && !okayamaId.empty() && !okayamaSbId.empty());
+    auto sumTracks = [&](const StationID& x, const StationID& y) -> int {
+        int total = 0;
+        for (const auto& edge : plan.plannedSections) {
+            if ((edge.stationAId == x && edge.stationBId == y) ||
+                (edge.stationAId == y && edge.stationBId == x)) {
+                total += edge.physicalTrackCount;
+            }
+        }
+        return total;
+    };
+    assert(sumTracks(kurashikiId, okayamaId) == 0);
+    assert(sumTracks(kurashikiId, okayamaSbId) == 2);
+    assert(sumTracks(okayamaSbId, okayamaId) == 2);
+    assert(!depotId.empty());
+    assert(sumTracks(okayamaId, depotId) == 1);
+    assert(sumTracks(depotId, okayamaSbId) == 1);
+    assert(session.execute(NimbySaveStationImporter::buildImportCommand(
+                               session.document(), session.activeLayoutId(), plan, opts),
+                           false)
+               .success);
+    const auto& net = session.document().railwayNetwork;
+    assert(net.getSectionsBetween(kurashikiId, okayamaId).empty());
+    const auto kurashikiToSb = net.getSectionsBetween(kurashikiId, okayamaSbId);
+    const auto sbToOkayama = net.getSectionsBetween(okayamaSbId, okayamaId);
+    assert(kurashikiToSb.size() == 2 && sbToOkayama.size() == 2);
+    for (const auto* s : kurashikiToSb) assert(s->direction != SectionDirection::Bidirectional);
+    for (const auto* s : sbToOkayama) assert(s->direction != SectionDirection::Bidirectional);
+    auto checkOneWay = [&](const StationID& from, const StationID& to) {
+        const auto sections = net.getSectionsBetween(from, to);
+        assert(sections.size() == 1);
+        const auto& sec = *sections.front();
+        assert(net.canSectionLeaveStation(sec, from) && net.canSectionEnterStation(sec, to));
+        assert(!net.canSectionLeaveStation(sec, to) && !net.canSectionEnterStation(sec, from));
+    };
+    checkOneWay(okayamaId, depotId);
+    checkOneWay(depotId, okayamaSbId);
+    std::cout << "[Shikoku Kurashiki-Okayama] direct=0 KS=2 SO=2 doubleTrack=OK\n";
 #endif
 }
 
@@ -4283,9 +4853,14 @@ void testStationTagParsingAndReadOnlySave() {
 }  // namespace
 
 int main() {
+    testTrackSignalParsingAndDirectionImport();
     testSyntheticCrossovers();
     testShikokuCrossover();
-    testNetDiaTagRules();
+    testSingleSideBranchOnDoubleTrackMergesThroughLine();
+    testTopoDiaTagRules();
+#ifdef TOPODIA_SUPPORT_ENABLED
+    testCustomStationTagRules();
+#endif
     testLayeredStationYards();
     testNumberingPlan();
     testNameAliasSplitting();
@@ -4301,13 +4876,13 @@ int main() {
     testLongExpressPassingTrackEdgeAbsorbed();
     testStaggeredShinkansenFlyingJunctionMergesToDoubleTrack();
     testSyntheticTimetableTurnbackSplitAndDispatchExpansion();
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
     testSyncPreservesNumbersAndResolvesTies();
     testSyncUniqueNeighbourBoundary();
 #endif
     testBatchRenumberOnlyChangesNumber();
     testM2FullImportPopulatesNimbySourceAndBaselines();
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
     testM2SecondSyncProducesZeroDuplicates();
     testM2StationAttributeUpdatePreservesCanvasCoordinates();
     testM2InsertIntermediateStationSplitsSectionAndMigratesLine();

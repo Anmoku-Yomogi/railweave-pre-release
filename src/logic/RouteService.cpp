@@ -79,13 +79,16 @@ const Section* selectBestSectionWithConstraints(
     const PathFinder::RouteConstraints& constraints,
     const std::optional<SectionID>& prevSecId,
     const std::optional<SectionNetID>& prevNetId,
-    bool& hasAlternativesOut) {
+    bool& hasAlternativesOut,
+    NodeTransitionPurpose prevNodePurpose = NodeTransitionPurpose::AutoTransit) {
     std::vector<const Section*> allowed;
     for (const Section* sec : net.getSectionsBetween(from, to)) {
         if (!sec || !isSectionAllowedByConstraints(*sec, from, to, constraints)) {
             continue;
         }
-        if (prevSecId.has_value() && !net.isNodeTransitionAllowed(from, *prevSecId, sec->id, false)) {
+        if (prevSecId.has_value() &&
+            !net.isNodeTransitionAllowed(from, *prevSecId, sec->id, prevNodePurpose,
+                                         constraints.ignoreDirection)) {
             continue;
         }
         allowed.push_back(sec);
@@ -510,9 +513,23 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromStations(
         const StationID& u = stationIds[i];
         const StationID& v = stationIds[i + 1];
 
+        const bool isImmediateReversal =
+            (result.route.occurrences.size() >= 2 &&
+             result.route.occurrences[result.route.occurrences.size() - 2].stationId == v);
+        const NodeTransitionPurpose directPurpose =
+            isImmediateReversal ? NodeTransitionPurpose::ExplicitTurnback
+                                : NodeTransitionPurpose::ExplicitPass;
+
         bool hasAlt = false;
         const Section* direct = selectBestSectionWithConstraints(
-            net, u, v, constraints, prevSecId, prevNetId, hasAlt);
+            net, u, v, constraints, prevSecId, prevNetId, hasAlt, directPurpose);
+        if (!direct && prevSecId.has_value() && directPurpose == NodeTransitionPurpose::ExplicitPass) {
+            if (const Station* uSt = net.getStation(u); uSt && uSt->isDepot() && uSt->hasStationYard()) {
+                direct = selectBestSectionWithConstraints(
+                    net, u, v, constraints, prevSecId, prevNetId, hasAlt,
+                    NodeTransitionPurpose::ExplicitTurnback);
+            }
+        }
         if (direct) {
             result.route.occurrences.push_back(RouteOccurrence{"", v});
             result.occurrenceIsAutoFilled.push_back(false);
@@ -545,12 +562,31 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromStations(
         }
 
         const auto& gapCand = gapRes.value.front();
-        if (prevSecId.has_value() && !gapCand.route.sectionIds.empty() &&
-            !net.isNodeTransitionAllowed(u, *prevSecId, gapCand.route.sectionIds.front(), false)) {
-            return OperationResult<PathFinder::RouteCandidate>::fail(
-                "NODE_TURN_FORBIDDEN",
-                "Transition through node " + u + " from " + *prevSecId + " to " +
-                    gapCand.route.sectionIds.front() + " is forbidden.");
+        if (prevSecId.has_value() && !gapCand.route.sectionIds.empty()) {
+            const SectionID& outSec = gapCand.route.sectionIds.front();
+            const bool gapReversal =
+                (result.route.occurrences.size() >= 2 && gapCand.route.occurrences.size() >= 2 &&
+                 result.route.occurrences[result.route.occurrences.size() - 2].stationId ==
+                     gapCand.route.occurrences[1].stationId);
+            NodeTransitionPurpose gapPurpose =
+                gapReversal ? NodeTransitionPurpose::ExplicitTurnback
+                            : NodeTransitionPurpose::ExplicitPass;
+            bool ok = net.isNodeTransitionAllowed(u, *prevSecId, outSec, gapPurpose,
+                                                  constraints.ignoreDirection);
+            if (!ok && gapPurpose == NodeTransitionPurpose::ExplicitPass) {
+                if (const Station* uSt = net.getStation(u);
+                    uSt && uSt->isDepot() && uSt->hasStationYard()) {
+                    ok = net.isNodeTransitionAllowed(u, *prevSecId, outSec,
+                                                     NodeTransitionPurpose::ExplicitTurnback,
+                                                     constraints.ignoreDirection);
+                }
+            }
+            if (!ok) {
+                return OperationResult<PathFinder::RouteCandidate>::fail(
+                    "NODE_TURN_FORBIDDEN",
+                    "Transition through node " + u + " from " + *prevSecId + " to " +
+                        outSec + " is forbidden.");
+            }
         }
         const std::size_t nGapOcc = gapCand.route.occurrences.size();
         for (std::size_t k = 1; k < nGapOcc; ++k) {
@@ -580,6 +616,12 @@ OperationResult<PathFinder::RouteCandidate> RouteService::buildFromStations(
     }
 
     assignSequentialOccurrenceIds(result.route);
+    result.route.anchorOccurrenceIds.clear();
+    for (std::size_t idx = 0; idx < result.route.occurrences.size(); ++idx) {
+        if (idx < result.occurrenceIsAutoFilled.size() && !result.occurrenceIsAutoFilled[idx]) {
+            result.route.anchorOccurrenceIds.push_back(result.route.occurrences[idx].occurrenceId);
+        }
+    }
     result.totalHops = result.route.sectionIds.size();
     return OperationResult<PathFinder::RouteCandidate>::ok(std::move(result));
 }
@@ -611,7 +653,14 @@ OperationResult<TrainRoute> RouteService::reverseRoute(
                 "Route with 1 occurrence must have empty sectionIds and directions.");
         }
         TrainRoute copy = route;
+        const bool wasAnchored =
+            std::find(route.anchorOccurrenceIds.begin(), route.anchorOccurrenceIds.end(),
+                      route.occurrences[0].occurrenceId) != route.anchorOccurrenceIds.end();
         assignSequentialOccurrenceIds(copy);
+        copy.anchorOccurrenceIds.clear();
+        if (wasAnchored) {
+            copy.anchorOccurrenceIds.push_back(copy.occurrences[0].occurrenceId);
+        }
         return OperationResult<TrainRoute>::ok(std::move(copy));
     }
 
@@ -658,6 +707,50 @@ OperationResult<TrainRoute> RouteService::reverseRoute(
         }
     }
 
+    const std::unordered_set<OccurrenceID> origAnchors(
+        route.anchorOccurrenceIds.begin(), route.anchorOccurrenceIds.end());
+    auto revNodePurpose = [&](std::size_t origMidIdx,
+                              const SectionID& revIn,
+                              const SectionID& revOut) -> NodeTransitionPurpose {
+        const auto& origOcc = route.occurrences[origMidIdx];
+        const Station* st = net.getStation(origOcc.stationId);
+        if (!st || !st->isDepot()) {
+            return NodeTransitionPurpose::ExplicitTurnback;
+        }
+        if (revIn == revOut) {
+            return NodeTransitionPurpose::ExplicitTurnback;
+        }
+        if (origAnchors.count(origOcc.occurrenceId) > 0) {
+            if (origMidIdx > 0 && origMidIdx + 1 < route.occurrences.size() &&
+                route.occurrences[origMidIdx - 1].stationId ==
+                    route.occurrences[origMidIdx + 1].stationId) {
+                return NodeTransitionPurpose::ExplicitTurnback;
+            }
+            if (st->hasStationYard()) {
+                bool inSides[2]{false, false};
+                bool outSides[2]{false, false};
+                for (const auto& link : st->yard.links) {
+                    if (link.side != StationThroatSide::Left &&
+                        link.side != StationThroatSide::Right) {
+                        continue;
+                    }
+                    const int sIdx = static_cast<int>(link.side);
+                    if (link.sectionId == revIn) inSides[sIdx] = true;
+                    if (link.sectionId == revOut) outSides[sIdx] = true;
+                }
+                const bool hasOpposite =
+                    (inSides[0] && outSides[1]) || (inSides[1] && outSides[0]);
+                const bool hasSameSide =
+                    (inSides[0] && outSides[0]) || (inSides[1] && outSides[1]);
+                if (hasSameSide && !hasOpposite) {
+                    return NodeTransitionPurpose::ExplicitTurnback;
+                }
+            }
+            return NodeTransitionPurpose::ExplicitPass;
+        }
+        return NodeTransitionPurpose::AutoTransit;
+    };
+
     std::vector<std::vector<bool>> canReachEnd(expectedHops);
     for (std::size_t h = 0; h < expectedHops; ++h) {
         canReachEnd[h].assign(revHopOptions[h].size(), false);
@@ -665,13 +758,15 @@ OperationResult<TrainRoute> RouteService::reverseRoute(
     std::fill(canReachEnd[expectedHops - 1].begin(), canReachEnd[expectedHops - 1].end(), true);
     for (std::size_t h = expectedHops - 1; h > 0; --h) {
         const std::size_t prevH = h - 1;
-        const std::size_t origHop = expectedHops - 1 - h;
-        const StationID& midSt = route.occurrences[origHop + 1].stationId;
+        const std::size_t origMidIdx = expectedHops - h;
+        const StationID& midSt = route.occurrences[origMidIdx].stationId;
         for (std::size_t i = 0; i < revHopOptions[prevH].size(); ++i) {
             for (std::size_t j = 0; j < revHopOptions[h].size(); ++j) {
                 if (!canReachEnd[h][j]) continue;
+                const NodeTransitionPurpose purpose = revNodePurpose(
+                    origMidIdx, revHopOptions[prevH][i]->id, revHopOptions[h][j]->id);
                 if (net.isNodeTransitionAllowed(
-                        midSt, revHopOptions[prevH][i]->id, revHopOptions[h][j]->id, true)) {
+                        midSt, revHopOptions[prevH][i]->id, revHopOptions[h][j]->id, purpose)) {
                     canReachEnd[prevH][i] = true;
                     break;
                 }
@@ -696,6 +791,7 @@ OperationResult<TrainRoute> RouteService::reverseRoute(
     const Section* prevChosen = nullptr;
     for (std::size_t h = 0; h < expectedHops; ++h) {
         const std::size_t origHop = expectedHops - 1 - h;
+        const std::size_t origMidIdx = expectedHops - h;
         const StationID& u = route.occurrences[origHop + 1].stationId;
         const StationID& v = route.occurrences[origHop].stationId;
 
@@ -711,9 +807,12 @@ OperationResult<TrainRoute> RouteService::reverseRoute(
         for (std::size_t j = 0; j < revHopOptions[h].size(); ++j) {
             if (!canReachEnd[h][j]) continue;
             const Section* cand = revHopOptions[h][j];
-            if (prevChosen != nullptr &&
-                !net.isNodeTransitionAllowed(u, prevChosen->id, cand->id, true)) {
-                continue;
+            if (prevChosen != nullptr) {
+                const NodeTransitionPurpose purpose =
+                    revNodePurpose(origMidIdx, prevChosen->id, cand->id);
+                if (!net.isNodeTransitionAllowed(u, prevChosen->id, cand->id, purpose)) {
+                    continue;
+                }
             }
             auto curScore = score(cand);
             if (!best || curScore < bestScore) {
@@ -736,6 +835,14 @@ OperationResult<TrainRoute> RouteService::reverseRoute(
     }
 
     assignSequentialOccurrenceIds(reversed);
+    reversed.anchorOccurrenceIds.clear();
+    const std::size_t totalOcc = reversed.occurrences.size();
+    for (std::size_t idx = 0; idx < totalOcc; ++idx) {
+        const auto& origOcc = route.occurrences[totalOcc - 1 - idx];
+        if (!origOcc.occurrenceId.empty() && origAnchors.count(origOcc.occurrenceId) > 0) {
+            reversed.anchorOccurrenceIds.push_back(reversed.occurrences[idx].occurrenceId);
+        }
+    }
     return OperationResult<TrainRoute>::ok(std::move(reversed));
 }
 
@@ -856,6 +963,18 @@ RouteService::RouteDiff RouteService::alignAndDiff(
         }
     };
 
+    std::unordered_set<OccurrenceID> origNewAnchors(
+        newRouteInOut.anchorOccurrenceIds.begin(), newRouteInOut.anchorOccurrenceIds.end());
+    std::vector<bool> anchorByIndex(n, false);
+    if (!origNewAnchors.empty()) {
+        for (std::size_t nj = 0; nj < n; ++nj) {
+            if (!newRouteInOut.occurrences[nj].occurrenceId.empty() &&
+                origNewAnchors.count(newRouteInOut.occurrences[nj].occurrenceId) > 0) {
+                anchorByIndex[nj] = true;
+            }
+        }
+    }
+
     for (std::size_t nj = 0; nj < n; ++nj) {
         if (newMatchedToOld[nj].has_value()) {
             const OccurrenceID& oldId = oldRoute.occurrences[*newMatchedToOld[nj]].occurrenceId;
@@ -866,6 +985,19 @@ RouteService::RouteDiff RouteService::alignAndDiff(
             newRouteInOut.occurrences[nj].occurrenceId = fresh;
             diff.added.push_back(std::move(fresh));
         }
+    }
+
+    if (!origNewAnchors.empty()) {
+        std::vector<OccurrenceID> remappedAnchors;
+        std::unordered_set<OccurrenceID> seenAnchors;
+        remappedAnchors.reserve(origNewAnchors.size());
+        for (std::size_t nj = 0; nj < n; ++nj) {
+            if (anchorByIndex[nj] &&
+                seenAnchors.insert(newRouteInOut.occurrences[nj].occurrenceId).second) {
+                remappedAnchors.push_back(newRouteInOut.occurrences[nj].occurrenceId);
+            }
+        }
+        newRouteInOut.anchorOccurrenceIds = std::move(remappedAnchors);
     }
 
     return diff;
@@ -961,8 +1093,39 @@ OperationResult<TrainRoute> RouteService::replaceSegment(
         oldRoute.directions.begin() + static_cast<std::ptrdiff_t>(toIdx),
         oldRoute.directions.end());
 
+    const std::unordered_set<OccurrenceID> oldAnchorSet(
+        oldRoute.anchorOccurrenceIds.begin(), oldRoute.anchorOccurrenceIds.end());
+    const std::unordered_set<OccurrenceID> replAnchorSet(
+        replacement.anchorOccurrenceIds.begin(), replacement.anchorOccurrenceIds.end());
+    std::vector<bool> mergedIsAnchor;
+    mergedIsAnchor.reserve(fromIdx + replacement.occurrences.size() +
+                           (oldRoute.occurrences.size() - toIdx - 1));
+    for (std::size_t k = 0; k < fromIdx; ++k) {
+        mergedIsAnchor.push_back(oldAnchorSet.count(oldRoute.occurrences[k].occurrenceId) > 0);
+    }
+    for (std::size_t k = 0; k < replacement.occurrences.size(); ++k) {
+        bool isAnc = replAnchorSet.count(replacement.occurrences[k].occurrenceId) > 0;
+        if (k == 0 && oldAnchorSet.count(oldRoute.occurrences[fromIdx].occurrenceId) > 0) {
+            isAnc = true;
+        }
+        if (k + 1 == replacement.occurrences.size() &&
+            oldAnchorSet.count(oldRoute.occurrences[toIdx].occurrenceId) > 0) {
+            isAnc = true;
+        }
+        mergedIsAnchor.push_back(isAnc);
+    }
+    for (std::size_t k = toIdx + 1; k < oldRoute.occurrences.size(); ++k) {
+        mergedIsAnchor.push_back(oldAnchorSet.count(oldRoute.occurrences[k].occurrenceId) > 0);
+    }
+
     // Ensure unique occurrenceIds before structural check, then align with oldRoute.
     assignSequentialOccurrenceIds(merged);
+    merged.anchorOccurrenceIds.clear();
+    for (std::size_t k = 0; k < merged.occurrences.size() && k < mergedIsAnchor.size(); ++k) {
+        if (mergedIsAnchor[k]) {
+            merged.anchorOccurrenceIds.push_back(merged.occurrences[k].occurrenceId);
+        }
+    }
     auto validationResults = validateRoute(net, merged);
     for (const auto& vr : validationResults) {
         if (vr.severity == ValidationSeverity::Basic ||
@@ -1125,7 +1288,10 @@ std::vector<ValidationResult> RouteService::validateRoute(
         if (!net.getStation(midSt)) {
             continue;
         }
-        if (!net.isNodeTransitionAllowed(midSt, route.sectionIds[i], route.sectionIds[i + 1], true)) {
+        const OccurrenceID& midOccId = route.occurrences[i + 1].occurrenceId;
+        const NodeTransitionPurpose purpose = deduceRouteNodeTransitionPurpose(
+            net, route, i + 1, turnbackOccs.count(midOccId) > 0);
+        if (!net.isNodeTransitionAllowed(midSt, route.sectionIds[i], route.sectionIds[i + 1], purpose)) {
             results.push_back(ValidationResult{
                 ValidationSeverity::Structural,
                 "NODE_TRANSITION_FORBIDDEN",

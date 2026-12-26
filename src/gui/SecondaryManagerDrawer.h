@@ -156,6 +156,7 @@ private:
     QComboBox* coloringCombo_ = nullptr;
     QCheckBox* scaleByLevelCheck_ = nullptr;
     QCheckBox* abbreviateSignalBoxCheck_ = nullptr;
+    QCheckBox* abbreviateDepotCheck_ = nullptr;
     QCheckBox* adaptiveLodCheck_ = nullptr;
     QCheckBox* showGridCheck_ = nullptr;
     QCheckBox* snapGridCheck_ = nullptr;

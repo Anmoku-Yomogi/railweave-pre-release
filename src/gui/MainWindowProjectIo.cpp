@@ -48,7 +48,7 @@ void MainWindow::onNewProject() {
 void MainWindow::onOpenProject() {
     if (!confirmDiscardIfDirty()) return;
     const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("打开 NetDia 工程"), QString(),
+        this, QStringLiteral("打开 TopoDia 工程"), QString(),
         GuiFileFilters::kProjectOpen());
     if (path.isEmpty()) return;
     openProjectFile(path);
@@ -105,7 +105,7 @@ bool MainWindow::onSaveProject() {
 
 bool MainWindow::onSaveProjectAs() {
     const QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("另存为 NetDia 工程"), QStringLiteral("project.ndproj"),
+        this, QStringLiteral("另存为 TopoDia 工程"), QStringLiteral("project.tdproj"),
         GuiFileFilters::kProjectSave());
     if (path.isEmpty()) return false;
     view_->saveViewStateToLayout();
@@ -238,7 +238,7 @@ void MainWindow::onDismissNimbySyncBanner() {
 }
 
 void MainWindow::addRecentFile(const QString& filePath) {
-    QSettings settings(QStringLiteral("NetDia"), QStringLiteral("NetDia"));
+    QSettings settings(QStringLiteral("TopoDia"), QStringLiteral("TopoDia"));
     QStringList files = settings.value(QStringLiteral("recentFiles")).toStringList();
     files.removeAll(filePath);
     files.prepend(filePath);
@@ -250,7 +250,7 @@ void MainWindow::addRecentFile(const QString& filePath) {
 void MainWindow::updateRecentFilesMenu() {
     if (!recentFilesMenu_) return;
     recentFilesMenu_->clear();
-    QSettings settings(QStringLiteral("NetDia"), QStringLiteral("NetDia"));
+    QSettings settings(QStringLiteral("TopoDia"), QStringLiteral("TopoDia"));
     QStringList files = settings.value(QStringLiteral("recentFiles")).toStringList();
     if (files.isEmpty()) {
         recentFilesMenu_->addAction(QStringLiteral("(无)"))->setEnabled(false);

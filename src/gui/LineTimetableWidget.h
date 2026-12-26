@@ -12,7 +12,7 @@ public:
     QTableView* view() const { return table; }
     LineTimetableModel* model() const { return m; }
     void refresh(const core::ProjectDocument&, const logic::DiagramAxis&, const logic::DiagramDisplayData&,
-                 bool);
+                 bool showSignalBoxes, bool showDepots = true);
     void setMaximized(bool);
     int trackStripWidth() const;
     bool stationAlignEnabled() const;

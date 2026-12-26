@@ -9,14 +9,14 @@ namespace railweave::import {
 
 struct NimbyRawTag;
 
-struct NetDiaTagRuleDoc {
+struct TopoDiaTagRuleDoc {
     std::string scope;
     std::string tagPath;
     std::string effect;
     std::string status;
 };
 
-struct NetDiaStationTagResult {
+struct TopoDiaStationTagResult {
     bool asSignalBox = false;
     bool asDepotCandidate = false;
     bool defaultIgnore = false;
@@ -25,18 +25,18 @@ struct NetDiaStationTagResult {
     std::string summaryText;
 };
 
-struct NetDiaTrainTagResult {
+struct TopoDiaTrainTagResult {
     std::optional<std::string> overrideTrainTypeName;
     std::vector<std::string> matchedPaths;
     std::string summaryText;
 };
 
-const std::vector<NetDiaTagRuleDoc>& builtInNetDiaTagRuleDocs();
-std::vector<std::vector<std::string>> extractNetDiaTagSegments(
+const std::vector<TopoDiaTagRuleDoc>& builtInTopoDiaTagRuleDocs();
+std::vector<std::vector<std::string>> extractTopoDiaTagSegments(
     const std::vector<NimbyRawTag>& allTags, const std::vector<uint64_t>& entityTagIds);
-NetDiaStationTagResult evaluateStationNetDiaTags(
+TopoDiaStationTagResult evaluateStationTopoDiaTags(
     const std::vector<NimbyRawTag>& allTags, const std::vector<uint64_t>& stationTagIds);
-NetDiaTrainTagResult evaluateTrainNetDiaTags(
+TopoDiaTrainTagResult evaluateTrainTopoDiaTags(
     const std::vector<NimbyRawTag>& allTags, const std::vector<uint64_t>& tagIds);
 
 }  // namespace railweave::import

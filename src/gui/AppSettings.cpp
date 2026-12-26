@@ -11,7 +11,7 @@ namespace {
 
 QSettings makeAppQSettings() {
     return QSettings(QSettings::defaultFormat(), QSettings::UserScope,
-                     QStringLiteral("NetDia"), QStringLiteral("NetDia"));
+                     QStringLiteral("TopoDia"), QStringLiteral("TopoDia"));
 }
 
 }  // namespace
@@ -183,6 +183,7 @@ void AppSettings::setLodDisplayConfig(const LodDisplayConfig& config) {
     qs.setValue(QStringLiteral("displayLod/midMaxZoom"), lodDisplayConfig_.midMaxZoom);
     qs.setValue(QStringLiteral("displayLod/nearMaxZoom"), lodDisplayConfig_.nearMaxZoom);
     qs.setValue(QStringLiteral("displayLod/signalBoxMinZoom"), lodDisplayConfig_.signalBoxMinZoom);
+    qs.setValue(QStringLiteral("displayLod/depotMinZoom"), lodDisplayConfig_.depotMinZoom);
     qs.setValue(QStringLiteral("displayLod/autoPromoteJunctions"),
                 lodDisplayConfig_.autoPromoteJunctions);
     qs.sync();
@@ -326,6 +327,9 @@ void AppSettings::load() {
     lodCfg.signalBoxMinZoom =
         qs.value(QStringLiteral("displayLod/signalBoxMinZoom"), LodThresholds::kSignalBoxMinZoom)
             .toDouble();
+    lodCfg.depotMinZoom =
+        qs.value(QStringLiteral("displayLod/depotMinZoom"), LodThresholds::kSignalBoxMinZoom)
+            .toDouble();
     lodCfg.autoPromoteJunctions =
         qs.value(QStringLiteral("displayLod/autoPromoteJunctions"), true).toBool();
     lodCfg.normalize();
@@ -449,6 +453,7 @@ void AppSettings::save() {
     qs.setValue(QStringLiteral("displayLod/midMaxZoom"), lodDisplayConfig_.midMaxZoom);
     qs.setValue(QStringLiteral("displayLod/nearMaxZoom"), lodDisplayConfig_.nearMaxZoom);
     qs.setValue(QStringLiteral("displayLod/signalBoxMinZoom"), lodDisplayConfig_.signalBoxMinZoom);
+    qs.setValue(QStringLiteral("displayLod/depotMinZoom"), lodDisplayConfig_.depotMinZoom);
     qs.setValue(QStringLiteral("displayLod/autoPromoteJunctions"),
                 lodDisplayConfig_.autoPromoteJunctions);
 

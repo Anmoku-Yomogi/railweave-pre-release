@@ -422,7 +422,7 @@ void computeParallelOverlapAvoidance(const core::ProjectDocument& doc, const cor
     StationGrid stations;
     for (const auto& [id, sl] : layout.stationLayouts) {
         const auto* st = net.getStation(id);
-        if (!sl.visible || !st || st->isSignalBox() || cache.hiddenStations.count(id)) continue;
+        if (!sl.visible || !st || !st->isPassengerStation() || cache.hiddenStations.count(id)) continue;
         const QPointF p(sl.pos.x, sl.pos.y);
         const double r = opts.scaleStationByLevel ? 5.8 + st->level * .42 : 7.;
         cells(p, p, 0, [&](QPoint cell) { stations[cell].push_back({st, p, r + 1.}); });

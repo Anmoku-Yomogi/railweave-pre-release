@@ -241,7 +241,7 @@ void NetworkScene::refreshTransfers(double z, bool adaptive, bool enabled) {
         return QRectF(line.p1() * scale, line.p2() * scale).normalized().adjusted(-r, -r, r, r);
     };
     for (auto* item : stationItems_) {
-        if (!enabled || !item->isVisible() || item->isSignalBox()) {
+        if (!enabled || !item->isVisible() || item->isSignalBox() || item->isDepot()) {
             item->setTransferVisualOffset({});
             continue;
         }
@@ -460,19 +460,22 @@ void NetworkScene::refreshAdaptiveLodNow() {
         for (auto* stItem : std::as_const(stationItems_)) {
             if (!stItem->isModelVisible()) continue;
             const bool keepImportant = stItem->isSelected() || stItem->isHighlighted() ||
-                                       stItem->isHoverHighlighted() || stItem->isPillShape();
+                                       stItem->isHoverHighlighted() || stItem->isPillShape() ||
+                                       (stItem->isDepot() && stItem->isRoutePassed());
             const auto tier = stItem->visualTier();
             stItem->setLodHidden(geomAdaptive && !keepImportant &&
                 ((tier == StationVisualTier::T3_Regular && zoom < lodCfg.midMaxZoom - 1e-4) ||
+                 (tier == StationVisualTier::T5_Depot && zoom < std::min(lodCfg.midMaxZoom, lodCfg.depotMinZoom) - 1e-4) ||
                  (tier == StationVisualTier::T4_SignalBox && zoom < signalThreshold - 1e-4)));
         }
     }
     refreshTransfers(zoom, geomAdaptive, !geomAdaptive || zoom >= lodCfg.overviewMaxZoom);
     const bool labelLodActive =
         renderOptions_.adaptiveLod &&
-        ((zoom < lodCfg.nearMaxZoom - 1e-4) || (zoom < lodCfg.signalBoxMinZoom - 1e-4));
+        ((zoom < lodCfg.nearMaxZoom - 1e-4) || (zoom < lodCfg.depotMinZoom - 1e-4) || (zoom < lodCfg.signalBoxMinZoom - 1e-4));
 
     auto isLabelAllowed = [&](const StationGraphicsItem* stItem) {
+        if (stItem->isDepot()) return renderOptions_.showDepots && renderOptions_.showDepotNames;
         return stItem->isSignalBox()
                    ? (renderOptions_.showSignalBoxes && renderOptions_.showSignalBoxNames)
                    : renderOptions_.showStationNames;
@@ -577,7 +580,7 @@ void NetworkScene::refreshAdaptiveLodNow() {
             if (!obsCullScene.isNull() && !obsCullScene.contains(stItem->pos())) continue;
             const QPointF stScreen = (stItem->pos() + stItem->transferVisualOffset()) * zoom;
             const qreal rDot =
-                (geomAdaptive ? stItem->dampedScreenRadius(zoom) : (8.0 * zoom)) + 7.0;
+                (geomAdaptive ? stItem->dampedScreenRadius(zoom) : (8.0 * zoom)) * (stItem->isDepot() ? std::sqrt(2.0) : 1.0) + 7.0;
             const QRectF dotRect(stScreen.x() - rDot, stScreen.y() - rDot,
                                  rDot * 2.0, rDot * 2.0);
             obstacleGrid.insertRect(allObstacles.size(), dotRect);
@@ -809,12 +812,14 @@ void NetworkScene::refreshAdaptiveLodNow() {
         const int prioGroup =
             (hoverHl || (selected && forceSelectedNoCull))
                 ? 3
-                : ((selected || stItem->isHighlighted()) ? 2 : 1);
+                : ((selected || stItem->isHighlighted() || (stItem->isDepot() && stItem->isRoutePassed())) ? 2 : 1);
         const auto tier = stItem->visualTier();
 
         bool lodEligible = (prioGroup >= 2);
         if (!lodEligible) {
-            if (stItem->isSignalBox() || tier == StationVisualTier::T4_SignalBox) {
+            if (stItem->isDepot()) {
+                lodEligible = zoom >= lodCfg.depotMinZoom;
+            } else if (stItem->isSignalBox() || tier == StationVisualTier::T4_SignalBox) {
                 lodEligible = (zoom >= lodCfg.signalBoxMinZoom);
             } else if (zoom >= lodCfg.nearMaxZoom - 1e-4) {
                 lodEligible = true;

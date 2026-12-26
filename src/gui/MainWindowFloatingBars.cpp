@@ -191,7 +191,7 @@ void MainWindow::openBatchRenameStationsDialog() {
     std::vector<const core::Station*> targets;
     std::vector<const core::Station*> selectedNormals;
     for (const auto& sid : scene_->selectedStationIds()) {
-        if (const core::Station* st = net.getStation(sid); st && !st->isSignalBox()) {
+        if (const core::Station* st = net.getStation(sid); st && st->isPassengerStation()) {
             selectedNormals.push_back(st);
         }
     }
@@ -199,13 +199,13 @@ void MainWindow::openBatchRenameStationsDialog() {
         targets = std::move(selectedNormals);
     } else if (activeLayout) {
         for (const auto& [sid, _] : activeLayout->stationLayouts) {
-            if (const core::Station* st = net.getStation(sid); st && !st->isSignalBox()) {
+            if (const core::Station* st = net.getStation(sid); st && st->isPassengerStation()) {
                 targets.push_back(st);
             }
         }
     } else {
         for (const auto& [_, st] : net.stations()) {
-            if (!st.isSignalBox()) {
+            if (st.isPassengerStation()) {
                 targets.push_back(&st);
             }
         }
@@ -599,7 +599,7 @@ void MainWindow::refreshQuickSectionBar() {
 
         const bool isModifyMode =
             scene_->quickSectionActionMode() == QuickSectionActionMode::Modify;
-        const bool showBranchLevel = isBranching && !scene_->isBranchingSignalBox();
+        const bool showBranchLevel = isBranching && !scene_->isBranchingSignalBox() && !scene_->isBranchingDepot();
         btnQuickCreateMode_->setVisible(!isBranching);
         btnQuickModifyMode_->setVisible(!isBranching);
         btnQuickCreateMode_->setChecked(!isModifyMode);
@@ -659,7 +659,9 @@ void MainWindow::refreshQuickSectionBar() {
     }
 
     if (isBranching) {
-        if (scene_->isBranchingSignalBox()) {
+        if (scene_->isBranchingDepot()) {
+            lblQuickSecHint_->setText(tr("引出列车所：左键放置，Shift 锁八向，Ctrl 自由，右键结束"));
+        } else if (scene_->isBranchingSignalBox()) {
             lblQuickSecHint_->setText(
                 scene_->isBranchingContinuous()
                     ? QStringLiteral("连续引出信号场：支持八向/延长线/对齐吸附（Shift 锁八向 / Ctrl 自由），左键续建，右键结束")

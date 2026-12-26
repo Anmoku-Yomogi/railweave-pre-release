@@ -149,8 +149,16 @@ enum class NewEntityPolicy {
 };
 
 enum class StationKind {
-    Station = 0,   // 普通车站（可停站、可作起终点、支持站内信号场进路控制）
-    SignalBox = 1  // 独立信号场/线路所（不可停站、不可作起终点、仅 Pass/None）
+    Station = 0,    // 普通车站（可停站、可作起终点、支持站内信号场进路控制）
+    SignalBox = 1,  // 独立信号场/线路所（不可停站、不可作起终点、仅 Pass/None）
+    Depot = 2       // 列车所/车辆段（可作起终点与作业停车、默认禁无关列车自动穿行）
+};
+
+/// 节点进路判定用途（统一寻路、路径校验与转类预检语义）。
+enum class NodeTransitionPurpose {
+    AutoTransit = 0,       // 自动寻路/普通直通经过
+    ExplicitPass = 1,      // 显式指定经由（Mandatory）
+    ExplicitTurnback = 2   // 显式指定折返（Turnback）
 };
 
 /// 节点有向区间对进路限制（入区间 -> 出区间）。
@@ -294,7 +302,15 @@ struct StationPlatformAppearance {
     bool operator!=(const StationPlatformAppearance& other) const { return !(*this == other); }
 };
 
-/// 车站实体（仅描述自身属性，不保存坐标与全局线路顺序；同时作为独立信号场与站内信号场容器）。
+/// 根据节点类型返回新建股道的默认能力组合。
+StationTrackCapabilities defaultTrackCapabilitiesForKind(StationKind kind);
+
+/// 判断股道能力是否与指定停站语义兼容（区分普通站、列车所与独立信号场）。
+bool isTrackCapabilityCompatibleForStop(StationKind kind,
+                                        const StationTrackCapabilities& caps,
+                                        StopType stopType);
+
+/// 车站实体（仅描述自身属性，不保存坐标与全局线路顺序；同时作为独立信号场、列车所与站内信号场容器）。
 struct Station {
     StationID id;
     std::string name;
@@ -305,10 +321,13 @@ struct Station {
     std::vector<SectionTransition> forbiddenTransitions = {};
     StationYardLayout yard = {};
     std::vector<StationPlatformAppearance> platformAppearances = {}; // 仅用于展示
+    std::optional<std::string> depotDataJson = std::nullopt;         // 可选列车所扩展 JSON 对象文本（空时不写出）
 
+    bool isPassengerStation() const { return kind == StationKind::Station; }
     bool isSignalBox() const { return kind == StationKind::SignalBox; }
+    bool isDepot() const { return kind == StationKind::Depot; }
     bool hasStationYard() const { return !isSignalBox() && yard.isConfigured(); }
-    bool hasInterlockingRules() const { return !forbiddenTransitions.empty() || hasStationYard(); }
+    bool hasInterlockingRules() const { return isDepot() || !forbiddenTransitions.empty() || hasStationYard(); }
 };
 
 /// 项目级车站等级名称配置（索引 0–10 对应各等级规模名称）。
@@ -434,7 +453,14 @@ public:
         bool requirePassThrough = false, bool ignoreDirection = false,
         bool allowCrossNeighborTurnback = true) const;
 
-    /// 配置站场的普通站按股道判定，其余节点沿用进路黑名单。
+    /// 按统一进路用途判定节点进出区间是否合法（支持普通站、信号场、列车所）。
+    bool isNodeTransitionAllowed(const StationID& nodeId,
+                                 const SectionID& inSecId,
+                                 const SectionID& outSecId,
+                                 NodeTransitionPurpose purpose,
+                                 bool ignoreDirection = false) const;
+
+    /// 配置站场的普通站按股道判定，其余节点沿用进路黑名单（向后兼容重载）。
     bool isNodeTransitionAllowed(const StationID& nodeId,
                                  const SectionID& inSecId,
                                  const SectionID& outSecId,
@@ -494,6 +520,14 @@ struct TrainRoute {
     std::vector<TraversalDirection> directions;
     std::vector<OccurrenceID> anchorOccurrenceIds;  // 用户显式锁定的必经/折返节点 ID（可选持久化）
 };
+
+/// 统一推导路径中间节点 occIndex 的进路用途（供 Validation / RouteService / Commands 共用）。
+NodeTransitionPurpose deduceRouteNodeTransitionPurpose(
+    const RailwayNetwork& net,
+    const TrainRoute& route,
+    std::size_t occIndex,
+    bool isExplicitTurnback = false,
+    std::optional<StationKind> overrideNodeKind = std::nullopt);
 
 /// 单站时刻记录。
 struct ScheduleRecord {

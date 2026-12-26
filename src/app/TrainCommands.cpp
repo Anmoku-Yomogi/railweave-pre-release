@@ -820,8 +820,12 @@ OperationResult<void> SetTrainRouteCommand::execute(ProjectDocument& doc) {
         for (std::size_t i = 0; i < it->second.schedule.records.size(); ++i) {
             auto& rec = it->second.schedule.records[i];
             const Station* st = doc.railwayNetwork.getStation(rec.stationId);
+            const bool isEndpoint = (i == 0 || i + 1 == it->second.schedule.records.size());
             if (initNewRecordsAsStop_ && !keptOldIds.count(rec.occurrenceId)) {
-                rec.stopType = st && st->isSignalBox() ? StopType::Pass : StopType::Stop;
+                rec.stopType =
+                    (st && (st->isSignalBox() || (st->isDepot() && !isEndpoint)))
+                        ? StopType::Pass
+                        : StopType::Stop;
             } else if (st && st->isSignalBox() && rec.stopType == StopType::Stop) {
                 rec.stopType = StopType::Pass;
                 TimetableService::normalizeRecord(rec, false, false);
@@ -1905,8 +1909,23 @@ OperationResult<std::unique_ptr<EditorCommand>> buildReverseDuplicateTrainComman
         copy.directionLabel = "顺向";
     }
 
+    std::unordered_map<OccurrenceID, OccurrenceID> occRemap;
+    occRemap.reserve(revRoute.value.occurrences.size());
     for (std::size_t i = 0; i < revRoute.value.occurrences.size(); ++i) {
-        revRoute.value.occurrences[i].occurrenceId = newTrainId + "_occ_" + std::to_string(i + 1);
+        const OccurrenceID oldId = revRoute.value.occurrences[i].occurrenceId;
+        const OccurrenceID freshId = newTrainId + "_occ_" + std::to_string(i + 1);
+        occRemap[oldId] = freshId;
+        revRoute.value.occurrences[i].occurrenceId = freshId;
+    }
+    if (!revRoute.value.anchorOccurrenceIds.empty()) {
+        std::vector<OccurrenceID> remappedAnchors;
+        remappedAnchors.reserve(revRoute.value.anchorOccurrenceIds.size());
+        for (const auto& anc : revRoute.value.anchorOccurrenceIds) {
+            if (auto it = occRemap.find(anc); it != occRemap.end()) {
+                remappedAnchors.push_back(it->second);
+            }
+        }
+        revRoute.value.anchorOccurrenceIds = std::move(remappedAnchors);
     }
     copy.route = std::move(revRoute.value);
     copy.schedule = TimetableService::initializeSchedule(

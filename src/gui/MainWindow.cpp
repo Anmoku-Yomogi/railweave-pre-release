@@ -53,6 +53,8 @@ QString toolHintText(EditorTool tool) {
             return QStringLiteral("添加车站：在画布单击放置新车站，Esc 退出");
         case EditorTool::AddSignalBox:
             return QStringLiteral("添加信号场：在画布单击放置信号场，双击配置咽喉进路，Esc 退出");
+        case EditorTool::AddDepot:
+            return QStringLiteral("放置列车所：在画布单击放置列车所，Esc 退出");
         case EditorTool::AddSection:
             return QStringLiteral("添加区间：依次点击起点站与终点站，Esc 取消");
         case EditorTool::QuickSection:
@@ -219,6 +221,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             case EditorTool::Pan: actPan_->setChecked(true); break;
             case EditorTool::AddStation: actAddStation_->setChecked(true); break;
             case EditorTool::AddSignalBox: actAddSignalBox_->setChecked(true); break;
+            case EditorTool::AddDepot: actAddDepot_->setChecked(true); break;
             case EditorTool::AddSection: actAddSection_->setChecked(true); break;
             case EditorTool::QuickSection: actQuickSection_->setChecked(true); break;
             case EditorTool::BuildLine: actBuildLine_->setChecked(true); break;
@@ -736,6 +739,88 @@ void MainWindow::positionFloatingPropertyDrawer() {
     refreshNetworkEmptyGuideCard();
 }
 
+void MainWindow::loadDemoProject() {
+    if (!confirmDiscardIfDirty()) return;
+    using namespace core;
+    ProjectDocument doc;
+    auto& net = doc.railwayNetwork;
+    auto& layout = doc.networkLayouts[app::ProjectSession::kDefaultLayoutId];
+    layout.id = app::ProjectSession::kDefaultLayoutId;
+    layout.name = app::ProjectSession::kDefaultLayoutName;
+    layout.newEntityPolicy = NewEntityPolicy::AutoAdd;
+    auto station = [&](const std::string& id, const char* name, int level, Point2D pos) {
+        net.addStation(Station{id, name, "", level, ""});
+        layout.stationLayouts[id] = StationLayout{id, pos};
+    };
+    station("A", "中央枢纽", 8, {-360, 0});
+    station("B", "东城", 5, {-120, 0});
+    station("C", "滨海交汇", 6, {120, 0});
+    station("D", "北山", 4, {360, -160});
+    station("E", "空港", 6, {360, 160});
+
+    net.addSectionNet(SectionNet{"airport", "空港单线", false});
+    auto track = [&](const std::string& a, const std::string& b, int seconds, bool single = false) {
+        const auto id = a + b;
+        const auto name = net.getStation(a)->name + "—" + net.getStation(b)->name;
+        net.addSection(Section{id, name, a, b, Duration{seconds},
+                               single ? SectionDirection::Bidirectional : SectionDirection::ForwardOnly,
+                               single ? "airport" : RailwayNetwork::kDefaultNetId});
+        layout.sectionLayouts[id] = SectionLayout{id};
+    };
+    track("A", "B", 240);
+    track("B", "A", 240);
+    track("B", "C", 300);
+    track("C", "B", 300);
+    track("C", "D", 360);
+    track("D", "C", 360);
+    track("C", "E", 300, true);
+    net.addLine(Line{"main", "主干线", {"A", "B", "C", "D"}, {"AB", "BC", "CD"},
+                     {}, {"BA", "CB", "DC"}});
+    net.addLine(Line{"branch", "空港支线", {"A", "B", "C", "E"}, {"AB", "BC", "CE"},
+                     "main", {"BA", "CB", std::nullopt}});
+    layout.lineLayouts["main"] = LineLayout{"main", "#0F4C81"};
+    layout.lineLayouts["branch"] = LineLayout{"branch", "#E60033"};
+    doc.trainTypes["express"] = TrainType{"express", "特快", "特", {}, 8, 6, 1.0, "#E60033"};
+    doc.trainTypes["local"] = TrainType{"local", "普通", "普", {}, 4, 0, 1.0, "#0284C7"};
+
+    auto service = [&](const std::string& number, const char* type,
+                       const std::vector<SectionID>& route, int minute) {
+        auto& train = doc.trains[number];
+        train.id = train.trainNumber = number;
+        train.trainTypeId = type;
+        train.route.sectionIds = route;
+        train.route.directions.assign(route.size(), TraversalDirection::StartToEnd);
+        train.schedule.id = "schedule_" + number;
+        int64_t time = 8 * 3600 + minute * 60;
+        for (std::size_t i = 0; i <= route.size(); ++i) {
+            const auto& section = *net.getSection(route[i ? i - 1 : 0]);
+            ScheduleRecord record;
+            record.stationId = i ? section.endStationId : section.startStationId;
+            record.occurrenceId = number + "_" + record.stationId;
+            train.route.occurrences.push_back({record.occurrenceId, record.stationId});
+            record.stopType = StopType::Stop;
+            if (i) {
+                time += section.baseRunTime->seconds;
+                record.arrivalTime = ServiceTime{time};
+                time += train.trainTypeId == "express" ? 30 : 60;
+            }
+            if (i < route.size()) record.departureTime = ServiceTime{time};
+            train.schedule.records.push_back(record);
+        }
+    };
+    service("T101", "express", {"AB", "BC", "CD"}, 0);
+    service("T102", "express", {"DC", "CB", "BA"}, 5);
+    service("K201", "local", {"AB", "BC", "CD"}, 12);
+    service("A301", "local", {"AB", "BC", "CE"}, 24);
+
+    bridge_->session().loadDocument(std::move(doc), false);
+    secondaryDrawer_->setValidationResults({});
+    propertyDrawer_->dismiss();
+    view_->fitToContent();
+    refreshNetworkEmptyGuideCard();
+    statusBar()->showMessage(QStringLiteral("已加载内置示例路网（5 座车站、2 条线路、4 趟车次），可点击顶部「列车排图工作台」体验运行图与时刻表"), 10000);
+}
+
 void MainWindow::setupNetworkEmptyGuideCard() {
     if (!canvasContainer_) return;
     networkEmptyGuideCard_ = new QFrame(canvasContainer_);
@@ -759,11 +844,11 @@ void MainWindow::setupNetworkEmptyGuideCard() {
         "  padding: 7px 16px; font-size: 12px; font-weight: 600;"
         "}"
         "QPushButton#btnGuideAddFirstStation:hover { background: #C8002C; }"
-        "QPushButton#btnGuideImportNimby {"
+        "QPushButton#btnGuideLoadDemo, QPushButton#btnGuideImportNimby {"
         "  background: #FFFFFF; color: #334155; border: 1px solid #CBD5E1; border-radius: 7px;"
         "  padding: 7px 14px; font-size: 12px; font-weight: 500;"
         "}"
-        "QPushButton#btnGuideImportNimby:hover { background: #F1F5F9; color: #0F172A; }"));
+        "QPushButton#btnGuideLoadDemo:hover, QPushButton#btnGuideImportNimby:hover { background: #F1F5F9; color: #0F172A; }"));
     auto* shadow = new QGraphicsDropShadowEffect(networkEmptyGuideCard_);
     shadow->setBlurRadius(22.0);
     shadow->setOffset(0.0, 6.0);
@@ -795,6 +880,7 @@ void MainWindow::setupNetworkEmptyGuideCard() {
     layout->addWidget(desc);
 
     auto* btnRow = new QHBoxLayout();
+    guideButtons_ = btnRow;
     btnRow->setContentsMargins(0, 4, 0, 0);
     btnRow->setSpacing(10);
     btnRow->addStretch(1);
@@ -810,6 +896,12 @@ void MainWindow::setupNetworkEmptyGuideCard() {
     });
     btnRow->addWidget(btnGuideAddFirstStation_);
 
+    btnGuideLoadDemo_ = new QPushButton(QStringLiteral("体验示例路网"), networkEmptyGuideCard_);
+    btnGuideLoadDemo_->setObjectName(QStringLiteral("btnGuideLoadDemo"));
+    btnGuideLoadDemo_->setCursor(Qt::PointingHandCursor);
+    connect(btnGuideLoadDemo_, &QPushButton::clicked, this, &MainWindow::loadDemoProject);
+    btnRow->addWidget(btnGuideLoadDemo_);
+
     btnGuideImportNimby_ = new QPushButton(QStringLiteral("导入 NIMBY 存档…"), networkEmptyGuideCard_);
     btnGuideImportNimby_->setObjectName(QStringLiteral("btnGuideImportNimby"));
     btnGuideImportNimby_->setCursor(Qt::PointingHandCursor);
@@ -823,7 +915,7 @@ void MainWindow::setupNetworkEmptyGuideCard() {
     btnRow->addStretch(1);
     layout->addLayout(btnRow);
 
-    networkEmptyGuideCard_->setFixedWidth(440);
+    networkEmptyGuideCard_->setFixedWidth(500);
     networkEmptyGuideCard_->hide();
 }
 
@@ -848,7 +940,8 @@ void MainWindow::refreshNetworkEmptyGuideCard() {
     const QRect area = (view_ && view_->width() > 40 && view_->height() > 40)
                            ? view_->geometry()
                            : canvasContainer_->rect();
-    const int targetW = std::min(440, std::max(260, area.width() - 32));
+    const int targetW = std::min(500, std::max(260, area.width() - 32));
+    guideButtons_->setDirection(targetW < 480 ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
     if (networkEmptyGuideCard_->width() != targetW) {
         networkEmptyGuideCard_->setFixedWidth(targetW);
     }
@@ -1101,7 +1194,7 @@ void MainWindow::updateWindowTitleAndActions() {
             ? QStringLiteral("未命名工程")
             : QFileInfo(QtSessionBridge::toQString(sess.filePath())).fileName();
     const QString dirtyMark = sess.isDirty() ? QStringLiteral("*") : QString();
-    setWindowTitle(QStringLiteral("NetDia - %1%2").arg(fileTitle, dirtyMark));
+    setWindowTitle(QStringLiteral("TopoDia - %1%2").arg(fileTitle, dirtyMark));
 
     actUndo_->setEnabled(sess.canUndo());
     actUndo_->setToolTip(sess.canUndo()

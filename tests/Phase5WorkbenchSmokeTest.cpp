@@ -214,8 +214,8 @@ static void testStationCorridors() {
     assert(page.viewState().lineData == docked.lineData);
     checkTrains({"start"});
     assert(page.corridorFilterButton()->width() <= 175 && page.typeFilterCombo()->width() <= 140);
-    assert(lines->width() <= 210 && page.periodFilterCombo()->width() <= 145);
-    assert(lines->geometry().center().y() == page.periodFilterCombo()->geometry().center().y());
+    assert(lines->width() <= 210 && !page.findChild<QComboBox*>("stationPeriodFilter"));
+    assert(lines->geometry().center().y() == page.typeFilterCombo()->geometry().center().y());
     const auto full = page.viewState();
     page.setFullscreenMode(false);
     page.resize(350, 800);
@@ -223,7 +223,7 @@ static void testStationCorridors() {
     page.restoreViewState(full);
     QApplication::processEvents();
     assert(page.lineFilterCombo() == lines && page.viewState().lineData == docked.lineData);
-    assert(lines->y() < page.periodFilterCombo()->y());
+    assert(lines->y() < page.typeFilterCombo()->y());
     checkTrains({"start"});
 }
 
@@ -619,6 +619,9 @@ static void testDirectTimetableScheduling() {
     assert(bridge.execute(std::make_unique<CreateLineCommand>(oneWayLine, lid), false).success);
 
     SchedulingWorkbench wb(&bridge);
+    auto* rowsSpin = wb.findChild<QSpinBox*>("trainLabelRowsSpin");
+    assert(rowsSpin && rowsSpin->value() == 0 && rowsSpin->text() == QStringLiteral("自动"));
+    assert(rowsSpin->minimum() == 0 && rowsSpin->maximum() == 4);
     wb.resize(1360, 820);
     wb.show();
     wb.activateWindow();
@@ -631,6 +634,53 @@ static void testDirectTimetableScheduling() {
     auto* table = wb.axisTimetableTable();
     auto* model = lineWidget->model();
     assert(table && table->isVisible());
+
+    {
+        auto conversion = buildConvertStationKindCommand(bridge.document(), "dt_st_A", StationKind::Depot);
+        assert(conversion.success && bridge.execute(std::move(conversion.value), false).success);
+        wb.selectLineAxis("dt_line_main");
+        const auto id = wb.insertEmptyTrainOnAxis(false);
+        QApplication::processEvents();
+        assert(!id.empty());
+        const auto first = bridge.document().trains.at(id).schedule.records.front();
+        assert(first.stationId == "dt_st_A" && first.stopType == StopType::Stop);
+        int depot = -1, signal = -1;
+        for (int r = 0; r < model->rowCount(); ++r) {
+            if (model->headerData(r, Qt::Vertical, LM::Depot).toBool()) depot = r;
+            if (model->headerData(r, Qt::Vertical, LM::SignalBox).toBool()) signal = r;
+        }
+        assert(depot >= 0 && signal >= 0);
+        assert(model->headerData(depot, Qt::Vertical, Qt::DisplayRole).toString().startsWith(QStringLiteral("[库]")));
+        assert(wb.showDepotsAction()->isChecked() && wb.diagramCanvas()->showDepots());
+        wb.showDepotsAction()->setChecked(false);
+        QApplication::processEvents();
+        assert(!wb.diagramCanvas()->showDepots() && table->isRowHidden(depot));
+        assert(wb.diagramCanvas()->showSignalBoxes() && !table->isRowHidden(signal));
+        wb.showDepotsAction()->setChecked(true);
+        wb.showSignalBoxesCheck()->setChecked(false);
+        QApplication::processEvents();
+        assert(wb.diagramCanvas()->showDepots() && !table->isRowHidden(depot));
+        assert(!wb.diagramCanvas()->showSignalBoxes() && table->isRowHidden(signal));
+        wb.showSignalBoxesCheck()->setChecked(true);
+        assert(wb.setAxisCellStopType(id, first.occurrenceId, StopType::Stop));
+        const auto index = model->index(depot, trainColumn(model, QString::fromStdString(id)));
+        assert(index.isValid());
+        table->setCurrentIndex(index);
+        emit table->doubleClicked(index);
+        auto* input = table->findChild<QLineEdit*>("axisTimeEditor");
+        assert(input && input->isVisible());
+        input->setText(QStringLiteral("0745"));
+        QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+        QApplication::sendEvent(input, &enter);
+        QApplication::processEvents();
+        assert(bridge.document().trains.at(id).schedule.records.front().departureTime == ServiceTime{27900});
+        assert(bridge.undo().success && bridge.undo().success && bridge.undo().success);
+        assert(!bridge.document().trains.count(id));
+        assert(bridge.undo().success);
+        assert(bridge.document().railwayNetwork.getStation("dt_st_A")->isPassengerStation());
+        wb.selectLineAxis("dt_line_main");
+        QApplication::processEvents();
+    }
 
     // 1. 正向与对向插入空车次（自动剥离首尾信号场、一步可撤销与重做）
     const TrainID fwdId = wb.insertEmptyTrainOnAxis(false);
@@ -2383,7 +2433,7 @@ int main(int argc, char* argv[]) {
         assert(first.trainB == "tr_rev" && canvas->selectedConflictKey() == key);
         assert(detail->text().contains("单线对向") && detail->text().contains("08:05:00–08:08:00") &&
                detail->text().contains("08:03:00–08:07:00") && detail->text().contains("重叠 120 秒"));
-#ifndef NETDIA_SUPPORT_ENABLED
+#ifndef TOPODIA_SUPPORT_ENABLED
         assert(!detail->text().contains(QStringLiteral("推荐避让/会车站")));
 #endif
         p->selectNextConflict();
@@ -2652,7 +2702,7 @@ int main(int argc, char* argv[]) {
         QApplication::processEvents();
         assert(panel->isStationFullscreenActive() && station->isFullscreenMode() && station->isVisible());
         assert(canvas->isHidden() && !panel->editorMoreButton()->isVisible() && station->selectedStationId() == "st_B");
-        station->periodFilterCombo()->setCurrentIndex(1);
+        assert(!station->findChild<QComboBox*>("stationPeriodFilter"));
         assert(station->timetableWidget()->entryCount() == 2);
         station->hideTerminalCheck()->setChecked(false);
         station->setSelectedCorridorKeys({"st_A->st_C"});
@@ -2660,7 +2710,9 @@ int main(int argc, char* argv[]) {
         station->typeFilterCombo()->setCurrentIndex(station->typeFilterCombo()->findData("tt_express"));
         station->showPassCheck()->setChecked(true);
         assert(station->timetableWidget()->entryCount() == 1);
-        station->periodFilterCombo()->setCurrentIndex(4);
+        const int localType = station->typeFilterCombo()->findData("tt_local");
+        assert(localType > 0);
+        station->typeFilterCombo()->setCurrentIndex(localType);
         assert(station->timetableWidget()->entryCount() == 0);
         QKeyEvent exitStation(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
         QApplication::sendEvent(station->fullscreenButton(), &exitStation);
@@ -2673,16 +2725,16 @@ int main(int argc, char* argv[]) {
         auto restored = station->viewState();
         assert(restored.stationId == oldStation.stationId && restored.selectedCorridors == oldStation.selectedCorridors &&
                restored.hideTerminal == oldStation.hideTerminal &&
-               restored.typeData == oldStation.typeData && restored.periodIndex == oldStation.periodIndex &&
+               restored.typeData == oldStation.typeData &&
                restored.showPass == oldStation.showPass && restored.scrollX == oldStation.scrollX &&
                restored.scrollY == oldStation.scrollY);
         panel->showEditorPage(4);
-        station->periodFilterCombo()->setCurrentIndex(1);
+        station->hideTerminalCheck()->setChecked(true);
         station->fullscreenButton()->click();
         assert(panel->isStationFullscreenActive());
-        station->periodFilterCombo()->setCurrentIndex(3);
+        station->hideTerminalCheck()->setChecked(false);
         station->fullscreenButton()->click();
-        assert(panel->leftTabs()->currentIndex() == 4 && station->viewState().periodIndex == 1);
+        assert(panel->leftTabs()->currentIndex() == 4 && station->viewState().hideTerminal);
         panel->showEditorPage(0);
 
         // 同车两次经停乙站，使用各自经停 ID，不能按站名合并。
@@ -4298,10 +4350,29 @@ int main(int argc, char* argv[]) {
         denseCanvas.setTimeRange(ServiceTime{9 * 3600 + 1800}, ServiceTime{12 * 3600});
         denseCanvas.setShowMinuteLabels(true);
         denseCanvas.setShowExternalLabels(false);
-        denseCanvas.setTrainLabelRows(3);
-        denseCanvas.setDisplayData(denseData);
+        auto sparseData = denseData;
+        sparseData.trainRuns.resize(1);
+        denseCanvas.setDisplayData(sparseData);
         denseCanvas.resetZoom();
         denseCanvas.show();
+        QApplication::processEvents();
+        auto measuredRows = [&]() {
+            denseCanvas.repaint();
+            return denseCanvas.lastRenderStats().effectiveTrainLabelRows;
+        };
+        assert(measuredRows() == 1);
+        denseCanvas.setDisplayData(denseData);
+        denseCanvas.resetZoom();
+        QApplication::processEvents();
+        assert(measuredRows() >= 3);
+        assert(!denseCanvas.renderToImage(1200, 900).isNull());
+        for (int rows = 1; rows <= 4; ++rows) {
+            denseCanvas.setTrainLabelRows(rows);
+            assert(measuredRows() == rows);
+        }
+        denseCanvas.setTrainLabelRows(0);
+        assert(measuredRows() >= 3);
+        denseCanvas.setTrainLabelRows(3);
         QApplication::processEvents();
 
         auto matchColor = [](int idx, QRgb px) -> bool {
@@ -5049,7 +5120,7 @@ int main(int argc, char* argv[]) {
     QApplication::processEvents();
     wb->selectTrainForScheduling("tr_fwd");
     assert(wb->templateOnlyCheck() != nullptr && wb->templateOnlyCheck()->isChecked());
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
     assert(isSupportEditionEnabled());
     assert(isTemplateTrainManualUiEnabled());
     assert(!wb->templateOnlyCheck()->isHidden() && wb->templateOnlyCheck()->isVisible());
@@ -5139,7 +5210,7 @@ int main(int argc, char* argv[]) {
             auto* detachBtn = findDialogBtn(dlg, QStringLiteral("解除同步"));
             auto* cancelBtn = findDialogBtn(dlg, QStringLiteral("取消"));
             assert(detachBtn != nullptr && cancelBtn != nullptr);
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
             assert(editBaseBtn != nullptr);
             editBaseBtn->click();
 #else
@@ -5149,7 +5220,7 @@ int main(int argc, char* argv[]) {
         });
         emit wb->axisTimetableTable()->doubleClicked(lm->index(c1Row, c1Col));
         QApplication::processEvents();
-#ifdef NETDIA_SUPPORT_ENABLED
+#ifdef TOPODIA_SUPPORT_ENABLED
         assert(openedBaseId == QStringLiteral("tr_fwd"));
         assert(!openedBaseOcc.isEmpty());
 #else

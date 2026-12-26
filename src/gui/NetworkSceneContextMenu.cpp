@@ -34,7 +34,7 @@ void NetworkScene::requestInlineRenameStation(const core::StationID& stationId) 
     QWidget* parentWidget = views().isEmpty() ? nullptr : views().first()->window();
     QDialog dlg(parentWidget);
     const bool isSb = st->isSignalBox();
-    dlg.setWindowTitle(isSb ? QStringLiteral("编辑信号场") : QStringLiteral("编辑车站"));
+    dlg.setWindowTitle(st->isDepot() ? tr("编辑列车所") : isSb ? QStringLiteral("编辑信号场") : QStringLiteral("编辑车站"));
     dlg.setMinimumWidth(340);
 
     auto* form = new QFormLayout(&dlg);
@@ -48,7 +48,7 @@ void NetworkScene::requestInlineRenameStation(const core::StationID& stationId) 
     shortNameEdit->setPlaceholderText(QStringLiteral("可选（副站名 / 站码）"));
 
     QComboBox* levelCombo = nullptr;
-    if (!isSb) {
+    if (st->isPassengerStation()) {
         levelCombo = new QComboBox(&dlg);
         const auto& lvlCfg = bridge_->document().railwayNetwork.stationLevelConfig();
         for (int lvl = core::StationLevelConfig::kMinLevel;
@@ -137,7 +137,7 @@ void NetworkScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
         const core::Station* st = bridge_->document().railwayNetwork.getStation(sid);
         const bool isSb = (st && st->isSignalBox());
         const bool canEditInterlocking =
-            st && (st->isSignalBox() ||
+            st && (!st->isPassengerStation() ||
                    bridge_->document().railwayNetwork.getConnectedSections(sid).size() >= 2 ||
                    st->hasInterlockingRules());
         StayOpenMenu menu;
@@ -157,14 +157,17 @@ void NetworkScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
                 });
             }
         };
+        const QString fromNode =
+            isSb ? QStringLiteral("从此信号场")
+                 : ((st && st->isDepot()) ? QStringLiteral("从此列车所") : QStringLiteral("从此站"));
         addBranchMenu(IconId::BranchStationChain, QStringLiteral("连续新建车站"),
                       true, core::StationKind::Station);
-        addBranchMenu(IconId::BranchStation,
-                      isSb ? QStringLiteral("从此信号场引出新车站") : QStringLiteral("从此站引出新车站"),
+        addBranchMenu(IconId::BranchStation, fromNode + QStringLiteral("引出新车站"),
                       false, core::StationKind::Station);
-        addBranchMenu(IconId::AddSignalBox,
-                      isSb ? QStringLiteral("从此信号场引出信号场") : QStringLiteral("从此站引出信号场"),
+        addBranchMenu(IconId::AddSignalBox, fromNode + QStringLiteral("引出信号场"),
                       false, core::StationKind::SignalBox);
+        addBranchMenu(IconId::AddDepot, fromNode + QStringLiteral("引出列车所"),
+                      false, core::StationKind::Depot);
         auto* defaultLvlMenu = new StayOpenMenu(
             QStringLiteral("新建车站默认等级 (Lv.%1)").arg(defaultNewStationLevel_), &menu);
         menu.addMenu(defaultLvlMenu);
@@ -207,7 +210,7 @@ void NetworkScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
         menu.addSeparator();
         menu.addAction(
             IconFactory::make(IconId::Rename),
-            isSb ? QStringLiteral("重命名信号场...") : QStringLiteral("编辑名称与等级..."),
+            st && st->isDepot() ? tr("编辑列车所…") : isSb ? QStringLiteral("重命名信号场...") : QStringLiteral("编辑名称与等级..."),
             [this, sid]() { requestInlineRenameStation(sid); });
         if (!isSb) {
             menu.addAction(
@@ -216,16 +219,18 @@ void NetworkScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
                     emit stationTimetableRequested(QtSessionBridge::toQString(sid));
                 });
         }
-        menu.addAction(
-            IconFactory::make(isSb ? IconId::AddStation : IconId::AddSignalBox),
-            isSb ? QStringLiteral("升级为普通车站") : QStringLiteral("降级为信号场..."),
-            [this, sid, isSb]() {
-                convertStationKind(
-                    sid, isSb ? core::StationKind::Station : core::StationKind::SignalBox, true);
-            });
+        auto addConversion = [&](core::StationKind target, IconId icon, const QString& text) {
+            if (st && st->kind != target)
+                menu.addAction(IconFactory::make(icon), text, [this, sid, target]() {
+                    convertStationKind(sid, target, true);
+                });
+        };
+        addConversion(core::StationKind::Station, IconId::AddStation, tr("转为普通车站"));
+        addConversion(core::StationKind::Depot, IconId::AddDepot, tr("转为列车所"));
+        addConversion(core::StationKind::SignalBox, IconId::AddSignalBox, tr("转为信号场…"));
         QAction* actInterlock = menu.addAction(
             IconFactory::make(IconId::AddSignalBox),
-            isSb ? QStringLiteral("编辑信号场进路…") : QStringLiteral("编辑站内信号场…"),
+            st && st->isDepot() ? tr("站内股道…") : isSb ? QStringLiteral("编辑信号场进路…") : QStringLiteral("编辑站内信号场…"),
             [this, sid]() { requestOpenSignalBoxEditor(sid); });
         actInterlock->setEnabled(canEditInterlocking);
         menu.addAction(
@@ -377,7 +382,8 @@ void NetworkScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
             requestInlineRenameStation(newId);
         }
     });
-    menu.addAction(QStringLiteral("在此处添加信号场"), [this, sp]() { createSignalBoxAt(sp, true); });
+    menu.addAction(tr("在此新建列车所"), [this, sp]() { createDepotAt(sp, true); });
+        menu.addAction(QStringLiteral("在此处添加信号场"), [this, sp]() { createSignalBoxAt(sp, true); });
     if (!clipboardStationIds_.empty()) {
         menu.addAction(QStringLiteral("粘贴副本"), [this]() { duplicatePasteFromClipboard(); });
     }

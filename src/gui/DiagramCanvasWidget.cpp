@@ -1291,7 +1291,7 @@ struct DiagramCanvasWidget::State {
     using SlotMap = std::unordered_map<const logic::DiagramTrainSegment*, CachedLabelSlot>;
     struct LabelCache {
         Geometry view;
-        int mode = -1, rows = -1;
+        int mode = -1, rows = -1, bandHeight = 0;
         core::TrainID selected;
         SlotMap placed;
     };
@@ -1395,6 +1395,10 @@ struct DiagramCanvasWidget::State {
     mutable std::vector<ConflictHit> conflictHits;
     std::vector<ConflictHitCandidate> popupConflicts;
     bool showSignalBoxes = true;
+    bool showDepots = true;
+    bool hiddenRow(const logic::DiagramStationRow& row) const {
+        return (row.isSignalBox && !showSignalBoxes) || (row.isDepot && !showDepots);
+    }
     bool showExternalLabels = true;
     bool pendingPopupCtrlCompare = false;
     std::vector<core::TrainID> pinned;
@@ -1404,7 +1408,7 @@ struct DiagramCanvasWidget::State {
     bool trainFocusActive = false;
     std::unordered_map<core::TrainID, logic::TrainRelationSummary> relatedTrains;
     int trainLabelMode = 0;
-    int trainLabelRows = 2;
+    int trainLabelRows = 0;
     int externalLabelMode = 0;
     int stopNodeMode = 0; // 0 仅交互时显示，1 仅选中车次显示，2 全部显示，3 始终隐藏
     QFont trainLabelFont;
@@ -1574,12 +1578,44 @@ struct DiagramCanvasWidget::State {
         stats.tempHoverLabelShown = true;
     }
 
-    int numberBandHeight(int height, bool forExport) const {
+    int automaticLabelRows(const QSize& size, bool forExport) const {
+        // Estimate visibility before reserving bands so the estimate cannot feed back on itself.
+        const int width = size.width() - effectiveLeftAxisWidth(forExport) -
+                          (forExport ? rightPad : kScrollBarExtent);
+        const QRect plot(0, 0, std::max(1, width), std::max(1, size.height() - topRulerHeight));
+        const double zx = forExport ? 1.0 : zoomX, x = forExport ? 0.0 : panX;
+        const auto window = visibleBounds(plot, plot, zx, forExport ? 1.0 : zoomY,
+                                          x, forExport ? 0.0 : panY);
+        // Count overlapping starts within a typical train number width on each side.
+        std::vector<double> starts[2];
+        for (const auto& run : runBounds) {
+            if (!run.overlaps(window)) continue;
+            for (const auto& part : run.segments) {
+                if (!part.overlaps(window)) continue;
+                const bool lower = part.minStation + part.maxStation > window.minStation + window.maxStation;
+                starts[lower].push_back(std::max(0.0, timeToX(part.minTime, plot, zx, x)));
+            }
+        }
+        int rows = 1;
+        for (auto& side : starts) {
+            std::sort(side.begin(), side.end());
+            std::size_t first = 0;
+            for (std::size_t i = 0; i < side.size(); ++i) {
+                while (side[i] - side[first] >= 60.0) ++first;
+                rows = std::max(rows, static_cast<int>(i - first + 1));
+                if (rows >= 4) return 4;
+            }
+        }
+        return rows;
+    }
+
+    int numberBandHeight(const QSize& size, bool forExport) const {
         if (conflictAnalysis || trainLabelMode == 2 || data.trainRuns.empty()) return 0;
+        const int limit = trainLabelRows ? trainLabelRows : automaticLabelRows(size, forExport);
         // Leave most of a short viewport for the running lines.
-        const int rows = forExport ? trainLabelRows :
-            std::clamp((height - topRulerHeight - kScrollBarExtent) / (6 * labelRowHeight),
-                       1, trainLabelRows);
+        const int rows = forExport ? limit :
+            std::clamp((size.height() - topRulerHeight - kScrollBarExtent) / (6 * labelRowHeight),
+                       1, limit);
         return rows * labelRowHeight + 6;
     }
     mutable std::vector<NetBadgeHit> netBadges;
@@ -1594,7 +1630,7 @@ struct DiagramCanvasWidget::State {
     QRect plotRectForSize(const QRect& targetRect, bool forExport = false) const {
         const int leftAxisWidth = effectiveLeftAxisWidth(forExport);
         const int left = targetRect.left() + leftAxisWidth;
-        const int band = numberBandHeight(targetRect.height(), forExport);
+        const int band = numberBandHeight(targetRect.size(), forExport);
         const int top = targetRect.top() + topRulerHeight + band;
         const int rPad = forExport ? rightPad : kScrollBarExtent;
         const int bPad = forExport ? bottomPad : kScrollBarExtent;
@@ -1846,7 +1882,7 @@ struct DiagramCanvasWidget::State {
                 for (std::size_t pIdx = 0; pIdx < seg.points.size(); ++pIdx) {
                     const auto& pt = seg.points[pIdx];
                     if (pt.stationIndex < data.stationRows.size() &&
-                        data.stationRows[pt.stationIndex].isSignalBox) {
+                        (data.stationRows[pt.stationIndex].isSignalBox || hiddenRow(data.stationRows[pt.stationIndex]))) {
                         continue;
                     }
                     if (pt.occurrenceId.empty() ||
@@ -1881,7 +1917,7 @@ struct DiagramCanvasWidget::State {
         double bestDist = maxDist;
         for (std::size_t i = 0; i < data.stationRows.size(); ++i) {
             const auto& row = data.stationRows[i];
-            if (row.isSignalBox && !showSignalBoxes) continue;
+            if (hiddenRow(row)) continue;
             const double rowY = stationY(i, plotRect, zoomY, panY);
             const double d = std::abs(rowY - y);
             if (d <= bestDist) {
@@ -2508,6 +2544,8 @@ struct DiagramCanvasWidget::State {
                     continue;
                 }
 
+                if (pt.stationIndex < data.stationRows.size() && hiddenRow(data.stationRows[pt.stationIndex]))
+                    continue;
                 const bool isSignalBox =
                     pt.stationIndex < data.stationRows.size() &&
                     data.stationRows[pt.stationIndex].isSignalBox;
@@ -3225,7 +3263,7 @@ struct DiagramCanvasWidget::State {
         if (!conflictAnalysis && contentRightX > contentLeftX) {
             for (std::size_t i = 0; i < data.stationRows.size(); ++i) {
                 const auto& row = data.stationRows[i];
-                if (row.isSignalBox && !showSignalBoxes) {
+                if (hiddenRow(row)) {
                     continue;
                 }
                 const double y = stationY(i, plotRect, useZoomY, usePanY);
@@ -3321,8 +3359,9 @@ struct DiagramCanvasWidget::State {
             drawTrainRun(p, *run, plotRect, useZoomX, useZoomY, usePanX, usePanY, forExport, detailed, window, labels);
         }
         if (conflictAnalysis || showConflicts) drawConflicts(p, view, forExport);
-        const int band = numberBandHeight(targetRect.height(), forExport);
+        const int band = plotRect.top() - targetRect.top() - topRulerHeight;
         if (!forExport) {
+            stats.effectiveTrainLabelRows = band / labelRowHeight;
             phase.start();
             stats.totalNumberCandidates = static_cast<int>(labels.numbers.size());
         }
@@ -3338,7 +3377,8 @@ struct DiagramCanvasWidget::State {
         const auto& old = labelCache;
         const QPointF shift(old.view.x - view.x, old.view.y - view.y);
         const bool reuse = !forExport && !conflictAnalysis && old.view.sameScale(view) &&
-            old.mode == trainLabelMode && old.rows == trainLabelRows && old.selected == selectedTrainId &&
+            old.mode == trainLabelMode && old.rows == trainLabelRows && old.bandHeight == band &&
+            old.selected == selectedTrainId &&
             std::abs(shift.x()) <= plotRect.width() * 0.6 && std::abs(shift.y()) <= plotRect.height() * 0.6;
         const bool exact = reuse && shift.isNull();
         if (band > 0) {
@@ -3391,7 +3431,7 @@ struct DiagramCanvasWidget::State {
                 if (hit.segment.trainId == selectedTrainId) labels.protectedSelectedRects.push_back(hit.rect);
             }
             if (!conflictAnalysis)
-                labelCache = {view, trainLabelMode, trainLabelRows, selectedTrainId, std::move(placedSlots)};
+                labelCache = {view, trainLabelMode, trainLabelRows, band, selectedTrainId, std::move(placedSlots)};
             stats.placedLabels = static_cast<int>(numberHits.size());
             stats.suppressedLabels = std::max(0, stats.totalNumberCandidates - stats.placedLabels);
             stats.labelLayoutMs = phase.nsecsElapsed() / 1e6;
@@ -3593,13 +3633,13 @@ struct DiagramCanvasWidget::State {
             std::optional<bool> lastSingle;
             for (std::size_t i = 0; i < data.stationRows.size(); ++i) {
                 const auto& row = data.stationRows[i];
-                if (row.isSignalBox && !showSignalBoxes) {
+                if (hiddenRow(row)) {
                     continue;
                 }
                 const double y = stationY(i, plotRect, useZoomY, usePanY);
                 // 以相邻可见站为界。即使首站滚出视口，跨站徽标也可能仍在视口内。
                 std::size_t next = i + 1;
-                while (!showSignalBoxes && next < data.stationRows.size() && data.stationRows[next].isSignalBox) {
+                while (next < data.stationRows.size() && hiddenRow(data.stationRows[next])) {
                     ++next;
                 }
                 if (!conflictAnalysis && next < data.stationRows.size()) {
@@ -3646,12 +3686,13 @@ struct DiagramCanvasWidget::State {
                 const int textWidth = stationLabelWidth - 8 - rightReserve;
 
                 const QRectF textRect(targetRect.left() + 8.0, y - 9.0, textWidth, 18.0);
-                const QString rawName =
+                if (row.isDepot) p.fillRect(textRect, QColor("#E5EEF5"));
+                const QString rawName = row.isDepot ? QStringLiteral("[库] ") + QtSessionBridge::toQString(row.stationName) :
                     row.isSignalBox
                         ? QStringLiteral("[信] %1").arg(QtSessionBridge::toQString(row.stationName))
                         : QtSessionBridge::toQString(row.stationName);
                 const QString elidedName = fm.elidedText(rawName, Qt::ElideRight, textWidth);
-                p.setPen(QColor(row.isSignalBox
+                p.setPen(QColor(row.isDepot ? QStringLiteral("#365B78") : row.isSignalBox
                                     ? QStringLiteral("#0F766E")
                                     : (row.level >= 4 ? QStringLiteral("#0F172A")
                                                       : QStringLiteral("#334155"))));
@@ -4159,6 +4200,7 @@ void DiagramCanvasWidget::setDisplayData(const logic::DiagramDisplayData& data) 
         hasLevel |= f.bold();
         auto name = QtSessionBridge::toQString(row.stationName);
         if (row.isSignalBox) name.prepend(QStringLiteral("[信] "));
+        if (row.isDepot) name.prepend(QStringLiteral("[库] "));
         nameWidth = std::max(nameWidth, QFontMetrics(f).horizontalAdvance(name));
     }
     const int corridor = hasBadges ? 54 : (data.stationRows.size() > 1 ? 22 : 0);
@@ -4230,7 +4272,7 @@ void DiagramCanvasWidget::setTrainLabelMode(int mode) {
 }
 
 void DiagramCanvasWidget::setTrainLabelRows(int rows) {
-    rows = std::clamp(rows, 1, 4);
+    rows = std::clamp(rows, 0, 4);
     if (state_->trainLabelRows == rows) return;
     state_->trainLabelRows = rows;
     state_->labelCache = {};
@@ -4322,6 +4364,18 @@ void DiagramCanvasWidget::setShowSignalBoxes(bool show) {
 
 bool DiagramCanvasWidget::showSignalBoxes() const {
     return state_->showSignalBoxes;
+}
+
+void DiagramCanvasWidget::setShowDepots(bool show) {
+    if (state_->showDepots != show) {
+        state_->showDepots = show;
+        state_->hoveredNode.reset();
+        update();
+    }
+}
+
+bool DiagramCanvasWidget::showDepots() const {
+    return state_->showDepots;
 }
 
 void DiagramCanvasWidget::setShowExternalLabels(bool show) {
@@ -4704,12 +4758,12 @@ QImage DiagramCanvasWidget::renderToImage(int minWidth, int minHeight) const {
     const int naturalW = state_->effectiveLeftAxisWidth(true) + state_->rightPad +
                          static_cast<int>(std::ceil(kLeftTimeInset + kRightTimeInset +
                                                     hours * kDefaultPxPerHour));
+    const int imgW = std::clamp(std::max({minWidth, width(), naturalW}), 800, 12000);
     const int naturalH = state_->topRulerHeight + state_->bottomPad +
-                         2 * state_->numberBandHeight(minHeight, true) +
+                         2 * state_->numberBandHeight(QSize(imgW, 12000), true) +
                          static_cast<int>(std::ceil(kTopPlotInset + kBottomPlotInset +
                                                     static_cast<double>(hops) * kDefaultPxPerHop));
 
-    const int imgW = std::clamp(std::max({minWidth, width(), naturalW}), 800, 12000);
     const int imgH = std::clamp(std::max({minHeight, height(), naturalH}), 600, 12000);
     QImage img(imgW, imgH, QImage::Format_ARGB32);
     img.fill(Qt::white);

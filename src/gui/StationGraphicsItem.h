@@ -110,6 +110,7 @@ public:
     int stationLevel() const { return level_; }
     StationVisualTier visualTier() const { return visualTier_; }
     bool isSignalBox() const { return isSignalBox_; }
+    bool isDepot() const { return isDepot_; }
     bool hasInterlockingRules() const { return hasInterlockingRules_; }
     bool isLocked() const { return locked_; }
     bool isHighlighted() const { return highlighted_; }
@@ -167,6 +168,7 @@ private:
     bool adaptiveLod_ = true;
     LodDisplayConfig lodConfig_;
     bool isSignalBox_ = false;
+    bool isDepot_ = false;
     bool hasInterlockingRules_ = false;
     bool locked_ = false;
     bool keyObject_ = false;

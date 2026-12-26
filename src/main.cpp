@@ -7,8 +7,8 @@
 
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
-    app.setApplicationName(QStringLiteral("NetDia"));
-    app.setOrganizationName(QStringLiteral("NetDia"));
+    app.setApplicationName(QStringLiteral("TopoDia"));
+    app.setOrganizationName(QStringLiteral("TopoDia"));
     app.setWindowIcon(railweave::gui::IconFactory::makeAppIcon());
     app.setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
 

@@ -582,10 +582,12 @@ std::vector<ValidationResult> ProjectValidator::validateStructural(const Project
                     }
                     const SectionID& inSecId = route.sectionIds[i];
                     const SectionID& outSecId = route.sectionIds[i + 1];
-                    if (!net.isNodeTransitionAllowed(midStId, inSecId, outSecId, true)) {
+                    const NodeTransitionPurpose purpose =
+                        deduceRouteNodeTransitionPurpose(net, route, i + 1);
+                    if (!net.isNodeTransitionAllowed(midStId, inSecId, outSecId, purpose)) {
                         results.push_back(makeResult(
                             ValidationSeverity::Structural, "NODE_TRANSITION_FORBIDDEN",
-                            "TrainRoute transition through node is forbidden by signal box / station interlocking rules.",
+                            "TrainRoute transition through node is forbidden by signal box / station / depot interlocking rules.",
                             {trainId, midStId, inSecId, outSecId}));
                     }
                 }

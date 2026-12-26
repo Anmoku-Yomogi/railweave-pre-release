@@ -191,7 +191,7 @@ QPointF StationLabelItem::labelPush() const {
     if (std::hypot(pos().x(), pos().y()) <= 36)
         push += parentStation_->clusterOutwardDir() * 7;
     const double extension = parentStation_->pillExtension(currentZoom_);
-    if (extension <= 0.0) return push;
+    if (extension <= 0.0 && !parentStation_->isDepot()) return push;
 
     // 在标签坐标系内沿最短方向移出胶囊外接框，不改动用户保存的标签偏移。
     const double angle = qDegreesToRadians(parentStation_->pillAngleDeg());
@@ -224,6 +224,7 @@ StationLabelItem::LeaderLineGeom StationLabelItem::computeLeaderLine(const QPoin
     const QPointF dir = vec / dist;
     double dotRadius =
         effAdaptive ? parentStation_->dampedScreenRadius(currentZoom_) : parentStation_->radius();
+    if (parentStation_->isDepot()) dotRadius /= std::max(std::abs(dir.x()), std::abs(dir.y()));
     const double extension = parentStation_->pillExtension(currentZoom_);
     if (extension > 0.0) {
         const double angle = qDegreesToRadians(parentStation_->pillAngleDeg());
@@ -409,13 +410,14 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
     const core::StationLayout& sl = layIt->second;
     level_ = st->level;
     isSignalBox_ = st->isSignalBox();
+    isDepot_ = st->isDepot();
     hasInterlockingRules_ = st->hasInterlockingRules();
     locked_ = sl.locked;
     adaptiveLod_ = options.adaptiveLod;
     lodConfig_ = options.lodConfig;
     lodConfig_.normalize();
     setFlag(ItemIsMovable, !locked_);
-    radius_ = isSignalBox_
+    radius_ = isDepot_ ? 6.0 : isSignalBox_
                   ? 4.6
                   : (options.scaleStationByLevel ? (5.8 + static_cast<double>(level_) * 0.42) : 7.0);
 
@@ -423,7 +425,9 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
     hasStraightTracks_ = false;
     pillSceneHalfSpan_ = 0.0;
     pillAngleDeg_ = 0.0;
-    if (isSignalBox_) {
+    if (isDepot_) {
+        visualTier_ = StationVisualTier::T5_Depot;
+    } else if (isSignalBox_) {
         visualTier_ = StationVisualTier::T4_SignalBox;
     } else {
         int lineRefs = 0;
@@ -526,8 +530,8 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
     updatingFromModel_ = true;
     const bool lineFilteredOut = (filterCache.hiddenStations.count(stationId_) > 0);
     const bool hiddenBySignalBoxToggle = isSignalBox_ && !options.showSignalBoxes;
-    const bool itemVisible = sl.visible && !lineFilteredOut && !hiddenBySignalBoxToggle;
-    const bool labelAllowed = isSignalBox_ ? options.showSignalBoxNames : options.showStationNames;
+    const bool itemVisible = sl.visible && !lineFilteredOut && !hiddenBySignalBoxToggle && (!isDepot_ || options.showDepots);
+    const bool labelAllowed = isDepot_ ? options.showDepotNames : isSignalBox_ ? options.showSignalBoxNames : options.showStationNames;
     modelVisible_ = itemVisible;
     setVisible(modelVisible_ && !lodHidden_);
     setZValue(isSignalBox_ ? 8.5 : 10.0);
@@ -544,7 +548,15 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
             displayTitle = QStringLiteral("[信] %1").arg(baseName);
         }
     }
-    labelItem_->setSignalBoxStyle(isSignalBox_);
+    if (isDepot_) {
+        if (options.abbreviateDepotNames) {
+            displayTitle = QStringLiteral("[库]");
+            displaySub.clear();
+        } else {
+            displayTitle = QStringLiteral("[库] %1").arg(baseName);
+        }
+    }
+    labelItem_->setSignalBoxStyle(isSignalBox_ || isDepot_);
     labelItem_->setVisualTier(visualTier_);
     labelItem_->setMidMaxZoom(lodConfig_.midMaxZoom);
     labelItem_->setAdaptiveLod(adaptiveLod_);
@@ -552,16 +564,20 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
     labelItem_->setLabels(displayTitle, displaySub);
 
     QPointF labelPos(sl.labelOffset.x, sl.labelOffset.y);
-    if (isSignalBox_ && options.abbreviateSignalBoxNames && sl.labelOffset.x < 0.0) {
+    const bool abbreviated =
+        (isSignalBox_ && options.abbreviateSignalBoxNames) ||
+        (isDepot_ && options.abbreviateDepotNames);
+    if (abbreviated && sl.labelOffset.x < 0.0) {
+        const QString tag = isDepot_ ? QStringLiteral("[库]") : QStringLiteral("[信]");
         const QFontMetricsF fmTitle(signalBoxTitleFont());
-        double fullW = fmTitle.boundingRect(QStringLiteral("[信] %1").arg(baseName)).width();
+        double fullW = fmTitle.boundingRect(QStringLiteral("%1 %2").arg(tag, baseName)).width();
         if (!st->shortName.empty()) {
             const QFontMetricsF fmSub(signalBoxSubtitleFont());
             fullW = std::max(
                 fullW,
                 fmSub.boundingRect(QtSessionBridge::toQString(st->shortName)).width());
         }
-        const double shortW = fmTitle.boundingRect(QStringLiteral("[信]")).width();
+        const double shortW = fmTitle.boundingRect(tag).width();
         if (fullW > shortW + 1.0) {
             if (sl.labelOffset.x + fullW <= 4.0) {
                 const double targetRight =
@@ -594,6 +610,7 @@ double StationGraphicsItem::dampedScreenRadius(double zoom) const {
             if (zoom < lodConfig_.midMaxZoom) return 2.2;
             return computeDampedScreenSize(radius_, zoom, 2.5, std::max(radius_, 8.5));
         case StationVisualTier::T4_SignalBox:
+        case StationVisualTier::T5_Depot:
             return computeDampedScreenSize(radius_, zoom, 3.2, std::max(radius_, 6.0));
     }
     return radius_;
@@ -627,7 +644,7 @@ void StationGraphicsItem::ensureAdaptiveBoundsForViewZoom() {
         if (isAdaptiveZoomActive(adaptiveLod_, z)) {
             const double screenPad =
                 pillExtension(z) + dampedScreenRadius(z) +
-                ((isSignalBox_ || hasInterlockingRules_ || locked_ || keyObject_) ? 13.0 : 8.5);
+                ((isDepot_ || isSignalBox_ || hasInterlockingRules_ || locked_ || keyObject_) ? 13.0 : 8.5);
             needed = screenPad / z;
         }
     }
@@ -684,7 +701,7 @@ void StationGraphicsItem::setTransferVisualOffset(const QPointF& offset, const Q
 }
 
 QRectF StationGraphicsItem::boundingRect() const {
-    const double basePad = (isSignalBox_ || hasInterlockingRules_ || locked_ || keyObject_)
+    const double basePad = (isDepot_ || isSignalBox_ || hasInterlockingRules_ || locked_ || keyObject_)
                                ? (radius_ + 13.0)
                                : (radius_ + 8.5);
     const double pad = std::max(basePad + pillExtension(1.0), adaptiveBoundPad_);
@@ -704,7 +721,12 @@ QPainterPath StationGraphicsItem::shape() const {
     }
     const double hitR = clusterOutwardDir_.isNull() ? std::max(radius_ + 5.0, 12.0)
         : outerRadius(scene_ ? scene_->activeViewZoom() : 1.0);
-    p.addEllipse(transferVisualOffset_, hitR, hitR);
+    if (isDepot_) {
+        const double r = std::max(hitR, outerRadius(scene_ ? scene_->activeViewZoom() : 1.0));
+        p.addRect(QRectF(-r, -r, 2*r, 2*r));
+    } else {
+        p.addEllipse(transferVisualOffset_, hitR, hitR);
+    }
     return p;
 }
 
@@ -727,6 +749,10 @@ void StationGraphicsItem::paint(QPainter* painter,
             z < std::min(lodConfig_.midMaxZoom, lodConfig_.signalBoxMinZoom) - 1e-4) {
             return;
         }
+        if (!isPillShape_ && visualTier_ == StationVisualTier::T5_Depot &&
+            z < std::min(lodConfig_.midMaxZoom, lodConfig_.depotMinZoom) - 1e-4) {
+            return;
+        }
     }
 
     painter->save();
@@ -746,7 +772,9 @@ void StationGraphicsItem::paint(QPainter* painter,
     const double extension = pillExtension(z);
     if (extension > 0.0) painter->rotate(pillAngleDeg_);
     auto drawOutline = [&](double r) {
-        if (extension > 0.0) {
+        if (isDepot_) {
+            painter->drawRect(QRectF(-r, -r, 2*r, 2*r));
+        } else if (extension > 0.0) {
             painter->drawRoundedRect(QRectF(-extension - r, -r, 2 * (extension + r), 2 * r), r, r);
         } else {
             painter->drawEllipse(QPointF(), r, r);
@@ -804,12 +832,12 @@ void StationGraphicsItem::paint(QPainter* painter,
 
         const QColor borderColor = isSelected()
                                        ? QColor("#2563EB")
-                                       : (mouseHovered_ ? QColor("#0284C7") : QColor("#1F2937"));
+                                       : (mouseHovered_ ? QColor("#0284C7") : QColor(isDepot_ ? "#365B78" : "#1F2937"));
         QPen borderPen(borderColor,
                        isSelected() ? (visualTier_ == StationVisualTier::T1_Hub ? 2.5 : 2.2)
                                     : (visualTier_ == StationVisualTier::T1_Hub ? 2.1 : 1.8));
         painter->setPen(borderPen);
-        painter->setBrush(QColor("#FFFFFF"));
+        painter->setBrush(QColor(isDepot_ ? "#E4EFF7" : "#FFFFFF"));
         drawOutline(drawR);
 
         // 枢纽站（T1）在中等及以上视图绘制精致内环以示换乘/重要等级
