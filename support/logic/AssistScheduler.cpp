@@ -1,6 +1,8 @@
 #include "support/logic/AssistScheduler.h"
 #include "logic/DiagramService.h"
 #include "logic/TimeUtils.h"
+#include "logic/StationTrackQuery.h"
+#include <limits>
 #include "logic/TimetableService.h"
 
 #include <algorithm>
@@ -700,13 +702,86 @@ std::vector<TimeWindowCandidate> AssistScheduler::findConflictFreeSlots(
         DiagramService::applyStopPresetToPlan(doc, plan, 2, ttIt->second.defaultStopLevel);
     }
 
-    std::unordered_set<SectionID> probeSections(route.sectionIds.begin(), route.sectionIds.end());
-    std::unordered_set<StationID> probeStations;
-    for (const auto& occ : route.occurrences) {
-        probeStations.insert(occ.stationId);
+    struct SectionIndex {
+        bool opposing = false;
+        int64_t headway = 0;
+        std::vector<TrainSectionTraversal> existing;
+        std::vector<int64_t> prefixMaxLeave;
+    };
+    std::unordered_map<SectionID, SectionIndex> sections;
+    for (const auto& id : route.sectionIds) {
+        if (sections.count(id)) continue;
+        const auto* sec = doc.railwayNetwork.getSection(id);
+        if (!sec) continue;
+        const auto* net = doc.railwayNetwork.getSectionNet(sec->sectionNetId);
+        auto& index = sections[id];
+        index.opposing = sec->direction == SectionDirection::Bidirectional || (net && !net->isDoubleLine);
+        index.headway = std::max<int64_t>(0, opts.defaultMinHeadwaySeconds);
+        if (sec->minHeadway) index.headway = std::max(index.headway, sec->minHeadway->seconds);
     }
 
-    ProjectDocument sandbox = doc;
+    // 先用首个有效时刻表确定股道。后续只改变锚点时间，停站与股道不变。
+    std::unordered_map<std::string, std::vector<TrackOccupancySnapshot>> dwells;
+    auto dwellKey = [&](const ScheduleRecord& rec) -> std::string {
+        if (rec.trackId && !rec.trackId->empty()) {
+            const auto* station = doc.railwayNetwork.getStation(rec.stationId);
+            if (station && station->yard.findTrack(*rec.trackId))
+                return "T\x1f" + rec.stationId + "\x1f" + *rec.trackId;
+        }
+        if (rec.stopType == StopType::Stop && !rec.platform.empty())
+            return "P\x1f" + rec.stationId + "\x1f" + rec.platform;
+        return {};
+    };
+    auto buildIndex = [&] {
+        if (opts.checkPlatformOverlap) {
+            for (const auto& rec : probe.schedule.records) {
+                const auto key = dwellKey(rec);
+                if (!key.empty()) dwells.try_emplace(key);
+            }
+        }
+        for (const auto& entry : doc.trains) {
+            const auto& tr = entry.second;
+            if (tr.isTemplateOnly || tr.id == probeId || tr.route.occurrences.size() < 2 ||
+                tr.route.sectionIds.size() + 1 != tr.route.occurrences.size()) continue;
+            if (!dwells.empty()) {
+                for (const auto& rec : tr.schedule.records) {
+                    auto it = dwells.find(dwellKey(rec));
+                    if (it == dwells.end()) continue;
+                    if (auto window = StationTrackQuery::recordOccupancyWindow(rec))
+                        it->second.push_back({tr.id, tr.trainNumber, rec.occurrenceId, window->first, window->second});
+                }
+            }
+            if (std::none_of(tr.route.sectionIds.begin(), tr.route.sectionIds.end(),
+                             [&](const auto& id) { return sections.count(id); })) continue;
+            for (auto& tv : ConflictChecker::extractTrainTraversals(doc, tr)) {
+                auto it = sections.find(tv.sectionId);
+                if (it != sections.end()) it->second.existing.push_back(std::move(tv));
+            }
+        }
+        for (auto& entry : sections) {
+            auto& index = entry.second;
+            auto& items = index.existing;
+            std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+                return a.enterSeconds < b.enterSeconds;
+            });
+            index.prefixMaxLeave.reserve(items.size());
+            int64_t latest = std::numeric_limits<int64_t>::min();
+            for (const auto& e : items) {
+                latest = std::max(latest, e.leaveSeconds);
+                index.prefixMaxLeave.push_back(latest);
+            }
+        }
+    };
+
+    // 与 ConflictChecker 的键顺序一致，仅在有忽略项时构造键。
+    auto countIfActive = [&](const char* tag, const std::string& entity, const TrainID& other,
+                             const OccurrenceID& otherOcc, const OccurrenceID& probeOcc) {
+        if (opts.ignoredConflictKeys.empty()) return 1;
+        const auto pair = other < probeId
+            ? other + "|" + probeId + "|" + otherOcc + "|" + probeOcc
+            : probeId + "|" + other + "|" + probeOcc + "|" + otherOcc;
+        return opts.ignoredConflictKeys.count(tag + entity + "|" + pair) ? 0 : 1;
+    };
     for (int64_t t = startTime.seconds; t <= endTime.seconds; t += stepSeconds) {
         plan.anchorTime = ServiceTime{t};
         auto schedRes = DiagramService::generateScheduleFromPlan(doc, probe, plan);
@@ -714,14 +789,53 @@ std::vector<TimeWindowCandidate> AssistScheduler::findConflictFreeSlots(
             continue;
         }
         probe.schedule = std::move(schedRes.value);
-        sandbox.trains[probeId] = probe;
-
-        const auto conflicts = ConflictChecker::checkSections(
-            sandbox, probeSections, probeStations, opts);
+        if (candidates.empty()) buildIndex();
         int probeConflictCount = 0;
-        for (const auto& c : conflicts) {
-            if (c.trainA == probeId || c.trainB == probeId) {
-                ++probeConflictCount;
+        for (const auto& pt : ConflictChecker::extractTrainTraversals(doc, probe)) {
+            const auto& idx = sections.at(pt.sectionId);
+            const auto& items = idx.existing;
+            const auto gap = idx.headway;
+            // 前缀内连最晚离开的车都早于窗口时，入口与出口间隔也必定足够。
+            const auto lo = std::lower_bound(idx.prefixMaxLeave.begin(), idx.prefixMaxLeave.end(),
+                                              pt.enterSeconds - gap) - idx.prefixMaxLeave.begin();
+            const auto end = std::min(pt.leaveSeconds, std::numeric_limits<int64_t>::max() - gap) + gap;
+            const auto hi = std::upper_bound(items.begin(), items.end(), end,
+                [](int64_t time, const auto& e) { return time < e.enterSeconds; });
+            for (auto it = items.begin() + lo; it != hi; ++it) {
+                const auto& e = *it;
+                auto count = [&](const char* tag) {
+                    probeConflictCount += countIfActive(tag, pt.sectionId, e.trainId,
+                                                       e.fromOccurrenceId, pt.fromOccurrenceId);
+                };
+                if (e.isStartToEnd != pt.isStartToEnd) {
+                    if (idx.opposing && e.enterSeconds < pt.leaveSeconds && pt.enterSeconds < e.leaveSeconds)
+                        count("HEADON|");
+                    continue;
+                }
+                const bool earlier = e.enterSeconds < pt.enterSeconds ||
+                    (e.enterSeconds == pt.enterSeconds && e.leaveSeconds < pt.leaveSeconds);
+                const auto& first = earlier ? e : pt;
+                const auto& second = earlier ? pt : e;
+                if (first.enterSeconds < second.enterSeconds && second.leaveSeconds < first.leaveSeconds)
+                    count("OVERTAKE|");
+                if (opts.checkHeadway && gap > 0 && (second.enterSeconds - first.enterSeconds < gap ||
+                    std::abs(second.leaveSeconds - first.leaveSeconds) < gap))
+                    count("HEADWAY|");
+            }
+        }
+        if (!dwells.empty()) {
+            for (const auto& rec : probe.schedule.records) {
+                const auto it = dwells.find(dwellKey(rec));
+                if (it == dwells.end()) continue;
+                const auto window = StationTrackQuery::recordOccupancyWindow(rec);
+                if (!window) continue;
+                const auto [start, end] = *window;
+                for (const auto& e : it->second) {
+                    if (start == e.startSeconds || (start < e.startSeconds ? end > e.startSeconds
+                                                                          : e.endSeconds > start))
+                        probeConflictCount += countIfActive("PLATFORM|", rec.stationId, e.trainId,
+                                                            e.occurrenceId, rec.occurrenceId);
+                }
             }
         }
 

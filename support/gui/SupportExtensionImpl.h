@@ -1,11 +1,17 @@
 #pragma once
 
 #include "gui/SupportExtension.h"
+#include <QPointer>
 
 namespace railweave::gui {
 
+class AssistFixDialog;
 class SupportExtensionImpl final : public SupportExtension {
+    QPointer<AssistFixDialog> assistDialog_;
 public:
+    QWidget* openNonModalConflictAssistFix(
+        const SupportAssistFixHost& host, const logic::GlobalConflict& conflict,
+        const logic::ConflictCheckOptions& checkOpts) override;
     bool enableTemplateTrainManualUi() const override { return true; }
 
     bool openStationPlatformAppearanceDialog(
@@ -18,6 +24,9 @@ public:
         const std::function<void(const QString& trainId,
                                  const QString& sectionId,
                                  const QString& occId)>& onJumpToConflict = {}) override;
+
+    QString summarizeConflictMeetingHint(
+        const core::ProjectDocument& doc, const logic::GlobalConflict& conflict) const override;
 
     bool openConflictAssistFixDialog(QtSessionBridge* bridge,
                                      const logic::GlobalConflict& conflict,

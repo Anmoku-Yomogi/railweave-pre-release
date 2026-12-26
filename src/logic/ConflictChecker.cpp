@@ -71,10 +71,15 @@ void maybeEmitConflict(std::vector<GlobalConflict>& out,
                        OccurrenceID occB,
                        int64_t startSeconds,
                        int64_t endSeconds,
-                       std::string description) {
+                       std::string description,
+                       int64_t startA, int64_t endA, int64_t startB, int64_t endB,
+                       int64_t actualGap = -1, int64_t requiredGap = -1,
+                       bool byTrackId = false, std::string trackLabel = {}) {
     if (trainB < trainA || (trainB == trainA && occB < occA)) {
         std::swap(trainA, trainB);
         std::swap(occA, occB);
+        std::swap(startA, startB);
+        std::swap(endA, endB);
     }
 
     const std::string& entityId = sectionId.empty() ? stationId : sectionId;
@@ -97,6 +102,16 @@ void maybeEmitConflict(std::vector<GlobalConflict>& out,
     c.startSeconds = startSeconds;
     c.endSeconds = std::max(startSeconds, endSeconds);
     c.description = std::move(description);
+    c.trainAStartSeconds = startA;
+    c.trainAEndSeconds = endA;
+    c.trainBStartSeconds = startB;
+    c.trainBEndSeconds = endB;
+    c.actualGapSeconds = actualGap;
+    c.requiredGapSeconds = requiredGap;
+    if (type != GlobalConflictType::HeadwayViolation)
+        c.overlapSeconds = std::max<int64_t>(0, std::min(endA, endB) - std::max(startA, startB));
+    c.byTrackId = byTrackId;
+    c.trackLabel = std::move(trackLabel);
     out.push_back(std::move(c));
 }
 
@@ -110,17 +125,19 @@ struct DwellOccupancy {
     int64_t endSeconds = 0;
 };
 
+using ScheduleLookup = std::unordered_map<TrainID, const Schedule*>;
+
 std::vector<GlobalConflict> runCheckImpl(const ProjectDocument& doc,
                                          const std::unordered_set<SectionID>* sectionFilter,
                                          const std::unordered_set<StationID>* stationFilter,
-                                         const ConflictCheckOptions& opts) {
+                                         const ConflictCheckOptions& opts,
+                                         const ScheduleLookup* overrides = nullptr) {
     std::vector<GlobalConflict> conflicts;
 
     std::unordered_map<SectionID, std::vector<TrainSectionTraversal>> bySection;
     std::unordered_map<std::string, std::vector<DwellOccupancy>> byStationPlatform;
 
     for (const auto& [tid, tr] : doc.trains) {
-        (void)tid;
         if (tr.isTemplateOnly) {
             continue;
         }
@@ -129,8 +146,20 @@ std::vector<GlobalConflict> runCheckImpl(const ProjectDocument& doc,
             continue;
         }
 
-        if (!sectionFilter || !sectionFilter->empty()) {
-            auto traversals = ConflictChecker::extractTrainTraversals(doc, tr);
+        const Schedule* schedule = &tr.schedule;
+        if (overrides) {
+            auto it = overrides->find(tid);
+            if (it != overrides->end()) schedule = it->second;
+        }
+        if (!sectionFilter || (!sectionFilter->empty() &&
+            std::any_of(tr.route.sectionIds.begin(), tr.route.sectionIds.end(),
+                        [&](const auto& id) { return sectionFilter->count(id); }))) {
+            std::optional<Train> candidate;
+            if (schedule != &tr.schedule) {
+                candidate.emplace(tr);
+                candidate->schedule = *schedule;
+            }
+            auto traversals = ConflictChecker::extractTrainTraversals(doc, candidate ? *candidate : tr);
             for (auto& tv : traversals) {
                 if (sectionFilter && sectionFilter->count(tv.sectionId) == 0) {
                     continue;
@@ -140,7 +169,7 @@ std::vector<GlobalConflict> runCheckImpl(const ProjectDocument& doc,
         }
 
         if (opts.checkPlatformOverlap && (!stationFilter || !stationFilter->empty())) {
-            for (const auto& rec : tr.schedule.records) {
+            for (const auto& rec : schedule->records) {
                 if (stationFilter && !stationFilter->count(rec.stationId)) continue;
                 const auto window = StationTrackQuery::recordOccupancyWindow(rec);
                 if (!window) continue;
@@ -242,7 +271,9 @@ std::vector<GlobalConflict> runCheckImpl(const ProjectDocument& doc,
                                           secId, "",
                                           prev.trainId, prev.fromOccurrenceId,
                                           curr.trainId, curr.fromOccurrenceId,
-                                          s, e, desc);
+                                          s, e, desc,
+                                          prev.enterSeconds, prev.leaveSeconds,
+                                          curr.enterSeconds, curr.leaveSeconds);
                     }
                     continue;
                 }
@@ -260,7 +291,9 @@ std::vector<GlobalConflict> runCheckImpl(const ProjectDocument& doc,
                                       secId, "",
                                       prev.trainId, prev.fromOccurrenceId,
                                       curr.trainId, curr.fromOccurrenceId,
-                                      curr.enterSeconds, curr.leaveSeconds, desc);
+                                      curr.enterSeconds, curr.leaveSeconds, desc,
+                                      prev.enterSeconds, prev.leaveSeconds,
+                                      curr.enterSeconds, curr.leaveSeconds);
                 }
 
                 if (opts.checkHeadway && minHeadway > 0) {
@@ -285,7 +318,9 @@ std::vector<GlobalConflict> runCheckImpl(const ProjectDocument& doc,
                                           secId, "",
                                           prev.trainId, prev.fromOccurrenceId,
                                           curr.trainId, curr.fromOccurrenceId,
-                                          s, e, desc);
+                                          s, e, desc,
+                                          prev.enterSeconds, prev.leaveSeconds,
+                                          curr.enterSeconds, curr.leaveSeconds, actualGap, minHeadway);
                     }
                 }
             }
@@ -367,7 +402,10 @@ std::vector<GlobalConflict> runCheckImpl(const ProjectDocument& doc,
                                           "", curr.stationId,
                                           prev.trainId, prev.occId,
                                           curr.trainId, curr.occId,
-                                          s, e, desc);
+                                          s, e, desc,
+                                          prev.startSeconds, prev.endSeconds,
+                                          curr.startSeconds, curr.endSeconds,
+                                          -1, -1, curr.byTrackId, curr.displayLabel);
                     }
                 }
                 active.resize(writePos);
@@ -558,6 +596,35 @@ std::vector<GlobalConflict> ConflictChecker::checkSections(
         return {};
     }
     return runCheckImpl(doc, &sectionIds, &stationIds, opts);
+}
+
+ScheduleConflictDiff ConflictChecker::compareSchedulePreview(
+    const ProjectDocument& doc, const std::vector<SchedulePreviewOverride>& overrides,
+    const ConflictCheckOptions& opts) {
+    ScheduleLookup schedules;
+    std::unordered_set<SectionID> sections;
+    std::unordered_set<StationID> stations;
+    for (const auto& item : overrides) {
+        const auto it = doc.trains.find(item.trainId);
+        if (it == doc.trains.end() || it->second.isTemplateOnly) continue;
+        schedules[item.trainId] = &item.schedule;
+        const auto& route = it->second.route;
+        sections.insert(route.sectionIds.begin(), route.sectionIds.end());
+        for (const auto& occ : route.occurrences) stations.insert(occ.stationId);
+    }
+    if (sections.empty() && (!opts.checkPlatformOverlap || stations.empty())) return {};
+    auto before = checkSections(doc, sections, stations, opts);
+    auto after = runCheckImpl(doc, &sections, &stations, opts, &schedules);
+    std::unordered_set<std::string> oldKeys, newKeys;
+    for (const auto& c : before) oldKeys.insert(c.conflictKey);
+    for (const auto& c : after) newKeys.insert(c.conflictKey);
+    // 两次扫描均已排序，按原顺序分组即可保留稳定顺序。
+    ScheduleConflictDiff diff;
+    for (auto& c : before)
+        if (!newKeys.count(c.conflictKey)) diff.resolved.push_back(std::move(c));
+    for (auto& c : after)
+        (oldKeys.count(c.conflictKey) ? diff.persisting : diff.introduced).push_back(std::move(c));
+    return diff;
 }
 
 }  // namespace railweave::logic

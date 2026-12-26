@@ -4,11 +4,13 @@
 #include "app/Commands.h"
 #include "gui/AppSettings.h"
 #include "gui/Dialogs.h"
+#include "gui/GuiUtils.h"
 #include "gui/IconFactory.h"
 #include "gui/MinimapWidget.h"
 #include "gui/NetworkScene.h"
 #include "gui/NetworkView.h"
 #include "gui/QtSessionBridge.h"
+#include "gui/RouteOverlay.h"
 #include "gui/RoutePanel.h"
 #include "gui/RunTimeCalibrationDialog.h"
 #include "gui/SchedulingWorkbench.h"
@@ -80,11 +82,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         "QMenuBar { background: #FFFFFF; border-bottom: 1px solid #E5E7EB; padding: 2px 6px; }"
         "QMenuBar::item { padding: 4px 10px; border-radius: 5px; }"
         "QMenuBar::item:selected { background: #F1F5F9; }"
-        "QStatusBar { background: #F8FAFC; border-top: 1px solid #E5E7EB; color: #475569; }"
+        "QStatusBar { background: #F8FAFC; border-top: 1px solid #E5E7EB; color: #475569; padding: 2px 6px; font-size: 12px; }"
+        "QStatusBar QLabel { font-size: 12px; padding: 0px 4px; }"
         "QFrame#LeftRail { background: #FFFFFF; border-right: 1px solid #E5E7EB; }"
         "QFrame#LeftRail QToolButton {"
         "  border: none; border-left: 3px solid transparent; border-radius: 8px;"
-        "  padding: 4px 2px 3px 0px; color: #475569; font-size: 11px; font-weight: 500;"
+        "  padding: 4px 2px 3px 0px; color: #475569; font-size: 12px; font-weight: 500;"
         "  background: transparent;"
         "}"
         "QFrame#LeftRail QToolButton::menu-indicator { image: none; width: 0px; }"
@@ -98,7 +101,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         "}"
         "QFrame#LeftRailOverviewWell QToolButton {"
         "  border: none; border-left: 3px solid transparent; border-radius: 7px;"
-        "  padding: 4px 2px 3px 0px; color: #475569; font-size: 11px; font-weight: 500;"
+        "  padding: 4px 2px 3px 0px; color: #475569; font-size: 12px; font-weight: 500;"
         "  background: transparent;"
         "}"
         "QFrame#LeftRailOverviewWell QToolButton::menu-indicator { image: none; width: 0px; }"
@@ -174,7 +177,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         } else if (nimbySyncBanner_) {
             nimbySyncBanner_->hide();
         }
+        trainRouteReturnToScheduling_ = false;
+        refreshTrainRouteViewBar();
         syncNimbySaveWatcherFromDocument();
+        refreshNetworkEmptyGuideCard();
     });
     connect(bridge_, &QtSessionBridge::activeLayoutChanged, this, [this]() {
         updateWindowTitleAndActions();
@@ -192,6 +198,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
                         break;
                     }
                 }
+                refreshNetworkEmptyGuideCard();
             });
     connect(bridge_, &QtSessionBridge::statusMessage, this,
             [this](const QString& msg, bool isError) {
@@ -220,6 +227,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             case EditorTool::PickRoute: actPickRoute_->setChecked(true); break;
         }
         syncLeftRailToolSlot(tool);
+        refreshAddStationBar();
         refreshQuickSectionBar();
         refreshBuildLineBar();
         refreshExtendLineBar();
@@ -231,6 +239,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
              secondaryDrawer_->currentPage() != DrawerPage::Routes)) {
             openSecondaryDrawer(DrawerPage::Routes);
         }
+        refreshNetworkEmptyGuideCard();
     });
 
     connect(scene_, &NetworkScene::entitySelectionChanged, this,
@@ -270,6 +279,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     updateWindowTitleAndActions();
     updateRecentFilesMenu();
     syncNimbySaveWatcherFromDocument();
+    refreshNetworkEmptyGuideCard();
 }
 
 MainWindow::~MainWindow() {
@@ -336,12 +346,16 @@ void MainWindow::setupCentralWorkspace() {
     auto* canvasLayout = new QVBoxLayout(canvasContainer_);
     canvasLayout->setContentsMargins(0, 0, 0, 0);
     canvasLayout->setSpacing(0);
+    setupAddStationBar();
     setupQuickSectionBar();
     setupBuildLineBar();
     setupExtendLineBar();
+    setupTrainRouteViewBar();
+    canvasLayout->addWidget(addStationBar_);
     canvasLayout->addWidget(quickSectionBar_);
     canvasLayout->addWidget(buildLineBar_);
     canvasLayout->addWidget(extendLineBar_);
+    canvasLayout->addWidget(trainRouteViewBar_);
     canvasLayout->addWidget(view_);
     canvasContainer_->installEventFilter(this);
 
@@ -351,6 +365,8 @@ void MainWindow::setupCentralWorkspace() {
 
     propertyDrawer_ = new FloatingPropertyDrawer(bridge_, scene_, canvasContainer_);
     propertyDrawer_->hide();
+
+    setupNetworkEmptyGuideCard();
 
     // 右下角统一悬浮视图胶囊：[缩略图] | [- 100%▾ + 适应]
     viewCapsule_ = new QFrame(canvasContainer_);
@@ -458,8 +474,11 @@ void MainWindow::setupCentralWorkspace() {
                 opts.highlightedNetId.reset();
                 scene_->setRenderOptions(opts);
             }
+            scene_->clearRouteOverlay();
         }
     });
+    connect(scene_, &NetworkScene::highlightedTrainRouteChanged, this,
+            [this](const QString&) { refreshTrainRouteViewBar(); });
     connect(secondaryDrawer_, &SecondaryManagerDrawer::locateEntityRequested, this,
             [this](const QString& id) {
                 view_->centerOnEntity(QtSessionBridge::fromQString(id));
@@ -484,6 +503,7 @@ void MainWindow::setupCentralWorkspace() {
     });
     connect(propertyDrawer_, &FloatingPropertyDrawer::visibilityChanged, this, [this](bool vis) {
         if (vis) positionFloatingPropertyDrawer();
+        refreshNetworkEmptyGuideCard();
     });
     connect(propertyDrawer_, &FloatingPropertyDrawer::extendLineRequested, this,
             [this](const QString& lid) {
@@ -492,12 +512,16 @@ void MainWindow::setupCentralWorkspace() {
                 }
             });
 
-    connect(scene_, &NetworkScene::branchingStateChanged, this,
-            [this](bool) { refreshQuickSectionBar(); });
+    connect(scene_, &NetworkScene::branchingStateChanged, this, [this](bool) {
+        refreshAddStationBar();
+        refreshQuickSectionBar();
+    });
     connect(scene_, &NetworkScene::branchSectionTypeChanged, this,
             [this](QuickSectionType) { refreshQuickSectionBar(); });
-    connect(scene_, &NetworkScene::defaultNewStationLevelChanged, this,
-            [this](int) { refreshQuickSectionBar(); });
+    connect(scene_, &NetworkScene::defaultNewStationLevelChanged, this, [this](int) {
+        refreshAddStationBar();
+        refreshQuickSectionBar();
+    });
     connect(scene_, &NetworkScene::quickSectionConfigChanged, this,
             [this]() { refreshQuickSectionBar(); });
     connect(scene_, &NetworkScene::entitySelectionChanged, this,
@@ -507,6 +531,9 @@ void MainWindow::setupCentralWorkspace() {
     connect(scene_, &NetworkScene::extendLineStateChanged, this,
             [this]() { refreshExtendLineBar(); });
     connect(bridge_, &QtSessionBridge::dataChanged, this, [this]() {
+        if (addStationBar_ && addStationBar_->isVisible()) {
+            refreshAddStationBar();
+        }
         if (quickSectionBar_ && quickSectionBar_->isVisible()) {
             refreshQuickSectionBar();
         }
@@ -514,8 +541,10 @@ void MainWindow::setupCentralWorkspace() {
             refreshExtendLineBar();
         }
     });
-    connect(bridge_, &QtSessionBridge::documentReset, this,
-            [this]() { refreshQuickSectionBar(); });
+    connect(bridge_, &QtSessionBridge::documentReset, this, [this]() {
+        refreshAddStationBar();
+        refreshQuickSectionBar();
+    });
 
     // 第三/四阶段跨视图联动：路径叠加层、画布交互选点、列车表与车站时刻表联调
     if (RoutePanel* rp = secondaryDrawer_->routePanel()) {
@@ -541,20 +570,32 @@ void MainWindow::setupCentralWorkspace() {
                 });
         connect(rp, &RoutePanel::clearPreviewRequested, scene_, &NetworkScene::clearRouteOverlay);
         connect(rp, &RoutePanel::routeCommitted, this, [this](const QString& trainId) {
-            scene_->setHighlightedTrainRoute(QtSessionBridge::fromQString(trainId));
+            const core::TrainID tid = QtSessionBridge::fromQString(trainId);
+            if (scene_->toolMode() == EditorTool::PickRoute) {
+                scene_->setToolMode(EditorTool::Select);
+            }
+            scene_->setHighlightedTrainRoute(tid);
             if (TrainsPage* tp = secondaryDrawer_->trainsPage()) {
-                tp->selectTrain(QtSessionBridge::fromQString(trainId));
+                tp->selectTrain(tid);
+            }
+            setWorkspaceMode(WorkspaceMode::Scheduling);
+            if (schedulingWorkbench_) {
+                schedulingWorkbench_->showTrainInTimetable(tid);
             }
         });
     }
 
     if (TrainsPage* tp = secondaryDrawer_->trainsPage()) {
         connect(tp, &TrainsPage::trainSelected, this, [this](const QString& trainId) {
+            trainRouteReturnToScheduling_ = false;
             if (trainId.isEmpty()) {
                 scene_->clearRouteOverlay();
             } else {
                 scene_->setHighlightedTrainRoute(QtSessionBridge::fromQString(trainId));
             }
+        });
+        connect(tp, &TrainsPage::showOnNetworkMapRequested, this, [this](const QString& trainId) {
+            showTrainRouteOnNetwork(QtSessionBridge::fromQString(trainId), false);
         });
         connect(tp, &TrainsPage::editTrainRouteRequested, this, [this](const QString& trainId) {
             openSecondaryDrawer(DrawerPage::Routes);
@@ -592,6 +633,17 @@ void MainWindow::setupCentralWorkspace() {
     if (schedulingWorkbench_) {
         connect(schedulingWorkbench_, &SchedulingWorkbench::switchToNetworkRequested, this,
                 [this]() { setWorkspaceMode(WorkspaceMode::Network); });
+        connect(schedulingWorkbench_, &SchedulingWorkbench::switchToNetworkWithToolRequested,
+                this, [this](int editorToolInt) {
+                    setWorkspaceMode(WorkspaceMode::Network);
+                    if (scene_) {
+                        scene_->setToolMode(static_cast<EditorTool>(editorToolInt));
+                    }
+                });
+        connect(schedulingWorkbench_, &SchedulingWorkbench::showTrainRouteOnNetworkRequested,
+                this, [this](const QString& trainId) {
+                    showTrainRouteOnNetwork(QtSessionBridge::fromQString(trainId), true);
+                });
         connect(schedulingWorkbench_, &SchedulingWorkbench::requestPickRouteOnNetwork, this,
                 [this](const QString& trainId) {
                     setWorkspaceMode(WorkspaceMode::Network);
@@ -626,9 +678,11 @@ void MainWindow::positionFloatingPropertyDrawer() {
     if (!canvasContainer_) return;
     const int margin = 14;
     int topBarH = 0;
+    if (addStationBar_ && addStationBar_->isVisible()) topBarH += addStationBar_->height();
     if (quickSectionBar_ && quickSectionBar_->isVisible()) topBarH += quickSectionBar_->height();
     if (buildLineBar_ && buildLineBar_->isVisible()) topBarH += buildLineBar_->height();
     if (extendLineBar_ && extendLineBar_->isVisible()) topBarH += extendLineBar_->height();
+    if (trainRouteViewBar_ && trainRouteViewBar_->isVisible()) topBarH += trainRouteViewBar_->height();
     const int topOffset = (topBarH > 0) ? (topBarH + margin) : margin;
     const int canvasW = canvasContainer_->width();
     const int canvasH = canvasContainer_->height();
@@ -676,6 +730,134 @@ void MainWindow::positionFloatingPropertyDrawer() {
         }
     }
 
+    if (viewCapsule_) {
+        viewCapsule_->raise();
+    }
+    refreshNetworkEmptyGuideCard();
+}
+
+void MainWindow::setupNetworkEmptyGuideCard() {
+    if (!canvasContainer_) return;
+    networkEmptyGuideCard_ = new QFrame(canvasContainer_);
+    networkEmptyGuideCard_->setObjectName(QStringLiteral("networkEmptyGuideCard"));
+    networkEmptyGuideCard_->setStyleSheet(QStringLiteral(
+        "QFrame#networkEmptyGuideCard {"
+        "  background: rgba(255, 255, 255, 248); border: 1px solid #E2E8F0; border-radius: 14px;"
+        "}"
+        "QFrame#networkEmptyGuideCard QLabel#guideTitle {"
+        "  color: #0F172A; font-size: 16px; font-weight: 700; background: transparent; border: none;"
+        "}"
+        "QFrame#networkEmptyGuideCard QLabel#guideSteps {"
+        "  color: #334155; background: #F8FAFC; border: 1px solid #E2E8F0;"
+        "  border-radius: 8px; padding: 6px 12px; font-size: 12px; font-weight: 600;"
+        "}"
+        "QFrame#networkEmptyGuideCard QLabel#guideDesc {"
+        "  color: #475569; font-size: 12px; background: transparent; border: none;"
+        "}"
+        "QPushButton#btnGuideAddFirstStation {"
+        "  background: #E60033; color: #FFFFFF; border: none; border-radius: 7px;"
+        "  padding: 7px 16px; font-size: 12px; font-weight: 600;"
+        "}"
+        "QPushButton#btnGuideAddFirstStation:hover { background: #C8002C; }"
+        "QPushButton#btnGuideImportNimby {"
+        "  background: #FFFFFF; color: #334155; border: 1px solid #CBD5E1; border-radius: 7px;"
+        "  padding: 7px 14px; font-size: 12px; font-weight: 500;"
+        "}"
+        "QPushButton#btnGuideImportNimby:hover { background: #F1F5F9; color: #0F172A; }"));
+    auto* shadow = new QGraphicsDropShadowEffect(networkEmptyGuideCard_);
+    shadow->setBlurRadius(22.0);
+    shadow->setOffset(0.0, 6.0);
+    shadow->setColor(QColor(15, 23, 42, 30));
+    networkEmptyGuideCard_->setGraphicsEffect(shadow);
+
+    auto* layout = new QVBoxLayout(networkEmptyGuideCard_);
+    layout->setContentsMargins(24, 22, 24, 20);
+    layout->setSpacing(12);
+
+    auto* title = new QLabel(QStringLiteral("开始构建你的铁路网"), networkEmptyGuideCard_);
+    title->setObjectName(QStringLiteral("guideTitle"));
+    title->setAlignment(Qt::AlignCenter);
+    layout->addWidget(title);
+
+    auto* steps = new QLabel(
+        QStringLiteral("① 建站  →  ② 连区间  →  ③ 建线路  →  ④ 排车次"),
+        networkEmptyGuideCard_);
+    steps->setObjectName(QStringLiteral("guideSteps"));
+    steps->setAlignment(Qt::AlignCenter);
+    layout->addWidget(steps);
+
+    auto* desc = new QLabel(
+        QStringLiteral("先放置至少 2 座车站、连接区间并构建逻辑线路，随后即可在排图工作台绘制运行图。"),
+        networkEmptyGuideCard_);
+    desc->setObjectName(QStringLiteral("guideDesc"));
+    desc->setWordWrap(true);
+    desc->setAlignment(Qt::AlignCenter);
+    layout->addWidget(desc);
+
+    auto* btnRow = new QHBoxLayout();
+    btnRow->setContentsMargins(0, 4, 0, 0);
+    btnRow->setSpacing(10);
+    btnRow->addStretch(1);
+
+    btnGuideAddFirstStation_ = new QPushButton(QStringLiteral("开始放第一座站"), networkEmptyGuideCard_);
+    btnGuideAddFirstStation_->setObjectName(QStringLiteral("btnGuideAddFirstStation"));
+    btnGuideAddFirstStation_->setCursor(Qt::PointingHandCursor);
+    connect(btnGuideAddFirstStation_, &QPushButton::clicked, this, [this]() {
+        if (scene_) {
+            scene_->setToolMode(EditorTool::AddStation);
+        }
+        refreshNetworkEmptyGuideCard();
+    });
+    btnRow->addWidget(btnGuideAddFirstStation_);
+
+    btnGuideImportNimby_ = new QPushButton(QStringLiteral("导入 NIMBY 存档…"), networkEmptyGuideCard_);
+    btnGuideImportNimby_->setObjectName(QStringLiteral("btnGuideImportNimby"));
+    btnGuideImportNimby_->setCursor(Qt::PointingHandCursor);
+    connect(btnGuideImportNimby_, &QPushButton::clicked, this, [this]() {
+        if (actImportNimbyStations_) {
+            actImportNimbyStations_->trigger();
+        }
+    });
+    btnRow->addWidget(btnGuideImportNimby_);
+
+    btnRow->addStretch(1);
+    layout->addLayout(btnRow);
+
+    networkEmptyGuideCard_->setFixedWidth(440);
+    networkEmptyGuideCard_->hide();
+}
+
+void MainWindow::refreshNetworkEmptyGuideCard() {
+    if (!networkEmptyGuideCard_ || !canvasContainer_) return;
+    const bool isEmptyNet =
+        bridge_ && bridge_->document().railwayNetwork.stations().empty();
+    const bool isSelectOrPan =
+        scene_ && (scene_->toolMode() == EditorTool::Select ||
+                   scene_->toolMode() == EditorTool::Pan);
+    const bool noDrawerBlocking =
+        (!secondaryDrawer_ || !secondaryDrawer_->isVisible()) &&
+        (!propertyDrawer_ || !propertyDrawer_->isVisible());
+    const bool shouldShow =
+        (workspaceMode_ == WorkspaceMode::Network) && isEmptyNet && isSelectOrPan && noDrawerBlocking;
+
+    if (!shouldShow) {
+        networkEmptyGuideCard_->hide();
+        return;
+    }
+
+    const QRect area = (view_ && view_->width() > 40 && view_->height() > 40)
+                           ? view_->geometry()
+                           : canvasContainer_->rect();
+    const int targetW = std::min(440, std::max(260, area.width() - 32));
+    if (networkEmptyGuideCard_->width() != targetW) {
+        networkEmptyGuideCard_->setFixedWidth(targetW);
+    }
+    networkEmptyGuideCard_->adjustSize();
+    const int x = area.left() + std::max(12, (area.width() - networkEmptyGuideCard_->width()) / 2);
+    const int y = area.top() + std::max(12, (area.height() - networkEmptyGuideCard_->height()) / 2);
+    networkEmptyGuideCard_->move(x, y);
+    networkEmptyGuideCard_->show();
+    networkEmptyGuideCard_->raise();
     if (viewCapsule_) {
         viewCapsule_->raise();
     }
@@ -737,6 +919,114 @@ void MainWindow::setWorkspaceMode(WorkspaceMode mode) {
     } else if (isNet && scene_) {
         lblToolHint_->setText(toolHintText(scene_->toolMode()));
     }
+    refreshNetworkEmptyGuideCard();
+}
+
+void MainWindow::setupTrainRouteViewBar() {
+    trainRouteViewBar_ = new QFrame(canvasContainer_);
+    trainRouteViewBar_->setObjectName(QStringLiteral("trainRouteViewBar"));
+    trainRouteViewBar_->setStyleSheet(QStringLiteral(
+        "QFrame#trainRouteViewBar { background: #F0F9FF; border-bottom: 1px solid #BAE6FD; }"
+        "QLabel { color: #0F172A; font-weight: 600; font-size: 12px; }"
+        "QPushButton { background: #FFFFFF; color: #334155; border: 1px solid #CBD5E1;"
+        " border-radius: 5px; padding: 3px 10px; font-size: 12px; }"
+        "QPushButton:hover { background: #F1F5F9; color: #0F172A; }"
+        "QPushButton#btnTrainRouteBackToSched { background: #2563EB; color: #FFFFFF;"
+        " border-color: #2563EB; font-weight: 600; }"
+        "QPushButton#btnTrainRouteBackToSched:hover { background: #1D4ED8; }"));
+
+    auto* layout = new QHBoxLayout(trainRouteViewBar_);
+    layout->setContentsMargins(12, 5, 12, 5);
+    layout->setSpacing(8);
+
+    lblTrainRouteView_ = new QLabel(trainRouteViewBar_);
+    lblTrainRouteView_->setObjectName(QStringLiteral("lblTrainRouteView"));
+    lblTrainRouteView_->setWordWrap(false);
+
+    btnTrainRouteBackToSched_ = new QPushButton(QStringLiteral("返回排图"), trainRouteViewBar_);
+    btnTrainRouteBackToSched_->setObjectName(QStringLiteral("btnTrainRouteBackToSched"));
+    btnTrainRouteBackToSched_->setCursor(Qt::PointingHandCursor);
+    connect(btnTrainRouteBackToSched_, &QPushButton::clicked, this, [this]() {
+        trainRouteReturnToScheduling_ = false;
+        if (scene_) scene_->clearRouteOverlay();
+        setWorkspaceMode(WorkspaceMode::Scheduling);
+    });
+
+    btnTrainRouteClear_ = new QPushButton(QStringLiteral("退出高亮"), trainRouteViewBar_);
+    btnTrainRouteClear_->setObjectName(QStringLiteral("btnTrainRouteClear"));
+    btnTrainRouteClear_->setCursor(Qt::PointingHandCursor);
+    connect(btnTrainRouteClear_, &QPushButton::clicked, this, [this]() {
+        trainRouteReturnToScheduling_ = false;
+        if (scene_) scene_->clearRouteOverlay();
+    });
+
+    layout->addWidget(lblTrainRouteView_, 1);
+    layout->addWidget(btnTrainRouteBackToSched_);
+    layout->addWidget(btnTrainRouteClear_);
+    trainRouteViewBar_->hide();
+}
+
+void MainWindow::refreshTrainRouteViewBar() {
+    if (!trainRouteViewBar_ || !lblTrainRouteView_) return;
+    const auto highlightedId = scene_ ? scene_->highlightedTrainId() : std::optional<core::TrainID>{};
+    if (bridge_ && highlightedId.has_value()) {
+        const auto& doc = bridge_->document();
+        const auto it = doc.trains.find(*highlightedId);
+        if (it != doc.trains.end() && !it->second.route.occurrences.empty()) {
+            const core::Train& tr = it->second;
+            const QString trainNum = QtSessionBridge::toQString(tr.trainNumber);
+            const QString origin = formatStationLabel(
+                doc.railwayNetwork, tr.route.occurrences.front().stationId);
+            const QString dest = formatStationLabel(
+                doc.railwayNetwork, tr.route.occurrences.back().stationId);
+            lblTrainRouteView_->setText(
+                QStringLiteral("正在查看车次 %1 路径（%2 → %3）").arg(trainNum, origin, dest));
+            if (btnTrainRouteBackToSched_) {
+                btnTrainRouteBackToSched_->setVisible(trainRouteReturnToScheduling_);
+            }
+            trainRouteViewBar_->show();
+            positionFloatingPropertyDrawer();
+            return;
+        }
+    }
+    trainRouteReturnToScheduling_ = false;
+    trainRouteViewBar_->hide();
+    positionFloatingPropertyDrawer();
+}
+
+void MainWindow::showTrainRouteOnNetwork(const core::TrainID& trainId,
+                                         bool fromSchedulingWorkbench) {
+    if (!bridge_ || !scene_ || !view_ || trainId.empty()) return;
+    const auto& doc = bridge_->document();
+    const auto it = doc.trains.find(trainId);
+    if (it == doc.trains.end() || it->second.route.occurrences.size() < 2) {
+        const QString msg = QStringLiteral("该车次尚未配置运行路径");
+        if (lblMessage_) {
+            lblMessage_->setText(msg);
+            lblMessage_->setStyleSheet(QStringLiteral("color: #DC2626; font-weight: bold;"));
+        }
+        statusBar()->showMessage(msg, 4000);
+        return;
+    }
+
+    trainRouteReturnToScheduling_ = fromSchedulingWorkbench;
+    setWorkspaceMode(WorkspaceMode::Network);
+    if (secondaryDrawer_) secondaryDrawer_->clearHighlightSelection();
+    RenderOptions opts = scene_->renderOptions();
+    if (opts.highlightedLineId.has_value() || opts.highlightedNetId.has_value()) {
+        opts.highlightedLineId.reset();
+        opts.highlightedNetId.reset();
+        scene_->setRenderOptions(opts);
+    }
+
+    scene_->setHighlightedTrainRoute(trainId);
+    refreshTrainRouteViewBar();
+    if (scene_->routeOverlay()) {
+        const QRectF bounds = scene_->routeOverlay()->boundingRect();
+        if (bounds.isValid() && !bounds.isNull()) {
+            view_->fitToSceneRect(bounds);
+        }
+    }
 }
 
 void MainWindow::syncStationTimetableFromSelection() {
@@ -768,11 +1058,13 @@ void MainWindow::openSecondaryDrawer(DrawerPage page) {
     if (page == DrawerPage::StationTimetable) {
         syncStationTimetableFromSelection();
     }
+    refreshNetworkEmptyGuideCard();
 }
 
 void MainWindow::closeSecondaryDrawer() {
     secondaryDrawer_->hide();
     syncLeftRailDrawerButtons(std::nullopt);
+    refreshNetworkEmptyGuideCard();
 }
 
 void MainWindow::toggleDrawerPage(DrawerPage page) {
@@ -936,6 +1228,7 @@ void MainWindow::applyAppSettings() {
     if (schedulingWorkbench_) {
         schedulingWorkbench_->applyDefaultDwellSetting(s.defaultDwellSeconds());
     }
+    refreshAddStationBar();
     syncViewMenuFromRenderOptions();
 }
 

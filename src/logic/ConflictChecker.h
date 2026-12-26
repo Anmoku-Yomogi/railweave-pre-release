@@ -31,6 +31,26 @@ struct GlobalConflict {
     int64_t startSeconds = 0;
     int64_t endSeconds = 0;
     std::string description;
+    int64_t trainAStartSeconds = 0;   ///< 列车 A 在冲突区间/站台的进入或始停时刻
+    int64_t trainAEndSeconds = 0;     ///< 列车 A 在冲突区间/站台的离开或终停时刻
+    int64_t trainBStartSeconds = 0;   ///< 列车 B 在冲突区间/站台的进入或始停时刻
+    int64_t trainBEndSeconds = 0;     ///< 列车 B 在冲突区间/站台的离开或终停时刻
+    int64_t actualGapSeconds = -1;    ///< HeadwayViolation：实际追踪间隔（entry/exit 较小值），其余类型为 -1
+    int64_t requiredGapSeconds = -1;  ///< HeadwayViolation：要求最小追踪间隔，其余类型为 -1
+    int64_t overlapSeconds = 0;       ///< SingleTrackHeadOn / IllegalOvertake / PlatformOverlap 重叠秒数
+    bool byTrackId = false;           ///< PlatformOverlap：是否按独立股道 ID 判定
+    std::string trackLabel;           ///< PlatformOverlap：独立股道/站台显示标签
+};
+
+struct SchedulePreviewOverride {
+    core::TrainID trainId;
+    core::Schedule schedule;
+};
+
+struct ScheduleConflictDiff {
+    std::vector<GlobalConflict> resolved;
+    std::vector<GlobalConflict> introduced;
+    std::vector<GlobalConflict> persisting;  ///< 保留预览后的时段与间隔
 };
 
 /// 全局冲突扫描选项。
@@ -60,6 +80,11 @@ struct TrainSectionTraversal {
 /// 全路网区间与车站冲突扫描服务（纯 C++17，无 Qt 依赖）。
 class ConflictChecker {
 public:
+    static ScheduleConflictDiff compareSchedulePreview(
+        const core::ProjectDocument& doc,
+        const std::vector<SchedulePreviewOverride>& overrides,
+        const ConflictCheckOptions& opts = {});
+
     static ConflictCheckOptions optionsForLevel(
         ConflictAnalysisLevel level, int64_t safetyHeadwaySeconds = 180,
         std::unordered_set<std::string> ignoredKeys = {});

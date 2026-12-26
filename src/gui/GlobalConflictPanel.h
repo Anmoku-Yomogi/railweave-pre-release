@@ -6,6 +6,7 @@
 #include <QString>
 #include <QWidget>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 class QSpinBox;
@@ -37,12 +38,28 @@ public:
     QCheckBox* platformOverlapCheck() const { return platformOverlapCheck_; }
     QCheckBox* showIgnoredCheck() const { return showIgnoredCheck_; }
     std::optional<logic::GlobalConflict> selectedConflict() const;
+    const std::vector<logic::GlobalConflict>& canvasConflicts() const { return scopedConflicts_; }
+    void setCanvasVisibility(const std::unordered_set<std::string>& axis,
+                             const std::unordered_set<std::string>& viewport);
+    void selectPreviousConflict();
+    void selectNextConflict();
+    void setCanReturnOrigin(bool enabled, const QString& label = {});
+    void setCompareActive(bool active);
+    const core::Line* targetLine(const logic::GlobalConflict& c) const;
     const std::vector<logic::GlobalConflict>& filteredConflicts() const { return filteredConflicts_; }
     bool selectConflictByKey(const QString& conflictKey);
     bool toggleIgnoreSelected();
     bool openAssistFixForSelected();
+    bool selectNextUnresolvedConflictAfter(const std::string& previousKey);
 
 signals:
+    void assistFixRequested(logic::GlobalConflict conflict, logic::ConflictCheckOptions options);
+    void selectedConflictChanged(const QString& key);
+    void locateConflictRequested(logic::GlobalConflict conflict);
+    void returnOriginRequested();
+    void adjustTrainRequested(const QString& trainId, const QString& occurrenceId, const QString& stationId);
+    void compareConflictRequested(logic::GlobalConflict conflict);
+    void exitCompareRequested();
     void addTrainsToCompareRequested(const QStringList& trainIds);
     void filteredConflictsChanged();
     void jumpToConflictRequested(const QString& trainId,
@@ -63,6 +80,18 @@ private slots:
 
 private:
     void buildUi();
+    void populateRows();
+    void updateSummary();
+    std::vector<logic::GlobalConflict> scopedConflicts_;
+    std::unordered_set<std::string> axisVisibleKeys_, viewportVisibleKeys_, ignoredKeys_;
+    int ignoredTotal_ = 0;
+    QString lastSelectedKey_;
+    std::string assistKey_;
+    int assistRow_ = -1;
+    QCheckBox* viewportOnlyCheck_ = nullptr;
+    QLabel* emptyLabel_ = nullptr;
+    QPushButton *emptyAction_, *prevConflictBtn_, *nextConflictBtn_, *locateConflictBtn_,
+                *returnOriginBtn_, *adjustTrainABtn_, *adjustTrainBBtn_, *exitCompareBtn_;
     void connectSignals();
     void repopulateFilterCombos();
     void applyFilterAndPopulateTable();

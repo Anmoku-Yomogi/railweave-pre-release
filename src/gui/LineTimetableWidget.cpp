@@ -10,6 +10,7 @@
 #include <QFontDatabase>
 #include <QFormLayout>
 #include <QHeaderView>
+#include <QHelpEvent>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QMenu>
@@ -21,8 +22,10 @@
 #include <QStyledItemDelegate>
 #include <QTimer>
 #include <QToolBar>
+#include <QToolTip>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <functional>
 #include <unordered_set>
 
 namespace railweave::gui {
@@ -36,9 +39,61 @@ static void divider(QPainter* p, QRect r, bool last) {
     p->fillRect(r.left(), r.bottom() - int(last), r.width(), last ? 2 : 1,
                 QColor(last ? "#94A3B8" : "#E2E8F0"));
 }
+constexpr int kAddSlotWidth = 78;
+
 class TrainHeaderView final : public QHeaderView {
 public:
-    explicit TrainHeaderView(QWidget* parent) : QHeaderView(Qt::Horizontal, parent) { setFixedHeight(41); }
+    explicit TrainHeaderView(QWidget* parent, std::function<void()> onAddClicked = {})
+        : QHeaderView(Qt::Horizontal, parent), onAddClicked_(std::move(onAddClicked)) {
+        setFixedHeight(41);
+        setMouseTracking(true);
+    }
+
+    void setHasValidAxis(bool valid) {
+        if (hasValidAxis_ == valid) return;
+        hasValidAxis_ = valid;
+        viewport()->update();
+    }
+
+    QRect addSlotRect() const {
+        const int x = length() - offset();
+        return QRect(x, 0, kAddSlotWidth, height());
+    }
+
+    void paintEvent(QPaintEvent* event) override {
+        QHeaderView::paintEvent(event);
+        QPainter p(viewport());
+        p.save();
+        const QRect slot = addSlotRect();
+        p.fillRect(slot, Qt::white);
+        p.setPen(QPen(QColor("#CBD5E1"), 1.5));
+        p.drawLine(slot.bottomLeft(), slot.bottomRight());
+
+        const QRect card = slot.adjusted(4, 5, -4, -6);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const QColor bg = !hasValidAxis_
+                              ? QColor("#F1F5F9")
+                              : (hoverAdd_ ? QColor("#FFE9EE") : QColor("#F8FAFC"));
+        const QColor border = !hasValidAxis_
+                                  ? QColor("#E2E8F0")
+                                  : (hoverAdd_ ? QColor("#E60033") : QColor("#CBD5E1"));
+        const QColor textCol = !hasValidAxis_
+                                   ? QColor("#94A3B8")
+                                   : (hoverAdd_ ? QColor("#E60033") : QColor("#475569"));
+        p.setBrush(bg);
+        QPen pen(border, 1.2, Qt::DashLine);
+        p.setPen(pen);
+        p.drawRoundedRect(card, 4, 4);
+
+        auto f = QApplication::font();
+        f.setPixelSize(11);
+        f.setBold(hasValidAxis_ && hoverAdd_);
+        p.setFont(f);
+        p.setPen(textCol);
+        p.drawText(card, Qt::AlignCenter, QStringLiteral("+ 新增车次"));
+        p.restore();
+    }
+
     void paintSection(QPainter* p, const QRect& r, int n) const override {
         auto& col = static_cast<M*>(model())->column(n);
         QColor color(QString::fromStdString(col.colorHex));
@@ -72,6 +127,63 @@ public:
         p->drawLine(r.bottomLeft(), r.bottomRight());
         p->restore();
     }
+
+protected:
+    bool viewportEvent(QEvent* event) override {
+        if (event->type() == QEvent::ToolTip) {
+            auto* he = static_cast<QHelpEvent*>(event);
+            const QRect slot = addSlotRect();
+            if (slot.contains(he->pos())) {
+                QToolTip::showText(
+                    he->globalPos(),
+                    hasValidAxis_
+                        ? QStringLiteral("点击沿当前方向快速新增一列空车次；右键可选择对向方向")
+                        : QStringLiteral("请先在线路图构建逻辑线路后再新增车次"),
+                    this, slot);
+                return true;
+            }
+        }
+        return QHeaderView::viewportEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent* e) override {
+        const bool inAdd = addSlotRect().contains(e->pos());
+        if (hoverAdd_ != inAdd) {
+            hoverAdd_ = inAdd;
+            if (hoverAdd_) {
+                setCursor(Qt::PointingHandCursor);
+            } else {
+                unsetCursor();
+            }
+            viewport()->update();
+        }
+        QHeaderView::mouseMoveEvent(e);
+    }
+
+    void leaveEvent(QEvent* e) override {
+        if (hoverAdd_) {
+            hoverAdd_ = false;
+            unsetCursor();
+            viewport()->update();
+        }
+        QHeaderView::leaveEvent(e);
+    }
+
+    void mousePressEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::LeftButton && addSlotRect().contains(e->pos())) {
+            e->accept();
+            if (onAddClicked_) {
+                onAddClicked_();
+            }
+            return;
+        }
+        QHeaderView::mousePressEvent(e);
+    }
+
+private:
+    std::function<void()> onAddClicked_;
+    bool hoverAdd_ = false;
+    bool hasValidAxis_ = false;
 };
 class StationHeaderView final : public QHeaderView {
     int hover = -1;
@@ -279,8 +391,45 @@ public:
 };
 class Grid : public QTableView {
 public:
-    using QTableView::QTableView;
+    explicit Grid(LineTimetableWidget* owner) : QTableView(owner), owner_(owner) {}
+    LineTimetableWidget* const owner_;
     int clickX = -1;
+
+    void syncHorizontalScrollRange() {
+        if (!horizontalHeader() || horizontalHeader()->isHidden()) return;
+        const int viewW = viewport() ? viewport()->width() : 0;
+        if (viewW <= 0) return;
+        const int maxScroll = std::max(0, horizontalHeader()->length() + kAddSlotWidth - viewW);
+        if (auto* sb = horizontalScrollBar()) {
+            sb->setPageStep(viewW);
+            sb->setRange(0, maxScroll);
+        }
+    }
+
+    void updateGeometries() override {
+        QTableView::updateGeometries();
+        syncHorizontalScrollRange();
+    }
+
+    void paintEvent(QPaintEvent* event) override {
+        QTableView::paintEvent(event);
+        if (model() && model()->columnCount() == 0 && viewport()) {
+            const bool hasValidAxis = static_cast<M*>(model())->stations().size() >= 2;
+            QPainter p(viewport());
+            p.save();
+            auto f = QApplication::font();
+            f.setPixelSize(12);
+            p.setFont(f);
+            p.setPen(QColor("#94A3B8"));
+            const QRect hintRect(8, 12, std::max(0, viewport()->width() - 16), 28);
+            p.drawText(hintRect, Qt::AlignCenter,
+                       hasValidAxis
+                           ? QStringLiteral("点击上方「+ 新增车次」或右键快速添加列车")
+                           : QStringLiteral("需先在线路图构建逻辑线路，才能在此新增车次"));
+            p.restore();
+        }
+    }
+
     void mouseDoubleClickEvent(QMouseEvent* event) override {
         clickX = event->pos().x();
         QTableView::mouseDoubleClickEvent(event);
@@ -293,15 +442,21 @@ public:
             int key = k->key();
             bool tab = key == Qt::Key_Tab || key == Qt::Key_Backtab;
             if (tab || key == Qt::Key_F2 || key == Qt::Key_Return || key == Qt::Key_Enter ||
-                k->matches(QKeySequence::Copy)) {
+                k->matches(QKeySequence::Copy) || k->matches(QKeySequence::Paste)) {
                 e->accept();
                 if (e->type() == QEvent::ShortcutOverride)
                     return true;
                 auto x = currentIndex();
-                if (k->matches(QKeySequence::Copy))
-                    QApplication::clipboard()->setText(
-                        static_cast<M*>(model())->tsv(selectionModel()->selectedIndexes()));
-                else if (x.isValid() && tab) {
+                if (k->matches(QKeySequence::Copy)) {
+                    auto* m = static_cast<M*>(model());
+                    const auto selected = selectionModel()->selectedIndexes();
+                    QApplication::clipboard()->setText(m->tsv(selected));
+                    if (!selected.isEmpty() && !selectionModel()->isSelected(x)) x = selected.front();
+                    if (x.isValid() && !m->column(x.column()).trainId.empty())
+                        emit owner_->copyTrainRequested(m->column(x.column()).trainId);
+                } else if (k->matches(QKeySequence::Paste)) {
+                    emit owner_->pasteTrainRequested();
+                } else if (x.isValid() && tab) {
                     int n = model()->columnCount();
                     int step = key == Qt::Key_Backtab || k->modifiers().testFlag(Qt::ShiftModifier) ? -1 : 1;
                     auto* m = static_cast<M*>(model());
@@ -383,7 +538,7 @@ LineTimetableWidget::LineTimetableWidget(DiagramCanvasWidget* c, QWidget* parent
     bar->addWidget(syncSelection);
     stationAlignCheck = new QCheckBox(QStringLiteral("站序对齐"), bar);
     stationAlignCheck->setObjectName("lineStationAlign");
-    stationAlignCheck->setToolTip(QStringLiteral("开启后将右侧运行图站序与左侧时刻表逐行对齐并同步纵向滚动，隐藏重复站名栏；关闭后恢复比例纵轴"));
+    stationAlignCheck->setToolTip(QStringLiteral("开启后将右侧运行图站序与左侧时刻表逐行对齐并同步纵向滚动；关闭后恢复比例纵轴"));
     stationAlignCheck->setChecked(false);
     bar->addWidget(stationAlignCheck);
     connect(stationAlignCheck, &QCheckBox::toggled, this, [this](bool enabled) {
@@ -442,7 +597,9 @@ LineTimetableWidget::LineTimetableWidget(DiagramCanvasWidget* c, QWidget* parent
                 updateView(true);
             });
     table->setObjectName("axisTimetable");
-    table->setHorizontalHeader(new TrainHeaderView(table));
+    table->setHorizontalHeader(new TrainHeaderView(table, [this]() {
+        emit addEmptyTrainRequested(false);
+    }));
     table->setVerticalHeader(new StationHeaderView(table));
     table->setShowGrid(false);
     if (auto corner = table->findChild<QAbstractButton*>(QString{}, Qt::FindDirectChildrenOnly)) {
@@ -490,6 +647,30 @@ LineTimetableWidget::LineTimetableWidget(DiagramCanvasWidget* c, QWidget* parent
         h->setSectionsClickable(true);
         h->setHighlightSections(false);
     }
+    auto hHeader = table->horizontalHeader();
+    hHeader->installEventFilter(this);
+    hHeader->viewport()->installEventFilter(this);
+    installEventFilter(this);
+    connect(hHeader, &QHeaderView::sectionClicked, this, [this](int col) {
+        table->setFocus();
+        table->selectColumn(col);
+    });
+    connect(hHeader, &QHeaderView::geometriesChanged, table, [this] {
+        static_cast<Grid*>(table)->syncHorizontalScrollRange();
+        table->horizontalHeader()->viewport()->update();
+    });
+    connect(table->horizontalScrollBar(), &QScrollBar::valueChanged, table, [this] {
+        table->horizontalHeader()->viewport()->update();
+    });
+    hHeader->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(hHeader, &QHeaderView::customContextMenuRequested, this, [this, hHeader](const QPoint& pos) {
+        const int col = hHeader->logicalIndexAt(pos);
+        core::TrainID trainId;
+        if (col >= 0 && col < m->columnCount()) {
+            trainId = m->column(col).trainId;
+        }
+        emit trainHeaderMenuRequested(trainId, hHeader->mapToGlobal(pos));
+    });
     auto v = table->verticalHeader();
     v->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(v, &QHeaderView::customContextMenuRequested, this, &LineTimetableWidget::stationMenu);
@@ -554,6 +735,15 @@ LineTimetableWidget::LineTimetableWidget(DiagramCanvasWidget* c, QWidget* parent
 int LineTimetableWidget::trackStripWidth() const {
     constexpr int widths[] = {18, 20, 22};
     return m->anyStationShowsTrack() ? widths[state.density] : 0;
+}
+QRect LineTimetableWidget::addTrainPromptRect() const {
+    if (auto* hdr = dynamic_cast<TrainHeaderView*>(table->horizontalHeader())) {
+        return hdr->addSlotRect();
+    }
+    return {};
+}
+void LineTimetableWidget::triggerAddEmptyTrain(bool oppositeDirection) {
+    emit addEmptyTrainRequested(oppositeDirection);
 }
 void LineTimetableWidget::rules() {
     QDialog d(this);
@@ -707,6 +897,11 @@ void LineTimetableWidget::setPinnedTrains(const std::vector<core::TrainID>& trai
         updateView();
 }
 
+void LineTimetableWidget::setPinnedOnlyEnabled(bool enabled) {
+    if (pinnedOnlyCheck)
+        pinnedOnlyCheck->setChecked(enabled && !state.filter.pinnedTrains.isEmpty());
+}
+
 
 void LineTimetableWidget::setFilter(LineFilter f, bool link, bool visible) {
     QSignalBlocker block(direction);
@@ -757,6 +952,13 @@ void LineTimetableWidget::moveEvent(QMoveEvent* event) {
 }
 
 bool LineTimetableWidget::eventFilter(QObject* watched, QEvent* event) {
+    if ((event->type() == QEvent::KeyPress || event->type() == QEvent::ShortcutOverride) &&
+        (watched == this || watched == table->horizontalHeader() ||
+         watched == table->horizontalHeader()->viewport()) && !isEditing()) {
+        auto* key = static_cast<QKeyEvent*>(event);
+        if (key->matches(QKeySequence::Copy) || key->matches(QKeySequence::Paste))
+            return QApplication::sendEvent(table, key);
+    }
     if ((event->type() == QEvent::Resize || event->type() == QEvent::Move || event->type() == QEvent::Show) &&
         (watched == canvas || watched == table->viewport()) && stationAlignEnabled())
         syncStationAlignment();
@@ -835,6 +1037,7 @@ void LineTimetableWidget::syncStationAlignment() {
 
     auto* scroll = table->verticalScrollBar();
     alignment.active = true;
+    alignment.hideStationLabels = false;
     alignment.totalStations = count;
     alignment.hiddenStations = count - alignment.alignedStations;
     alignment.scrollMin = scroll->minimum();
@@ -846,7 +1049,7 @@ void LineTimetableWidget::syncStationAlignment() {
     alignment.statusHint = alignment.hiddenStations
         ? QStringLiteral("站序对齐已开启：已对齐 %1/%2 站（%3 个隐藏站按比例插值）")
               .arg(alignment.alignedStations).arg(count).arg(alignment.hiddenStations)
-        : QStringLiteral("站序对齐已开启：已对齐 %1/%1 站（已隐藏图上重复站名栏）").arg(count);
+        : QStringLiteral("站序对齐已开启：已对齐 %1/%1 站").arg(count);
     canvas->setStationAlignment(alignment);
     notify(alignment.statusHint);
 }
@@ -1000,6 +1203,12 @@ void LineTimetableWidget::updateView(bool save, bool sourceChanged) {
                             !state.signalsVisible && m->headerData(r, Qt::Vertical, M::SignalBox).toBool());
     }
     table->doItemsLayout();
+    if (auto* hdr = dynamic_cast<TrainHeaderView*>(table->horizontalHeader())) {
+        hdr->setHasValidAxis(m->stations().size() >= 2);
+    }
+    static_cast<Grid*>(table)->syncHorizontalScrollRange();
+    table->horizontalHeader()->viewport()->update();
+    table->viewport()->update();
     restore();
     sync();
     syncStationAlignment();

@@ -6,8 +6,10 @@
 
 #include <QAbstractSpinBox>
 #include <QApplication>
+#include <QEvent>
 #include <QFocusEvent>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMouseEvent>
 #include <QPainter>
@@ -59,6 +61,20 @@ NetworkView::NetworkView(NetworkScene* scene, QtSessionBridge* bridge, QWidget* 
     setMouseTracking(true);
     setBackgroundBrush(QColor("#FFFFFF"));
 
+    cursorHintLabel_ = new QLabel(viewport());
+    cursorHintLabel_->setObjectName(QStringLiteral("canvasCursorHint"));
+    cursorHintLabel_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    cursorHintLabel_->setFocusPolicy(Qt::NoFocus);
+    cursorHintLabel_->setStyleSheet(QStringLiteral(
+        "QLabel#canvasCursorHint {"
+        "  background: rgba(15, 23, 42, 224);"
+        "  color: #FFFFFF;"
+        "  font-size: 12px;"
+        "  border-radius: 6px;"
+        "  padding: 3px 8px;"
+        "}"));
+    cursorHintLabel_->hide();
+
     panTimer_ = new QTimer(this);
     panTimer_->setInterval(16);
     connect(panTimer_, &QTimer::timeout, this, &NetworkView::onKeyboardPanTick);
@@ -75,9 +91,34 @@ NetworkView::NetworkView(NetworkScene* scene, QtSessionBridge* bridge, QWidget* 
     });
 
     if (networkScene_) {
-        connect(networkScene_, &NetworkScene::toolModeChanged, this,
-                [this](EditorTool) { syncDragModeForState(); });
+        connect(networkScene_, &NetworkScene::toolModeChanged, this, [this](EditorTool) {
+            syncDragModeForState();
+            if (cursorInsideViewport_) {
+                updateCursorHint(lastCursorViewportPos_);
+            } else {
+                hideCursorHint();
+            }
+        });
+        connect(networkScene_, &NetworkScene::quickSectionConfigChanged, this, [this]() {
+            if (cursorInsideViewport_) {
+                updateCursorHint(lastCursorViewportPos_);
+            } else {
+                hideCursorHint();
+            }
+        });
+        connect(networkScene_, &NetworkScene::branchingStateChanged, this, [this](bool) {
+            if (cursorInsideViewport_) {
+                updateCursorHint(lastCursorViewportPos_);
+            } else {
+                hideCursorHint();
+            }
+        });
     }
+    connect(&AppSettings::instance(), &AppSettings::settingsChanged, this, [this]() {
+        if (cursorInsideViewport_) {
+            updateCursorHint(lastCursorViewportPos_);
+        }
+    });
     syncDragModeForState();
 }
 
@@ -157,6 +198,35 @@ void NetworkView::fitToContent() {
     fitInView(bounds, Qt::KeepAspectRatio);
     if (currentZoom() > kMaxZoom) setZoomFactor(kMaxZoom);
     if (currentZoom() < kMinZoom) setZoomFactor(kMinZoom);
+    syncDragModeForState();
+    ensureViewportWithinScene();
+    if (networkScene_) networkScene_->refreshAdaptiveLodNow();
+    emit zoomChanged(currentZoom());
+    emit viewportChanged();
+}
+
+void NetworkView::fitToSceneRect(const QRectF& targetRect, double marginPx) {
+    if (!scene() || !targetRect.isValid() || targetRect.isNull()) return;
+    QRectF padded = targetRect;
+    const double basePad = std::max(40.0, marginPx);
+    const double padX = std::max(basePad, padded.width() * 0.10);
+    const double padY = std::max(basePad, padded.height() * 0.14);
+    padded.adjust(-padX, -padY, padX, padY);
+    if (networkScene_) {
+        networkScene_->ensureSceneCoversRect(padded, 1200.0);
+    }
+    {
+        QScopedValueRollback guard(suppressScrollSignals_, true);
+        fitInView(padded, Qt::KeepAspectRatio);
+        const double z = currentZoom();
+        const double clampedZ = std::clamp(z, 0.15, 2.5);
+        if (std::abs(clampedZ - z) > 1e-6) {
+            QTransform t;
+            t.scale(clampedZ, clampedZ);
+            setTransform(t);
+            centerOn(targetRect.center());
+        }
+    }
     syncDragModeForState();
     ensureViewportWithinScene();
     if (networkScene_) networkScene_->refreshAdaptiveLodNow();
@@ -398,6 +468,7 @@ void NetworkView::mousePressEvent(QMouseEvent* event) {
          (spacePressed_ || tool == EditorTool::Pan || overviewBlankPan));
     if (panMode) {
         panning_ = true;
+        hideCursorHint();
         setDragMode(NoDrag);
         panStartPos_ = event->pos();
         panStartHScroll_ = horizontalScrollBar()->value();
@@ -421,6 +492,7 @@ void NetworkView::mouseMoveEvent(QMouseEvent* event) {
         emit mouseScenePosChanged(scenePos);
     }
     if (panning_) {
+        hideCursorHint();
         QScopedValueRollback guard(suppressScrollSignals_, true);
         const QPoint totalDelta = event->pos() - panStartPos_;
         const double z = std::max(0.001, currentZoom());
@@ -455,6 +527,8 @@ void NetworkView::mouseMoveEvent(QMouseEvent* event) {
         return;
     }
     QGraphicsView::mouseMoveEvent(event);
+    cursorInsideViewport_ = true;
+    updateCursorHint(event->pos());
 }
 
 void NetworkView::mouseReleaseEvent(QMouseEvent* event) {
@@ -463,10 +537,19 @@ void NetworkView::mouseReleaseEvent(QMouseEvent* event) {
         panning_ = false;
         if (networkScene_) networkScene_->scheduleAdaptiveLodRefresh(false);
         syncDragModeForState();
+        if (cursorInsideViewport_) {
+            updateCursorHint(event->pos());
+        }
         event->accept();
         return;
     }
     QGraphicsView::mouseReleaseEvent(event);
+}
+
+void NetworkView::leaveEvent(QEvent* event) {
+    cursorInsideViewport_ = false;
+    hideCursorHint();
+    QGraphicsView::leaveEvent(event);
 }
 
 void NetworkView::keyPressEvent(QKeyEvent* event) {
@@ -475,6 +558,7 @@ void NetworkView::keyPressEvent(QKeyEvent* event) {
     }
     if (event->key() == Qt::Key_Space && !event->isAutoRepeat()) {
         spacePressed_ = true;
+        hideCursorHint();
         setDragMode(NoDrag);
         viewport()->setCursor(Qt::OpenHandCursor);
         event->accept();
@@ -496,6 +580,9 @@ void NetworkView::keyReleaseEvent(QKeyEvent* event) {
         if (!panning_ && networkScene_) {
             syncDragModeForState();
         }
+        if (cursorInsideViewport_) {
+            updateCursorHint(lastCursorViewportPos_);
+        }
         event->accept();
         return;
     }
@@ -505,13 +592,99 @@ void NetworkView::keyReleaseEvent(QKeyEvent* event) {
 void NetworkView::focusOutEvent(QFocusEvent* event) {
     stopKeyboardPanning();
     spacePressed_ = false;
+    hideCursorHint();
     QGraphicsView::focusOutEvent(event);
 }
 
 void NetworkView::resizeEvent(QResizeEvent* event) {
     QGraphicsView::resizeEvent(event);
     if (networkScene_) networkScene_->scheduleAdaptiveLodRefresh();
+    if (cursorInsideViewport_ && cursorHintLabel_ && cursorHintLabel_->isVisible()) {
+        updateCursorHint(lastCursorViewportPos_);
+    }
     emit viewportChanged();
+}
+
+QString NetworkView::buildCursorHintText(const QPoint& viewportPos) const {
+    if (!networkScene_ || panning_ || spacePressed_) {
+        return {};
+    }
+    if (networkScene_->isBranchingNewStation()) {
+        return QStringLiteral("点击画布放置新车站 · Shift 锁八向 · 右键或点“结束本轮”结束");
+    }
+    switch (networkScene_->toolMode()) {
+        case EditorTool::QuickSection: {
+            if (!networkScene_->hasPendingSectionStart()) {
+                return QStringLiteral("点击起点站开始连线 · Esc 退出");
+            }
+            const auto& pendingStart = networkScene_->pendingSectionStart();
+            bool hoverOtherStation = false;
+            for (const QGraphicsItem* it : items(viewportPos)) {
+                if (it && it->type() == StationGraphicsItem::Type) {
+                    const auto* stItem = static_cast<const StationGraphicsItem*>(it);
+                    if (!pendingStart || stItem->stationId() != *pendingStart) {
+                        hoverOtherStation = true;
+                        break;
+                    }
+                }
+            }
+            return hoverOtherStation
+                       ? QStringLiteral("点击连到此站 · 右键或点“结束本轮”完成")
+                       : QStringLiteral("点击下一座车站连线 · 右键或点“结束本轮”完成");
+        }
+        case EditorTool::AddSection:
+            return networkScene_->hasPendingSectionStart()
+                       ? QStringLiteral("点击终点站创建区间 · 右键取消")
+                       : QStringLiteral("点击起点站 · Esc 取消");
+        case EditorTool::AddStation:
+            return AppSettings::instance().promptRenameOnAddStation()
+                       ? QStringLiteral("点击画布放站并立即命名 · Esc 退出")
+                       : QStringLiteral("点击画布连续放站 · Esc 退出");
+        case EditorTool::BuildLine:
+            return QStringLiteral("点击车站构建线路 · 右键撤销上段 · 双击完成");
+        default:
+            return {};
+    }
+}
+
+void NetworkView::updateCursorHint(const QPoint& viewportPos) {
+    if (!cursorHintLabel_ || !viewport()) return;
+    lastCursorViewportPos_ = viewportPos;
+    const QString text = buildCursorHintText(viewportPos);
+    if (text.isEmpty()) {
+        hideCursorHint();
+        return;
+    }
+    if (cursorHintLabel_->text() != text) {
+        cursorHintLabel_->setText(text);
+        cursorHintLabel_->adjustSize();
+    }
+    const QRect vp = viewport()->rect();
+    const QSize sz = cursorHintLabel_->sizeHint();
+    cursorHintLabel_->resize(sz);
+    int x = viewportPos.x() + 16;
+    int y = viewportPos.y() + 18;
+    if (x + sz.width() > vp.right() - 4) {
+        x = viewportPos.x() - sz.width() - 12;
+    }
+    if (y + sz.height() > vp.bottom() - 4) {
+        y = viewportPos.y() - sz.height() - 12;
+    }
+    const int maxX = std::max(vp.left() + 4, vp.right() - sz.width() - 4);
+    const int maxY = std::max(vp.top() + 4, vp.bottom() - sz.height() - 4);
+    x = std::clamp(x, vp.left() + 4, maxX);
+    y = std::clamp(y, vp.top() + 4, maxY);
+    cursorHintLabel_->move(x, y);
+    if (!cursorHintLabel_->isVisible()) {
+        cursorHintLabel_->show();
+    }
+    cursorHintLabel_->raise();
+}
+
+void NetworkView::hideCursorHint() {
+    if (cursorHintLabel_ && cursorHintLabel_->isVisible()) {
+        cursorHintLabel_->hide();
+    }
 }
 
 }  // namespace railweave::gui

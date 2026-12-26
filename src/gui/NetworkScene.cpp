@@ -154,7 +154,8 @@ void collectReach(const core::RailwayNetwork& net, const core::StationID& start,
 void NetworkScene::refreshStationReach() {
     int limit = 0;
     std::unordered_map<core::SectionID, int> hops;
-    if (bridge_ && !renderOptions_.highlightedLineId && !renderOptions_.highlightedNetId) {
+    if (bridge_ && !renderOptions_.highlightedLineId && !renderOptions_.highlightedNetId &&
+        renderOptions_.highlightedRouteSections.empty()) {
         const auto ids = selectedStationIds();
         if (ids.size() == 1 && selectedSectionIds().empty()) {
             const auto& net = bridge_->document().railwayNetwork;
@@ -225,6 +226,10 @@ NetworkScene::NetworkScene(QtSessionBridge* bridge, QObject* parent)
         connect(bridge_, &QtSessionBridge::documentReset, this, [this]() {
             previewRoute_.reset();
             highlightedTrainId_.reset();
+            renderOptions_.highlightedRouteSections.clear();
+            renderOptions_.highlightedRouteStations.clear();
+            renderOptions_.highlightedRouteStopStations.clear();
+            renderOptions_.highlightedRouteColor = QColor();
             pickAnchorStationId_.reset();
             keyStationId_.reset();
             extendingLineId_.reset();
@@ -515,6 +520,11 @@ void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events
             case core::DataChangedEvent::EntityType::TrainType:
                 overlayDirty = true;
                 break;
+            case core::DataChangedEvent::EntityType::Schedule:
+                if (highlightedTrainId_ && ev.entityId == *highlightedTrainId_) {
+                    overlayDirty = true;
+                }
+                break;
             case core::DataChangedEvent::EntityType::Layout:
                 filterCacheInvalid = true;
                 if (ev.entityId == activeId) {
@@ -627,27 +637,122 @@ void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events
 void NetworkScene::syncRouteOverlay() {
     if (!routeOverlay_ || !bridge_) return;
     const auto* layout = bridge_->activeLayout();
-    if (!layout) {
-        routeOverlay_->clear();
-        return;
-    }
+
+    std::unordered_set<core::SectionID> nextSections;
+    std::unordered_set<core::StationID> nextStations;
+    std::unordered_set<core::StationID> nextStopStations;
+    QColor nextColor;
+    std::optional<core::TrainID> activeTrainId;
+
     const auto& doc = bridge_->document();
-    if (previewRoute_) {
-        routeOverlay_->setRoute(doc, *layout, previewRoute_->route, previewRoute_->color,
-                                &previewRoute_->autoFilled, &previewRoute_->turnbacks);
-        return;
-    }
-    if (highlightedTrainId_) {
-        auto it = doc.trains.find(*highlightedTrainId_);
-        if (it != doc.trains.end() && !it->second.route.occurrences.empty()) {
-            const QColor col(QtSessionBridge::toQString(
-                doc.getEffectiveTrainTypeColor(it->second.trainTypeId)));
-            routeOverlay_->setRoute(doc, *layout, it->second.route,
-                                    col.isValid() ? col : QColor("#2563EB"));
-            return;
+    const core::Train* highlightedTrain = nullptr;
+
+    if (layout) {
+        if (previewRoute_ && !previewRoute_->route.occurrences.empty()) {
+            const auto& route = previewRoute_->route;
+            nextSections.insert(route.sectionIds.begin(), route.sectionIds.end());
+            for (const auto& occ : route.occurrences) {
+                nextStations.insert(occ.stationId);
+            }
+            nextStopStations.insert(route.occurrences.front().stationId);
+            nextStopStations.insert(route.occurrences.back().stationId);
+            nextColor = previewRoute_->color.isValid() ? previewRoute_->color : QColor("#2563EB");
+        } else if (highlightedTrainId_) {
+            auto it = doc.trains.find(*highlightedTrainId_);
+            if (it != doc.trains.end() && !it->second.route.occurrences.empty()) {
+                highlightedTrain = &it->second;
+                activeTrainId = it->second.id;
+                const auto& route = highlightedTrain->route;
+                nextSections.insert(route.sectionIds.begin(), route.sectionIds.end());
+                for (const auto& occ : route.occurrences) {
+                    nextStations.insert(occ.stationId);
+                }
+                for (const auto& rec : highlightedTrain->schedule.records) {
+                    if (rec.stopType == core::StopType::Stop) {
+                        nextStopStations.insert(rec.stationId);
+                    }
+                }
+                if (nextStopStations.empty()) {
+                    nextStopStations.insert(route.occurrences.front().stationId);
+                    nextStopStations.insert(route.occurrences.back().stationId);
+                }
+                const QColor col(QtSessionBridge::toQString(
+                    doc.getEffectiveTrainTypeColor(highlightedTrain->trainTypeId)));
+                nextColor = col.isValid() ? col : QColor("#2563EB");
+            }
         }
     }
-    routeOverlay_->clear();
+
+    const bool routeHighlightChanged =
+        renderOptions_.highlightedRouteSections != nextSections ||
+        renderOptions_.highlightedRouteStations != nextStations ||
+        renderOptions_.highlightedRouteStopStations != nextStopStations ||
+        renderOptions_.highlightedRouteColor != nextColor;
+
+    if (routeHighlightChanged) {
+        renderOptions_.highlightedRouteSections = std::move(nextSections);
+        renderOptions_.highlightedRouteStations = std::move(nextStations);
+        renderOptions_.highlightedRouteStopStations = std::move(nextStopStations);
+        renderOptions_.highlightedRouteColor = nextColor;
+        if (layout) {
+            const RenderFilterCache& filterCache = ensureFilterCache();
+            for (auto it = stationItems_.begin(); it != stationItems_.end(); ++it) {
+                if (auto* item = it.value()) {
+                    item->syncFromModel(doc, *layout, renderOptions_, filterCache);
+                }
+            }
+            for (auto it = sectionItems_.begin(); it != sectionItems_.end(); ++it) {
+                if (auto* item = it.value()) {
+                    const core::Section* sec = doc.railwayNetwork.getSection(item->sectionId());
+                    if (!sec) {
+                        item->setVisible(false);
+                        continue;
+                    }
+                    const QPointF p0 = stationCurrentPos(sec->startStationId);
+                    const QPointF p1 = stationCurrentPos(sec->endStationId);
+                    item->syncFromModel(doc, *layout, renderOptions_, filterCache, p0, p1);
+                }
+            }
+            refreshStationReach();
+            refreshAdaptiveLodNow();
+            update();
+        }
+    }
+
+    RouteOverlay::SectionPathResolver pathResolver =
+        [this](const core::SectionID& secId) -> std::optional<QPainterPath> {
+        const auto* item = findSectionItem(secId);
+        if (!item) return std::nullopt;
+        if ((item->isSecondary() || !item->isVisible()) && !item->mergedMateId().empty()) {
+            if (const auto* mate = findSectionItem(item->mergedMateId());
+                mate && !mate->renderedPath().isEmpty()) {
+                return mate->renderedPath();
+            }
+        }
+        if (!item->renderedPath().isEmpty()) {
+            return item->renderedPath();
+        }
+        return std::nullopt;
+    };
+
+    if (!layout) {
+        routeOverlay_->clear();
+    } else if (previewRoute_) {
+        routeOverlay_->setRoute(doc, *layout, previewRoute_->route, previewRoute_->color,
+                                &previewRoute_->autoFilled, &previewRoute_->turnbacks,
+                                pathResolver, true);
+    } else if (highlightedTrain) {
+        routeOverlay_->setRoute(doc, *layout, highlightedTrain->route, nextColor,
+                                nullptr, nullptr, pathResolver, false);
+    } else {
+        routeOverlay_->clear();
+    }
+
+    if (lastEmittedHighlightedTrainId_ != activeTrainId) {
+        lastEmittedHighlightedTrainId_ = activeTrainId;
+        emit highlightedTrainRouteChanged(
+            activeTrainId ? QtSessionBridge::toQString(*activeTrainId) : QString());
+    }
 }
 
 void NetworkScene::setHighlightedTrainRoute(const std::optional<core::TrainID>& trainId) {
@@ -667,9 +772,7 @@ void NetworkScene::setPreviewRoute(const core::TrainRoute& route,
 void NetworkScene::clearRouteOverlay() {
     previewRoute_.reset();
     highlightedTrainId_.reset();
-    if (routeOverlay_) {
-        routeOverlay_->clear();
-    }
+    syncRouteOverlay();
 }
 
 void NetworkScene::setPickAnchorStation(const std::optional<core::StationID>& stationId) {

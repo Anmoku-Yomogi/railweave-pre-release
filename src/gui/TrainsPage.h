@@ -48,6 +48,7 @@ signals:
     void trainSelected(const QString& trainId);
     void editTrainRouteRequested(const QString& trainId);
     void editTimetableRequested(const QString& trainId);
+    void showOnNetworkMapRequested(const QString& trainId);
 
 private slots:
     void onDataChanged(const std::vector<railweave::core::DataChangedEvent>& events);
@@ -100,6 +101,7 @@ private:
     QAction* rangeMgrAction_ = nullptr;
     QAction* batchRenumberAction_ = nullptr;
     QAction* timetableAction_ = nullptr;
+    QAction* showOnNetworkAction_ = nullptr;
     QAction* routeAction_ = nullptr;
     QAction* editAction_ = nullptr;
     QAction* batchGenAction_ = nullptr;

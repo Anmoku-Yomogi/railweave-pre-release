@@ -253,20 +253,7 @@ void MinimapWidget::rebuildCacheIfNeeded(const QSize& canvasSize) {
             path = buildSmoothPolylinePath(mappedPts, 4.0);
         } else {
             path.moveTo(toCanvas(pA.x(), pA.y()));
-            if (scl.controlPoints.empty()) {
-                path.lineTo(toCanvas(pB.x(), pB.y()));
-            } else if (scl.controlPoints.size() == 1) {
-                const QPointF mid((pA.x() + pB.x()) * 0.5, (pA.y() + pB.y()) * 0.5);
-                const QPointF ctrl = toCanvas(mid.x() + scl.controlPoints[0].x,
-                                              mid.y() + scl.controlPoints[0].y);
-                path.quadTo(ctrl, toCanvas(pB.x(), pB.y()));
-            } else {
-                const QPointF c1 = toCanvas(pA.x() + scl.controlPoints[0].x,
-                                            pA.y() + scl.controlPoints[0].y);
-                const QPointF c2 = toCanvas(pB.x() + scl.controlPoints[1].x,
-                                            pB.y() + scl.controlPoints[1].y);
-                path.cubicTo(c1, c2, toCanvas(pB.x(), pB.y()));
-            }
+            path.lineTo(toCanvas(pB.x(), pB.y()));
         }
 
         p.setPen(QPen(lineCol, meta.baseWidth() / 3.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));

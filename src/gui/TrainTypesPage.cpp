@@ -4,6 +4,7 @@
 #include "gui/GuiUtils.h"
 #include "gui/IconFactory.h"
 #include "gui/QtSessionBridge.h"
+#include "gui/TrainNumberRangeDialog.h"
 
 #include <QAbstractItemView>
 #include <QApplication>
@@ -27,6 +28,7 @@
 #include <QPen>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QStringList>
 #include <QStyledItemDelegate>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
@@ -52,6 +54,39 @@ QString lineStyleText(core::LineStyleEnum style) {
     }
     return QStringLiteral("实线");
 }
+
+QString formatRangeShortSpan(const core::TrainNumberRange& range) {
+    const QString startStr =
+        QtSessionBridge::toQString(app::formatTrainNumberInRange(range, range.startNumber));
+    QString endPart;
+    if (range.prefix.empty()) {
+        endPart = QtSessionBridge::toQString(app::formatTrainNumberInRange(range, range.endNumber));
+    } else if (range.zeroPadWidth > 0) {
+        endPart = QStringLiteral("%1").arg(range.endNumber, range.zeroPadWidth, 10, QLatin1Char('0'));
+    } else {
+        endPart = QString::number(range.endNumber);
+    }
+    return QStringLiteral("%1–%2").arg(startStr, endPart);
+}
+
+QString formatRangeLabelAndSpan(const core::TrainNumberRange& range) {
+    const QString span = formatRangeShortSpan(range);
+    if (range.label.empty()) {
+        return span;
+    }
+    return QStringLiteral("%1 (%2)").arg(QtSessionBridge::toQString(range.label), span);
+}
+
+class TrainTypeTreeWidget final : public QTreeWidget {
+public:
+    using QTreeWidget::QTreeWidget;
+    int sizeHintForColumn(int column) const override {
+        const int hint = QTreeWidget::sizeHintForColumn(column);
+        if (column <= 0) return hint;
+        const int cap = std::max(32, viewport()->width() / 9);
+        return std::min(hint, cap);
+    }
+};
 
 /// 列车种别第 0 列徽章代理：将标志色作为外圈描边渲染，避免单独色块挤压名称空间或在选中高亮下失真。
 class TrainTypeBadgeDelegate final : public QStyledItemDelegate {
@@ -149,38 +184,43 @@ TrainTypesPage::TrainTypesPage(QtSessionBridge* bridge, QWidget* parent)
 
 void TrainTypesPage::buildUi() {
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(6, 6, 6, 6);
+    root->setContentsMargins(2, 4, 2, 4);
     root->setSpacing(6);
 
     auto* toolbar = new QHBoxLayout();
-    toolbar->setSpacing(6);
+    toolbar->setSpacing(4);
 
     addRootBtn_ = new QPushButton(QStringLiteral("+ 一级"), this);
     addRootBtn_->setToolTip(QStringLiteral("新建一级列车种别"));
     addChildBtn_ = new QPushButton(QStringLiteral("+ 子种别"), this);
     addChildBtn_->setToolTip(QStringLiteral("新建子列车种别"));
-    editBtn_ = new QPushButton(QStringLiteral("编辑"), this);
-    editBtn_->setToolTip(QStringLiteral("编辑选中的列车种别"));
     deleteBtn_ = new QPushButton(QStringLiteral("删除"), this);
     deleteBtn_->setToolTip(QStringLiteral("删除选中的列车种别"));
-    resetBtn_ = new QPushButton(QStringLiteral("恢复默认"), this);
-    resetBtn_->setToolTip(QStringLiteral("恢复系统默认列车种别预设"));
+    numberRangeManageBtn_ = new QPushButton(QStringLiteral("号段管理…"), this);
+    numberRangeManageBtn_->setObjectName(QStringLiteral("numberRangeManageBtn"));
+    numberRangeManageBtn_->setToolTip(QStringLiteral("管理自定义车次号段与默认种别绑定"));
+
+    const QString compactBtnStyle = QStringLiteral("QPushButton { padding: 3px 6px; }");
+    for (QPushButton* btn : {addRootBtn_, addChildBtn_, deleteBtn_, numberRangeManageBtn_}) {
+        btn->setStyleSheet(compactBtnStyle);
+        btn->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
+    }
 
     connect(addRootBtn_, &QPushButton::clicked, this, &TrainTypesPage::onCreateRoot);
     connect(addChildBtn_, &QPushButton::clicked, this, &TrainTypesPage::onCreateChild);
-    connect(editBtn_, &QPushButton::clicked, this, &TrainTypesPage::onEditSelected);
     connect(deleteBtn_, &QPushButton::clicked, this, &TrainTypesPage::onDeleteSelected);
-    connect(resetBtn_, &QPushButton::clicked, this, &TrainTypesPage::onResetDefaults);
+    connect(numberRangeManageBtn_, &QPushButton::clicked, this, &TrainTypesPage::onManageNumberRanges);
 
     toolbar->addWidget(addRootBtn_);
     toolbar->addWidget(addChildBtn_);
-    toolbar->addWidget(editBtn_);
     toolbar->addWidget(deleteBtn_);
+    toolbar->addWidget(numberRangeManageBtn_);
     toolbar->addStretch(1);
-    toolbar->addWidget(resetBtn_);
     root->addLayout(toolbar);
 
-    tree_ = new QTreeWidget(this);
+    tree_ = new TrainTypeTreeWidget(this);
+    tree_->setMinimumWidth(0);
+    tree_->setToolTip(QStringLiteral("双击种别可编辑"));
     tree_->setColumnCount(7);
     tree_->setHeaderLabels({
         QStringLiteral("种别名称"),
@@ -198,26 +238,34 @@ void TrainTypesPage::buildUi() {
     tree_->setAlternatingRowColors(true);
     tree_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     tree_->header()->setStretchLastSection(false);
-    tree_->header()->setMinimumSectionSize(34);
-    tree_->header()->setSectionResizeMode(QHeaderView::Interactive);
-    tree_->setColumnWidth(0, 108);
-    tree_->setColumnWidth(1, 40);
-    tree_->setColumnWidth(2, 54);
-    tree_->setColumnWidth(3, 40);
-    tree_->setColumnWidth(4, 44);
-    tree_->setColumnWidth(5, 42);
-    tree_->setColumnWidth(6, 40);
+    tree_->header()->setMinimumSectionSize(22);
+    tree_->header()->setStyleSheet(QStringLiteral("QHeaderView::section { padding: 2px 2px; font-size: 11px; }"));
+    tree_->setStyleSheet(QStringLiteral("QTreeView::item { padding: 0px 2px; }"));
+    tree_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    for (int column = 1; column < tree_->columnCount(); ++column)
+        tree_->header()->setSectionResizeMode(column, QHeaderView::ResizeToContents);
 
     connect(tree_, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem*, int) {
         onEditSelected();
     });
     connect(tree_, &QTreeWidget::itemSelectionChanged, this, [this]() {
         const bool hasSel = !selectedTypeId().empty();
-        editBtn_->setEnabled(hasSel);
         deleteBtn_->setEnabled(hasSel);
+        updateInfoBar();
     });
 
     root->addWidget(tree_, 1);
+
+    infoBar_ = new QLabel(this);
+    infoBar_->setObjectName(QStringLiteral("trainTypeInfoBar"));
+    infoBar_->setMinimumWidth(0);
+    infoBar_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Minimum);
+    infoBar_->setWordWrap(true);
+    infoBar_->setTextFormat(Qt::PlainText);
+    infoBar_->setStyleSheet(QStringLiteral(
+        "QLabel#trainTypeInfoBar { background: #F8FAFC; color: #334155;"
+        " border: 1px solid #E2E8F0; border-radius: 5px; padding: 6px 8px; font-size: 12px; }"));
+    root->addWidget(infoBar_);
 }
 
 core::TrainTypeID TrainTypesPage::selectedTypeId() const {
@@ -232,13 +280,161 @@ core::TrainTypeID TrainTypesPage::selectedTypeId() const {
 }
 
 void TrainTypesPage::onDataChanged(const std::vector<core::DataChangedEvent>& events) {
+    bool needFullRefresh = false;
+    bool needInfoOnly = false;
     for (const auto& ev : events) {
         if (ev.entity == core::DataChangedEvent::EntityType::TrainType ||
             ev.entity == core::DataChangedEvent::EntityType::Train) {
-            refresh();
-            return;
+            needFullRefresh = true;
+            break;
+        }
+        if (ev.entity == core::DataChangedEvent::EntityType::TrainNumberRange) {
+            needInfoOnly = true;
         }
     }
+    if (needFullRefresh) {
+        refresh();
+    } else if (needInfoOnly) {
+        updateInfoBar();
+    }
+}
+
+void TrainTypesPage::selectTypeInTree(const core::TrainTypeID& typeId) {
+    if (!tree_ || typeId.empty()) {
+        return;
+    }
+    const QString target = QtSessionBridge::toQString(typeId);
+    for (int i = 0; i < tree_->topLevelItemCount(); ++i) {
+        QTreeWidgetItem* top = tree_->topLevelItem(i);
+        if (top->data(0, Qt::UserRole).toString() == target) {
+            tree_->setCurrentItem(top);
+            return;
+        }
+        for (int j = 0; j < top->childCount(); ++j) {
+            QTreeWidgetItem* child = top->child(j);
+            if (child->data(0, Qt::UserRole).toString() == target) {
+                top->setExpanded(true);
+                tree_->setCurrentItem(child);
+                return;
+            }
+        }
+    }
+}
+
+void TrainTypesPage::updateInfoBar() {
+    if (!infoBar_) {
+        return;
+    }
+    if (!bridge_) {
+        infoBar_->setText(QStringLiteral("请选择一个列车种别查看详细信息与绑定号段（双击种别可编辑）。"));
+        return;
+    }
+    const core::TrainTypeID typeId = selectedTypeId();
+    if (typeId.empty()) {
+        infoBar_->setText(QStringLiteral("请选择一个列车种别查看详细信息与绑定号段（双击种别可编辑）。"));
+        return;
+    }
+    const auto& doc = bridge_->document();
+    auto it = doc.trainTypes.find(typeId);
+    if (it == doc.trainTypes.end()) {
+        infoBar_->setText(QStringLiteral("请选择一个列车种别查看详细信息与绑定号段（双击种别可编辑）。"));
+        return;
+    }
+    const core::TrainType& tt = it->second;
+    const int effLevel = doc.getEffectiveTrainTypeLevel(tt.id).value_or(tt.level);
+    int trainCount = 0;
+    for (const auto& [tid, tr] : doc.trains) {
+        (void)tid;
+        if (tr.trainTypeId == tt.id) {
+            ++trainCount;
+        }
+    }
+
+    QStringList boundRanges;
+    for (const core::TrainNumberRange* r : app::sortedNumberRangesHierarchical(doc)) {
+        const auto effTypeId = doc.getEffectiveNumberRangeTrainTypeId(r->id);
+        if (!effTypeId.has_value() || *effTypeId != tt.id) {
+            continue;
+        }
+        QString entry = formatRangeLabelAndSpan(*r);
+        const bool isDirect = r->defaultTrainTypeId.has_value() && *r->defaultTrainTypeId == tt.id;
+        if (!isDirect) {
+            entry += QStringLiteral(" [继承]");
+        }
+        boundRanges.push_back(entry);
+    }
+
+    const QString rangeSummary =
+        boundRanges.isEmpty() ? QStringLiteral("未绑定")
+                              : boundRanges.join(QStringLiteral("、"));
+    const QString line1 = QStringLiteral("%1 · 等级 %2 · 停站阈值 %3 · 运行系数 %4 · 关联车次 %5")
+                              .arg(QtSessionBridge::toQString(tt.name))
+                              .arg(effLevel)
+                              .arg(tt.defaultStopLevel)
+                              .arg(QString::number(tt.runTimeFactor, 'f', 2))
+                              .arg(trainCount);
+    const QString line2 = QStringLiteral("绑定号段：%1 · 双击种别可编辑").arg(rangeSummary);
+    infoBar_->setText(line1 + QLatin1Char('\n') + line2);
+}
+
+bool TrainTypesPage::bindTrainTypeToNumberRange(
+    const core::TrainTypeID& typeId,
+    const std::optional<core::NumberRangeID>& rangeId) {
+    if (!bridge_ || typeId.empty()) {
+        return false;
+    }
+    const auto& doc = bridge_->document();
+    if (doc.trainTypes.count(typeId) == 0) {
+        return false;
+    }
+    const bool hasTargetRange = rangeId.has_value() && !rangeId->empty();
+    if (hasTargetRange && doc.trainNumberRanges.count(*rangeId) == 0) {
+        return false;
+    }
+
+    auto macro = std::make_unique<app::MacroCommand>("绑定列车种别号段");
+    std::size_t changeCount = 0;
+
+    for (const core::TrainNumberRange* r : app::sortedNumberRangesHierarchical(doc)) {
+        const bool currentlyBoundToThis =
+            r->defaultTrainTypeId.has_value() && *r->defaultTrainTypeId == typeId;
+        if (currentlyBoundToThis && (!hasTargetRange || r->id != *rangeId)) {
+            core::TrainNumberRange updated = *r;
+            updated.defaultTrainTypeId.reset();
+            macro->addCommand(std::make_unique<app::ModifyTrainNumberRangeCommand>(std::move(updated)));
+            ++changeCount;
+        }
+    }
+
+    if (hasTargetRange) {
+        const core::TrainNumberRange& target = doc.trainNumberRanges.at(*rangeId);
+        if (!target.defaultTrainTypeId.has_value() || *target.defaultTrainTypeId != typeId) {
+            core::TrainNumberRange updated = target;
+            updated.defaultTrainTypeId = typeId;
+            macro->addCommand(std::make_unique<app::ModifyTrainNumberRangeCommand>(std::move(updated)));
+            ++changeCount;
+        }
+    }
+
+    if (changeCount > 0) {
+        const auto res = bridge_->execute(std::move(macro), false);
+        if (!res.success) {
+            return false;
+        }
+    }
+
+    selectTypeInTree(typeId);
+    updateInfoBar();
+    return true;
+}
+
+void TrainTypesPage::onManageNumberRanges() {
+    if (!bridge_) {
+        return;
+    }
+    TrainNumberRangeDialog dlg(bridge_, this);
+    dlg.exec();
+    updateInfoBar();
 }
 
 void TrainTypesPage::refresh() {
@@ -324,12 +520,14 @@ void TrainTypesPage::refresh() {
 
     if (itemToReselect) {
         tree_->setCurrentItem(itemToReselect);
+    } else if (tree_->topLevelItemCount() > 0) {
+        tree_->setCurrentItem(tree_->topLevelItem(0));
     }
 
     const bool hasSel = !selectedTypeId().empty();
-    editBtn_->setEnabled(hasSel);
     deleteBtn_->setEnabled(hasSel);
     addChildBtn_->setEnabled(!roots.empty());
+    updateInfoBar();
 }
 
 void TrainTypesPage::onCreateRoot() {
@@ -521,6 +719,45 @@ void TrainTypesPage::openTrainTypeDialog(bool isNew, const core::TrainType& init
         styleCombo->setCurrentIndex(styleIdx);
     }
 
+    auto* bindRangeCombo = new QComboBox(&dlg);
+    bindRangeCombo->setObjectName(QStringLiteral("bindNumberRangeCombo"));
+    bindRangeCombo->addItem(QStringLiteral("无"), QString());
+    std::vector<core::NumberRangeID> initialDirectRanges;
+    for (const core::TrainNumberRange* r : app::sortedNumberRangesHierarchical(doc)) {
+        const int depth = doc.getNumberRangeDepth(r->id);
+        QString prefix;
+        if (depth > 0) {
+            prefix = QString((depth - 1) * 2, QLatin1Char(' ')) + QStringLiteral("└ ");
+        }
+        QString itemText = prefix + formatRangeLabelAndSpan(*r);
+        if (r->defaultTrainTypeId.has_value() && !r->defaultTrainTypeId->empty() &&
+            *r->defaultTrainTypeId != initial.id) {
+            QString boundName = QtSessionBridge::toQString(*r->defaultTrainTypeId);
+            if (auto ttIt = doc.trainTypes.find(*r->defaultTrainTypeId); ttIt != doc.trainTypes.end()) {
+                boundName = QtSessionBridge::toQString(ttIt->second.name);
+            }
+            itemText += QStringLiteral(" (已绑定: %1)").arg(boundName);
+        }
+        bindRangeCombo->addItem(itemText, QtSessionBridge::toQString(r->id));
+        if (!isNew && r->defaultTrainTypeId.has_value() && *r->defaultTrainTypeId == initial.id) {
+            initialDirectRanges.push_back(r->id);
+        }
+    }
+    const std::optional<core::NumberRangeID> initialPrimaryRangeId =
+        initialDirectRanges.empty() ? std::nullopt
+                                    : std::optional<core::NumberRangeID>{initialDirectRanges.front()};
+    if (initialPrimaryRangeId.has_value()) {
+        const int rIdx = bindRangeCombo->findData(QtSessionBridge::toQString(*initialPrimaryRangeId));
+        if (rIdx >= 0) {
+            bindRangeCombo->setCurrentIndex(rIdx);
+        }
+    }
+    if (initialDirectRanges.size() > 1) {
+        bindRangeCombo->setToolTip(
+            QStringLiteral("该种别当前直接绑定了 %1 个号段，此处默认显示首项；修改将更新绑定关系。")
+                .arg(initialDirectRanges.size()));
+    }
+
     auto syncParentDependentFields = [&]() {
         const QString pidQ = parentCombo->currentData().toString();
         const bool hasParent = !pidQ.isEmpty();
@@ -552,6 +789,7 @@ void TrainTypesPage::openTrainTypeDialog(bool isNew, const core::TrainType& init
     form->addRow(QStringLiteral("运行时间系数:"), factorSpin);
     form->addRow(QStringLiteral("颜色:"), colorRow);
     form->addRow(QStringLiteral("线型:"), styleCombo);
+    form->addRow(QStringLiteral("绑定号段:"), bindRangeCombo);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
@@ -588,16 +826,57 @@ void TrainTypesPage::openTrainTypeDialog(bool isNew, const core::TrainType& init
                        : QtSessionBridge::fromQString(chosenColor.name());
     result.lineStyle = static_cast<core::LineStyleEnum>(styleCombo->currentData().toInt());
 
-    std::unique_ptr<app::EditorCommand> cmd;
+    const QString selectedRangeQ = bindRangeCombo->currentData().toString();
+    const std::optional<core::NumberRangeID> selectedRangeId =
+        selectedRangeQ.isEmpty() ? std::nullopt
+                                 : std::optional<core::NumberRangeID>{QtSessionBridge::fromQString(selectedRangeQ)};
+    const bool bindingChanged = (selectedRangeId != initialPrimaryRangeId);
+
+    std::unique_ptr<app::EditorCommand> typeCmd;
     if (isNew) {
-        cmd = std::make_unique<app::CreateTrainTypeCommand>(std::move(result));
+        typeCmd = std::make_unique<app::CreateTrainTypeCommand>(result);
     } else {
-        cmd = std::make_unique<app::ModifyTrainTypeCommand>(std::move(result));
+        typeCmd = std::make_unique<app::ModifyTrainTypeCommand>(result);
     }
+
+    std::unique_ptr<app::EditorCommand> cmd;
+    if (!bindingChanged) {
+        cmd = std::move(typeCmd);
+    } else {
+        auto macro = std::make_unique<app::MacroCommand>(
+            (isNew ? "新建列车种别并绑定号段: " : "修改列车种别并绑定号段: ") + result.name);
+        macro->addCommand(std::move(typeCmd));
+        for (const auto& prevId : initialDirectRanges) {
+            if (selectedRangeId.has_value() && prevId == *selectedRangeId) {
+                continue;
+            }
+            if (auto rIt = doc.trainNumberRanges.find(prevId); rIt != doc.trainNumberRanges.end()) {
+                core::TrainNumberRange cleared = rIt->second;
+                cleared.defaultTrainTypeId.reset();
+                macro->addCommand(std::make_unique<app::ModifyTrainNumberRangeCommand>(std::move(cleared)));
+            }
+        }
+        if (selectedRangeId.has_value()) {
+            if (auto rIt = doc.trainNumberRanges.find(*selectedRangeId);
+                rIt != doc.trainNumberRanges.end()) {
+                if (!rIt->second.defaultTrainTypeId.has_value() ||
+                    *rIt->second.defaultTrainTypeId != result.id) {
+                    core::TrainNumberRange updated = rIt->second;
+                    updated.defaultTrainTypeId = result.id;
+                    macro->addCommand(std::make_unique<app::ModifyTrainNumberRangeCommand>(std::move(updated)));
+                }
+            }
+        }
+        cmd = std::move(macro);
+    }
+
     auto res = bridge_->execute(std::move(cmd), false);
     if (!res.success) {
         QMessageBox::warning(this, QStringLiteral("保存列车种别失败"),
                              QtSessionBridge::toQString(res.errorMessage));
+    } else {
+        selectTypeInTree(result.id);
+        updateInfoBar();
     }
 }
 
@@ -699,26 +978,5 @@ void TrainTypesPage::onDeleteSelected() {
                              QtSessionBridge::toQString(res.errorMessage));
     }
 }
-
-void TrainTypesPage::onResetDefaults() {
-    if (!bridge_) {
-        return;
-    }
-    const auto reply = QMessageBox::question(
-        this,
-        QStringLiteral("恢复默认列车种别"),
-        QStringLiteral("将列车种别列表恢复为系统默认预设（各停 / 快速 / 特急），是否继续？"));
-    if (reply != QMessageBox::Yes) {
-        return;
-    }
-
-    auto cmd = std::make_unique<app::ResetDefaultTrainTypesCommand>();
-    auto res = bridge_->execute(std::move(cmd), false);
-    if (!res.success) {
-        QMessageBox::warning(this, QStringLiteral("恢复失败"),
-                             QtSessionBridge::toQString(res.errorMessage));
-    }
-}
-
 
 }  // namespace railweave::gui

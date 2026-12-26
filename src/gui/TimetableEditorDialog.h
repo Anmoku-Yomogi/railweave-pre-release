@@ -45,6 +45,9 @@ public:
     void discardUnsavedChanges();
     bool quickSetArrivalAtRow(int row, const QString& timeText);
     bool rightClickToggleStopPass(int row);
+    bool reassignTrainNumberFromRange(const core::NumberRangeID& rangeId,
+                                      const std::string& customNumber = {},
+                                      bool syncBoundTrainType = true);
 
 public slots:
     void reject() override;
@@ -68,6 +71,7 @@ private slots:
     void onInterpolateLinear();
     void onPasteTsv();
     void onExportCsv();
+    void onEditTrainNumberRange();
 
 private:
     void focusField(const core::OccurrenceID&, int column);
@@ -98,12 +102,14 @@ private:
 
     QLabel* trainBadgeLabel_ = nullptr;
     QLabel* trainInfoLabel_ = nullptr;
+    QPushButton* editTrainNumberRangeBtn_ = nullptr;
     QLabel* summaryLabel_ = nullptr;
     QLabel* exceed24Badge_ = nullptr;
     QLabel* nimbyHintLabel_ = nullptr;
     QComboBox* crossMidnightCombo_ = nullptr;
     QCheckBox* showSecondsCheck_ = nullptr;
     QCheckBox* stopsOnlyCheck_ = nullptr;
+    QCheckBox* wheelStopSwitchCheck_ = nullptr;
     QToolButton* initSkeletonBtn_ = nullptr;
 
     QCheckBox* cascadeCheck_ = nullptr;

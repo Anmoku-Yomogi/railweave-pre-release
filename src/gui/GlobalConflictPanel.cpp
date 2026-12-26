@@ -14,6 +14,7 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QMetaMethod>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QTableWidget>
@@ -69,6 +70,7 @@ QString sectionDisplayLabel(const core::ProjectDocument& doc, const core::Sectio
                                                 : QtSessionBridge::toQString(sec->name);
         const QString stA = stationDisplayLabel(doc, sec->startStationId);
         const QString stB = stationDisplayLabel(doc, sec->endStationId);
+        if (sName.contains(stA) && sName.contains(stB)) return sName;
         return QStringLiteral("%1 (%2 - %3)").arg(sName, stA, stB);
     }
     return QtSessionBridge::toQString(secId);
@@ -98,15 +100,16 @@ void sortConflictsDeterministically(std::vector<logic::GlobalConflict>& conflict
               });
 }
 
-QString conflictWindow(const logic::GlobalConflict& conflict) {
-    const bool seconds = conflict.startSeconds % 60 || conflict.endSeconds % 60;
+QString conflictWindow(const logic::GlobalConflict& conflict, bool precise = false) {
+    const bool seconds = precise || conflict.startSeconds % 60 || conflict.endSeconds % 60;
+
     const auto format = [seconds](int64_t time) {
         return QtSessionBridge::toQString(
             logic::TimeFormatter::formatServiceTime(core::ServiceTime{time}, seconds));
     };
     const auto start = format(conflict.startSeconds);
     return conflict.startSeconds == conflict.endSeconds
-        ? start : start + QStringLiteral(" – ") + format(conflict.endSeconds);
+        ? start : start + QStringLiteral("–") + format(conflict.endSeconds);
 }
 
 }  // namespace
@@ -169,30 +172,27 @@ void GlobalConflictPanel::buildUi() {
 
     platformOverlapCheck_ = new QCheckBox(QStringLiteral("检测股道/站台重叠"), this);
     showIgnoredCheck_ = new QCheckBox(QStringLiteral("显示已忽略"), this);
-    scanNowBtn_ = new QPushButton(QStringLiteral("立即全网扫描"), this);
-
-    filterBar->addWidget(new QLabel(QStringLiteral("类型:"), this));
-    filterBar->addWidget(typeFilterCombo_);
-    filterBar->addWidget(new QLabel(QStringLiteral("线路:"), this));
-    filterBar->addWidget(lineFilterCombo_);
-    filterBar->addWidget(new QLabel(QStringLiteral("车次:"), this));
-    filterBar->addWidget(trainFilterCombo_);
+    scanNowBtn_ = new QPushButton(QStringLiteral("扫描"), this);
     platformOverlapCheck_->hide();
-    filterBar->addWidget(showIgnoredCheck_);
-    filterBar->addStretch(1);
+    levelCombo_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    filterBar->setStretch(0, 1);
     filterBar->addWidget(scanNowBtn_);
     root->addLayout(filterBar);
 
+    auto* filters = new QHBoxLayout;
+    for (auto* combo : {typeFilterCombo_, lineFilterCombo_, trainFilterCombo_}) {
+        combo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        filters->addWidget(combo, 1);
+    }
+    root->addLayout(filters);
+
     table_ = new QTableWidget(this);
-    table_->setColumnCount(6);
-    table_->setHorizontalHeaderLabels({
-        QStringLiteral("类型"),
-        QStringLiteral("区间或车站"),
-        QStringLiteral("涉事车次A"),
-        QStringLiteral("涉事车次B"),
-        QStringLiteral("冲突时段"),
-        QStringLiteral("说明"),
-    });
+    table_->setColumnCount(4);
+    table_->setHorizontalHeaderLabels({QStringLiteral("类型"), QStringLiteral("车次"),
+                                       QStringLiteral("地点"), QStringLiteral("时段")});
+    table_->setWordWrap(false);
+    table_->setTextElideMode(Qt::ElideRight);
+
     table_->verticalHeader()->setVisible(false);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     table_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -200,11 +200,64 @@ void GlobalConflictPanel::buildUi() {
     table_->setAlternatingRowColors(true);
     auto* hdr = table_->horizontalHeader();
     hdr->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    hdr->setMinimumSectionSize(24);
+    hdr->setSectionResizeMode(1, QHeaderView::Stretch);
+    hdr->setSectionResizeMode(2, QHeaderView::Stretch);
     hdr->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(4, QHeaderView::ResizeToContents);
-    hdr->setSectionResizeMode(5, QHeaderView::Stretch);
+
+    viewportOnlyCheck_ = new QCheckBox(QStringLiteral("只看当前视野"), this);
+    viewportOnlyCheck_->setObjectName("conflictViewportOnlyCheck");
+    auto* navigation = new QHBoxLayout;
+    summaryLabel_ = new QLabel(this);
+    summaryLabel_->setObjectName("conflictSummaryLabel");
+    summaryLabel_->setWordWrap(true);
+    auto* summary = new QHBoxLayout;
+    summary->addWidget(summaryLabel_, 1);
+    auto* checks = new QVBoxLayout;
+    checks->setSpacing(0);
+    checks->addWidget(viewportOnlyCheck_);
+    checks->addWidget(showIgnoredCheck_);
+    summary->addLayout(checks);
+    root->addLayout(summary);
+
+    auto button = [this](QHBoxLayout* bar, const char* name, const QString& text) {
+        auto* b = new QPushButton(text, this);
+        b->setObjectName(name);
+        bar->addWidget(b);
+        return b;
+    };
+    prevConflictBtn_ = button(navigation, "prevConflictBtn", QStringLiteral("上一条"));
+    nextConflictBtn_ = button(navigation, "nextConflictBtn", QStringLiteral("下一条"));
+    locateConflictBtn_ = button(navigation, "locateConflictBtn", QStringLiteral("定位"));
+    returnOriginBtn_ = button(navigation, "returnOriginBtn", QStringLiteral("返回原视图"));
+    setCanReturnOrigin(false);
+    navigation->setSpacing(3);
+
+    auto* empty = new QHBoxLayout;
+    emptyLabel_ = new QLabel(this);
+    emptyLabel_->setObjectName("conflictEmptyLabel");
+    emptyLabel_->setWordWrap(true);
+    empty->addStretch();
+    empty->addWidget(emptyLabel_);
+    emptyAction_ = button(empty, "conflictEmptyAction", {});
+    empty->addStretch();
+    root->addLayout(empty);
+    connect(emptyAction_, &QPushButton::clicked, this, [this] {
+        if (!scopedConflicts_.empty()) {
+            viewportOnlyCheck_->setChecked(false);
+            return;
+        }
+        populatingFilters_ = true;
+        typeFilterCombo_->setCurrentIndex(0);
+        lineFilterCombo_->setCurrentIndex(0);
+        trainFilterCombo_->setCurrentIndex(0);
+        if (ignoredTotal_ == static_cast<int>(allConflicts_.size()))
+            showIgnoredCheck_->setChecked(true);
+        populatingFilters_ = false;
+        QSignalBlocker block(viewportOnlyCheck_);
+        viewportOnlyCheck_->setChecked(false);
+        applyFilterAndPopulateTable();
+    });
     root->addWidget(table_, 1);
 
     detailLabel_ = new QLabel(this);
@@ -215,21 +268,45 @@ void GlobalConflictPanel::buildUi() {
     detailLabel_->setStyleSheet(QStringLiteral(
         "color: #7F1D1D; background: #FFF1F2; border-left: 3px solid #DC2626; padding: 4px 7px;"));
     root->addWidget(detailLabel_);
+    root->addLayout(navigation);
 
     auto* actionBar = new QHBoxLayout();
-    summaryLabel_ = new QLabel(this);
     summaryLabel_->setStyleSheet(QStringLiteral("color: #334155; font-size: 12px;"));
-    toggleIgnoreBtn_ = new QPushButton(QStringLiteral("忽略/恢复选中冲突"), this);
-    assistFixBtn_ = new QPushButton(QStringLiteral("智能消解..."), this);
+    toggleIgnoreBtn_ = new QPushButton(QStringLiteral("忽略"), this);
+    assistFixBtn_ = new QPushButton(QStringLiteral("智能消解…"), this);
+
     assistFixBtn_->setObjectName(QStringLiteral("assistFixBtn"));
     assistFixBtn_->setVisible(isSupportEditionEnabled());
-    clearIgnoredBtn_ = new QPushButton(QStringLiteral("清空已忽略"), this);
+    clearIgnoredBtn_ = new QPushButton(QStringLiteral("清空忽略"), this);
 
-    actionBar->addWidget(summaryLabel_, 1);
+    adjustTrainABtn_ = button(actionBar, "adjustTrainABtn", QStringLiteral("调整 A"));
+    adjustTrainBBtn_ = button(actionBar, "adjustTrainBBtn", QStringLiteral("调整 B"));
+    actionBar->setSpacing(3);
+
     addCompareBtn_ = new QPushButton(QStringLiteral("高亮冲突双方"), this);
     addCompareBtn_->setObjectName("addCompareBtn");
     addCompareBtn_->setEnabled(false);
     actionBar->addWidget(addCompareBtn_);
+    exitCompareBtn_ = button(actionBar, "exitCompareBtn", QStringLiteral("退出对比"));
+    setCompareActive(false);
+    connect(viewportOnlyCheck_, &QCheckBox::toggled, this, &GlobalConflictPanel::populateRows);
+    connect(prevConflictBtn_, &QPushButton::clicked, this, &GlobalConflictPanel::selectPreviousConflict);
+    connect(nextConflictBtn_, &QPushButton::clicked, this, &GlobalConflictPanel::selectNextConflict);
+    connect(returnOriginBtn_, &QPushButton::clicked, this, &GlobalConflictPanel::returnOriginRequested);
+    connect(exitCompareBtn_, &QPushButton::clicked, this, &GlobalConflictPanel::exitCompareRequested);
+    connect(locateConflictBtn_, &QPushButton::clicked, this, [this] {
+        if (auto c = selectedConflict()) emit locateConflictRequested(*c);
+    });
+    for (auto* b : {adjustTrainABtn_, adjustTrainBBtn_}) {
+        connect(b, &QPushButton::clicked, this, [this, b] {
+            const auto c = selectedConflict();
+            if (!c) return;
+            const bool a = b == adjustTrainABtn_;
+            emit adjustTrainRequested(QtSessionBridge::toQString(a ? c->trainA : c->trainB),
+                                      QtSessionBridge::toQString(a ? c->occA : c->occB),
+                                      QtSessionBridge::toQString(c->stationId));
+        });
+    }
     connect(addCompareBtn_, &QPushButton::clicked, this, [this] {
         const auto selected = selectedConflict();
         if (!selected) return;
@@ -237,12 +314,21 @@ void GlobalConflictPanel::buildUi() {
         for (const auto& id : {selected->trainA, selected->trainB})
             if (!id.empty()) ids.append(QtSessionBridge::toQString(id));
         ids.removeDuplicates();
+        emit compareConflictRequested(*selected);
         if (!ids.empty()) emit addTrainsToCompareRequested(ids);
     });
-    actionBar->addWidget(toggleIgnoreBtn_);
-    actionBar->addWidget(assistFixBtn_);
-    actionBar->addWidget(clearIgnoredBtn_);
     root->addLayout(actionBar);
+    auto* ignoreBar = new QHBoxLayout;
+    ignoreBar->addWidget(toggleIgnoreBtn_);
+    ignoreBar->addWidget(assistFixBtn_);
+    ignoreBar->addWidget(clearIgnoredBtn_);
+    root->addLayout(ignoreBar);
+    for (auto* b : {adjustTrainABtn_, adjustTrainBBtn_, addCompareBtn_, exitCompareBtn_,
+                    prevConflictBtn_, nextConflictBtn_, locateConflictBtn_, returnOriginBtn_}) {
+        b->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        b->setStyleSheet(QStringLiteral("padding: 3px 2px;"));
+    }
+
 }
 
 void GlobalConflictPanel::connectSignals() {
@@ -382,10 +468,7 @@ QString GlobalConflictPanel::formatTrainName(const core::TrainID& trainId) const
 }
 
 void GlobalConflictPanel::applyFilterAndPopulateTable() {
-    const auto previous = selectedConflict();
-    QSignalBlocker blocker(table_);
-    filteredConflicts_.clear();
-    table_->setRowCount(0);
+    scopedConflicts_.clear();
 
     const int typeFilter = typeFilterCombo_->currentData().toInt();
     const core::LineID lineFilter = QtSessionBridge::fromQString(lineFilterCombo_->currentData().toString());
@@ -404,16 +487,16 @@ void GlobalConflictPanel::applyFilterAndPopulateTable() {
         }
     }
 
-    std::unordered_set<std::string> ignoredSet;
+    ignoredKeys_.clear();
     for (const QString& k : AppSettings::instance().ignoredConflictKeys()) {
-        ignoredSet.insert(QtSessionBridge::fromQString(k));
+        ignoredKeys_.insert(QtSessionBridge::fromQString(k));
     }
 
-    int ignoredTotal = 0;
+    ignoredTotal_ = 0;
     for (const auto& c : allConflicts_) {
-        const bool isIgnored = ignoredSet.count(c.conflictKey) > 0;
+        const bool isIgnored = ignoredKeys_.count(c.conflictKey) > 0;
         if (isIgnored) {
-            ++ignoredTotal;
+            ++ignoredTotal_;
             if (!showIgnored) {
                 continue;
             }
@@ -431,59 +514,147 @@ void GlobalConflictPanel::applyFilterAndPopulateTable() {
         if (!trainFilter.empty() && c.trainA != trainFilter && c.trainB != trainFilter) {
             continue;
         }
-        filteredConflicts_.push_back(c);
+        scopedConflicts_.push_back(c);
     }
+    populateRows();
+    emit filteredConflictsChanged();
+}
+
+void GlobalConflictPanel::populateRows() {
+    const int row = table_->currentRow();
+    QSignalBlocker blocker(table_);
+    table_->setRowCount(0);
+    filteredConflicts_.clear();
+    for (const auto& c : scopedConflicts_)
+        if (!viewportOnlyCheck_->isChecked() || viewportVisibleKeys_.count(c.conflictKey))
+            filteredConflicts_.push_back(c);
 
     table_->setRowCount(static_cast<int>(filteredConflicts_.size()));
     for (int i = 0; i < static_cast<int>(filteredConflicts_.size()); ++i) {
         const auto& c = filteredConflicts_[static_cast<std::size_t>(i)];
-        const bool isIgnored = ignoredSet.count(c.conflictKey) > 0;
+        const bool isIgnored = ignoredKeys_.count(c.conflictKey) > 0;
 
-        QString typeText = conflictTypeDisplay(c.type);
-        if (isIgnored) {
-            typeText = QStringLiteral("[已忽略] ") + typeText;
+        using Type = logic::GlobalConflictType;
+        QString typeText;
+        switch (c.type) {
+            case Type::SingleTrackHeadOn: typeText = QStringLiteral("对撞"); break;
+            case Type::IllegalOvertake: typeText = QStringLiteral("越行"); break;
+            case Type::HeadwayViolation: typeText = QStringLiteral("追踪"); break;
+            case Type::PlatformOverlap: typeText = QStringLiteral("站台"); break;
         }
+        if (isIgnored) typeText.prepend(QStringLiteral("[略]"));
+
         auto* typeItem = new QTableWidgetItem(typeText);
         typeItem->setData(Qt::UserRole, QtSessionBridge::toQString(c.conflictKey));
         typeItem->setForeground(QBrush(isIgnored ? QColor(QStringLiteral("#64748B"))
                                                  : conflictTypeColor(c.type)));
+        typeItem->setToolTip(conflictTypeDisplay(c.type));
         table_->setItem(i, 0, typeItem);
 
-        auto* locItem = new QTableWidgetItem(formatLocationLabel(c));
-        auto* trAItem = new QTableWidgetItem(formatTrainName(c.trainA));
-        auto* trBItem = new QTableWidgetItem(formatTrainName(c.trainB));
+        const auto separator = c.type == Type::SingleTrackHeadOn ? QStringLiteral(" ↔ ") : QStringLiteral(" / ");
+        auto* trains = new QTableWidgetItem(formatTrainName(c.trainA) + separator + formatTrainName(c.trainB));
+        trains->setToolTip(trains->text());
+        const auto location = formatLocationLabel(c);
+        auto* place = new QTableWidgetItem(location);
+        if (const auto* sec = bridge_->document().railwayNetwork.getSection(c.sectionId)) {
+            place->setText(stationDisplayLabel(bridge_->document(), sec->startStationId) + QStringLiteral("–") +
+                           stationDisplayLabel(bridge_->document(), sec->endStationId));
+        }
+        place->setToolTip(location);
         auto* timeItem = new QTableWidgetItem(conflictWindow(c));
         timeItem->setTextAlignment(Qt::AlignCenter);
-        auto* descItem = new QTableWidgetItem(QtSessionBridge::toQString(c.description));
-        descItem->setToolTip(descItem->text());
-
+        timeItem->setToolTip(conflictWindow(c, true) + "\n" + QtSessionBridge::toQString(c.description));
         if (isIgnored) {
-            const QBrush muted(QColor(QStringLiteral("#64748B")));
-            locItem->setForeground(muted);
-            trAItem->setForeground(muted);
-            trBItem->setForeground(muted);
-            timeItem->setForeground(muted);
-            descItem->setForeground(muted);
+            for (auto* item : {trains, place, timeItem}) item->setForeground(typeItem->foreground());
         }
-
-        table_->setItem(i, 1, locItem);
-        table_->setItem(i, 2, trAItem);
-        table_->setItem(i, 3, trBItem);
-        table_->setItem(i, 4, timeItem);
-        table_->setItem(i, 5, descItem);
+        table_->setItem(i, 1, trains);
+        table_->setItem(i, 2, place);
+        table_->setItem(i, 3, timeItem);
     }
 
-    const int activeTotal = static_cast<int>(allConflicts_.size()) - ignoredTotal;
-    summaryLabel_->setText(
-        QStringLiteral("当前显示 %1 条 · 全网活跃冲突 %2 条 · 已忽略 %3 条")
-            .arg(filteredConflicts_.size())
-            .arg(activeTotal)
-            .arg(ignoredTotal));
-    clearIgnoredBtn_->setEnabled(!AppSettings::instance().ignoredConflictKeys().isEmpty());
+    updateSummary();
+    if (!lastSelectedKey_.isEmpty() && !selectConflictByKey(lastSelectedKey_) && conflictCount())
+        table_->selectRow(std::clamp(row, 0, conflictCount() - 1));
     blocker.unblock();
-    if (!previous || !selectConflictByKey(QtSessionBridge::toQString(previous->conflictKey)))
+    if (conflictCount()) onSelectionChanged();
+    else {
         updateButtonStates();
-    emit filteredConflictsChanged();
+        emit selectedConflictChanged({});
+    }
+}
+
+void GlobalConflictPanel::setCanvasVisibility(const std::unordered_set<std::string>& axis,
+                                               const std::unordered_set<std::string>& viewport) {
+    const bool changed = viewportVisibleKeys_ != viewport;
+    axisVisibleKeys_ = axis;
+    viewportVisibleKeys_ = viewport;
+    if (changed && viewportOnlyCheck_->isChecked()) populateRows();
+    else {
+        updateSummary();
+        updateButtonStates();
+    }
+}
+
+void GlobalConflictPanel::updateSummary() {
+    const int active = static_cast<int>(allConflicts_.size()) - ignoredTotal_;
+    QString summary = QStringLiteral("全网活跃 %1 条 · 筛选后 %2 条 · 当前轴可见 %3 条 · 当前视野 %4 条")
+        .arg(active).arg(scopedConflicts_.size()).arg(axisVisibleKeys_.size()).arg(viewportVisibleKeys_.size());
+    if (ignoredTotal_) summary += QStringLiteral(" · 已忽略 %1 条").arg(ignoredTotal_);
+    summaryLabel_->setText(summary);
+    clearIgnoredBtn_->setEnabled(!AppSettings::instance().ignoredConflictKeys().isEmpty());
+    const bool empty = filteredConflicts_.empty();
+    table_->setVisible(!empty);
+    emptyLabel_->setVisible(empty);
+    emptyAction_->setVisible(empty && !allConflicts_.empty());
+    prevConflictBtn_->setEnabled(!empty);
+    nextConflictBtn_->setEnabled(!empty);
+    if (!empty) return;
+    if (!scopedConflicts_.empty()) {
+        const auto where = axisVisibleKeys_.empty() ? QStringLiteral("位于其他线路")
+            : QStringLiteral("当前轴可见 %1 条").arg(axisVisibleKeys_.size());
+        emptyLabel_->setText(QStringLiteral("当前筛选下有 %1 条冲突，但均不在当前视野内（%2）")
+                             .arg(scopedConflicts_.size()).arg(where));
+        emptyAction_->setText(QStringLiteral("显示全部视野"));
+    } else if (active || (ignoredTotal_ && showIgnoredCheck_->isChecked())) {
+        emptyLabel_->setText(QStringLiteral("全网有 %1 条冲突，已被当前筛选条件隐藏")
+                             .arg(active ? active : ignoredTotal_));
+        emptyAction_->setText(QStringLiteral("清除筛选"));
+    } else if (ignoredTotal_) {
+        emptyLabel_->setText(QStringLiteral("存在 %1 条已忽略冲突").arg(ignoredTotal_));
+        emptyAction_->setText(QStringLiteral("显示已忽略"));
+    } else emptyLabel_->setText(QStringLiteral("当前路网未检测到冲突"));
+}
+
+void GlobalConflictPanel::selectPreviousConflict() {
+    const int row = selectedConflict() ? table_->currentRow() : 0;
+    if (conflictCount()) table_->selectRow((row + conflictCount() - 1) % conflictCount());
+}
+
+void GlobalConflictPanel::selectNextConflict() {
+    if (conflictCount()) table_->selectRow(selectedConflict() ? (table_->currentRow() + 1) % conflictCount() : 0);
+}
+
+void GlobalConflictPanel::setCanReturnOrigin(bool enabled, const QString& label) {
+    returnOriginBtn_->setVisible(enabled);
+    returnOriginBtn_->setToolTip(label);
+}
+
+void GlobalConflictPanel::setCompareActive(bool active) {
+    exitCompareBtn_->setVisible(active);
+}
+
+const core::Line* GlobalConflictPanel::targetLine(const logic::GlobalConflict& c) const {
+    if (!bridge_) return nullptr;
+    const core::Line* best = nullptr;
+    for (const auto& [id, line] : bridge_->document().railwayNetwork.lines()) {
+        const auto contains = [](const auto& values, const auto& key) {
+            return !key.empty() && std::find(values.begin(), values.end(), key) != values.end();
+        };
+        if ((contains(line.sectionIds, c.sectionId) || contains(line.reverseSectionIds, c.sectionId) ||
+             contains(line.stationIds, c.stationId)) && (!best || id < best->id))
+            best = &line;
+    }
+    return best;
 }
 
 bool GlobalConflictPanel::selectConflictByKey(const QString& conflictKey) {
@@ -504,23 +675,50 @@ void GlobalConflictPanel::updateButtonStates() {
     addCompareBtn_->setEnabled(hasSel);
     assistFixBtn_->setEnabled(hasSel);
     detailLabel_->setVisible(hasSel);
+    for (auto* button : {adjustTrainABtn_, adjustTrainBBtn_, locateConflictBtn_})
+        button->setEnabled(hasSel);
+    adjustTrainABtn_->setToolTip(sel ? formatTrainName(sel->trainA) : QString());
+    adjustTrainBBtn_->setToolTip(sel ? formatTrainName(sel->trainB) : QString());
+
     if (hasSel) {
-        QString detail = QtSessionBridge::toQString(sel->description);
-        if (sel->type == logic::GlobalConflictType::SingleTrackHeadOn) {
-            detail = QStringLiteral("%1  ·  单线对向冲突，%2 与 %3 在 %4 的占用时间重叠 %5 秒")
-                .arg(conflictWindow(*sel), formatTrainName(sel->trainA), formatTrainName(sel->trainB),
-                     formatLocationLabel(*sel)).arg(sel->endSeconds - sel->startSeconds);
-        } else if (sel->type != logic::GlobalConflictType::PlatformOverlap) {
-            detail.prepend(conflictWindow(*sel) + QStringLiteral("  ·  "));
+        using Type = logic::GlobalConflictType;
+        const auto time = [](int64_t t) {
+            return QtSessionBridge::toQString(logic::TimeFormatter::formatServiceTime(core::ServiceTime{t}, true));
+        };
+        const bool platform = sel->type == Type::PlatformOverlap;
+        QString detail = conflictTypeDisplay(sel->type) + " · " + formatLocationLabel(*sel);
+        if (platform)
+            detail += (sel->byTrackId ? QStringLiteral(" · 同股道 ") : QStringLiteral(" · 同站台 "))
+                      + QtSessionBridge::toQString(sel->trackLabel);
+        const auto verb = platform ? QStringLiteral("停靠") : QStringLiteral("占用");
+        detail += QStringLiteral(" · %1 %2 %3–%4 · %5 %2 %6–%7")
+            .arg(formatTrainName(sel->trainA), verb, time(sel->trainAStartSeconds), time(sel->trainAEndSeconds),
+                 formatTrainName(sel->trainB), time(sel->trainBStartSeconds), time(sel->trainBEndSeconds));
+        if (sel->type == Type::HeadwayViolation)
+            detail += QStringLiteral(" · 实际间隔 %1 秒 · 要求间隔 %2 秒 · 缺少 %3 秒")
+                .arg(sel->actualGapSeconds).arg(sel->requiredGapSeconds).arg(sel->requiredGapSeconds - sel->actualGapSeconds);
+        else detail += QStringLiteral(" · 重叠 %1 秒").arg(sel->overlapSeconds);
+        if (!axisVisibleKeys_.count(sel->conflictKey)) {
+            const auto* line = targetLine(*sel);
+            const auto target = line ? QtSessionBridge::toQString(line->name.empty() ? line->id : line->name)
+                                     : formatTrainName(sel->trainA) + QStringLiteral(" 路径");
+            detail += QStringLiteral("【位于其他线路：%1，点击“定位到冲突”将切换纵轴】").arg(target);
+        } else if (!viewportVisibleKeys_.count(sel->conflictKey))
+            detail += QStringLiteral("【位于当前视野外，点击“定位到冲突”查看】");
+        if (sel->type == Type::SingleTrackHeadOn && bridge_) {
+            if (auto* ext = activeSupportExtension()) {
+                const QString hint = ext->summarizeConflictMeetingHint(bridge_->document(), *sel);
+                if (!hint.isEmpty()) detail += QLatin1Char('\n') + hint;
+            }
         }
         detailLabel_->setText(detail);
         const QString keyQ = QtSessionBridge::toQString(sel->conflictKey);
         const bool isIgnored = AppSettings::instance().ignoredConflictKeys().contains(keyQ);
-        toggleIgnoreBtn_->setText(isIgnored ? QStringLiteral("恢复选中冲突")
-                                            : QStringLiteral("忽略选中冲突"));
+        toggleIgnoreBtn_->setText(isIgnored ? QStringLiteral("恢复") : QStringLiteral("忽略"));
+
     } else {
         detailLabel_->clear();
-        toggleIgnoreBtn_->setText(QStringLiteral("忽略/恢复选中冲突"));
+        toggleIgnoreBtn_->setText(QStringLiteral("忽略"));
     }
 }
 
@@ -559,7 +757,33 @@ bool GlobalConflictPanel::openAssistFixForSelected() {
     if (!sel.has_value()) {
         return false;
     }
+    if (isSignalConnected(QMetaMethod::fromSignal(&GlobalConflictPanel::assistFixRequested))) {
+        assistKey_ = sel->conflictKey;
+        assistRow_ = table_->currentRow();
+        emit assistFixRequested(*sel, currentScanOptions());
+        return true;
+    }
     return ext->openConflictAssistFixDialog(bridge_, *sel, currentScanOptions(), this);
+}
+
+bool GlobalConflictPanel::selectNextUnresolvedConflictAfter(const std::string& previousKey) {
+    int start = previousKey == assistKey_ ? assistRow_ : table_->currentRow();
+    assistKey_.clear();
+    assistRow_ = -1;
+    for (int i = 0; i < conflictCount(); ++i)
+        if (filteredConflicts_[i].conflictKey == previousKey) start = i + 1;
+    int last = -1;
+    for (int i = 0; i < conflictCount(); ++i) {
+        const auto& key = filteredConflicts_[i].conflictKey;
+        if (key == previousKey || ignoredKeys_.count(key)) continue;
+        last = i;
+        if (i >= start) break;
+    }
+    if (last >= 0)
+        return selectConflictByKey(QtSessionBridge::toQString(filteredConflicts_[last].conflictKey));
+    table_->clearSelection();
+    lastSelectedKey_.clear();
+    return false;
 }
 
 void GlobalConflictPanel::onDataChanged(const std::vector<core::DataChangedEvent>& events) {
@@ -719,6 +943,9 @@ void GlobalConflictPanel::onDataChanged(const std::vector<core::DataChangedEvent
 }
 
 void GlobalConflictPanel::onDocumentReset() {
+    assistKey_.clear();
+    assistRow_ = -1;
+    lastSelectedKey_.clear();
     table_->clearSelection();
     refreshAll();
 }
@@ -769,7 +996,10 @@ void GlobalConflictPanel::onCellDoubleClicked(int row, int col) {
 }
 
 void GlobalConflictPanel::onSelectionChanged() {
+    const auto sel = selectedConflict();
+    lastSelectedKey_ = sel ? QtSessionBridge::toQString(sel->conflictKey) : QString{};
     updateButtonStates();
+    emit selectedConflictChanged(lastSelectedKey_);
 }
 
 void GlobalConflictPanel::onToggleIgnoreClicked() {
@@ -783,6 +1013,5 @@ void GlobalConflictPanel::onAssistFixClicked() {
 void GlobalConflictPanel::onClearIgnoredClicked() {
     AppSettings::instance().clearIgnoredConflictKeys();
 }
-
 
 }  // namespace railweave::gui

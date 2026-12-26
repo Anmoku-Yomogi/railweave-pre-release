@@ -1786,7 +1786,7 @@ void RoutePanel::onCommitRoute() {
 
     const auto res = bridge_->execute(
         std::make_unique<app::SetTrainRouteCommand>(
-            trainId, std::move(previewAligned), true),
+            trainId, std::move(previewAligned), true, std::string{}, true),
         false);
     if (!res.success) {
         QMessageBox::warning(this, QStringLiteral("写入列车路径失败"),

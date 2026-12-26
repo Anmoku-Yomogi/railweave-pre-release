@@ -6,7 +6,9 @@
 #include <QPointF>
 #include <QSet>
 
+class QEvent;
 class QFocusEvent;
+class QLabel;
 class QTimer;
 
 namespace railweave::gui {
@@ -28,6 +30,7 @@ public:
     void setZoomFactor(double zoom);
     void resetZoom100();
     void fitToContent();
+    void fitToSceneRect(const QRectF& sceneRect, double marginPx = 48.0);
     void zoomToSelection();
     void centerOnEntity(const core::StationID& stationId);
 
@@ -52,6 +55,7 @@ protected:
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
+    void leaveEvent(QEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void keyReleaseEvent(QKeyEvent* event) override;
     void focusOutEvent(QFocusEvent* event) override;
@@ -59,9 +63,15 @@ protected:
 
 private:
     void onKeyboardPanTick();
+    void updateCursorHint(const QPoint& viewportPos);
+    void hideCursorHint();
+    QString buildCursorHintText(const QPoint& viewportPos) const;
 
     NetworkScene* networkScene_ = nullptr;
     QtSessionBridge* bridge_ = nullptr;
+    QLabel* cursorHintLabel_ = nullptr;
+    bool cursorInsideViewport_ = false;
+    QPoint lastCursorViewportPos_;
     bool suppressScrollSignals_ = false;
     bool hasMouseScenePos_ = false;
     QPointF lastMouseScenePos_;

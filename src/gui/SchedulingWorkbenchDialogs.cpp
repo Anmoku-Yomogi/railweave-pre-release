@@ -101,6 +101,11 @@ core::TrainID SchedulingWorkbench::duplicateTrain(const core::TrainID& srcId,
         }
     }
 
+    newTrain.isTemplateOnly = false;
+    newTrain.baseTrainId.reset();
+    newTrain.syncWithBase = false;
+    newTrain.baseTimeOffsetSeconds = 0;
+    newTrain.nimbySource.reset();
     auto cmd = std::make_unique<app::CreateTrainCommand>(std::move(newTrain));
     auto res = bridge_->execute(std::move(cmd), false);
     if (!res.success) {

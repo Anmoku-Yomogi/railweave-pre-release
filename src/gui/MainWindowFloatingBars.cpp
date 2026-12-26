@@ -1,22 +1,33 @@
 #include "gui/MainWindow.h"
 
+#include "app/Commands.h"
+#include "gui/AppSettings.h"
 #include "gui/NetworkScene.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/StationSearchUtils.h"
 
+#include <QAbstractItemView>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QHBoxLayout>
+#include <QHeaderView>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStyledItemDelegate>
+#include <QTableWidget>
+#include <QTimer>
 #include <QToolButton>
+#include <QVBoxLayout>
 #include <QWidget>
 #include <algorithm>
+#include <unordered_set>
 
 namespace railweave::gui {
 
@@ -38,7 +49,396 @@ void syncLineNets(QComboBox* combo, const core::RailwayNetwork& net,
         if (sn->id == preferred) combo->setCurrentIndex(combo->count() - 1);
     }
 }
+
+class BatchRenameItemDelegate : public QStyledItemDelegate {
+public:
+    explicit BatchRenameItemDelegate(QTableWidget* table)
+        : QStyledItemDelegate(table), table_(table) {}
+
+protected:
+    bool eventFilter(QObject* editor, QEvent* event) override {
+        if (event && event->type() == QEvent::KeyPress && table_) {
+            auto* ke = static_cast<QKeyEvent*>(event);
+            if ((ke->key() == Qt::Key_Return || ke->key() == Qt::Key_Enter) &&
+                ke->modifiers() == Qt::NoModifier) {
+                const QModelIndex cur = table_->currentIndex();
+                if (cur.isValid() && cur.column() == 1) {
+                    if (auto* w = qobject_cast<QWidget*>(editor)) {
+                        emit commitData(w);
+                        emit closeEditor(w, QAbstractItemDelegate::NoHint);
+                    }
+                    const int nextRow = cur.row() + 1;
+                    if (nextRow < table_->rowCount()) {
+                        QTimer::singleShot(0, table_, [table = table_, nextRow]() {
+                            if (nextRow < table->rowCount()) {
+                                table->setCurrentCell(nextRow, 1);
+                                if (auto* item = table->item(nextRow, 1)) {
+                                    table->editItem(item);
+                                }
+                            }
+                        });
+                    }
+                    return true;
+                }
+            }
+        }
+        return QStyledItemDelegate::eventFilter(editor, event);
+    }
+
+private:
+    QTableWidget* table_ = nullptr;
+};
 }  // namespace
+
+void MainWindow::setupAddStationBar() {
+    addStationBar_ = new QWidget(canvasContainer_);
+    addStationBar_->setObjectName(QStringLiteral("AddStationBar"));
+    addStationBar_->setStyleSheet(QStringLiteral(
+        "QWidget#AddStationBar { background: #F8FAFC; border-bottom: 1px solid #E2E8F0; }"
+        "QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 5px; padding: 4px 12px; font-weight: 600; }"
+        "QPushButton:hover { background: #1D4ED8; }"
+        "QPushButton#btnAddStationDone { background: #475569; }"
+        "QPushButton#btnAddStationDone:hover { background: #334155; }"));
+
+    auto* row = new QHBoxLayout(addStationBar_);
+    row->setContentsMargins(10, 5, 10, 5);
+    row->setSpacing(10);
+
+    auto* lblLevel = new QLabel(QStringLiteral("默认等级:"), addStationBar_);
+    cmbAddStationLevel_ = new QComboBox(addStationBar_);
+    cmbAddStationLevel_->setMinimumWidth(115);
+    connect(cmbAddStationLevel_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int idx) {
+                if (idx < 0 || !scene_) return;
+                const int lvl = cmbAddStationLevel_->itemData(idx).toInt();
+                scene_->setDefaultNewStationLevel(lvl);
+            });
+
+    chkAddStationRenameImmediately_ =
+        new QCheckBox(QStringLiteral("放置后立即命名"), addStationBar_);
+    chkAddStationRenameImmediately_->setObjectName(
+        QStringLiteral("chkAddStationRenameImmediately"));
+    chkAddStationRenameImmediately_->setChecked(
+        AppSettings::instance().promptRenameOnAddStation());
+    connect(chkAddStationRenameImmediately_, &QCheckBox::toggled, this, [](bool on) {
+        AppSettings::instance().setPromptRenameOnAddStation(on);
+    });
+
+    btnBatchRenameStations_ = new QPushButton(QStringLiteral("批量命名…"), addStationBar_);
+    btnBatchRenameStations_->setObjectName(QStringLiteral("btnBatchRenameStations"));
+    connect(btnBatchRenameStations_, &QPushButton::clicked, this,
+            &MainWindow::openBatchRenameStationsDialog);
+
+    btnAddStationDone_ = new QPushButton(QStringLiteral("完成放站"), addStationBar_);
+    btnAddStationDone_->setObjectName(QStringLiteral("btnAddStationDone"));
+    connect(btnAddStationDone_, &QPushButton::clicked, this, [this]() {
+        if (scene_) scene_->setToolMode(EditorTool::Select);
+    });
+
+    lblAddStationHint_ =
+        new QLabel(QStringLiteral("连续点击画布放站；双击任意站可单独编辑"), addStationBar_);
+    lblAddStationHint_->setStyleSheet(QStringLiteral("color: #475569; font-size: 12px;"));
+
+    row->addWidget(lblLevel);
+    row->addWidget(cmbAddStationLevel_);
+    row->addWidget(chkAddStationRenameImmediately_);
+    row->addWidget(btnBatchRenameStations_);
+    row->addWidget(btnAddStationDone_);
+    row->addWidget(lblAddStationHint_, 1);
+
+    addStationBar_->hide();
+}
+
+void MainWindow::refreshAddStationBar() {
+    if (!addStationBar_ || !scene_ || !bridge_) return;
+    const bool visible =
+        (scene_->toolMode() == EditorTool::AddStation) && !scene_->isBranchingNewStation();
+    addStationBar_->setVisible(visible);
+
+    if (visible) {
+        if (cmbAddStationLevel_) {
+            QSignalBlocker blocker(cmbAddStationLevel_);
+            cmbAddStationLevel_->clear();
+            const auto& lvlCfg = bridge_->document().railwayNetwork.stationLevelConfig();
+            for (int lvl = core::StationLevelConfig::kMinLevel;
+                 lvl <= core::StationLevelConfig::kMaxLevel; ++lvl) {
+                cmbAddStationLevel_->addItem(
+                    QStringLiteral("Lv.%1 - %2")
+                        .arg(lvl)
+                        .arg(QString::fromStdString(lvlCfg.getName(lvl))),
+                    lvl);
+            }
+            const int lvlIdx = cmbAddStationLevel_->findData(scene_->defaultNewStationLevel());
+            if (lvlIdx >= 0) {
+                cmbAddStationLevel_->setCurrentIndex(lvlIdx);
+            }
+        }
+        if (chkAddStationRenameImmediately_) {
+            QSignalBlocker blocker(chkAddStationRenameImmediately_);
+            chkAddStationRenameImmediately_->setChecked(
+                AppSettings::instance().promptRenameOnAddStation());
+        }
+    }
+
+    positionFloatingPropertyDrawer();
+}
+
+void MainWindow::openBatchRenameStationsDialog() {
+    if (!bridge_ || !scene_) return;
+    const auto& net = bridge_->document().railwayNetwork;
+    const auto* activeLayout = bridge_->activeLayout();
+
+    std::vector<const core::Station*> targets;
+    std::vector<const core::Station*> selectedNormals;
+    for (const auto& sid : scene_->selectedStationIds()) {
+        if (const core::Station* st = net.getStation(sid); st && !st->isSignalBox()) {
+            selectedNormals.push_back(st);
+        }
+    }
+    if (selectedNormals.size() >= 2) {
+        targets = std::move(selectedNormals);
+    } else if (activeLayout) {
+        for (const auto& [sid, _] : activeLayout->stationLayouts) {
+            if (const core::Station* st = net.getStation(sid); st && !st->isSignalBox()) {
+                targets.push_back(st);
+            }
+        }
+    } else {
+        for (const auto& [_, st] : net.stations()) {
+            if (!st.isSignalBox()) {
+                targets.push_back(&st);
+            }
+        }
+    }
+
+    if (targets.empty()) {
+        QMessageBox::information(this, QStringLiteral("批量命名车站"),
+                                 QStringLiteral("当前布局中暂无可命名的普通车站。"));
+        return;
+    }
+
+    struct RenameDraft {
+        core::StationID id;
+        QString origName;
+        QString newName;
+        QString origShortName;
+        QString newShortName;
+        int origLevel = 0;
+        int newLevel = 0;
+        bool isDefaultName = false;
+    };
+
+    std::vector<RenameDraft> drafts;
+    drafts.reserve(targets.size());
+    for (const core::Station* st : targets) {
+        RenameDraft d;
+        d.id = st->id;
+        d.origName = QtSessionBridge::toQString(st->name);
+        d.newName = d.origName;
+        d.origShortName = QtSessionBridge::toQString(st->shortName);
+        d.newShortName = d.origShortName;
+        d.origLevel = st->level;
+        d.newLevel = st->level;
+        d.isDefaultName = d.origName.startsWith(QStringLiteral("新车站"));
+        drafts.push_back(std::move(d));
+    }
+
+    std::sort(drafts.begin(), drafts.end(), [](const RenameDraft& a, const RenameDraft& b) {
+        if (a.isDefaultName != b.isDefaultName) return a.isDefaultName;
+        const int cmp = QString::localeAwareCompare(a.origName, b.origName);
+        if (cmp != 0) return cmp < 0;
+        return a.id < b.id;
+    });
+
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("batchRenameStationsDialog"));
+    dlg.setWindowTitle(QStringLiteral("批量命名车站"));
+    dlg.resize(680, 440);
+
+    auto* root = new QVBoxLayout(&dlg);
+    root->setContentsMargins(14, 14, 14, 12);
+    root->setSpacing(10);
+
+    auto* topRow = new QHBoxLayout();
+    auto* chkDefaultOnly =
+        new QCheckBox(QStringLiteral("仅看默认名称（新车站…）"), &dlg);
+    chkDefaultOnly->setObjectName(QStringLiteral("chkBatchRenameDefaultOnly"));
+    auto* lblTip = new QLabel(
+        QStringLiteral("在新站名列按回车可自动跳至下一行连续录入；全部修改支持 Ctrl+Z 一步撤销"),
+        &dlg);
+    lblTip->setStyleSheet(QStringLiteral("color: #475569; font-size: 12px;"));
+    topRow->addWidget(chkDefaultOnly);
+    topRow->addStretch(1);
+    topRow->addWidget(lblTip);
+    root->addLayout(topRow);
+
+    auto* table = new QTableWidget(&dlg);
+    table->setObjectName(QStringLiteral("batchRenameTable"));
+    table->setColumnCount(4);
+    table->setHorizontalHeaderLabels(
+        {QStringLiteral("原站名"), QStringLiteral("新站名"),
+         QStringLiteral("副站名/简称"), QStringLiteral("等级")});
+    table->verticalHeader()->setVisible(false);
+    table->setSelectionBehavior(QAbstractItemView::SelectItems);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setEditTriggers(QAbstractItemView::DoubleClicked |
+                           QAbstractItemView::EditKeyPressed |
+                           QAbstractItemView::AnyKeyPressed |
+                           QAbstractItemView::SelectedClicked);
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    table->setItemDelegate(new BatchRenameItemDelegate(table));
+    root->addWidget(table, 1);
+
+    std::vector<std::size_t> visibleDraftIndices;
+    bool populating = false;
+    const auto& lvlCfg = net.stationLevelConfig();
+
+    auto populateTable = [&](bool defaultOnly) {
+        populating = true;
+        visibleDraftIndices.clear();
+        for (std::size_t i = 0; i < drafts.size(); ++i) {
+            if (defaultOnly && !drafts[i].isDefaultName) continue;
+            visibleDraftIndices.push_back(i);
+        }
+        table->clearContents();
+        table->setRowCount(static_cast<int>(visibleDraftIndices.size()));
+        for (int row = 0; row < static_cast<int>(visibleDraftIndices.size()); ++row) {
+            const auto& d = drafts[visibleDraftIndices[row]];
+            auto* origItem = new QTableWidgetItem(d.origName);
+            origItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+            origItem->setData(Qt::UserRole, static_cast<qulonglong>(visibleDraftIndices[row]));
+            table->setItem(row, 0, origItem);
+
+            auto* nameItem = new QTableWidgetItem(d.newName);
+            nameItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsEditable);
+            table->setItem(row, 1, nameItem);
+
+            auto* shortItem = new QTableWidgetItem(d.newShortName);
+            shortItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsEditable);
+            table->setItem(row, 2, shortItem);
+
+            auto* lvlCombo = new QComboBox(table);
+            for (int lvl = core::StationLevelConfig::kMinLevel;
+                 lvl <= core::StationLevelConfig::kMaxLevel; ++lvl) {
+                lvlCombo->addItem(
+                    QStringLiteral("Lv.%1 - %2")
+                        .arg(lvl)
+                        .arg(QString::fromStdString(lvlCfg.getName(lvl))),
+                    lvl);
+            }
+            const int lvlIdx = lvlCombo->findData(d.newLevel);
+            if (lvlIdx >= 0) lvlCombo->setCurrentIndex(lvlIdx);
+            const std::size_t draftIdx = visibleDraftIndices[row];
+            connect(lvlCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg,
+                    [&drafts, draftIdx, lvlCombo](int idx) {
+                        if (idx >= 0 && draftIdx < drafts.size()) {
+                            drafts[draftIdx].newLevel = lvlCombo->itemData(idx).toInt();
+                        }
+                    });
+            table->setCellWidget(row, 3, lvlCombo);
+        }
+        populating = false;
+    };
+
+    connect(table, &QTableWidget::itemChanged, &dlg, [&](QTableWidgetItem* item) {
+        if (populating || !item) return;
+        const int row = item->row();
+        if (row < 0 || row >= static_cast<int>(visibleDraftIndices.size())) return;
+        const std::size_t draftIdx = visibleDraftIndices[row];
+        if (item->column() == 1) {
+            drafts[draftIdx].newName = item->text();
+        } else if (item->column() == 2) {
+            drafts[draftIdx].newShortName = item->text();
+        }
+    });
+
+    connect(chkDefaultOnly, &QCheckBox::toggled, &dlg,
+            [&](bool checked) { populateTable(checked); });
+
+    populateTable(false);
+    if (table->rowCount() > 0) {
+        table->setCurrentCell(0, 1);
+    }
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    if (auto* okBtn = buttons->button(QDialogButtonBox::Ok)) {
+        okBtn->setText(QStringLiteral("确定"));
+        okBtn->setAutoDefault(false);
+        okBtn->setDefault(false);
+    }
+    if (auto* cancelBtn = buttons->button(QDialogButtonBox::Cancel)) {
+        cancelBtn->setText(QStringLiteral("取消"));
+        cancelBtn->setAutoDefault(false);
+    }
+    root->addWidget(buttons);
+
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, [&]() {
+        if (QWidget* fw = dlg.focusWidget(); fw && table->isAncestorOf(fw)) {
+            fw->clearFocus();
+        }
+        for (int row = 0; row < static_cast<int>(visibleDraftIndices.size()); ++row) {
+            const std::size_t draftIdx = visibleDraftIndices[row];
+            if (auto* nameItem = table->item(row, 1)) {
+                drafts[draftIdx].newName = nameItem->text();
+            }
+            if (auto* shortItem = table->item(row, 2)) {
+                drafts[draftIdx].newShortName = shortItem->text();
+            }
+            if (auto* lvlCombo = qobject_cast<QComboBox*>(table->cellWidget(row, 3))) {
+                drafts[draftIdx].newLevel = lvlCombo->currentData().toInt();
+            }
+        }
+
+        for (std::size_t i = 0; i < drafts.size(); ++i) {
+            if (drafts[i].newName.trimmed().isEmpty()) {
+                if (chkDefaultOnly->isChecked() && !drafts[i].isDefaultName) {
+                    chkDefaultOnly->setChecked(false);
+                }
+                for (int row = 0; row < static_cast<int>(visibleDraftIndices.size()); ++row) {
+                    if (visibleDraftIndices[row] == i) {
+                        table->setCurrentCell(row, 1);
+                        break;
+                    }
+                }
+                QMessageBox::warning(
+                    &dlg, QStringLiteral("名称无效"),
+                    QStringLiteral("车站名称不能为空，请填写「%1」的新站名。")
+                        .arg(drafts[i].origName));
+                return;
+            }
+        }
+
+        const auto& curNet = bridge_->document().railwayNetwork;
+        auto macro = std::make_unique<app::MacroCommand>("批量命名车站");
+        for (const auto& d : drafts) {
+            const QString nextName = d.newName.trimmed();
+            const QString nextShort = d.newShortName.trimmed();
+            if (nextName == d.origName && nextShort == d.origShortName &&
+                d.newLevel == d.origLevel) {
+                continue;
+            }
+            const core::Station* orig = curNet.getStation(d.id);
+            if (!orig) continue;
+            core::Station upd = *orig;
+            upd.name = QtSessionBridge::fromQString(nextName);
+            upd.shortName = QtSessionBridge::fromQString(nextShort);
+            upd.level = std::clamp(d.newLevel, core::StationLevelConfig::kMinLevel,
+                                   core::StationLevelConfig::kMaxLevel);
+            macro->addCommand(std::make_unique<app::ModifyStationCommand>(std::move(upd)));
+        }
+
+        if (!macro->isEmpty()) {
+            bridge_->execute(std::move(macro), false);
+        }
+        dlg.accept();
+    });
+
+    dlg.exec();
+}
 
 void MainWindow::setupQuickSectionBar() {
     quickSectionBar_ = new QWidget(canvasContainer_);
@@ -48,7 +448,9 @@ void MainWindow::setupQuickSectionBar() {
         "QToolButton { border: 1px solid #CBD5E1; border-radius: 5px; padding: 3px 10px; background: #FFFFFF; }"
         "QToolButton:checked { background: #2563EB; color: #FFFFFF; border-color: #2563EB; }"
         "QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 5px; padding: 4px 12px; font-weight: bold; }"
-        "QPushButton:disabled { background: #CBD5E1; color: #64748B; }"));
+        "QPushButton:disabled { background: #CBD5E1; color: #64748B; }"
+        "QPushButton#btnQuickExitTool { background: #475569; color: #FFFFFF; }"
+        "QPushButton#btnQuickExitTool:hover { background: #334155; }"));
 
     auto* row = new QHBoxLayout(quickSectionBar_);
     row->setContentsMargins(10, 5, 10, 5);
@@ -140,6 +542,21 @@ void MainWindow::setupQuickSectionBar() {
     lblQuickSecHint_ = new QLabel(quickSectionBar_);
     lblQuickSecHint_->setStyleSheet(QStringLiteral("color: #475569; font-size: 12px;"));
 
+    btnQuickFinishRound_ = new QPushButton(QStringLiteral("结束本轮"), quickSectionBar_);
+    btnQuickFinishRound_->setObjectName(QStringLiteral("btnQuickFinishRound"));
+    btnQuickFinishRound_->setEnabled(false);
+    connect(btnQuickFinishRound_, &QPushButton::clicked, this, [this]() {
+        if (scene_) scene_->finishQuickSectionRound();
+    });
+
+    btnQuickExitTool_ = new QPushButton(QStringLiteral("退出"), quickSectionBar_);
+    btnQuickExitTool_->setObjectName(QStringLiteral("btnQuickExitTool"));
+    connect(btnQuickExitTool_, &QPushButton::clicked, this, [this]() {
+        if (!scene_) return;
+        scene_->finishQuickSectionRound();
+        scene_->setToolMode(EditorTool::Select);
+    });
+
     row->addWidget(btnQuickCreateMode_);
     row->addWidget(btnQuickModifyMode_);
     row->addWidget(lblType);
@@ -152,6 +569,8 @@ void MainWindow::setupQuickSectionBar() {
     row->addWidget(spnQuickSecRunTime_);
     row->addWidget(btnQuickApplySelected_);
     row->addWidget(lblQuickSecHint_, 1);
+    row->addWidget(btnQuickFinishRound_);
+    row->addWidget(btnQuickExitTool_);
 
     quickSectionBar_->hide();
 }
@@ -265,6 +684,14 @@ void MainWindow::refreshQuickSectionBar() {
         }
     }
 
+    if (btnQuickFinishRound_) {
+        btnQuickFinishRound_->setEnabled(scene_->hasPendingSectionStart() ||
+                                         scene_->isBranchingNewStation());
+    }
+    if (btnQuickExitTool_) {
+        btnQuickExitTool_->setEnabled(true);
+    }
+
     if (propertyDrawer_ && propertyDrawer_->isVisible()) {
         positionFloatingPropertyDrawer();
     }
@@ -357,6 +784,14 @@ void MainWindow::refreshBuildLineBar() {
                      : QStringLiteral("已选 %1 站 · 点选下一途径站/终点站，双击或点击“完成建线”生成线路")
                            .arg(cnt));
     }
+    if (btnQuickFinishRound_) {
+        btnQuickFinishRound_->setEnabled(scene_->hasPendingSectionStart() ||
+                                         scene_->isBranchingNewStation());
+    }
+    if (btnQuickExitTool_) {
+        btnQuickExitTool_->setEnabled(true);
+    }
+
     if (propertyDrawer_ && propertyDrawer_->isVisible()) {
         positionFloatingPropertyDrawer();
     }
@@ -481,6 +916,14 @@ void MainWindow::refreshExtendLineBar() {
         btnExtendHead_->setChecked(scene_->extendLineEnd() == LineExtendEnd::Head);
         btnExtendTail_->setChecked(scene_->extendLineEnd() == LineExtendEnd::Tail);
     }
+    if (btnQuickFinishRound_) {
+        btnQuickFinishRound_->setEnabled(scene_->hasPendingSectionStart() ||
+                                         scene_->isBranchingNewStation());
+    }
+    if (btnQuickExitTool_) {
+        btnQuickExitTool_->setEnabled(true);
+    }
+
     if (propertyDrawer_ && propertyDrawer_->isVisible()) {
         positionFloatingPropertyDrawer();
     }

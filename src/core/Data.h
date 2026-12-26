@@ -612,11 +612,10 @@ struct StationLayout {
 
 struct SectionLayout {
     SectionID sectionId;
-    std::vector<Offset2D> controlPoints;  // 相对区间端点的局部偏移（0/1/2 点贝塞尔控制点）
+    std::vector<Point2D> waypoints = {};  // 从起站到终站的有序路径点（场景绝对坐标），空时为直线
     double parallelOffset = 0.0;
     std::string color = "#000000";
     bool visible = true;
-    std::vector<Point2D> waypoints = {};  // 区间有序路径锚点（场景绝对坐标，从 startStationId 指向 endStationId；非空时优先按平滑折线渲染）
 };
 
 struct LineLayout {

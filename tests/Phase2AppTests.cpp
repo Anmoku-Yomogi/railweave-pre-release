@@ -234,7 +234,7 @@ void testLargeScaleAndRoundTrip() {
     ProjectSession session;
     const LayoutID layId = session.activeLayoutId();
 
-    // 创建 120 个车站与 150 条区间（含对向双线与贝塞尔控制点）
+    // 创建 120 个车站与 150 条区间（含对向双线与路径点）
     for (int i = 0; i < 120; ++i) {
         const std::string sid = "ST_" + std::to_string(i);
         Station st{sid, "车站" + std::to_string(i), "S" + std::to_string(i), i % 11, ""};
@@ -267,9 +267,9 @@ void testLargeScaleAndRoundTrip() {
     assert(session.document().railwayNetwork.stations().size() == 120);
     assert(session.document().railwayNetwork.sections().size() >= 150);
 
-    // 修改其中一条区间曲线控制点并开启网格吸附
+    // 修改其中一条区间路径点并开启网格吸附
     SectionLayout curveLay = session.activeLayout()->sectionLayouts.at("SEC_50");
-    curveLay.controlPoints = {Offset2D{15.0, -45.0}, Offset2D{-15.0, 45.0}};
+    curveLay.waypoints = {Point2D{15.0, -45.0}, Point2D{-15.0, 45.0}};
     assert(session.execute(
                std::make_unique<ModifySectionLayoutCommand>(layId, "SEC_50", curveLay), false)
                .success);
@@ -301,7 +301,18 @@ void testLargeScaleAndRoundTrip() {
     assert(reopened.activeLayout()->layoutConfig.snapToGrid == true);
     assert(reopened.activeLayout()->layoutConfig.gridSize == 25.0);
     assert(std::abs(reopened.activeLayout()->layoutConfig.defaultZoom - 1.45) < 1e-6);
-    assert(reopened.activeLayout()->sectionLayouts.at("SEC_50").controlPoints.size() == 2);
+    const auto& points = reopened.activeLayout()->sectionLayouts.at("SEC_50").waypoints;
+    assert(points.size() == 2);
+    assert(points[0].x == 15.0 && points[0].y == -45.0);
+    assert(points[1].x == -15.0 && points[1].y == 45.0);
+    auto reset = LayoutFormatter::buildResetCurvesCommand(
+        reopened.document(), reopened.activeLayoutId(), {"SEC_50"});
+    assert(reset && reopened.execute(std::move(reset), false).success);
+    assert(reopened.activeLayout()->sectionLayouts.at("SEC_50").waypoints.empty());
+    assert(!LayoutFormatter::buildResetCurvesCommand(
+        reopened.document(), reopened.activeLayoutId(), {"SEC_50"}));
+    assert(reopened.undo().success);
+    assert(reopened.activeLayout()->sectionLayouts.at("SEC_50").waypoints.size() == 2);
 
     fs::remove_all(tempDir);
 }

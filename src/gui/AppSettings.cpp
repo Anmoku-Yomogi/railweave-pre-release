@@ -74,6 +74,15 @@ void AppSettings::setDefaultShowSeconds(bool show) {
     defaultShowSeconds_ = show;
 }
 
+void AppSettings::setTimetableWheelSwitchStopType(bool enabled) {
+    if (timetableWheelSwitchStopType_ == enabled) return;
+    timetableWheelSwitchStopType_ = enabled;
+    QSettings qs = makeAppQSettings();
+    qs.setValue(QStringLiteral("timetable/wheelSwitchStopType"), enabled);
+    qs.sync();
+    emit settingsChanged();
+}
+
 void AppSettings::setDefaultShowGrid(bool show) {
     defaultShowGrid_ = show;
 }
@@ -128,6 +137,16 @@ void AppSettings::setPromptStationDialogOnContinuousBranch(bool enabled) {
     QSettings qs = makeAppQSettings();
     qs.setValue(QStringLiteral("preferences/promptStationDialogOnContinuousBranch"),
                 promptStationDialogOnContinuousBranch_);
+    qs.sync();
+    emit settingsChanged();
+}
+
+void AppSettings::setPromptRenameOnAddStation(bool enabled) {
+    if (promptRenameOnAddStation_ == enabled) return;
+    promptRenameOnAddStation_ = enabled;
+    QSettings qs = makeAppQSettings();
+    qs.setValue(QStringLiteral("preferences/promptRenameOnAddStation"),
+                promptRenameOnAddStation_);
     qs.sync();
     emit settingsChanged();
 }
@@ -229,6 +248,7 @@ void AppSettings::setWorkbenchLayout(const WorkbenchLayout& layout) {
     qs.setValue(QStringLiteral("workbench/editorWidth"), layout.editorWidth);
     qs.setValue(QStringLiteral("workbench/editorPage"), layout.editorPage);
     qs.setValue(QStringLiteral("workbench/hasTrainTypesTab"), true);
+    qs.setValue(QStringLiteral("workbench/layoutVersion"), 2);
     qs.setValue(QStringLiteral("workbench/bottomHeight"), layout.bottomHeight);
     qs.setValue(QStringLiteral("workbench/bottomPage"), layout.bottomPage);
 }
@@ -237,10 +257,16 @@ void AppSettings::load() {
     QSettings qs = makeAppQSettings();
     workbench_.editorWidth = std::max(0, qs.value(QStringLiteral("workbench/editorWidth"), 0).toInt());
     int editorPage = qs.value(QStringLiteral("workbench/editorPage"), 0).toInt();
-    // 旧布局的单站、路径、属性页在插入种别后顺移一位。
-    if (!qs.value(QStringLiteral("workbench/hasTrainTypesTab"), false).toBool() &&
-        editorPage >= 2 && editorPage <= 4) ++editorPage;
-    workbench_.editorPage = std::clamp(editorPage, 0, 5);
+    const int layoutVersion = qs.value(QStringLiteral("workbench/layoutVersion"), 0).toInt();
+    if (layoutVersion < 2) {
+        // 旧布局的单站、路径、属性页在插入种别后顺移一位。
+        if (!qs.value(QStringLiteral("workbench/hasTrainTypesTab"), false).toBool() &&
+            editorPage >= 2 && editorPage <= 4) ++editorPage;
+        // 排图页移入「更多 ▾」（索引 5），原 2..5（车次/种别/冲突/单站）顺移至 1..4。
+        if (editorPage == 1) editorPage = 5;
+        else if (editorPage >= 2 && editorPage <= 5) --editorPage;
+    }
+    workbench_.editorPage = std::clamp(editorPage, 0, 7);
     workbench_.bottomHeight = std::max(80, qs.value(QStringLiteral("workbench/bottomHeight"), 300).toInt());
     workbench_.bottomPage = std::clamp(qs.value(QStringLiteral("workbench/bottomPage"), 0).toInt(), 0, 3);
     defaultDwellSeconds_ =
@@ -252,6 +278,8 @@ void AppSettings::load() {
                                      ? logic::CrossMidnightStyle::DaySuffix
                                      : logic::CrossMidnightStyle::Extended24;
     defaultShowSeconds_ = qs.value(QStringLiteral("preferences/defaultShowSeconds"), false).toBool();
+    timetableWheelSwitchStopType_ =
+        qs.value(QStringLiteral("timetable/wheelSwitchStopType"), false).toBool();
     defaultShowGrid_ = qs.value(QStringLiteral("preferences/defaultShowGrid"), true).toBool();
     defaultSnapToGrid_ = qs.value(QStringLiteral("preferences/defaultSnapToGrid"), false).toBool();
     defaultGridSize_ = std::clamp(
@@ -269,6 +297,8 @@ void AppSettings::load() {
         core::StationLevelConfig::kMinLevel, core::StationLevelConfig::kMaxLevel);
     promptStationDialogOnContinuousBranch_ =
         qs.value(QStringLiteral("preferences/promptStationDialogOnContinuousBranch"), true).toBool();
+    promptRenameOnAddStation_ =
+        qs.value(QStringLiteral("preferences/promptRenameOnAddStation"), false).toBool();
     const int dthInt = qs.value(QStringLiteral("preferences/defaultDoubleTrackHandedness"),
                                 static_cast<int>(app::DoubleTrackHandedness::Left))
                            .toInt();
@@ -397,6 +427,7 @@ void AppSettings::save() {
     qs.setValue(QStringLiteral("preferences/defaultCrossMidnightStyle"),
                 static_cast<int>(defaultCrossMidnightStyle_));
     qs.setValue(QStringLiteral("preferences/defaultShowSeconds"), defaultShowSeconds_);
+    qs.setValue(QStringLiteral("timetable/wheelSwitchStopType"), timetableWheelSwitchStopType_);
     qs.setValue(QStringLiteral("preferences/defaultShowGrid"), defaultShowGrid_);
     qs.setValue(QStringLiteral("preferences/defaultSnapToGrid"), defaultSnapToGrid_);
     qs.setValue(QStringLiteral("preferences/defaultGridSize"), defaultGridSize_);
@@ -406,6 +437,8 @@ void AppSettings::save() {
     qs.setValue(QStringLiteral("preferences/defaultNewStationLevel"), defaultNewStationLevel_);
     qs.setValue(QStringLiteral("preferences/promptStationDialogOnContinuousBranch"),
                 promptStationDialogOnContinuousBranch_);
+    qs.setValue(QStringLiteral("preferences/promptRenameOnAddStation"),
+                promptRenameOnAddStation_);
     qs.setValue(QStringLiteral("preferences/defaultDoubleTrackHandedness"),
                 static_cast<int>(defaultDoubleTrackHandedness_));
     qs.setValue(QStringLiteral("preferences/defaultSmartSnapDrag"), defaultSmartSnapDrag_);
@@ -436,6 +469,7 @@ void AppSettings::resetToDefaults() {
     defaultDwellSeconds_ = 60;
     defaultCrossMidnightStyle_ = logic::CrossMidnightStyle::Extended24;
     defaultShowSeconds_ = false;
+    timetableWheelSwitchStopType_ = false;
     defaultShowGrid_ = true;
     defaultSnapToGrid_ = false;
     defaultGridSize_ = 40.0;
@@ -443,6 +477,7 @@ void AppSettings::resetToDefaults() {
     defaultNewStationLevel_ = 0;
     defaultAllowSignalBoxTurnback_ = false;
     promptStationDialogOnContinuousBranch_ = true;
+    promptRenameOnAddStation_ = false;
     defaultDoubleTrackHandedness_ = app::DoubleTrackHandedness::Left;
     defaultSmartSnapDrag_ = true;
     lodDisplayConfig_ = LodDisplayConfig{};

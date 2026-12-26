@@ -9,6 +9,12 @@
 
 #include <QApplication>
 #include <QColor>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QLabel>
+#include <QPushButton>
+#include <QRadioButton>
 #include <QGraphicsSceneMouseEvent>
 #include <QGraphicsView>
 #include <QInputDialog>
@@ -426,6 +432,7 @@ void NetworkScene::clearTransientPreviews() {
     clearSlideGuideLines();
     clearSnapGuides();
     const bool wasBranching = branchingFromStation_.has_value();
+    const bool hadPendingSection = pendingSectionStart_.has_value();
     const bool hadBuildLine = !buildingLineStations_.empty();
     const bool hadExtendLine = extendingLineId_.has_value();
     pendingSectionStart_.reset();
@@ -481,12 +488,30 @@ void NetworkScene::clearTransientPreviews() {
     if (wasBranching) {
         emit branchingStateChanged(false);
     }
+    if (hadPendingSection) {
+        emit quickSectionConfigChanged();
+    }
     if (hadBuildLine) {
         emit buildLineStateChanged();
     }
     if (hadExtendLine) {
         emit extendLineStateChanged();
     }
+}
+
+void NetworkScene::finishQuickSectionRound() {
+    const bool hadPending = pendingSectionStart_.has_value();
+    const bool hadBranching = branchingFromStation_.has_value();
+    if (!hadPending && !hadBranching) {
+        return;
+    }
+    clearTransientPreviews();
+    if (!hadPending) {
+        emit quickSectionConfigChanged();
+    }
+    emit reachabilityHintChanged(
+        QStringLiteral("已结束本轮连线，可点击新起点继续，或点“退出”返回选择工具"),
+        false);
 }
 
 void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
@@ -699,6 +724,7 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
                     previewLine_ = addLine(QLineF(stItem->pos(), event->scenePos()),
                                            QPen(lineCol, 2.2, Qt::DashLine));
                     previewLine_->setZValue(5.0);
+                    emit quickSectionConfigChanged();
                     event->accept();
                     return;
                 }
@@ -721,6 +747,7 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
                 previewLine_ = addLine(QLineF(stationCurrentPos(nextAnchor), event->scenePos()),
                                        QPen(lineCol, 2.2, Qt::DashLine));
                 previewLine_->setZValue(5.0);
+                emit quickSectionConfigChanged();
                 if (ok) {
                     const auto* stTo = bridge_->document().railwayNetwork.getStation(toId);
                     const QString toName =
@@ -753,13 +780,22 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
             const std::string newId = bridge_->session().generateId("st");
             core::Station st;
             st.id = newId;
-            st.name = "新车站 " + std::to_string(bridge_->document().railwayNetwork.stations().size() + 1);
+            const std::string stName =
+                "新车站 " + std::to_string(bridge_->document().railwayNetwork.stations().size() + 1);
+            st.name = stName;
             st.level = defaultNewStationLevel_;
             auto cmd = std::make_unique<app::CreateStationCommand>(
                 std::move(st), bridge_->activeLayoutId(), core::Point2D{sp.x(), sp.y()});
             if (bridge_->execute(std::move(cmd), false).success) {
                 selectEntities({newId}, {});
-                requestInlineRenameStation(newId);
+                if (AppSettings::instance().promptRenameOnAddStation()) {
+                    requestInlineRenameStation(newId);
+                } else {
+                    emit reachabilityHintChanged(
+                        QStringLiteral("已放置 %1（可继续点击连续放站，双击车站或点击上方“批量命名…”改名）")
+                            .arg(QtSessionBridge::toQString(stName)),
+                        false);
+                }
             }
             event->accept();
             return;
@@ -783,6 +819,7 @@ void NetworkScene::mousePressEvent(QGraphicsSceneMouseEvent* event) {
                 previewLine_ = addLine(QLineF(stItem->pos(), event->scenePos()),
                                        QPen(QColor("#2563EB"), 2.0, Qt::DashLine));
                 previewLine_->setZValue(5.0);
+                emit quickSectionConfigChanged();
                 event->accept();
                 return;
             }
@@ -1416,6 +1453,7 @@ void NetworkScene::startAddSectionFrom(const core::StationID& stationId) {
     const QPointF p = stationCurrentPos(stationId);
     previewLine_ = addLine(QLineF(p, p), QPen(QColor("#2563EB"), 2.0, Qt::DashLine));
     previewLine_->setZValue(5.0);
+    emit quickSectionConfigChanged();
 }
 
 void NetworkScene::startQuickSectionFrom(const core::StationID& stationId) {
@@ -1429,6 +1467,7 @@ void NetworkScene::startQuickSectionFrom(const core::StationID& stationId) {
             : QColor("#2563EB");
     previewLine_ = addLine(QLineF(p, p), QPen(lineCol, 2.2, Qt::DashLine));
     previewLine_->setZValue(5.0);
+    emit quickSectionConfigChanged();
 }
 
 void NetworkScene::startBranchNewStationFrom(const core::StationID& stationId,
@@ -1664,8 +1703,143 @@ bool NetworkScene::convertStationKind(const core::StationID& stationId,
     return bridge_->execute(std::move(cmdRes.value), false).success;
 }
 
+namespace {
+core::Section quickCandidate(const core::StationID& from, const core::StationID& to,
+                             const core::SectionNetID& id, QuickSectionType type) {
+    core::Section sec;
+    sec.startStationId = from;
+    sec.endStationId = to;
+    sec.sectionNetId = id;
+    sec.direction = type == QuickSectionType::Bidirectional ? core::SectionDirection::Bidirectional
+                  : type == QuickSectionType::BackwardOnly ? core::SectionDirection::BackwardOnly
+                                                           : core::SectionDirection::ForwardOnly;
+    return sec;
+}
+
+bool canQuickConnect(const core::RailwayNetwork& net, const core::SectionNet& target,
+                     core::Section candidate, QuickSectionType type) {
+    if (!net.validateSectionPlacementInNet(candidate).success) return false;
+    if (type != QuickSectionType::DoubleTrack) return true;
+    candidate.direction = core::SectionDirection::BackwardOnly;
+    return target.isDoubleLine && net.validateSectionPlacementInNet(candidate).success;
+}
+
+bool availableNetName(const core::RailwayNetwork& net, const QString& name) {
+    return !name.isEmpty() && std::none_of(net.sectionNets().begin(), net.sectionNets().end(),
+        [&](const auto& entry) { return QtSessionBridge::toQString(entry.second.name).trimmed() == name; });
+}
+}  // namespace
+
+std::vector<core::SectionNetID> NetworkScene::findCompatibleSectionNetsForQuickCreate(
+    const core::StationID& fromId, const core::StationID& toId, QuickSectionType type) const {
+    std::vector<core::SectionNetID> ids;
+    if (!bridge_ || fromId == toId) return ids;
+    const auto& net = bridge_->document().railwayNetwork;
+    if (!net.getStation(fromId) || !net.getStation(toId)) return ids;
+    const auto current = net.getSectionNet(quickSectionNetId_) ? quickSectionNetId_
+                                                              : core::RailwayNetwork::kDefaultNetId;
+    for (const auto& [id, target] : net.sectionNets()) {
+        if (id != current && canQuickConnect(net, target, quickCandidate(fromId, toId, id, type), type))
+            ids.push_back(id);
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+bool NetworkScene::createSectionNetAndQuickConnect(const core::StationID& fromId,
+                                                   const core::StationID& toId,
+                                                   const QString& name, bool doubleLine) {
+    if (!bridge_ || fromId == toId) return false;
+    const auto& net = bridge_->document().railwayNetwork;
+    if (!net.getStation(fromId) || !net.getStation(toId)) return false;
+    if (!doubleLine && quickSectionType_ == QuickSectionType::DoubleTrack) {
+        emit reachabilityHintChanged(QStringLiteral("对向双线需要复线网"), true);
+        return false;
+    }
+    if (!availableNetName(net, name.trimmed())) {
+        emit reachabilityHintChanged(QStringLiteral("线网名称不能为空或与已有线网重名"), true);
+        return false;
+    }
+    core::SectionNet target{bridge_->session().generateId("net"),
+                            QtSessionBridge::fromQString(name.trimmed()), doubleLine};
+    auto res = bridge_->execute(std::make_unique<app::CreateSectionNetCommand>(target), false);
+    if (!res.success) {
+        emit reachabilityHintChanged(QtSessionBridge::toQString(res.errorMessage), true);
+        return false;
+    }
+    setQuickSectionNetId(target.id);
+    return quickCreateSectionBetween(fromId, toId, false);
+}
+
+bool NetworkScene::resolveQuickSectionConflict(const core::StationID& fromId,
+                                               const core::StationID& toId,
+                                               const core::SectionNet& currentNet) {
+    const auto& net = bridge_->document().railwayNetwork;
+    const auto ids = findCompatibleSectionNetsForQuickCreate(fromId, toId, quickSectionType_);
+    const bool needsDouble = quickSectionType_ == QuickSectionType::DoubleTrack;
+    QDialog dlg(views().isEmpty() ? nullptr : views().first()->window());
+    dlg.setObjectName("quickSectionNetConflictDialog");
+    dlg.setWindowTitle(QStringLiteral("需要独立平行线网 (SectionNet)"));
+    dlg.setMinimumWidth(440);
+    auto* form = new QFormLayout(&dlg);
+    auto* reason = new QLabel(QStringLiteral("当前线网「%1」在 %2 与 %3 之间无法继续新建%4。"
+        "创建复复线或平行轨道需要使用独立的平行 SectionNet。")
+        .arg(QtSessionBridge::toQString(currentNet.name), QtSessionBridge::toQString(net.getStation(fromId)->name),
+             QtSessionBridge::toQString(net.getStation(toId)->name), quickSectionTypeLabel(quickSectionType_)), &dlg);
+    reason->setTextFormat(Qt::PlainText);
+    reason->setWordWrap(true);
+    form->addRow(reason);
+    auto* existing = new QRadioButton(QStringLiteral("切换到已有空闲线网并立即连线"), &dlg);
+    auto* choices = new QComboBox(&dlg);
+    for (const auto& id : ids)
+        choices->addItem(QtSessionBridge::toQString(net.getSectionNet(id)->name), QtSessionBridge::toQString(id));
+    form->addRow(existing);
+    form->addRow(QStringLiteral("已有线网"), choices);
+    form->setRowVisible(existing, !ids.empty());
+    form->setRowVisible(choices, !ids.empty());
+    auto* create = new QRadioButton(QStringLiteral("快捷创建新线网并立即连线"), &dlg);
+    form->addRow(create);
+    auto* name = new QLineEdit(&dlg);
+    const auto pattern = needsDouble ? QStringLiteral("平行复线网 %1") : QStringLiteral("平行单线网 %1");
+    int suffix = 2;
+    while (!availableNetName(net, pattern.arg(suffix))) ++suffix;
+    name->setText(pattern.arg(suffix));
+    form->addRow(QStringLiteral("新线网名称"), name);
+    auto* type = new QComboBox(&dlg);
+    type->addItem(QStringLiteral("复线网（支持对向双线）"), true);
+    type->addItem(QStringLiteral("单线网"), false);
+    type->setCurrentIndex(needsDouble ? 0 : 1);
+    form->addRow(QStringLiteral("线网类型"), type);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    auto* ok = buttons->button(QDialogButtonBox::Ok);
+    ok->setText(QStringLiteral("确定并立即连线"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
+    form->addRow(buttons);
+    auto update = [&] {
+        const bool adding = create->isChecked();
+        choices->setEnabled(!adding);
+        name->setEnabled(adding);
+        type->setEnabled(adding && !needsDouble);
+        const bool valid = !adding || availableNetName(net, name->text().trimmed());
+        ok->setEnabled(valid);
+        ok->setToolTip(valid ? QString() : QStringLiteral("线网名称不能为空或与已有线网重名"));
+    };
+    existing->setChecked(!ids.empty());
+    create->setChecked(ids.empty());
+    connect(create, &QRadioButton::toggled, &dlg, update);
+    connect(name, &QLineEdit::textChanged, &dlg, update);
+    update();
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return false;
+    if (create->isChecked())
+        return createSectionNetAndQuickConnect(fromId, toId, name->text(), type->currentData().toBool());
+    setQuickSectionNetId(QtSessionBridge::fromQString(choices->currentData().toString()));
+    return quickCreateSectionBetween(fromId, toId, false);
+}
+
 bool NetworkScene::quickCreateSectionBetween(const core::StationID& fromId,
-                                             const core::StationID& toId) {
+                                             const core::StationID& toId, bool interactive) {
     if (!bridge_ || fromId == toId) return false;
     const auto& doc = bridge_->document();
     const auto& net = doc.railwayNetwork;
@@ -1681,9 +1855,10 @@ bool NetworkScene::quickCreateSectionBetween(const core::StationID& fromId,
     }
     if (!chosenNet) return false;
 
-    if (quickSectionType_ == QuickSectionType::DoubleTrack && !chosenNet->isDoubleLine) {
-        emit reachabilityHintChanged(
-            QStringLiteral("所选 SectionNet 为单线网，无法快速新建对向双线区间"), true);
+    auto sec = quickCandidate(fromId, toId, netId, quickSectionType_);
+    if (!canQuickConnect(net, *chosenNet, sec, quickSectionType_)) {
+        if (interactive) return resolveQuickSectionConflict(fromId, toId, *chosenNet);
+        emit reachabilityHintChanged(QStringLiteral("当前线网类型或站间容量不允许继续连线，请切换线网"), true);
         return false;
     }
 
@@ -1698,20 +1873,9 @@ bool NetworkScene::quickCreateSectionBetween(const core::StationID& fromId,
             AppSettings::instance().defaultDoubleTrackHandedness());
         res = bridge_->execute(std::move(macro), false);
     } else {
-        core::Section sec;
         sec.id = bridge_->session().generateId("sec");
         sec.name = baseName;
-        sec.startStationId = fromId;
-        sec.endStationId = toId;
         sec.baseRunTime = quickSectionRunTime_;
-        sec.sectionNetId = netId;
-        if (quickSectionType_ == QuickSectionType::ForwardOnly) {
-            sec.direction = core::SectionDirection::ForwardOnly;
-        } else if (quickSectionType_ == QuickSectionType::BackwardOnly) {
-            sec.direction = core::SectionDirection::BackwardOnly;
-        } else {
-            sec.direction = core::SectionDirection::Bidirectional;
-        }
         res = bridge_->execute(
             std::make_unique<app::CreateSectionCommand>(std::move(sec), bridge_->activeLayoutId()),
             false);

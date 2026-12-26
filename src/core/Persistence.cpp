@@ -729,11 +729,6 @@ JsonValue ProjectWriter::toJson(const ProjectDocument& doc) {
             const auto& scl = nl.sectionLayouts.at(secId);
             JsonObject sclo;
             sclo["sectionId"] = JsonValue(scl.sectionId);
-            JsonArray cps;
-            for (const auto& cp : scl.controlPoints) {
-                cps.push_back(pointToJson(cp));
-            }
-            sclo["controlPoints"] = JsonValue(std::move(cps));
             if (!scl.waypoints.empty()) {
                 JsonArray wps;
                 for (const auto& wp : scl.waypoints) {
@@ -1268,11 +1263,6 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
                     if (!sclItem.isObject()) continue;
                     SectionLayout scl;
                     scl.sectionId = getString(sclItem, "sectionId");
-                    if (const auto* cps = sclItem.find("controlPoints"); cps && cps->isArray()) {
-                        for (const auto& cp : cps->asArray()) {
-                            scl.controlPoints.push_back(jsonToPoint(&cp));
-                        }
-                    }
                     if (const auto* wps = sclItem.find("waypoints"); wps && wps->isArray()) {
                         for (const auto& wp : wps->asArray()) {
                             scl.waypoints.push_back(jsonToPoint(&wp));

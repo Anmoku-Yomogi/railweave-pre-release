@@ -20,7 +20,7 @@ struct LinePreferences {
     enum Density { Compact, Standard, Detailed };
     enum Mode { Auto, ArrivalOnly, DepartureOnly, Custom };
     enum Rule { Depart, Arrive, Both, Hidden, BothTracks };
-    Density normal = Compact, maximized = Standard;
+    Density normal = Standard, maximized = Standard;
     Mode mode = Auto;
     bool syncWithDiagram = false;
     bool japanese = false, tracks = false;
@@ -104,6 +104,9 @@ public:
     bool defaultShowSeconds() const { return defaultShowSeconds_; }
     void setDefaultShowSeconds(bool show);
 
+    bool timetableWheelSwitchStopType() const { return timetableWheelSwitchStopType_; }
+    void setTimetableWheelSwitchStopType(bool enabled);
+
     bool defaultShowGrid() const { return defaultShowGrid_; }
     void setDefaultShowGrid(bool show);
 
@@ -127,6 +130,9 @@ public:
         return promptStationDialogOnContinuousBranch_;
     }
     void setPromptStationDialogOnContinuousBranch(bool enabled);
+
+    bool promptRenameOnAddStation() const { return promptRenameOnAddStation_; }
+    void setPromptRenameOnAddStation(bool enabled);
 
     app::DoubleTrackHandedness defaultDoubleTrackHandedness() const {
         return defaultDoubleTrackHandedness_;
@@ -170,6 +176,7 @@ private:
     int defaultDwellSeconds_ = 60;
     logic::CrossMidnightStyle defaultCrossMidnightStyle_ = logic::CrossMidnightStyle::Extended24;
     bool defaultShowSeconds_ = false;
+    bool timetableWheelSwitchStopType_ = false;
     bool defaultShowGrid_ = true;
     bool defaultSnapToGrid_ = false;
     double defaultGridSize_ = 40.0;
@@ -177,6 +184,7 @@ private:
     int defaultNewStationLevel_ = 0;
     bool defaultAllowSignalBoxTurnback_ = false;
     bool promptStationDialogOnContinuousBranch_ = true;
+    bool promptRenameOnAddStation_ = false;
     app::DoubleTrackHandedness defaultDoubleTrackHandedness_ = app::DoubleTrackHandedness::Left;
     bool defaultSmartSnapDrag_ = true;
     LodDisplayConfig lodDisplayConfig_;

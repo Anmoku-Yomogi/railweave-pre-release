@@ -528,6 +528,34 @@ void testUntimedPassSegmentDrawing() {
     assert(!conflictDisp.conflicts.empty());
 }
 
+void testInactiveTailOnBranch() {
+    ProjectDocument doc;
+    auto& net = doc.railwayNetwork;
+    for (const auto* id : {"A", "B", "C", "D", "E"}) net.addStation(makeSt(id, id, 5));
+    for (std::string id : {"AB", "BC", "CD", "BE"})
+        net.addSection(makeSec(id, RailwayNetwork::kDefaultNetId, id.substr(0, 1), id.substr(1),
+                               SectionDirection::Bidirectional, 600));
+    net.addLine(Line{"branch", "branch", {"A", "B", "E"}, {"AB", "BE"}, std::nullopt, {}});
+    auto tr = makeTimedTrain("tail", "G1", "tt_local", {"A", "B", "C", "D"}, {"AB", "BC", "CD"},
+                             {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd,
+                              TraversalDirection::StartToEnd}, 28800, 600);
+    for (int i : {2, 3}) {
+        auto& rec = tr.schedule.records[i];
+        rec.stopType = StopType::None;
+        rec.arrivalTime.reset();
+        rec.departureTime.reset();
+    }
+    doc.trains[tr.id] = tr;
+    auto axis = DiagramService::buildAxisFromLine(net, "branch");
+    assert(axis.success);
+    auto data = DiagramService::buildDisplayData(doc, axis.value, DiagramRenderOptions{});
+    assert(data.timetableColumns.size() == 1);
+    const auto& col = data.timetableColumns.front();
+    assert(col.destinationStationId == "B" && col.destinationStationName == "B");
+    assert(col.spans.size() == 1 && col.spans.front().exitAxisRow == 1 &&
+           !col.spans.front().endsOutsideAxis);
+}
+
 void testSignalBoxAndOuterEndpointSpans() {
     // 拓扑：Z - A - SB[信] - B - D，且 SB - C 支线
     ProjectDocument doc;
@@ -895,6 +923,7 @@ int main() {
     testPerStationCustomScheduling();
     testDiagramExcludesTemplateOnlyTrains();
     testUntimedPassSegmentDrawing();
+    testInactiveTailOnBranch();
     testSignalBoxAndOuterEndpointSpans();
     testParallelNetsSymmetryAndInvert();
     std::cout << "DiagramServiceTests: ALL PASSED\n";

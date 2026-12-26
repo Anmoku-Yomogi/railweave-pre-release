@@ -31,7 +31,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <functional>
-#include <unordered_map>
+#include <unordered_set>
+#include <QScrollArea>
+#include <limits>
 
 namespace railweave::gui {
 
@@ -54,28 +56,51 @@ std::optional<core::ServiceTime> findTrainDepartureAnchor(const core::Train& tr)
 
 }  // namespace
 
-// ============================================================================
-// BatchGenerateTrainsDialog
-// ============================================================================
-
-BatchGenerateTrainsDialog::BatchGenerateTrainsDialog(QtSessionBridge* bridge,
-                                                     const core::TrainID& initialBaseTrainId,
-                                                     QWidget* parent)
-    : QDialog(parent), bridge_(bridge) {
-    buildUi();
+BatchGeneratePanel::BatchGeneratePanel(QtSessionBridge* bridge, const core::TrainID& initialBaseTrainId,
+                                       bool embeddedMode, QWidget* parent)
+    : QWidget(parent), bridge_(bridge) {
+    buildUi(embeddedMode);
     populateBaseTrains(initialBaseTrainId);
     populateNumberRanges();
     onBaseTrainChanged();
-    updatePreview();
+    if (bridge_) {
+        connect(bridge_, &QtSessionBridge::dataChanged, this, &BatchGeneratePanel::refreshFromDocument);
+        connect(bridge_, &QtSessionBridge::documentReset, this, [this] {
+            timeManuallyEdited_ = false;
+            refreshFromDocument();
+            onBaseTrainChanged();
+        });
+    }
 }
 
-void BatchGenerateTrainsDialog::buildUi() {
-    const bool showTemplateUi = isTemplateTrainManualUiEnabled();
-    setWindowTitle(showTemplateUi ? QStringLiteral("按时段批量生成子车次")
-                                  : QStringLiteral("按时段批量生成独立车次"));
-    setMinimumWidth(480);
+core::TrainID BatchGeneratePanel::currentBaseTrainId() const {
+    return QtSessionBridge::fromQString(baseTrainCombo_->currentData().toString());
+}
 
-    auto* root = new QVBoxLayout(this);
+void BatchGeneratePanel::setBaseTrainId(const core::TrainID& id) {
+    const int index = baseTrainCombo_->findData(QtSessionBridge::toQString(id));
+    if (index >= 0) baseTrainCombo_->setCurrentIndex(index);
+}
+
+void BatchGeneratePanel::refreshFromDocument() {
+    const auto id = currentBaseTrainId();
+    populateBaseTrains(id);
+    populateNumberRanges();
+    if (currentBaseTrainId() != id) onBaseTrainChanged();
+    else updatePreview();
+}
+
+void BatchGeneratePanel::buildUi(bool embeddedMode) {
+    const bool showTemplateUi = isTemplateTrainManualUiEnabled();
+    auto* columns = new QHBoxLayout(this);
+    columns->setContentsMargins(4, 2, 4, 2);
+    auto* scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto* config = new QWidget;
+    auto* root = new QVBoxLayout(config);
+    scroll->setWidget(config);
+    columns->addWidget(scroll, 58);
     root->setContentsMargins(10, 10, 10, 10);
     root->setSpacing(8);
 
@@ -87,7 +112,6 @@ void BatchGenerateTrainsDialog::buildUi() {
     startTimeEdit_->setPlaceholderText(QStringLiteral("例如 08:00 或 08:00:00"));
     suggestSlotBtn_ = new QPushButton(QStringLiteral("查找空闲..."), this);
     suggestSlotBtn_->setToolTip(QStringLiteral("扫描全天冲突最少的建议起始发车时刻"));
-    suggestSlotBtn_->setVisible(isSupportEditionEnabled());
     auto* startRow = new QHBoxLayout();
     startRow->setSpacing(4);
     startRow->addWidget(startTimeEdit_, 1);
@@ -112,19 +136,35 @@ void BatchGenerateTrainsDialog::buildUi() {
 
     baseForm->addRow(showTemplateUi ? QStringLiteral("基底列车:") : QStringLiteral("参考列车:"), baseTrainCombo_);
     baseForm->addRow(QStringLiteral("起始发车时刻:"), startRow);
-    baseForm->addRow(QStringLiteral("结束发车时刻:"), endTimeEdit_);
+    rangeModeCombo_ = new QComboBox(this);
+    rangeModeCombo_->setObjectName("batchRangeModeCombo");
+    rangeModeCombo_->addItems({QStringLiteral("按结束时刻"), QStringLiteral("按生成数量")});
+    countSpin_ = new QSpinBox(this);
+    countSpin_->setObjectName("batchCountSpin");
+    countSpin_->setRange(1, 500);
+    countSpin_->setValue(6);
+    auto* rangeRowTime = new QHBoxLayout;
+    rangeRowTime->addWidget(rangeModeCombo_);
+    rangeRowTime->addWidget(endTimeEdit_, 1);
+    rangeRowTime->addWidget(countSpin_, 1);
+    baseForm->addRow(QStringLiteral("生成范围:"), rangeRowTime);
+    countSpin_->hide();
     baseForm->addRow(QStringLiteral("发车间隔:"), intervalRow);
     root->addLayout(baseForm);
+    suggestSlotBtn_->setVisible(isSupportEditionEnabled());
 
     auto* modeGroupBox = new QGroupBox(QStringLiteral("车次号分配模式"), this);
     auto* modeLayout = new QVBoxLayout(modeGroupBox);
     modeLayout->setSpacing(6);
 
     modeGroup_ = new QButtonGroup(this);
-    modeSeqRadio_ = new QRadioButton(QStringLiteral("顺延车次号 (+1)"), modeGroupBox);
+    modeSeqRadio_ = new QRadioButton(QStringLiteral("顺延车次号"), modeGroupBox);
     modeRangeRadio_ = new QRadioButton(QStringLiteral("按号段分配未占用车次号"), modeGroupBox);
     modeCustomRadio_ = new QRadioButton(QStringLiteral("自定义前缀+起始序号"), modeGroupBox);
     modeSeqRadio_->setChecked(true);
+    modeSeqRadio_->setObjectName("batchSequential");
+    modeRangeRadio_->setObjectName("batchByRange");
+    modeCustomRadio_->setObjectName("batchCustom");
 
     modeGroup_->addButton(modeSeqRadio_, static_cast<int>(app::BatchNumberingMode::SequentialFromBase));
     modeGroup_->addButton(modeRangeRadio_, static_cast<int>(app::BatchNumberingMode::FromNumberRange));
@@ -136,6 +176,7 @@ void BatchGenerateTrainsDialog::buildUi() {
     rangeRow->setSpacing(6);
     rangeRow->addWidget(modeRangeRadio_);
     rangeCombo_ = new QComboBox(modeGroupBox);
+    rangeCombo_->setObjectName("batchNumberRange");
     manageRangesBtn_ = new QPushButton(QStringLiteral("号段管理..."), modeGroupBox);
     rangeRow->addWidget(rangeCombo_, 1);
     rangeRow->addWidget(manageRangesBtn_);
@@ -146,9 +187,11 @@ void BatchGenerateTrainsDialog::buildUi() {
     customRow->setContentsMargins(20, 0, 0, 0);
     customRow->setSpacing(6);
     customPrefixEdit_ = new QLineEdit(modeGroupBox);
+    customPrefixEdit_->setObjectName("batchPrefix");
     customPrefixEdit_->setPlaceholderText(QStringLiteral("前缀如 G"));
     customPrefixEdit_->setMaximumWidth(100);
     customStartSeqSpin_ = new QSpinBox(modeGroupBox);
+    customStartSeqSpin_->setObjectName("batchStartSeq");
     customStartSeqSpin_->setRange(0, 999999);
     customStartSeqSpin_->setValue(1);
     seqStepSpin_ = new QSpinBox(modeGroupBox);
@@ -167,7 +210,6 @@ void BatchGenerateTrainsDialog::buildUi() {
     root->addWidget(modeGroupBox);
 
     auto* optGroup = new QGroupBox(QStringLiteral("模板与联动选项"), this);
-    optGroup->setVisible(showTemplateUi);
     auto* optLayout = new QVBoxLayout(optGroup);
     optLayout->setSpacing(4);
     markBaseTemplateCheck_ = new QCheckBox(
@@ -183,24 +225,61 @@ void BatchGenerateTrainsDialog::buildUi() {
     optLayout->addWidget(markBaseTemplateCheck_);
     optLayout->addWidget(syncChildrenCheck_);
     root->addWidget(optGroup);
+    optGroup->setVisible(showTemplateUi);
+
+    auto* actions = new QHBoxLayout;
+    generateBtn_ = new QPushButton(QStringLiteral("批量生成"), config);
+    generateBtn_->setObjectName("batchGenerateBtn");
+    auto* reverse = new QPushButton(QStringLiteral("对向回程…"), config);
+    renumberBtn_ = new QPushButton(QStringLiteral("批量重新分配号段…"), config);
+    actions->addWidget(generateBtn_);
+    actions->addWidget(reverse);
+    actions->addWidget(renumberBtn_);
+    root->addLayout(actions);
+    root->addStretch();
+    generateBtn_->setVisible(embeddedMode);
+    reverse->setVisible(embeddedMode);
+    renumberBtn_->setVisible(embeddedMode && isSupportEditionEnabled());
+    connect(generateBtn_, &QPushButton::clicked, this, &BatchGeneratePanel::executeGeneration);
+    connect(reverse, &QPushButton::clicked, this, &BatchGeneratePanel::reverseReturnRequested);
+    connect(renumberBtn_, &QPushButton::clicked, this, &BatchGeneratePanel::batchRenumberRequested);
 
     auto* previewGroup = new QGroupBox(QStringLiteral("生成预览"), this);
+    columns->addWidget(previewGroup, 42);
     auto* previewLayout = new QVBoxLayout(previewGroup);
     previewLayout->setSpacing(4);
     previewSummaryLabel_ = new QLabel(previewGroup);
-    previewSummaryLabel_->setStyleSheet(QStringLiteral("font-weight: bold; color: #0F172A;"));
+    previewSummaryLabel_->setObjectName("batchPreviewSummaryLabel");
+    previewSummaryLabel_->setStyleSheet(QStringLiteral("font-weight: bold;"));
+    previewRiskLabel_ = new QLabel(previewGroup);
+    previewRiskLabel_->setObjectName("batchPreviewRiskLabel");
     previewSamplesLabel_ = new QLabel(previewGroup);
-    previewSamplesLabel_->setWordWrap(true);
-    previewSamplesLabel_->setStyleSheet(QStringLiteral("color: #475569;"));
-    previewLayout->addWidget(previewSummaryLabel_);
-    previewLayout->addWidget(previewSamplesLabel_);
-    root->addWidget(previewGroup);
+    for (auto* label : {previewSummaryLabel_, previewRiskLabel_, previewSamplesLabel_}) {
+        label->setWordWrap(true);
+        label->setTextFormat(Qt::PlainText);
+        previewLayout->addWidget(label);
+    }
+    previewTable_ = new QTableWidget(0, 4, previewGroup);
+    previewTable_->setObjectName("batchPreviewTable");
+    previewTable_->setHorizontalHeaderLabels({QStringLiteral("序"), QStringLiteral("车次号"),
+                                              QStringLiteral("发车时刻"), QStringLiteral("状态")});
+    previewTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    previewTable_->verticalHeader()->hide();
+    previewTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    previewTable_->horizontalHeader()->setStretchLastSection(true);
+    previewLayout->addWidget(previewTable_, 1);
 
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
-    connect(buttons, &QDialogButtonBox::accepted, this, &BatchGenerateTrainsDialog::onAcceptClicked);
-    root->addWidget(buttons);
-
+    connect(rangeModeCombo_, &QComboBox::currentIndexChanged, this, [this](int mode) {
+        endTimeEdit_->setVisible(mode == 0);
+        countSpin_->setVisible(mode == 1);
+        updatePreview();
+    });
+    connect(countSpin_, &QSpinBox::valueChanged, this, &BatchGeneratePanel::updatePreview);
+    connect(markBaseTemplateCheck_, &QCheckBox::toggled, this, &BatchGeneratePanel::updatePreview);
+    connect(syncChildrenCheck_, &QCheckBox::toggled, this, &BatchGeneratePanel::updatePreview);
+    connect(baseTrainCombo_, &QComboBox::activated, this, [this] {
+        emit baseTrainSelected(currentBaseTrainId());
+    });
     connect(baseTrainCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
             this, [this](int) {
                 if (!populating_) {
@@ -219,7 +298,7 @@ void BatchGenerateTrainsDialog::buildUi() {
             this, [this](int) { updatePreview(); });
     connect(intervalSecSpin_, qOverload<int>(&QSpinBox::valueChanged),
             this, [this](int) { updatePreview(); });
-    connect(modeGroup_, &QButtonGroup::idClicked,
+    connect(modeGroup_, &QButtonGroup::idToggled,
             this, [this](int) { updatePreview(); });
     connect(rangeCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
             this, [this](int) {
@@ -228,9 +307,9 @@ void BatchGenerateTrainsDialog::buildUi() {
                 }
             });
     connect(manageRangesBtn_, &QPushButton::clicked,
-            this, &BatchGenerateTrainsDialog::onManageRanges);
+            this, &BatchGeneratePanel::onManageRanges);
     connect(suggestSlotBtn_, &QPushButton::clicked,
-            this, &BatchGenerateTrainsDialog::onSuggestConflictFreeSlot);
+            this, &BatchGeneratePanel::onSuggestConflictFreeSlot);
     connect(customPrefixEdit_, &QLineEdit::textChanged,
             this, [this](const QString&) { updatePreview(); });
     connect(customStartSeqSpin_, qOverload<int>(&QSpinBox::valueChanged),
@@ -239,7 +318,7 @@ void BatchGenerateTrainsDialog::buildUi() {
             this, [this](int) { updatePreview(); });
 }
 
-void BatchGenerateTrainsDialog::populateBaseTrains(const core::TrainID& preferredId) {
+void BatchGeneratePanel::populateBaseTrains(const core::TrainID& preferredId) {
     if (!bridge_ || !baseTrainCombo_) {
         return;
     }
@@ -281,7 +360,7 @@ void BatchGenerateTrainsDialog::populateBaseTrains(const core::TrainID& preferre
     }
 }
 
-void BatchGenerateTrainsDialog::populateNumberRanges() {
+void BatchGeneratePanel::populateNumberRanges() {
     if (!bridge_ || !rangeCombo_) {
         return;
     }
@@ -302,7 +381,7 @@ void BatchGenerateTrainsDialog::populateNumberRanges() {
     }
 }
 
-void BatchGenerateTrainsDialog::onBaseTrainChanged() {
+void BatchGeneratePanel::onBaseTrainChanged() {
     if (!bridge_ || !baseTrainCombo_) {
         return;
     }
@@ -343,14 +422,14 @@ void BatchGenerateTrainsDialog::onBaseTrainChanged() {
     updatePreview();
 }
 
-void BatchGenerateTrainsDialog::onManageRanges() {
+void BatchGeneratePanel::onManageRanges() {
     TrainNumberRangeDialog dlg(bridge_, this);
     dlg.exec();
     populateNumberRanges();
     updatePreview();
 }
 
-void BatchGenerateTrainsDialog::onSuggestConflictFreeSlot() {
+void BatchGeneratePanel::onSuggestConflictFreeSlot() {
     auto* ext = activeSupportExtension();
     if (!bridge_ || !baseTrainCombo_ || !ext) {
         return;
@@ -378,6 +457,8 @@ void BatchGenerateTrainsDialog::onSuggestConflictFreeSlot() {
         scanEnd = eRes.value;
     }
 
+    if (rangeModeCombo_->currentIndex() == 1)
+        scanEnd.seconds = scanStart.seconds + (countSpin_->value() - 1LL) * interval_;
     const auto timeSlots = ext->findConflictFreeSlots(
         doc, baseIt->second.route, baseIt->second.trainTypeId, scanStart, scanEnd, 300);
     if (timeSlots.empty()) {
@@ -428,198 +509,149 @@ void BatchGenerateTrainsDialog::onSuggestConflictFreeSlot() {
     }
 }
 
-void BatchGenerateTrainsDialog::updatePreview() {
-    if (!bridge_ || !previewSummaryLabel_ || !previewSamplesLabel_) {
-        return;
-    }
-
+void BatchGeneratePanel::updatePreview() {
+    if (populating_) return;
     const bool useRange = modeRangeRadio_->isChecked();
-    const bool useCustom = modeCustomRadio_->isChecked();
+    const bool custom = modeCustomRadio_->isChecked();
     rangeCombo_->setEnabled(useRange);
-    manageRangesBtn_->setEnabled(true);
-    customPrefixEdit_->setEnabled(useCustom);
-    customStartSeqSpin_->setEnabled(useCustom);
+    customPrefixEdit_->setEnabled(custom);
+    customStartSeqSpin_->setEnabled(custom);
     seqStepSpin_->setEnabled(!useRange);
-
-    const core::TrainID baseId =
-        QtSessionBridge::fromQString(baseTrainCombo_->currentData().toString());
+    previewTable_->setRowCount(0);
+    previewSamplesLabel_->clear();
+    previewSummaryLabel_->clear();
+    auto setRisk = [this](const QString& text, bool valid = false) {
+        previewRiskLabel_->setText(text);
+        previewRiskLabel_->setStyleSheet(valid ? QString() : QStringLiteral("color: #B91C1C;"));
+        generateBtn_->setEnabled(valid);
+        emit validityChanged(valid);
+    };
+    const auto id = currentBaseTrainId();
+    if (!bridge_ || !bridge_->document().trains.count(id))
+        return setRisk(QStringLiteral("请先选择列车。"));
     const auto& doc = bridge_->document();
-    auto baseIt = doc.trains.find(baseId);
-    if (baseIt == doc.trains.end()) {
-        previewSummaryLabel_->setStyleSheet(QStringLiteral("font-weight: bold; color: #B91C1C;"));
-        previewSummaryLabel_->setText(QStringLiteral("请先创建并选择一趟基底列车。"));
-        previewSamplesLabel_->clear();
-        return;
-    }
-
-    const auto startRes = logic::TimeParser::parseServiceTime(
+    const auto& base = doc.trains.at(id);
+    const auto start = logic::TimeParser::parseServiceTime(
         QtSessionBridge::fromQString(startTimeEdit_->text().trimmed()));
-    const auto endRes = logic::TimeParser::parseServiceTime(
+    const auto end = logic::TimeParser::parseServiceTime(
         QtSessionBridge::fromQString(endTimeEdit_->text().trimmed()));
-    if (!startRes.success || !endRes.success) {
-        previewSummaryLabel_->setStyleSheet(QStringLiteral("font-weight: bold; color: #B91C1C;"));
-        previewSummaryLabel_->setText(QStringLiteral("起止时刻格式无效，请使用 HH:mm 或 HH:mm:ss。"));
-        previewSamplesLabel_->clear();
-        return;
-    }
-    if (endRes.value < startRes.value) {
-        previewSummaryLabel_->setStyleSheet(QStringLiteral("font-weight: bold; color: #B91C1C;"));
-        previewSummaryLabel_->setText(QStringLiteral("结束时刻不能早于起始时刻。"));
-        previewSamplesLabel_->clear();
-        return;
-    }
+    const bool byCount = rangeModeCombo_->currentIndex() == 1;
+    if (!start.success || (!byCount && !end.success))
+        return setRisk(QStringLiteral("请使用 HH:mm 或 HH:mm:ss。"));
+    interval_ = intervalMinSpin_->value() * 60 + intervalSecSpin_->value();
+    if (!interval_) return setRisk(QStringLiteral("发车间隔必须大于 0 秒。"));
+    start_ = start.value;
+    end_ = byCount ? core::ServiceTime{start_.seconds + (countSpin_->value() - 1) * interval_}
+                   : end.value;
+    if (end_ < start_) return setRisk(QStringLiteral("结束时刻不能早于起始时刻。"));
+    const auto count = (end_.seconds - start_.seconds) / interval_ + 1;
+    if (count > 500) return setRisk(QStringLiteral("单次最多生成 500 趟，请调大发车间隔。"));
+    slotCount_ = static_cast<int>(count);
+    auto departure = [this](int i) {
+        const core::ServiceTime t{start_.seconds + i * interval_};
+        return QtSessionBridge::toQString(logic::TimeFormatter::formatServiceTime(
+            t, t.seconds % 60 != 0, logic::CrossMidnightStyle::Extended24));
+    };
+    previewSummaryLabel_->setText(QStringLiteral("预计生成 %1 趟车次 · 首班 %2 · 末班 %3")
+        .arg(slotCount_).arg(departure(0), departure(slotCount_ - 1)));
 
-    const int64_t intervalSec = static_cast<int64_t>(intervalMinSpin_->value()) * 60 +
-                                static_cast<int64_t>(intervalSecSpin_->value());
-    if (intervalSec <= 0) {
-        previewSummaryLabel_->setStyleSheet(QStringLiteral("font-weight: bold; color: #B91C1C;"));
-        previewSummaryLabel_->setText(QStringLiteral("发车间隔必须大于 0 秒。"));
-        previewSamplesLabel_->clear();
-        return;
+    std::unordered_set<std::string> used;
+    int synced = 0;
+    for (const auto& entry : doc.trains) {
+        const auto& train = entry.second;
+        used.insert(train.trainNumber);
+        if (train.baseTrainId == id && train.syncWithBase) ++synced;
     }
-
-    std::vector<int64_t> timeSlots;
-    for (int64_t t = startRes.value.seconds; t <= endRes.value.seconds; t += intervalSec) {
-        timeSlots.push_back(t);
-        if (timeSlots.size() > 500) {
-            previewSummaryLabel_->setStyleSheet(QStringLiteral("font-weight: bold; color: #B91C1C;"));
-            previewSummaryLabel_->setText(QStringLiteral("单次生成趟数超过上限（500 趟），请调大间隔或缩短时段。"));
-            previewSamplesLabel_->clear();
-            return;
-        }
-    }
-
-    std::vector<std::string> numbers;
-    const int step = std::max(1, seqStepSpin_->value());
+    QStringList risk, skipped, conflicts, samples;
+    int step = seqStepSpin_->value();
+    int64_t next = customStartSeqSpin_->value();
+    QString prefix = customPrefixEdit_->text().trimmed();
+    int width = 0;
+    const core::TrainNumberRange* range = nullptr;
     if (useRange) {
-        const core::NumberRangeID rangeId =
-            QtSessionBridge::fromQString(rangeCombo_->currentData().toString());
-        if (rangeId.empty()) {
-            previewSummaryLabel_->setStyleSheet(QStringLiteral("font-weight: bold; color: #B91C1C;"));
-            previewSummaryLabel_->setText(QStringLiteral("当前没有可用号段，请先点击“号段管理...”创建号段。"));
-            previewSamplesLabel_->clear();
-            return;
-        }
-        auto allocRes = app::allocateUnusedTrainNumbers(doc, rangeId, timeSlots.size());
-        if (!allocRes.success) {
-            previewSummaryLabel_->setStyleSheet(QStringLiteral("font-weight: bold; color: #B91C1C;"));
-            previewSummaryLabel_->setText(QtSessionBridge::toQString(allocRes.errorMessage));
-            previewSamplesLabel_->clear();
-            return;
-        }
-        numbers = std::move(allocRes.value);
-    } else if (useCustom) {
-        int cur = customStartSeqSpin_->value();
-        const std::string prefix = QtSessionBridge::fromQString(customPrefixEdit_->text().trimmed());
-        for (std::size_t i = 0; i < timeSlots.size(); ++i) {
-            numbers.push_back(prefix + std::to_string(cur));
-            cur += step;
-        }
-    } else {
-        std::unordered_set<std::string> usedNumbers;
-        usedNumbers.reserve(doc.trains.size());
-        for (const auto& [tid, tr] : doc.trains) {
-            (void)tid;
-            if (!tr.trainNumber.empty()) {
-                usedNumbers.insert(tr.trainNumber);
-            }
-        }
-        const QString baseNumQ = QtSessionBridge::toQString(baseIt->second.trainNumber);
-        const QRegularExpression trailingDigitsRe(QStringLiteral("^(.*?)([0-9]+)$"));
-        const auto m = trailingDigitsRe.match(baseNumQ.trimmed());
-        if (m.hasMatch()) {
-            const QString prefix = m.captured(1);
-            const QString numStr = m.captured(2);
-            const int width = numStr.length();
-            int cur = numStr.toInt() + step;
-            for (std::size_t i = 0; i < timeSlots.size(); ++i) {
-                QString cand;
-                for (int guard = 0; guard < 100000; ++guard) {
-                    cand = formatTrainNumberWithSeq(prefix, cur, width);
-                    cur += step;
-                    if (usedNumbers.count(QtSessionBridge::fromQString(cand)) == 0) {
-                        break;
-                    }
-                }
-                const std::string candStd = QtSessionBridge::fromQString(cand);
-                usedNumbers.insert(candStd);
-                numbers.push_back(candStd);
-            }
+        const auto it = doc.trainNumberRanges.find(QtSessionBridge::fromQString(rangeCombo_->currentData().toString()));
+        if (it == doc.trainNumberRanges.end()) return setRisk(QStringLiteral("请先在号段管理中创建号段。"));
+        range = &it->second;
+        next = range->startNumber;
+        step = std::max(1, range->step);
+        const auto total = next > range->endNumber ? 0 : (range->endNumber - next) / step + 1;
+        const auto free = app::scanTrainNumbers(*range, used, 0).remainingCapacity;
+        risk << QStringLiteral("号段总容量 %1 · 已占用 %2 · 剩余可用 %3").arg(total).arg(total - free).arg(free);
+    } else if (!custom) {
+        const auto number = QtSessionBridge::toQString(base.trainNumber);
+        const auto match = QRegularExpression(QStringLiteral("([0-9]+)\\z")).match(number);
+        bool numeric = false;
+        const int seq = match.captured(1).toInt(&numeric);
+        if (numeric) {
+            prefix = number.left(match.capturedStart(1));
+            width = match.capturedLength(1);
+            next = int64_t(seq) + step;
         } else {
-            for (std::size_t i = 0; i < timeSlots.size(); ++i) {
-                numbers.push_back(baseIt->second.trainNumber + "-" + std::to_string(i + 1));
-            }
+            prefix = number + "-";
+            next = step = 1;
         }
     }
 
-    previewSummaryLabel_->setStyleSheet(QStringLiteral("font-weight: bold; color: #0F172A;"));
-    previewSummaryLabel_->setText(
-        (isTemplateTrainManualUiEnabled() ? QStringLiteral("预计生成 %1 趟子车次")
-                                          : QStringLiteral("预计生成 %1 趟独立完整车次")).arg(timeSlots.size()));
-
-    QStringList sampleTexts;
-    const std::size_t showCount = std::min<std::size_t>(timeSlots.size(), 8);
-    for (std::size_t i = 0; i < showCount; ++i) {
-        const core::ServiceTime t{timeSlots[i]};
-        const QString tStr = QtSessionBridge::toQString(
-            logic::TimeFormatter::formatServiceTime(
-                t, t.seconds % 60 != 0, logic::CrossMidnightStyle::Extended24));
-        sampleTexts.push_back(QStringLiteral("%1 (%2)")
-                                  .arg(QtSessionBridge::toQString(numbers[i]), tStr));
+    // 顺延数字和号段会跳号。无数字尾缀的车次由命令直接追加 -1、-2 等。
+    const bool skipUsed = range || width > 0;
+    int shortage = 0;
+    previewTable_->setRowCount(slotCount_);
+    for (int i = 0; i < slotCount_; ++i) {
+        const auto before = skipped.size();
+        QString number;
+        while (!range || next <= range->endNumber) {
+            if (skipUsed && next + step > std::numeric_limits<int>::max()) {
+                previewTable_->setRowCount(0);
+                return setRisk(QStringLiteral("车次号超出整数范围，请调整号段或前缀。"));
+            }
+            number = range ? QtSessionBridge::toQString(app::formatTrainNumberInRange(*range, int(next)))
+                           : prefix + QString::number(next).rightJustified(width, '0');
+            next += step;
+            if (!used.count(QtSessionBridge::fromQString(number))) break;
+            if (!skipUsed) {
+                conflicts << number;
+                break;
+            }
+            skipped << number;
+            number.clear();
+        }
+        const bool conflict = !number.isEmpty() && used.count(QtSessionBridge::fromQString(number));
+        if (number.isEmpty()) ++shortage;
+        const QString state = number.isEmpty() ? QStringLiteral("缺号")
+                            : conflict ? QStringLiteral("重号冲突")
+                            : before != skipped.size() ? QStringLiteral("跳号分配") : QStringLiteral("正常");
+        const QStringList cells{QString::number(i + 1), number, departure(i), state};
+        for (int col = 0; col < 4; ++col) {
+            auto* item = new QTableWidgetItem(cells[col]);
+            if (conflict || number.isEmpty()) item->setForeground(QColor("#B91C1C"));
+            previewTable_->setItem(i, col, item);
+        }
+        if (i < 2 && !number.isEmpty()) samples << number + " (" + cells[2] + ")";
     }
-    if (timeSlots.size() > showCount) {
-        sampleTexts.push_back(QStringLiteral("... 等共 %1 趟").arg(timeSlots.size()));
+    previewSamplesLabel_->setText(samples.join(QStringLiteral("，")));
+    if (shortage) risk << QStringLiteral("号段容量不足，缺少 %1 个号").arg(shortage);
+    if (!skipped.empty()) risk << QStringLiteral("自动跳过 %1 个已占用车次号：%2")
+        .arg(skipped.size()).arg(skipped.mid(0, 5).join(QStringLiteral("、")));
+    if (!conflicts.empty()) risk << QStringLiteral("存在 %1 个重号冲突：%2")
+        .arg(conflicts.size()).arg(conflicts.mid(0, 5).join(QStringLiteral("、")));
+    if (isTemplateTrainManualUiEnabled()) {
+        risk << QStringLiteral("已有 %1 趟同步派生班次，新生成的 %2 趟%3。").arg(synced).arg(slotCount_)
+            .arg(syncChildrenCheck_->isChecked() ? QStringLiteral("随基底同步") : QStringLiteral("不随基底同步"));
+        if (base.isTemplateOnly || markBaseTemplateCheck_->isChecked())
+            risk << QStringLiteral("基底仅作模板，不在运行图绘制。");
+    } else {
+        risk << QStringLiteral("生成独立完整车次，不涉及模板或派生。");
     }
-    previewSamplesLabel_->setText(sampleTexts.join(QStringLiteral("，")));
+    setRisk(risk.join("\n"), !shortage && conflicts.empty());
 }
 
-void BatchGenerateTrainsDialog::onAcceptClicked() {
-    if (!bridge_) {
-        return;
-    }
-    const core::TrainID baseId =
-        QtSessionBridge::fromQString(baseTrainCombo_->currentData().toString());
-    if (baseId.empty()) {
-        QMessageBox::warning(this, QStringLiteral("校验失败"), QStringLiteral("请选择基底列车。"));
-        return;
-    }
-
-    const auto startRes = logic::TimeParser::parseServiceTime(
-        QtSessionBridge::fromQString(startTimeEdit_->text().trimmed()));
-    const auto endRes = logic::TimeParser::parseServiceTime(
-        QtSessionBridge::fromQString(endTimeEdit_->text().trimmed()));
-    if (!startRes.success || !endRes.success) {
-        QMessageBox::warning(this, QStringLiteral("时刻格式错误"),
-                             QStringLiteral("请输入有效的起止发车时刻（如 08:00）。"));
-        return;
-    }
-    if (endRes.value < startRes.value) {
-        QMessageBox::warning(this, QStringLiteral("时段无效"),
-                             QStringLiteral("结束发车时刻不能早于起始发车时刻。"));
-        return;
-    }
-
-    const int64_t intervalSec = static_cast<int64_t>(intervalMinSpin_->value()) * 60 +
-                                static_cast<int64_t>(intervalSecSpin_->value());
-    if (intervalSec <= 0) {
-        QMessageBox::warning(this, QStringLiteral("间隔无效"),
-                             QStringLiteral("发车间隔必须大于 0 秒。"));
-        return;
-    }
-
-    std::size_t slotCount = 0;
-    for (int64_t t = startRes.value.seconds; t <= endRes.value.seconds; t += intervalSec) {
-        ++slotCount;
-        if (slotCount > 500) {
-            QMessageBox::warning(this, QStringLiteral("数量超限"),
-                                 QStringLiteral("单次批量生成最多支持 500 趟车次。"));
-            return;
-        }
-    }
-
+bool BatchGeneratePanel::executeGeneration() {
+    updatePreview();
+    if (!generateBtn_->isEnabled()) return false;
+    const auto baseId = currentBaseTrainId();
     std::vector<core::TrainID> genIds;
-    genIds.reserve(slotCount);
-    for (std::size_t i = 0; i < slotCount; ++i) {
+    genIds.reserve(slotCount_);
+    for (int i = 0; i < slotCount_; ++i) {
         genIds.push_back(bridge_->session().generateId("tr"));
     }
 
@@ -634,9 +666,9 @@ void BatchGenerateTrainsDialog::onAcceptClicked() {
     auto cmdRes = app::buildBatchGenerateByTimeRangeCommand(
         bridge_->document(),
         baseId,
-        startRes.value,
-        endRes.value,
-        intervalSec,
+        start_,
+        end_,
+        interval_,
         mode,
         genIds,
         rangeId,
@@ -649,17 +681,42 @@ void BatchGenerateTrainsDialog::onAcceptClicked() {
     if (!cmdRes.success) {
         QMessageBox::warning(this, QStringLiteral("批量生成失败"),
                              QtSessionBridge::toQString(cmdRes.errorMessage));
-        return;
+        return false;
     }
 
     const auto execRes = bridge_->execute(std::move(cmdRes.value), false);
     if (!execRes.success) {
         QMessageBox::warning(this, QStringLiteral("批量生成失败"),
                              QtSessionBridge::toQString(execRes.errorMessage));
-        return;
+        return false;
     }
 
     generatedTrainIds_ = std::move(genIds);
+    updatePreview();
+    emit trainsGenerated(generatedTrainIds_);
+    return true;
+}
+
+BatchGenerateTrainsDialog::BatchGenerateTrainsDialog(QtSessionBridge* bridge,
+    const core::TrainID& initialBaseTrainId, QWidget* parent)
+    : QDialog(parent), panel_(new BatchGeneratePanel(bridge, initialBaseTrainId, false, this)) {
+    setWindowTitle(isTemplateTrainManualUiEnabled() ? QStringLiteral("按时段批量生成子车次")
+                                                   : QStringLiteral("按时段批量生成独立车次"));
+    resize(960, 540);
+    auto* layout = new QVBoxLayout(this);
+    layout->addWidget(panel_);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    layout->addWidget(buttons);
+    auto* ok = buttons->button(QDialogButtonBox::Ok);
+    ok->setEnabled(panel_->generateButton()->isEnabled());
+    connect(panel_, &BatchGeneratePanel::validityChanged, ok, &QPushButton::setEnabled);
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, this, &BatchGenerateTrainsDialog::onAcceptClicked);
+}
+
+void BatchGenerateTrainsDialog::onAcceptClicked() {
+    if (!panel_->executeGeneration()) return;
+    generatedTrainIds_ = panel_->generatedTrainIds();
     accept();
 }
 

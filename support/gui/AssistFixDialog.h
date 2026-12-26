@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Data.h"
+#include "gui/SupportExtension.h"
 #include "support/logic/AssistScheduler.h"
 #include "logic/ConflictChecker.h"
 
@@ -10,6 +11,7 @@
 
 class QCheckBox;
 class QLabel;
+class QListWidget;
 class QPushButton;
 class QTableWidget;
 class QTextEdit;
@@ -28,6 +30,15 @@ public:
                     const logic::ConflictCheckOptions& checkOpts = {},
                     QWidget* parent = nullptr);
 
+    AssistFixDialog(const SupportAssistFixHost& host,
+                    const logic::GlobalConflict& conflict,
+                    const logic::ConflictCheckOptions& checkOpts = {});
+    ~AssistFixDialog() override;
+    void setTargetConflict(const logic::GlobalConflict& conflict,
+                           const logic::ConflictCheckOptions& checkOpts = {});
+    void setHost(const SupportAssistFixHost& host);
+    bool isProposalsStale() const { return proposalsStale_; }
+    void done(int result) override;
     int proposalCount() const;
     bool applyProposalAt(int index);
     void setTrainLocked(const core::TrainID& trainId, bool locked);
@@ -42,6 +53,20 @@ private slots:
 
 private:
     void buildUi();
+    void resetConstraints();
+    void clearPreview();
+    void showDiff(const logic::ScheduleConflictDiff& diff);
+    std::vector<logic::SchedulePreviewOverride> buildPreviewOverrides(
+        const logic::FixProposal& prop) const;
+    SupportAssistFixHost host_;
+    bool proposalsStale_ = false;
+    bool applyingProposal_ = false;
+    bool previewActive_ = false;
+    QLabel* staleBannerLabel_ = nullptr;
+    QPushButton* recomputeBtn_ = nullptr;
+    QLabel* conflictDiffSummaryLabel_ = nullptr;
+    QListWidget* conflictDiffList_ = nullptr;
+    std::vector<logic::GlobalConflict> displayedConflicts_;
     QString formatTrainTitle(const core::TrainID& trainId) const;
     QString formatConflictBanner() const;
 

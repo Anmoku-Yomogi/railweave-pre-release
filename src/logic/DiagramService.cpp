@@ -356,9 +356,12 @@ std::size_t DiagramService::switchAxisAllParallelHopsToNet(const RailwayNetwork&
     return changed;
 }
 
-DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
-                                                    const DiagramAxis& axis,
-                                                    const DiagramRenderOptions& opts) {
+namespace {
+using PreviewSchedules = std::unordered_map<TrainID, const Schedule*>;
+
+DiagramDisplayData projectTrains(const ProjectDocument& doc, const DiagramAxis& axis,
+                                 const DiagramRenderOptions& opts,
+                                 const PreviewSchedules* preview) {
     DiagramDisplayData data;
     data.axis = axis;
     data.minDataTimeSeconds = opts.timeStart.seconds;
@@ -492,12 +495,16 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
 
     // 按 trainId 排序遍历列车，保证渲染顺序稳定
     std::vector<const Train*> sortedTrains;
-    sortedTrains.reserve(doc.trains.size());
-    for (const auto& [tid, tr] : doc.trains) {
-        (void)tid;
-        if (!tr.isTemplateOnly) {
-            sortedTrains.push_back(&tr);
+    sortedTrains.reserve(preview ? preview->size() : doc.trains.size());
+    if (preview) {
+        for (const auto& entry : *preview) {
+            auto it = doc.trains.find(entry.first);
+            if (it != doc.trains.end() && !it->second.isTemplateOnly)
+                sortedTrains.push_back(&it->second);
         }
+    } else {
+        for (const auto& entry : doc.trains)
+            if (!entry.second.isTemplateOnly) sortedTrains.push_back(&entry.second);
     }
     std::sort(sortedTrains.begin(), sortedTrains.end(),
               [](const Train* a, const Train* b) {
@@ -519,7 +526,8 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
         }
 
         std::unordered_map<OccurrenceID, const ScheduleRecord*> recByOcc;
-        for (const auto& rec : tr->schedule.records) {
+        const auto& schedule = preview ? *preview->at(tr->id) : tr->schedule;
+        for (const auto& rec : schedule.records) {
             recByOcc[rec.occurrenceId] = &rec;
         }
         auto findRec = [&recByOcc](const OccurrenceID& occId) -> const ScheduleRecord* {
@@ -618,9 +626,21 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
             }
             return sid;
         };
-        col.originStationId = tr->route.occurrences.front().stationId;
+        std::size_t activeFirstIdx = mTrain + 1;
+        std::size_t activeLastIdx = 0;
+        for (std::size_t i = 0; i < tr->route.occurrences.size(); ++i) {
+            const auto* rec = findRec(tr->route.occurrences[i].occurrenceId);
+            if (!rec || rec->stopType == StopType::None) continue;
+            activeFirstIdx = std::min(activeFirstIdx, i);
+            activeLastIdx = i;
+        }
+        if (activeFirstIdx > activeLastIdx) {
+            activeFirstIdx = 0;
+            activeLastIdx = mTrain;
+        }
+        col.originStationId = tr->route.occurrences[activeFirstIdx].stationId;
         col.originStationName = stationDisplayName(col.originStationId);
-        col.destinationStationId = tr->route.occurrences.back().stationId;
+        col.destinationStationId = tr->route.occurrences[activeLastIdx].stationId;
         col.destinationStationName = stationDisplayName(col.destinationStationId);
 
         struct TopoSpanRange {
@@ -631,6 +651,7 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
         std::vector<TopoSpanRange> topoSpans;
         for (std::size_t mi = 0; mi < matched.size(); ++mi) {
             const auto& mh = matched[mi];
+            if (mh.trainHopIdx < activeFirstIdx || mh.trainHopIdx >= activeLastIdx) continue;
             const std::size_t curStart = mh.isReverse ? (mh.axisHopIdx + 1) : mh.axisHopIdx;
             const std::size_t curEnd = mh.isReverse ? mh.axisHopIdx : (mh.axisHopIdx + 1);
             if (!topoSpans.empty()) {
@@ -641,7 +662,7 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
                     prevMh.isReverse == mh.isReverse) {
                     back.lastMatchIdx = mi;
                     back.span.exitAxisRow = curEnd;
-                    back.span.endsOutsideAxis = (mh.trainHopIdx + 1 < mTrain);
+                    back.span.endsOutsideAxis = (mh.trainHopIdx + 1 < activeLastIdx);
                     continue;
                 }
             }
@@ -650,8 +671,8 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
             sr.lastMatchIdx = mi;
             sr.span.enterAxisRow = curStart;
             sr.span.exitAxisRow = curEnd;
-            sr.span.startsOutsideAxis = (mh.trainHopIdx > 0);
-            sr.span.endsOutsideAxis = (mh.trainHopIdx + 1 < mTrain);
+            sr.span.startsOutsideAxis = (mh.trainHopIdx > activeFirstIdx);
+            sr.span.endsOutsideAxis = (mh.trainHopIdx + 1 < activeLastIdx);
             sr.span.isOppositeDirection = mh.isReverse;
             sr.span.originStationName = col.originStationName;
             sr.span.destinationStationName = col.destinationStationName;
@@ -824,7 +845,7 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
             recordTimeBounds(leaveT->seconds);
 
             const Section* sec = net.getSection(tr->route.sectionIds[mh.trainHopIdx]);
-            occupancies.push_back(HopOccupancy{
+            if (!preview) occupancies.push_back(HopOccupancy{
                 tr->route.sectionIds[mh.trainHopIdx],
                 mh.axisHopIdx,
                 tr->id,
@@ -889,6 +910,9 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
         }
         flushSeg();
 
+        if (!run.segments.empty()) data.trainRuns.push_back(std::move(run));
+        if (preview) continue;
+
         // 计算时刻表列排序键（取该车在轴上最靠前匹配站的有效时间，若全是无时刻通过站则回退插值有效时刻）
         col.sortTimeSeconds = std::numeric_limits<int64_t>::max();
         for (const auto& cell : col.cells) {
@@ -921,10 +945,8 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
         }
 
         data.timetableColumns.push_back(std::move(col));
-        if (!run.segments.empty()) {
-            data.trainRuns.push_back(std::move(run));
-        }
     }
+    if (preview) return data;
 
     if (data.hasAnyTimedData && observedMinTime <= observedMaxTime) {
         data.minDataTimeSeconds = observedMinTime;
@@ -948,14 +970,16 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
             if (a.trainId == b.trainId || a.sectionId != b.sectionId) {
                 continue;
             }
-            auto addConflict = [&](int64_t start, int64_t end, const char* reason) {
+            auto addConflict = [&](int64_t start, int64_t end, const char* reason, GlobalConflictType type) {
                 data.conflicts.push_back({a.sectionId, a.hopIndex, a.trainId, b.trainId,
-                                          start, std::max(start, end), reason});
+                                          start, std::max(start, end), reason, false, type,
+                                          a.enterTime, a.leaveTime, b.enterTime, b.leaveTime,
+                                          a.isReverse, b.isReverse});
             };
             if (a.isReverse != b.isReverse) {
                 if (a.enterTime < b.leaveTime && b.enterTime < a.leaveTime)
                     addConflict(std::max(a.enterTime, b.enterTime), std::min(a.leaveTime, b.leaveTime),
-                                "同一物理区间对向占用冲突");
+                                "同一物理区间对向占用冲突", GlobalConflictType::SingleTrackHeadOn);
                 continue;
             }
             const auto& first = a.enterTime <= b.enterTime ? a : b;
@@ -964,14 +988,14 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
                 ? second.leaveTime != first.leaveTime : second.leaveTime < first.leaveTime;
             if (overtake) {
                 addConflict(second.enterTime, std::min(first.leaveTime, second.leaveTime),
-                            "同一物理区间非法越行");
+                            "同一物理区间非法越行", GlobalConflictType::IllegalOvertake);
             } else if (opts.checkHeadway) {
                 const auto required = std::max<int64_t>(
                     opts.safetyHeadwaySeconds, a.minHeadway ? a.minHeadway->seconds : 0);
                 if (required > 0 && second.enterTime - first.enterTime < required)
-                    addConflict(first.enterTime, second.enterTime, "同向追踪间隔不足");
+                    addConflict(first.enterTime, second.enterTime, "同向追踪间隔不足", GlobalConflictType::HeadwayViolation);
                 else if (required > 0 && std::abs(second.leaveTime - first.leaveTime) < required)
-                    addConflict(first.leaveTime, second.leaveTime, "同向追踪间隔不足");
+                    addConflict(first.leaveTime, second.leaveTime, "同向追踪间隔不足", GlobalConflictType::HeadwayViolation);
             }
         }
     }
@@ -987,12 +1011,68 @@ DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
             for (std::size_t row = 0; row < data.stationRows.size(); ++row) {
                 if (data.stationRows[row].stationId == c.stationId)
                     data.conflicts.push_back({{}, row, c.trainA, c.trainB, c.startSeconds,
-                                              std::max(c.startSeconds, c.endSeconds), c.description, true});
+                                              std::max(c.startSeconds, c.endSeconds), c.description, true,
+                                              c.type, c.trainAStartSeconds, c.trainAEndSeconds,
+                                              c.trainBStartSeconds, c.trainBEndSeconds});
             }
         }
     }
 
     return data;
+}
+
+}  // namespace
+
+DiagramDisplayData DiagramService::buildDisplayData(const ProjectDocument& doc,
+                                                    const DiagramAxis& axis,
+                                                    const DiagramRenderOptions& opts) {
+    return projectTrains(doc, axis, opts, nullptr);
+}
+
+std::vector<DiagramTrainRun> DiagramService::buildPreviewTrainRuns(
+    const ProjectDocument& doc, const DiagramAxis& axis,
+    const std::vector<SchedulePreviewOverride>& overrides, const DiagramRenderOptions& opts) {
+    if (overrides.empty()) return {};
+    PreviewSchedules schedules;
+    for (const auto& item : overrides) schedules[item.trainId] = &item.schedule;
+    return projectTrains(doc, axis, opts, &schedules).trainRuns;
+}
+
+std::vector<SchedulePreviewOverride> DiagramService::expandPreviewWithSyncedChildren(
+    const ProjectDocument& doc, const TrainID& baseTrainId, const Schedule& baseSchedule) {
+    const auto base = doc.trains.find(baseTrainId);
+    if (base == doc.trains.end()) return {};
+    std::vector<SchedulePreviewOverride> result{{baseTrainId, baseSchedule}};
+    auto& id = result.front().schedule.id;
+    if (id.empty()) id = base->second.schedule.id.empty() ? "sched_" + baseTrainId : base->second.schedule.id;
+    const auto n = baseSchedule.records.size();
+    for (const auto& [tid, child] : doc.trains) {
+        if (tid == baseTrainId || !child.syncWithBase || child.baseTrainId != baseTrainId ||
+            child.route.occurrences.size() != n) continue;
+        // 与 ModifyScheduleCommand 一致，保留派生车自己的股道和时刻表 ID。
+        Schedule schedule = child.schedule;
+        if (schedule.id.empty()) schedule.id = "sched_derived";
+        schedule.records.resize(n);
+        auto shifted = [&](std::optional<ServiceTime> t) {
+            if (t) t->seconds = std::max<int64_t>(0, t->seconds + child.baseTimeOffsetSeconds);
+            return t;
+        };
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& src = baseSchedule.records[i];
+            auto& dst = schedule.records[i];
+            dst.occurrenceId = child.route.occurrences[i].occurrenceId;
+            dst.stationId = child.route.occurrences[i].stationId;
+            dst.stopType = src.stopType;
+            dst.platform = src.platform;
+            dst.arrivalTime = shifted(src.arrivalTime);
+            dst.departureTime = shifted(src.departureTime);
+            TimetableService::normalizeRecord(dst, i == 0, i + 1 == n);
+        }
+        result.push_back({tid, std::move(schedule)});
+    }
+    std::sort(result.begin() + 1, result.end(),
+              [](const auto& a, const auto& b) { return a.trainId < b.trainId; });
+    return result;
 }
 
 TrainSchedulePlan DiagramService::buildDefaultSchedulePlan(const ProjectDocument& doc,

@@ -3,7 +3,10 @@
 #include "app/TrainCommands.h"
 #include "core/Data.h"
 #include "gui/AppSettings.h"
+#include "gui/DiagramCanvasWidget.h"
 #include "gui/MainWindow.h"
+#include "gui/NetworkView.h"
+#include "gui/SchedulingWorkbench.h"
 #include "gui/SettingsDialog.h"
 #include "gui/SignalBoxEditorDialog.h"
 #include "gui/NetworkScene.h"
@@ -23,7 +26,9 @@
 #include <QTimer>
 #include <QSettings>
 #include <QComboBox>
+#include <QLabel>
 #include <QListWidget>
+#include <QMenu>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QTemporaryDir>
@@ -488,6 +493,165 @@ int main(int argc, char* argv[]) {
         assert(kRootItem != nullptr && kRootItem->childCount() == 1);
         assert(kRootItem->child(0)->data(0, Qt::UserRole).toString() == QStringLiteral("nr_gui_kf"));
         assert(kRootItem->child(0)->text(3).contains(QStringLiteral("(继承)")));
+    }
+
+    // 10. 线路图真实轨道车次高亮重构 + 明处查看入口与排图工作台往返闭环验证
+    {
+        // 10.1 添加合轨复线区间（D->E 正向与反向单向）及未经过支线，用于验证合轨配对高亮与无关区间淡化
+        makeSt("st_E", "E站", 600.0);
+        makeSt("st_X", "支线站", 150.0);
+        Section secDEf;
+        secDEf.id = "sec_DE_f";
+        secDEf.name = "D-E下行";
+        secDEf.sectionNetId = RailwayNetwork::kDefaultNetId;
+        secDEf.startStationId = "st_D";
+        secDEf.endStationId = "st_E";
+        secDEf.direction = SectionDirection::ForwardOnly;
+        secDEf.baseRunTime = Duration{120};
+        assert(win.bridge()->execute(std::make_unique<CreateSectionCommand>(secDEf, lid, 0.0), false).success);
+
+        Section secDEb;
+        secDEb.id = "sec_DE_b";
+        secDEb.name = "E-D上行";
+        secDEb.sectionNetId = RailwayNetwork::kDefaultNetId;
+        secDEb.startStationId = "st_E";
+        secDEb.endStationId = "st_D";
+        secDEb.direction = SectionDirection::ForwardOnly;
+        secDEb.baseRunTime = Duration{120};
+        assert(win.bridge()->execute(std::make_unique<CreateSectionCommand>(secDEb, lid, 0.0), false).success);
+
+        makeSec("sec_BX", RailwayNetwork::kDefaultNetId, "st_B", "st_X", 0.0);
+
+        // 10.2 选中 tr_smoke 高亮路径：真实轨道高亮、非路径区间淡化、仅始/终精简徽标
+        win.scene()->setHighlightedTrainRoute(std::string("tr_smoke"));
+        QApplication::processEvents();
+        const auto& opts = win.scene()->renderOptions();
+        assert(opts.highlightedRouteSections.count("sec_AB") == 1);
+        assert(opts.highlightedRouteSections.count("sec_CD") == 1);
+        assert(opts.highlightedRouteStations.count("st_A") == 1);
+        assert(opts.highlightedRouteStations.count("st_D") == 1);
+        assert(opts.highlightedRouteStopStations.count("st_A") == 1);
+        assert(opts.highlightedRouteStopStations.count("st_D") == 1);
+        assert(win.scene()->findSectionItem("sec_AB") &&
+               !win.scene()->findSectionItem("sec_AB")->isDimmed() &&
+               win.scene()->findSectionItem("sec_AB")->isHighlighted());
+        assert(win.scene()->findSectionItem("sec_BX") &&
+               win.scene()->findSectionItem("sec_BX")->isDimmed() &&
+               !win.scene()->findSectionItem("sec_BX")->isHighlighted());
+        assert(win.scene()->findStationItem("st_A") &&
+               !win.scene()->findStationItem("st_A")->isDimmed() &&
+               win.scene()->findStationItem("st_A")->isHighlighted());
+        assert(win.scene()->findStationItem("st_X") &&
+               win.scene()->findStationItem("st_X")->isDimmed());
+        assert(!win.scene()->routeOverlay()->isEmpty());
+        assert(win.scene()->routeOverlay()->boundingRect().isValid());
+        // 4 站路径（无折返）仅绘制「始」「终」两枚端点徽标，不含中间站序号黑圈
+        assert(win.scene()->routeOverlay()->badgeCount() == 2);
+        assert(win.scene()->routeOverlay()->badgeLabels().size() == 2 &&
+               win.scene()->routeOverlay()->badgeLabels()[0] == QStringLiteral("始") &&
+               win.scene()->routeOverlay()->badgeLabels()[1] == QStringLiteral("终"));
+
+        // 10.3 验证合轨反向单向区间（含次级图元）高亮：主图元必须通过 mergedMateId_ 同步高亮不淡化
+        Train revDouble;
+        revDouble.id = "tr_de_bwd";
+        revDouble.trainNumber = "K802";
+        revDouble.trainTypeId = "tt_local";
+        revDouble.route.occurrences = {{"occ_e", "st_E"}, {"occ_d", "st_D"}};
+        revDouble.route.sectionIds = {"sec_DE_b"};
+        revDouble.route.directions = {TraversalDirection::StartToEnd};
+        assert(win.bridge()->execute(std::make_unique<CreateTrainCommand>(revDouble), false).success);
+        win.scene()->setHighlightedTrainRoute(std::string("tr_de_bwd"));
+        QApplication::processEvents();
+        auto* itemDEf = win.scene()->findSectionItem("sec_DE_f");
+        auto* itemDEb = win.scene()->findSectionItem("sec_DE_b");
+        assert(itemDEf && itemDEb);
+        auto* primaryDE = itemDEf->isSecondary() ? itemDEb : itemDEf;
+        assert(!primaryDE->isDimmed() && primaryDE->isHighlighted());
+
+        // 10.4 点击画布空白处彻底退出车次高亮并恢复全图
+        emit win.scene()->blankCanvasClicked();
+        QApplication::processEvents();
+        assert(win.scene()->routeOverlay()->isEmpty());
+        assert(win.scene()->renderOptions().highlightedRouteSections.empty());
+        assert(win.scene()->renderOptions().highlightedRouteStations.empty());
+        assert(!win.scene()->findSectionItem("sec_BX")->isDimmed());
+
+        // 10.5 线路图工作台左下角「总览」栏直接可见「车次」按钮并可切换抽屉
+        win.setWorkspaceMode(WorkspaceMode::Network);
+        win.closeSecondaryDrawer();
+        QApplication::processEvents();
+        auto* overviewTrainsBtn = win.findChild<QToolButton*>(QStringLiteral("btnOverviewTrains"));
+        assert(overviewTrainsBtn != nullptr && overviewTrainsBtn->isVisible());
+        assert(overviewTrainsBtn->text() == QStringLiteral("车次"));
+        overviewTrainsBtn->click();
+        QApplication::processEvents();
+        assert(win.secondaryDrawer()->isVisible() &&
+               win.secondaryDrawer()->currentPage() == DrawerPage::Trains &&
+               overviewTrainsBtn->isChecked());
+        overviewTrainsBtn->click();
+        QApplication::processEvents();
+        assert(!win.secondaryDrawer()->isVisible() && !overviewTrainsBtn->isChecked());
+
+        // 10.6 排图工作台链路 -> 在线路图查看路径 -> 顶部浮条 -> 返回排图
+        win.setWorkspaceMode(WorkspaceMode::Scheduling);
+        QApplication::processEvents();
+        assert(win.workspaceMode() == WorkspaceMode::Scheduling);
+        auto* wb = win.schedulingWorkbench();
+        assert(wb != nullptr);
+        auto* routeBar = win.findChild<QFrame*>(QStringLiteral("trainRouteViewBar"));
+        auto* backToSchedBtn = win.findChild<QPushButton*>(QStringLiteral("btnTrainRouteBackToSched"));
+        auto* clearHighlightBtn = win.findChild<QPushButton*>(QStringLiteral("btnTrainRouteClear"));
+        auto* barLabel = win.findChild<QLabel*>(QStringLiteral("lblTrainRouteView"));
+        assert(routeBar && backToSchedBtn && clearHighlightBtn && barLabel);
+        assert(!routeBar->isVisible());
+
+        // 链路 A：排图工作台内 TrainsPage 发射 showOnNetworkMapRequested
+        auto* schedTrainsPage = wb->findChild<TrainsPage*>();
+        assert(schedTrainsPage != nullptr);
+        emit schedTrainsPage->showOnNetworkMapRequested(QStringLiteral("tr_smoke"));
+        QApplication::processEvents();
+        assert(win.workspaceMode() == WorkspaceMode::Network);
+        assert(!win.scene()->routeOverlay()->isEmpty());
+        assert(routeBar->isVisible());
+        assert(backToSchedBtn->isVisible());
+        assert(clearHighlightBtn->isVisible());
+        assert(barLabel->text().contains(QStringLiteral("G901")));
+
+        // 点击「返回排图」：退出高亮并切回排图工作台
+        backToSchedBtn->click();
+        QApplication::processEvents();
+        assert(win.workspaceMode() == WorkspaceMode::Scheduling);
+        assert(win.scene()->routeOverlay()->isEmpty());
+        assert(win.scene()->renderOptions().highlightedRouteSections.empty());
+        assert(!routeBar->isVisible());
+
+        // 链路 B：运行图画布右键信号 -> 弹出菜单 -> 点击「在线路图查看路径」
+        emit wb->diagramCanvas()->trainContextMenuRequested(
+            QStringLiteral("tr_smoke"), wb->diagramCanvas()->mapToGlobal(QPoint(40, 40)));
+        QApplication::processEvents();
+        auto* canvasMenu = wb->findChild<QMenu*>(QStringLiteral("diagramTrainContextMenu"));
+        assert(canvasMenu != nullptr);
+        QAction* viewOnMapAct = nullptr;
+        for (QAction* act : canvasMenu->actions()) {
+            if (act->text() == QStringLiteral("在线路图查看路径")) {
+                viewOnMapAct = act;
+                break;
+            }
+        }
+        assert(viewOnMapAct != nullptr);
+        viewOnMapAct->trigger();
+        canvasMenu->close();
+        QApplication::processEvents();
+        assert(win.workspaceMode() == WorkspaceMode::Network);
+        assert(routeBar->isVisible() && backToSchedBtn->isVisible());
+        assert(!win.scene()->routeOverlay()->isEmpty());
+
+        // 点击「退出高亮」：留在当前线路图工作台并清空高亮与隐藏浮条
+        clearHighlightBtn->click();
+        QApplication::processEvents();
+        assert(win.workspaceMode() == WorkspaceMode::Network);
+        assert(win.scene()->routeOverlay()->isEmpty());
+        assert(!routeBar->isVisible());
     }
 
     std::cout << "Phase34GuiSmokeTest: ALL PASSED\n";

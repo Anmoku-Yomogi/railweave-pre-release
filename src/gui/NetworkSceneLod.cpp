@@ -377,7 +377,6 @@ void NetworkScene::rebuildLineBadges() {
         }
 
         double parallelOffset = 0.0;
-        std::vector<core::Offset2D> cps;
         std::vector<core::Point2D> wps;
         if (auto sclIt = layout->sectionLayouts.find(anchorSec->id);
             sclIt != layout->sectionLayouts.end()) {
@@ -385,7 +384,6 @@ void NetworkScene::rebuildLineBadges() {
             auto visual = metadata.find(anchorSec->id);
             if (visual == metadata.end()) continue;
             parallelOffset = visual->second.mergedCenterOffset;
-            cps = sclIt->second.controlPoints;
             wps = sclIt->second.waypoints;
         }
         const QPointF unitNormRaw = (len > 1e-4) ? QPointF(-dy, dx) : QPointF(0.0, 1.0);
@@ -410,13 +408,6 @@ void NetworkScene::rebuildLineBadges() {
                     nrm = -nrm;
                 }
             }
-        } else if (cps.size() == 1) {
-            const QPointF ctrl = midPt + QPointF(cps[0].x, cps[0].y);
-            midPt = 0.25 * p0 + 0.5 * ctrl + 0.25 * p1;
-        } else if (cps.size() >= 2) {
-            const QPointF c1 = p0 + (p1 - p0) / 3.0 + QPointF(cps[0].x, cps[0].y);
-            const QPointF c2 = p0 + 2.0 * (p1 - p0) / 3.0 + QPointF(cps[1].x, cps[1].y);
-            midPt = 0.125 * p0 + 0.375 * c1 + 0.375 * c2 + 0.125 * p1;
         }
 
         const QColor effCol(

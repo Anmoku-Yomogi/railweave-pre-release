@@ -241,6 +241,13 @@ void TrainsPage::buildUi() {
     auto* contextMenu = new QMenu(tree_);
     contextMenu->setObjectName(QStringLiteral("trainsContextMenu"));
     timetableAction_ = contextMenu->addAction(QStringLiteral("打开详细时刻表编辑器"), this, &TrainsPage::onEditTimetable);
+    showOnNetworkAction_ = contextMenu->addAction(QStringLiteral("在线路图查看路径"), this, [this]() {
+        const core::TrainID tid = selectedTrainId();
+        if (!tid.empty()) {
+            emit showOnNetworkMapRequested(QtSessionBridge::toQString(tid));
+        }
+    });
+    showOnNetworkAction_->setObjectName(QStringLiteral("trainsShowOnNetworkAction"));
     routeAction_ = contextMenu->addAction(QStringLiteral("配置运行路径"), this, &TrainsPage::onEditRoute);
     editAction_ = contextMenu->addAction(QStringLiteral("编辑基本信息"), this, &TrainsPage::onEditTrain);
     contextMenu->addSeparator();
@@ -271,7 +278,8 @@ void TrainsPage::buildUi() {
     hdr->setSectionResizeMode(5, QHeaderView::Stretch);
     hdr->setSectionResizeMode(6, QHeaderView::Interactive);
     hdr->setSectionResizeMode(7, QHeaderView::Interactive);
-    tree_->setColumnWidth(0, 46);
+    tree_->setIndentation(14);
+    tree_->setColumnWidth(0, 4 * tree_->indentation() + 26);
     tree_->setColumnWidth(1, 110);
     tree_->setColumnWidth(2, 96);
     tree_->setColumnWidth(3, 72);
@@ -481,16 +489,13 @@ void TrainsPage::populateTree(const core::ProjectDocument& doc) {
         const QString tidQ = QtSessionBridge::toQString(tr.id);
 
         QString typeName = QtSessionBridge::toQString(tr.trainTypeId);
-        QString diaName;
         if (auto it = doc.trainTypes.find(tr.trainTypeId); it != doc.trainTypes.end()) {
             typeName = QtSessionBridge::toQString(it->second.name);
-            diaName = QtSessionBridge::toQString(it->second.diaName);
         }
         const QColor color(QtSessionBridge::toQString(doc.getEffectiveTrainTypeColor(tr.trainTypeId)));
 
         // Col 0: 色块
         item->setIcon(0, makeColorSwatchIcon(color));
-        item->setText(0, diaName);
         item->setData(0, Qt::UserRole, tidQ);
 
         // Col 1: 车次号 + 状态徽章
@@ -732,7 +737,6 @@ void TrainsPage::populateTree(const core::ProjectDocument& doc) {
         auto* item = new QTreeWidgetItem();
         const QColor c(QtSessionBridge::toQString(doc.getEffectiveTrainTypeColor(tt.id)));
         item->setIcon(0, makeColorSwatchIcon(c));
-        item->setText(0, QtSessionBridge::toQString(tt.diaName));
         item->setText(1, QtSessionBridge::toQString(tt.name));
         item->setData(0, Qt::UserRole + 2,
                       QStringLiteral("type:%1").arg(QtSessionBridge::toQString(tt.id)));
@@ -887,16 +891,19 @@ void TrainsPage::updateButtonStates() {
     const bool hasAnyTrains = bridge_ && std::any_of(
         bridge_->document().trains.begin(), bridge_->document().trains.end(),
         [](const auto& entry) { return !entry.second.isTemplateOnly || isTemplateTrainManualUiEnabled(); });
+    bool trainExists = false;
     bool hasRoute = false;
     if (single && bridge_) {
         const auto& trains = bridge_->document().trains;
         const auto it = trains.find(ids.front());
-        hasRoute = it != trains.end() && it->second.route.occurrences.size() >= 2;
+        trainExists = (it != trains.end());
+        hasRoute = trainExists && it->second.route.occurrences.size() >= 2;
     }
 
     editAction_->setEnabled(single);
     routeAction_->setEnabled(single);
     timetableAction_->setEnabled(hasRoute);
+    if (showOnNetworkAction_) showOnNetworkAction_->setEnabled(trainExists);
     dupAction_->setEnabled(single);
     revDupAction_->setEnabled(hasRoute);
     rangeMgrAction_->setEnabled(bridge_ != nullptr);
@@ -1191,6 +1198,27 @@ void TrainsPage::onEditTrain() {
     dlg.setMinimumWidth(380);
     auto* form = new QFormLayout(&dlg);
 
+    auto* rangeRow = new QHBoxLayout();
+    auto* rangeCombo = new QComboBox(&dlg);
+    rangeCombo->setObjectName(QStringLiteral("trainNumberRangeCombo"));
+    rangeCombo->addItem(QStringLiteral("自定义 / 不限号段"), QString());
+    for (const core::TrainNumberRange* r : app::sortedNumberRangesHierarchical(doc)) {
+        rangeCombo->addItem(
+            QtSessionBridge::toQString(app::formatTrainNumberRangeTreeLabel(doc, *r)),
+            QtSessionBridge::toQString(r->id));
+    }
+    if (const auto matchedRange = doc.findMostSpecificNumberRange(tr.trainNumber)) {
+        const int rIdx = rangeCombo->findData(QtSessionBridge::toQString(*matchedRange));
+        if (rIdx >= 0) {
+            QSignalBlocker blk(rangeCombo);
+            rangeCombo->setCurrentIndex(rIdx);
+        }
+    }
+    auto* allocBtn = new QPushButton(QStringLiteral("自动分配"), &dlg);
+    allocBtn->setEnabled(!rangeCombo->currentData().toString().isEmpty());
+    rangeRow->addWidget(rangeCombo, 1);
+    rangeRow->addWidget(allocBtn);
+
     auto* numberEdit = new QLineEdit(QtSessionBridge::toQString(tr.trainNumber), &dlg);
     auto* nameEdit = new QLineEdit(QtSessionBridge::toQString(tr.trainName), &dlg);
 
@@ -1212,6 +1240,32 @@ void TrainsPage::onEditTrain() {
     if (curTypeIdx >= 0) {
         typeCombo->setCurrentIndex(curTypeIdx);
     }
+
+    auto applyNumberRange = [&](bool warnIfEmpty) {
+        const core::NumberRangeID rangeId =
+            QtSessionBridge::fromQString(rangeCombo->currentData().toString());
+        allocBtn->setEnabled(!rangeId.empty());
+        if (rangeId.empty()) {
+            return;
+        }
+        const auto& curDoc = bridge_->document();
+        const auto allocRes = app::allocateUnusedTrainNumbers(curDoc, rangeId, 1);
+        if (allocRes.success && !allocRes.value.empty()) {
+            numberEdit->setText(QtSessionBridge::toQString(allocRes.value.front()));
+        } else if (warnIfEmpty) {
+            QMessageBox::warning(&dlg, QStringLiteral("号段分配失败"),
+                                 QtSessionBridge::toQString(allocRes.errorMessage));
+        }
+        if (const auto effTypeId = curDoc.getEffectiveNumberRangeTrainTypeId(rangeId)) {
+            const int tIdx = typeCombo->findData(QtSessionBridge::toQString(*effTypeId));
+            if (tIdx >= 0) {
+                typeCombo->setCurrentIndex(tIdx);
+            }
+        }
+    };
+    connect(rangeCombo, qOverload<int>(&QComboBox::currentIndexChanged), &dlg,
+            [&](int) { applyNumberRange(false); });
+    connect(allocBtn, &QPushButton::clicked, &dlg, [&]() { applyNumberRange(true); });
 
     auto* dirCombo = new QComboBox(&dlg);
     dirCombo->setEditable(true);
@@ -1243,6 +1297,7 @@ void TrainsPage::onEditTrain() {
         }
     }
 
+    form->addRow(QStringLiteral("所属号段:"), rangeRow);
     form->addRow(QStringLiteral("车次号 *:"), numberEdit);
     form->addRow(QStringLiteral("列车名称:"), nameEdit);
     form->addRow(QStringLiteral("列车种别:"), typeCombo);

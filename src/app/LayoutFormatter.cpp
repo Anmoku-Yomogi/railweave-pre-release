@@ -579,9 +579,9 @@ std::unique_ptr<EditorCommand> LayoutFormatter::buildResetCurvesCommand(
     for (const auto& secId : sectionIds) {
         if (!seen.insert(secId).second) continue;
         auto it = nl->sectionLayouts.find(secId);
-        if (it == nl->sectionLayouts.end() || it->second.controlPoints.empty()) continue;
+        if (it == nl->sectionLayouts.end() || it->second.waypoints.empty()) continue;
         SectionLayout updated = it->second;
-        updated.controlPoints.clear();
+        updated.waypoints.clear();
         macro->addCommand(std::make_unique<ModifySectionLayoutCommand>(
             layoutId, secId, std::move(updated), "重置区间为直线"));
     }
@@ -924,48 +924,14 @@ std::unique_ptr<EditorCommand> LayoutFormatter::buildAutoLayoutLabelsCommand(
         const Point2D p1{itB->second.pos.x + nrm.x * scl.parallelOffset,
                          itB->second.pos.y + nrm.y * scl.parallelOffset};
 
-        if (!scl.waypoints.empty()) {
-            Point2D prev = p0;
-            for (const auto& wp : scl.waypoints) {
-                const Point2D cur{wp.x + nrm.x * scl.parallelOffset,
-                                  wp.y + nrm.y * scl.parallelOffset};
-                segments.push_back({prev, cur, sec->startStationId, sec->endStationId});
-                prev = cur;
-            }
-            segments.push_back({prev, p1, sec->startStationId, sec->endStationId});
-        } else if (scl.controlPoints.empty()) {
-            segments.push_back(Segment2D{p0, p1, sec->startStationId, sec->endStationId});
-        } else if (scl.controlPoints.size() == 1) {
-            const Point2D ctrl{(p0.x + p1.x) * 0.5 + scl.controlPoints[0].x,
-                               (p0.y + p1.y) * 0.5 + scl.controlPoints[0].y};
-            Point2D prev = p0;
-            constexpr int kSteps = 6;
-            for (int s = 1; s <= kSteps; ++s) {
-                const double t = static_cast<double>(s) / static_cast<double>(kSteps);
-                const double u = 1.0 - t;
-                const Point2D cur{
-                    u * u * p0.x + 2.0 * u * t * ctrl.x + t * t * p1.x,
-                    u * u * p0.y + 2.0 * u * t * ctrl.y + t * t * p1.y};
-                segments.push_back(Segment2D{prev, cur, sec->startStationId, sec->endStationId});
-                prev = cur;
-            }
-        } else {
-            const Point2D c1{p0.x + scl.controlPoints[0].x, p0.y + scl.controlPoints[0].y};
-            const Point2D c2{p1.x + scl.controlPoints[1].x, p1.y + scl.controlPoints[1].y};
-            Point2D prev = p0;
-            constexpr int kSteps = 6;
-            for (int s = 1; s <= kSteps; ++s) {
-                const double t = static_cast<double>(s) / static_cast<double>(kSteps);
-                const double u = 1.0 - t;
-                const Point2D cur{
-                    u * u * u * p0.x + 3.0 * u * u * t * c1.x +
-                        3.0 * u * t * t * c2.x + t * t * t * p1.x,
-                    u * u * u * p0.y + 3.0 * u * u * t * c1.y +
-                        3.0 * u * t * t * c2.y + t * t * t * p1.y};
-                segments.push_back(Segment2D{prev, cur, sec->startStationId, sec->endStationId});
-                prev = cur;
-            }
+        Point2D prev = p0;
+        for (const auto& wp : scl.waypoints) {
+            const Point2D cur{wp.x + nrm.x * scl.parallelOffset,
+                              wp.y + nrm.y * scl.parallelOffset};
+            segments.push_back({prev, cur, sec->startStationId, sec->endStationId});
+            prev = cur;
         }
+        segments.push_back({prev, p1, sec->startStationId, sec->endStationId});
     }
 
     std::vector<LabelNodeInfo*> targets;

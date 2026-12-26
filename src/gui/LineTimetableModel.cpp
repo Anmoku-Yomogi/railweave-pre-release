@@ -87,6 +87,13 @@ void LineTimetableModel::setSource(const core::ProjectDocument& doc, const logic
             continue;
         t.first = recs.front().occurrenceId;
         t.last = recs.back().occurrenceId;
+        bool foundActive = false;
+        for (const auto& rec : recs) {
+            if (rec.stopType == core::StopType::None) continue;
+            if (!foundActive) t.first = rec.occurrenceId;
+            t.last = rec.occurrenceId;
+            foundActive = true;
+        }
         for (auto& r : recs)
             if (r.trackId && ids.count(r.stationId)) {
                 Key key{col.trainId, r.occurrenceId};
@@ -210,7 +217,7 @@ QVariant LineTimetableModel::headerData(int n, Qt::Orientation o, int role) cons
                 if (sp.enterAxisRow < stations().size() && sp.exitAxisRow < stations().size())
                     spans << q(stations()[sp.enterAxisRow].stationName) + " → " +
                                  q(stations()[sp.exitAxisRow].stationName);
-            return QString("%1 %2 %3\n全程 %4 → %5\n号段 %7\n本表 %6\n双击打开完整时刻表")
+            return QString("%1 %2 %3\n全程 %4 → %5\n号段 %7\n本表 %6\n双击编辑车次信息（种别/号段/车次号）")
                 .arg(q(col.trainNumber), q(col.trainTypeDiaName), info.at(col.trainId).name,
                      q(col.originStationName), q(col.destinationStationName), spans.join("、"),
                      info.at(col.trainId).rangeTip);
@@ -256,15 +263,33 @@ QVariant LineTimetableModel::headerData(int n, Qt::Orientation o, int role) cons
     }
     return {};
 }
+void LineTimetableModel::setSchedulePreview(const MultiPreviewMap& overrides) {
+    auto old = std::move(schedulePreview);
+    schedulePreview = overrides;
+    if (!rowCount() || hasDragPreview()) return;
+    for (int c = 0; c < columnCount(); ++c) {
+        const auto& id = column(c).trainId;
+        if (old.count(id) || schedulePreview.count(id))
+            emit dataChanged(index(0, c), index(rowCount() - 1, c),
+                             {Qt::DisplayRole, Seconds, Dot, DragPreview, Qt::ToolTipRole});
+    }
+}
+
+void LineTimetableModel::clearSchedulePreview() {
+    if (hasSchedulePreview()) setSchedulePreview({});
+}
+
 void LineTimetableModel::setDragPreview(const core::TrainID& id, const PreviewMap& overrides) {
     const auto old = previewTrain;
+    const bool togglePlan = preview.empty() != overrides.empty();
     previewTrain = id;
     preview = overrides;
     if (!rowCount()) return;
     for (int c = 0; c < columnCount(); ++c) {
-        if (column(c).trainId == old || column(c).trainId == id)
+        if (column(c).trainId == old || column(c).trainId == id ||
+            (togglePlan && schedulePreview.count(column(c).trainId)))
             emit dataChanged(index(0, c), index(rowCount() - 1, c),
-                             {Qt::DisplayRole, Seconds, Dot, DragPreview});
+                             {Qt::DisplayRole, Seconds, Dot, DragPreview, Qt::ToolTipRole});
     }
 }
 
@@ -327,11 +352,25 @@ QVariant LineTimetableModel::data(const QModelIndex& idx, int role) const {
     bool first = !t.first.empty() && cell.occurrenceId == t.first,
          last = !t.last.empty() && cell.occurrenceId == t.last;
     bool arr = f == Arrival || (f == CombinedStop && last);
-    const auto it = col.trainId == previewTrain ? preview.find(cell.occurrenceId) : preview.end();
-    if (role == DragPreview) return it != preview.end();
-    const bool usePreview = it != preview.end() && (role == Qt::DisplayRole || role == Seconds || role == Dot);
-    const auto& arrival = usePreview ? it->second.arrival : cell.arrival;
-    const auto& departure = usePreview ? it->second.departure : cell.departure;
+    const PreviewMap* cells = nullptr;
+    if (hasDragPreview()) {
+        if (col.trainId == previewTrain) cells = &preview;
+    } else if (auto plan = schedulePreview.find(col.trainId); plan != schedulePreview.end()) {
+        cells = &plan->second;
+    }
+    const DragPreviewCell* candidate = nullptr;
+    if (cells) {
+        auto it = cells->find(cell.occurrenceId);
+        if (it != cells->end()) candidate = &it->second;
+    }
+    if (role == DragPreview) return candidate != nullptr;
+    const bool usePreview = candidate && (role == Qt::DisplayRole || role == Seconds || role == Dot);
+    if (usePreview && !hasDragPreview() && candidate->scheduleStopType) {
+        none = *candidate->scheduleStopType == core::StopType::None;
+        pass = *candidate->scheduleStopType == core::StopType::Pass;
+    }
+    const auto& arrival = usePreview ? candidate->arrival : cell.arrival;
+    const auto& departure = usePreview ? candidate->departure : cell.departure;
     auto value = arr ? arrival : departure;
     if (pass && !value)
         value = arr ? departure : arrival;
@@ -357,10 +396,14 @@ QVariant LineTimetableModel::data(const QModelIndex& idx, int role) const {
     auto b = badges.find({idx.column(), i});
     if (b != badges.end() && stationRowSpan(idx.row()).offset == 0)
         badge = b->second;
-    if (role == Qt::ToolTipRole)
-        return (kind + " " + badge + "\n到达 " + timeText(cell.arrival) + " / 出发 " +
-                timeText(cell.departure) + "\n股道 " + track + "\n" + data(idx, Conflict).toString())
-            .trimmed();
+    if (role == Qt::ToolTipRole) {
+        QString times = "到达 " + timeText(cell.arrival) + " / 出发 " + timeText(cell.departure);
+        if (candidate && !hasDragPreview())
+            times = "原时刻 " + times + "\n预览 到达 " + timeText(candidate->arrival) +
+                    " / 出发 " + timeText(candidate->departure);
+        return (kind + " " + badge + "\n" + times + "\n股道 " + track + "\n" +
+                data(idx, Conflict).toString()).trimmed();
+    }
     if (none) {
         if (!badge.isEmpty())
             return badge;

@@ -39,6 +39,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QGraphicsSceneContextMenuEvent>
 #include <QGraphicsSceneHoverEvent>
 #include <QGraphicsSceneMouseEvent>
 #include <QImage>
@@ -924,7 +925,9 @@ static void testLowZoomCullingAndCaching() {
         sl.sectionId = id;
         sl.visible = true;
         sl.parallelOffset = i % 2 ? 8. : -8.;
-        sl.controlPoints.push_back(Offset2D{0., i % 2 ? 30. : -30.});
+        const auto& p = layout.stationLayouts.at(a).pos;
+        const auto& q = layout.stationLayouts.at(b).pos;
+        sl.waypoints.push_back({(p.x + q.x) / 2, (p.y + q.y) / 2 + (i % 2 ? 30. : -30.)});
         for (const auto* color : {"#0088cc", "#cc3300"}) {
             const auto lid = id + color;
             const auto result = net.addLine(Line{lid, lid, {a, b}, {id}, {}, {}});
@@ -1475,7 +1478,7 @@ static void testCrossSectionParallelAvoidance() {
     item.syncFromModel(doc, layout, {}, corridor, {2, 0}, {0, 300});
     assert(item.shape().contains({1, 100}));
     const std::vector<Point2D> preview{{-20, 100}, {-20, 200}};
-    item.syncFromModel(doc, layout, {}, corridor, {0, 0}, {0, 300}, nullptr, &preview);
+    item.syncFromModel(doc, layout, {}, corridor, {0, 0}, {0, 300}, &preview);
     assert(item.shape().contains({-20, 150}));
 
     doc = ProjectDocument{};
@@ -1555,6 +1558,103 @@ static void testCrossSectionParallelAvoidance() {
     assert(large.sectionRenderMeta.size() == 800);
     for (const auto& [id, meta] : large.sectionRenderMeta)
         assert(!meta.avoidedVisualPoints.empty());
+}
+
+static void testQuickSectionMenusAndNets() {
+    QtSessionBridge bridge;
+    NetworkScene scene(&bridge);
+    const auto& net = bridge.document().railwayNetwork;
+    for (const auto& id : {"A", "B"}) {
+        assert(bridge.execute(std::make_unique<CreateStationCommand>(
+            Station{id, id, "", 3, ""}, bridge.activeLayoutId(),
+            Point2D{id[0] == 'A' ? 0. : 200., 0.}), false).success);
+    }
+    const auto savedType = AppSettings::instance().defaultBranchSectionType();
+    const auto savedLevel = AppSettings::instance().defaultNewStationLevel();
+    bool inspected = false;
+    QTimer::singleShot(0, &scene, [&] {
+        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        assert(menu && menu->actions().size() >= 4);
+        const QStringList titles{"连续新建车站", "从此站引出新车站", "从此站引出信号场"};
+        for (auto* act : menu->actions()) assert(!act->text().contains("引出新车站默认区间类型"));
+        assert(menu->actions()[3]->text().startsWith("新建车站默认等级"));
+        for (int i = 0; i < 3; ++i) {
+            auto* entry = menu->actions()[i];
+            assert(entry->text() == titles[i] && entry->menu());
+            const auto actions = entry->menu()->actions();
+            assert(actions.size() == 4);
+            int j = 0;
+            for (auto t : {QuickSectionType::Bidirectional, QuickSectionType::DoubleTrack,
+                           QuickSectionType::ForwardOnly, QuickSectionType::BackwardOnly}) {
+                auto* a = actions[j++];
+                assert(a->text() == quickSectionTypeLabel(t));
+                assert(a->isCheckable() && a->isChecked() == (t == scene.branchSectionType()));
+            }
+        }
+        inspected = true;
+        menu->actions()[2]->menu()->actions()[1]->trigger();
+        menu->close();
+    });
+    QGraphicsSceneContextMenuEvent menuEvent(QEvent::GraphicsSceneContextMenu);
+    menuEvent.setScenePos(scene.findStationItem("A")->scenePos());
+    menuEvent.setScreenPos(QPoint(100, 100));
+    QApplication::sendEvent(&scene, &menuEvent);
+    assert(inspected && scene.isBranchingSignalBox() && !scene.isBranchingContinuous());
+    assert(scene.branchSectionType() == QuickSectionType::DoubleTrack);
+    AppSettings::instance().setDefaultBranchSectionType(savedType);
+    AppSettings::instance().setDefaultNewStationLevel(savedLevel);
+    scene.setToolMode(EditorTool::QuickSection);
+
+    const auto dbl = QuickSectionType::DoubleTrack;
+    scene.setQuickSectionType(dbl);
+    scene.setQuickSectionNetId(RailwayNetwork::kDefaultNetId);
+    assert(scene.quickCreateSectionBetween("A", "B", false));
+    assert(!scene.quickCreateSectionBetween("A", "B", false));
+    assert(net.getSectionsBetween("A", "B").size() == 2);
+    for (const auto& n : {SectionNet{"single", "单线网", false}, SectionNet{"free", "平行复线网 2"},
+                          SectionNet{"half", "已占用正向"}})
+        assert(bridge.execute(std::make_unique<CreateSectionNetCommand>(n), false).success);
+    scene.setQuickSectionNetId("half");
+    scene.setQuickSectionType(QuickSectionType::ForwardOnly);
+    assert(scene.quickCreateSectionBetween("A", "B", false));
+    scene.setQuickSectionType(dbl);
+    scene.setQuickSectionNetId("single");
+    assert(!scene.quickCreateSectionBetween("A", "B", false));
+    assert(scene.findCompatibleSectionNetsForQuickCreate("A", "B", dbl) ==
+           std::vector<SectionNetID>{"free"});
+    auto acceptConflict = [](bool expectExisting) {
+        auto* dlg = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        assert(dlg && dlg->objectName() == "quickSectionNetConflictDialog");
+        auto* name = dlg->findChild<QLineEdit*>();
+        assert(name && name->text() == "平行复线网 3" && name->isEnabled() != expectExisting);
+        auto* ok = dlg->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok);
+        assert(ok && ok->text() == "确定并立即连线" && ok->isEnabled());
+        if (!expectExisting) {
+            name->setText(" 平行复线网 2 ");
+            assert(!ok->isEnabled());
+            name->setText("平行复线网 3");
+            assert(ok->isEnabled());
+        }
+        ok->click();
+    };
+    QTimer::singleShot(0, &scene, [&] { acceptConflict(true); });
+    assert(scene.quickCreateSectionBetween("A", "B"));
+    assert(scene.quickSectionNetId() == "free" && net.getSectionsInNet("free").size() == 2);
+    assert(scene.findCompatibleSectionNetsForQuickCreate("A", "B", dbl).empty());
+    const auto count = net.sectionNets().size();
+    assert(!scene.createSectionNetAndQuickConnect("A", "B", " ", true));
+    assert(!scene.createSectionNetAndQuickConnect("A", "B", "平行复线网 2", true));
+    assert(!scene.createSectionNetAndQuickConnect("A", "B", "新单线", false));
+    assert(net.sectionNets().size() == count);
+    QTimer::singleShot(0, &scene, [&] { acceptConflict(false); });
+    assert(scene.quickCreateSectionBetween("A", "B"));
+    const auto* created = net.getSectionNet(scene.quickSectionNetId());
+    assert(created && created->isDoubleLine && created->name == "平行复线网 3");
+    assert(net.getSectionsInNet(created->id).size() == 2 && net.sectionNets().size() == count + 1);
+    scene.setQuickSectionType(QuickSectionType::Bidirectional);
+    assert(scene.createSectionNetAndQuickConnect("A", "B", "新单线", false));
+    assert(!net.getSectionNet(scene.quickSectionNetId())->isDoubleLine);
+    assert(net.getSectionsInNet(scene.quickSectionNetId()).size() == 1);
 }
 
 static void testParallelLineSelection() {
@@ -1855,6 +1955,7 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     testStationTrackGeometryAndThroats();
     testStationTrackEditor();
+    testQuickSectionMenusAndNets();
     testParallelLineSelection();
     testCrossingOverpassCasing();
     testSignalBoxSeamlessJunction();
@@ -3960,7 +4061,11 @@ int main(int argc, char* argv[]) {
             assert(nimbyDlg.autoCreateSignalBoxesCheck() != nullptr);
             assert(nimbyDlg.splitMultiTrackCheckBox() != nullptr);
             assert(nimbyDlg.importTrackSectionsCheck()->isChecked());
+            assert(nimbyDlg.includePlannedTracksCheck()->isChecked());
+            nimbyDlg.includePlannedTracksCheck()->setChecked(false);
             assert(!nimbyDlg.includePlannedTracksCheck()->isChecked());
+            nimbyDlg.includePlannedTracksCheck()->setChecked(true);
+            assert(nimbyDlg.includePlannedTracksCheck()->isChecked());
             assert(nimbyDlg.importTrackWaypointsCheck()->isChecked());
             assert(nimbyDlg.autoCreateSignalBoxesCheck()->isChecked());
             assert(nimbyDlg.splitMultiTrackCheckBox()->isChecked());
@@ -3976,6 +4081,8 @@ int main(int argc, char* argv[]) {
             const QString sampleNimby = QStringLiteral(
                 "src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5");
             if (QFileInfo::exists(sampleNimby)) {
+                // 先获取仅已建轨道的基线，再比较纳入规划轨道后的区间数。
+                nimbyDlg.includePlannedTracksCheck()->setChecked(false);
                 QMimeData mime;
                 mime.setUrls({QUrl::fromLocalFile(QFileInfo(sampleNimby).absoluteFilePath())});
                 QDragEnterEvent dragEv(QPoint(20, 20), Qt::CopyAction, &mime, Qt::LeftButton,
@@ -4069,6 +4176,13 @@ int main(int argc, char* argv[]) {
             auto* wpSecItem = su->findSectionItem("wp_fwd");
             assert(wpSecItem != nullptr && !wpSecItem->boundingRect().isEmpty());
 
+            su->resetSectionCurve("wp_fwd");
+            assert(su->cpHandles().empty());
+            assert(bu->activeLayout()->sectionLayouts.at("wp_fwd").waypoints.empty());
+            assert(bu->activeLayout()->sectionLayouts.at("wp_bwd").waypoints.empty());
+            assert(bu->undo().success);
+            assert(su->cpHandles().size() == 1);
+            assert(su->cpHandles().front()->scenePos() == QPointF(260.0, 520.0));
             su->removeSectionWaypoint("wp_fwd", 0);
             QApplication::processEvents();
             assert(bu->activeLayout()->sectionLayouts.at("wp_fwd").waypoints.empty());

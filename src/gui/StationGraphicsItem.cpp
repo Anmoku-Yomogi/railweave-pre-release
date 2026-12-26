@@ -327,6 +327,11 @@ void StationLabelItem::paint(QPainter* painter,
 
     const bool parentSelected = parentStation_ && parentStation_->isSelected();
     const bool parentHovered = parentStation_ && parentStation_->isHoverHighlighted();
+    const bool parentDimmed = parentStation_ && parentStation_->isDimmed() &&
+                              !parentSelected && !parentHovered;
+    if (parentDimmed) {
+        painter->setOpacity(0.30);
+    }
     double contentW = cachedMainTextRect_.width();
     double contentH = cachedMainHeight_;
     if (!subtitle_.isEmpty()) {
@@ -451,7 +456,7 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
             ++corridor.count;
             corridor.nets.insert(s->sectionNetId);
             corridor.maxAbsOffset = std::max(corridor.maxAbsOffset, std::abs(scl.parallelOffset));
-            corridor.straight |= scl.waypoints.empty() && scl.controlPoints.empty();
+            corridor.straight |= scl.waypoints.empty();
             const auto& target = scl.waypoints.empty() ? other->second.pos
                                 : start ? scl.waypoints.front() : scl.waypoints.back();
             QPointF dir(target.x - sl.pos.x, target.y - sl.pos.y);
@@ -490,12 +495,31 @@ void StationGraphicsItem::syncFromModel(const core::ProjectDocument& doc,
     }
 
     highlighted_ = false;
+    dimmed_ = false;
+    routePassed_ = false;
+    routeHighlightColor_.reset();
     if (options.highlightedLineId) {
         auto it = filterCache.stationLines.find(stationId_);
         if (it != filterCache.stationLines.end()) {
             highlighted_ =
                 std::find(it->second.begin(), it->second.end(), *options.highlightedLineId) !=
                 it->second.end();
+        }
+    }
+    if (!options.highlightedRouteStations.empty()) {
+        if (options.highlightedRouteStopStations.count(stationId_) > 0) {
+            highlighted_ = true;
+            routePassed_ = true;
+            dimmed_ = false;
+            if (options.highlightedRouteColor.isValid()) {
+                routeHighlightColor_ = options.highlightedRouteColor;
+            }
+        } else if (options.highlightedRouteStations.count(stationId_) > 0) {
+            routePassed_ = true;
+            dimmed_ = false;
+        } else {
+            highlighted_ = false;
+            dimmed_ = true;
         }
     }
 
@@ -695,7 +719,7 @@ void StationGraphicsItem::paint(QPainter* painter,
     const bool useAdaptive = isAdaptiveZoomActive(adaptiveLod_, z);
     const bool hoverAny = hoverHighlight_ || mouseHovered_;
     const bool important = isSelected() || highlighted_ || hoverAny;
-    if (useAdaptive && !important) {
+    if (useAdaptive && !important && !routePassed_) {
         if (!isPillShape_ && visualTier_ == StationVisualTier::T3_Regular && z < lodConfig_.midMaxZoom - 1e-4) {
             return;
         }
@@ -707,6 +731,9 @@ void StationGraphicsItem::paint(QPainter* painter,
 
     painter->save();
     painter->setRenderHint(QPainter::Antialiasing, true);
+    if (dimmed_ && !isSelected() && !hoverAny) {
+        painter->setOpacity(0.28);
+    }
 
     const double drawR = useAdaptive ? dampedScreenRadius(z) : radius_;
     const double drawScale = useAdaptive ? (1.0 / z) : 1.0;
@@ -762,12 +789,13 @@ void StationGraphicsItem::paint(QPainter* painter,
         painter->drawPolygon(makeDiamond(std::max(2.0, r * 0.45)));
     } else {
         if (important) {
+            QColor routeHalo = routeHighlightColor_.value_or(QColor(245, 158, 11));
+            routeHalo.setAlpha(routeHighlightColor_.has_value() ? 85 : 65);
             QColor halo = isSelected()
                               ? QColor(37, 99, 235, 85)
                               : (hoverHighlight_
                                      ? QColor(16, 185, 129, 70)
-                                     : (mouseHovered_ ? QColor(56, 189, 248, 65)
-                                                      : QColor(245, 158, 11, 65)));
+                                     : (mouseHovered_ ? QColor(56, 189, 248, 65) : routeHalo));
             painter->setPen(Qt::NoPen);
             painter->setBrush(halo);
             const double haloExpand = isSelected() ? 5.6 : 4.2;

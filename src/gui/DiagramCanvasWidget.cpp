@@ -1355,20 +1355,45 @@ struct DiagramCanvasWidget::State {
     bool showMinuteLabels = true;
     bool showConflicts = true;
     bool conflictAnalysis = false;
+    std::vector<logic::DiagramTrainRun> schedulePreview;
     std::vector<logic::GlobalConflict> globalConflicts;
+    using Type = logic::GlobalConflictType;
+    struct Traversal {
+        int64_t start, end;
+        std::size_t from, to;
+        QColor color;
+    };
     struct ProjectedConflict {
         std::size_t index;
-        int64_t start, end;
-        std::size_t fromStation, toStation;
+        Type type;
+        std::optional<Traversal> a, b;
     };
     struct ConflictHit {
         std::size_t index;
-        QLineF line;
+        Type type;
+        QLineF a, b;
+        QColor colorA, colorB;
+        QPainterPath area, badge;
+        QPointF center;
+        bool selected;
+
+        double distance(QPointF pos) const {
+            if (area.contains(pos) || badge.contains(pos)) return 0;
+            double d = distancePointToSegment(pos, a.p1(), a.p2());
+            if (!b.isNull()) d = std::min(d, distancePointToSegment(pos, b.p1(), b.p2()));
+            if (type == Type::HeadwayViolation && !b.isNull())
+                d = std::min({d, distancePointToSegment(pos, a.p1(), b.p1()),
+                              distancePointToSegment(pos, a.p2(), b.p2())});
+            return d;
+        }
     };
     std::vector<ProjectedConflict> projectedConflicts;
+    std::unordered_set<core::TrainID> conflictTrains;
+    std::unordered_map<core::TrainID, QString> trainNumbers;
+    std::string selectedConflict, previewConflict;
+    mutable std::optional<Geometry> conflictView;
     mutable std::vector<ConflictHit> conflictHits;
-    double savedZoomY = 1.0;
-    double savedPanY = 0.0;
+    std::vector<ConflictHitCandidate> popupConflicts;
     bool showSignalBoxes = true;
     bool showExternalLabels = true;
     bool pendingPopupCtrlCompare = false;
@@ -1658,7 +1683,7 @@ struct DiagramCanvasWidget::State {
         lineLayer = {};
         hoveredNode.reset();
         hitSegments.clear();
-        conflictHits.clear();
+        conflictView.reset();
         netBadges.clear();
         numberHits.clear();
     }
@@ -1870,19 +1895,44 @@ struct DiagramCanvasWidget::State {
     // A train can visit a station more than once and parallel tracks can share
     // the same display rows. Index by train and route occurrence, then verify
     // the physical section (or platform station) before caching geometry.
-    void projectConflicts() {
+    void rebuildConflictProjection() {
         projectedConflicts.clear();
-        conflictHits.clear();
-        if (!conflictAnalysis || globalConflicts.empty()) return;
+        conflictView.reset();
+        conflictTrains.clear();
+        trainNumbers.clear();
+        std::unordered_map<core::TrainID, QColor> colors;
+        for (const auto& run : data.trainRuns) {
+            colors[run.trainId] = QColor(QtSessionBridge::toQString(run.colorHex));
+            trainNumbers[run.trainId] = QtSessionBridge::toQString(run.trainNumber);
+        }
+        if (!conflictAnalysis) {
+            for (std::size_t i = 0; i < data.conflicts.size(); ++i) {
+                const auto& c = data.conflicts[i];
+                const auto row = c.hopIndex;
+                if (row >= data.stationRows.size()) continue;
+                if (c.isStationConflict) {
+                    projectedConflicts.push_back({i, Type::PlatformOverlap,
+                        Traversal{c.startSeconds, c.endSeconds, row, row, {}}, {}});
+                } else if (row + 1 < data.stationRows.size()) {
+                    auto leg = [&](const auto& id, int64_t start, int64_t end, bool reverse) {
+                        return Traversal{start, end, row + reverse, row + !reverse, colors[id]};
+                    };
+                    projectedConflicts.push_back({i, c.type,
+                        leg(c.trainA, c.trainAEnterSeconds, c.trainALeaveSeconds, c.trainAReverse),
+                        leg(c.trainB, c.trainBEnterSeconds, c.trainBLeaveSeconds, c.trainBReverse)});
+                }
+            }
+            return;
+        }
         using Occurrences = std::unordered_map<core::OccurrenceID, std::vector<std::size_t>>;
         std::unordered_map<core::TrainID, Occurrences> byTrain;
         for (std::size_t i = 0; i < globalConflicts.size(); ++i) {
             const auto& c = globalConflicts[i];
+            projectedConflicts.push_back({i, c.type, {}, {}});
             if (c.conflictKey.empty() || c.endSeconds < c.startSeconds) continue;
             if (!c.occA.empty()) byTrain[c.trainA][c.occA].push_back(i);
             if (!c.occB.empty()) byTrain[c.trainB][c.occB].push_back(i);
         }
-        std::vector<bool> platformDrawn(globalConflicts.size(), false);
         for (const auto& run : data.trainRuns) {
             const auto train = byTrain.find(run.trainId);
             if (train == byTrain.end()) continue;
@@ -1894,76 +1944,232 @@ struct DiagramCanvasWidget::State {
                     if (occ == train->second.end() || pt.stationIndex >= data.stationRows.size()) continue;
                     for (const auto i : occ->second) {
                         const auto& c = globalConflicts[i];
-                        if (c.type == logic::GlobalConflictType::PlatformOverlap) {
-                            if (platformDrawn[i] || pt.stopType != core::StopType::Stop ||
-                                c.stationId.empty() || data.stationRows[pt.stationIndex].stationId != c.stationId)
-                                continue;
-                            projectedConflicts.push_back({i, c.startSeconds, c.endSeconds,
-                                                          pt.stationIndex, pt.stationIndex});
-                            platformDrawn[i] = true;
+                        auto& item = projectedConflicts[i];
+                        auto& side = run.trainId == c.trainA && pt.occurrenceId == c.occA ? item.a : item.b;
+                        if (side) continue;
+                        if (c.type == Type::PlatformOverlap) {
+                            if (pt.stopType == core::StopType::Stop && !c.stationId.empty() &&
+                                data.stationRows[pt.stationIndex].stationId == c.stationId)
+                                side = Traversal{c.startSeconds, c.endSeconds, pt.stationIndex, pt.stationIndex, {}};
                         } else if (j + 1 < points.size() && !c.sectionId.empty()) {
                             const auto& next = points[j + 1];
                             if (next.stationIndex >= data.stationRows.size() || next.incomingSectionId != c.sectionId) continue;
-                            // The headway check can concern either the entry or exit.
-                            // Highlight this traversal only, never the adjacent hops.
-                            projectedConflicts.push_back({i, pt.timeSeconds, next.timeSeconds,
-                                                          pt.stationIndex, next.stationIndex});
+                            side = Traversal{pt.timeSeconds, next.timeSeconds, pt.stationIndex,
+                                             next.stationIndex, colors.at(run.trainId)};
                         }
                     }
                 }
             }
         }
+        projectedConflicts.erase(std::remove_if(projectedConflicts.begin(), projectedConflicts.end(),
+            [](const auto& item) { return !item.a && !item.b; }), projectedConflicts.end());
+        for (const auto& item : projectedConflicts) {
+            const auto& c = globalConflicts[item.index];
+            conflictTrains.insert(c.trainA);
+            conflictTrains.insert(c.trainB);
+        }
     }
 
-    const logic::GlobalConflict* hitTestConflict(const QPointF& pos) const {
-        const logic::GlobalConflict* best = nullptr;
-        double distance = kHitThresholdPx;
-        for (const auto& hit : conflictHits) {
-            if (!QRectF(hit.line.p1(), hit.line.p2()).normalized()
-                    .adjusted(-distance, -distance, distance, distance).contains(pos)) continue;
-            const double d = distancePointToSegment(pos, hit.line.p1(), hit.line.p2());
-            if (d <= distance) {
-                best = &globalConflicts[hit.index];
-                distance = d;
+    static QColor conflictColor(Type type) {
+        switch (type) {
+        case Type::HeadwayViolation: return QColor("#EA580C");
+        case Type::IllegalOvertake: return QColor("#C026D3");
+        case Type::PlatformOverlap: return QColor("#7C3AED");
+        default: return QColor("#DC2626");
+        }
+    }
+
+    const std::string& activeConflict() const {
+        return previewConflict.empty() ? selectedConflict : previewConflict;
+    }
+
+    std::vector<ConflictHit> makeConflictHits(const Geometry& view) const {
+        std::vector<ConflictHit> hits;
+        if (data.stationRows.size() < 2) return hits;
+        const QRectF plot(view.plot);
+        auto line = [&](const Traversal& t) {
+            return QLineF(timeToX(t.start, view.plot, view.zx, view.x), stationY(t.from, view.plot, view.zy, view.y),
+                          timeToX(t.end, view.plot, view.zx, view.x), stationY(t.to, view.plot, view.zy, view.y));
+        };
+        for (const auto& item : projectedConflicts) {
+            ConflictHit hit{};
+            hit.index = item.index;
+            hit.type = item.type;
+            hit.selected = conflictAnalysis && globalConflicts[item.index].conflictKey == activeConflict();
+            const auto& first = item.a ? *item.a : *item.b;
+            hit.a = line(first);
+            hit.colorA = first.color;
+            const auto& a = hit.a;
+            const auto& b = hit.b;
+            if (item.type == Type::PlatformOverlap) {
+                const double height = hit.selected ? 13 : 10;
+                const double width = std::max(8.0, a.length());
+                QRectF box(0, 0, width, height);
+                box.moveCenter(a.center());
+                hit.area.addRoundedRect(box, height / 2, height / 2);
+                hit.a = QLineF(box.left(), box.center().y(), box.right(), box.center().y());
+            } else if (item.a && item.b) {
+                hit.b = line(*item.b);
+                hit.colorB = item.b->color;
+                const bool headOn = item.type == Type::SingleTrackHeadOn;
+                if (item.type == Type::HeadwayViolation) {
+                    hit.area.addPolygon(QPolygonF{a.p1(), a.p2(), b.p2(), b.p1()});
+                    hit.area.closeSubpath();
+                } else {
+                    auto& x = hit.center;
+                    const bool crosses = a.intersects(b, &x) == QLineF::BoundedIntersection;
+                    if (!crosses) {
+                        const double left = std::max(a.x1(), b.x1()), right = std::min(a.x2(), b.x2());
+                        x = QPointF((left + right) / 2, a.center().y());
+                        if (headOn) hit.area.addRect(QRectF(left, a.y1(), right-left, a.dy()).normalized());
+                    }
+                    if (crosses || !headOn) {
+                        hit.area.addPolygon(QPolygonF{a.p1(), x, headOn ? b.p2() : b.p1()});
+                        hit.area.closeSubpath();
+                        hit.area.addPolygon(QPolygonF{a.p2(), x, headOn ? b.p1() : b.p2()});
+                        hit.area.closeSubpath();
+                    }
+                    if (plot.contains(x)) {
+                        const double r = (hit.selected ? 10.0 : 8.0) + (headOn ? 0 : 0.5);
+                        if (headOn) hit.badge.addEllipse(x, r, r);
+                        else {
+                            hit.badge.addPolygon(QPolygonF{x-QPointF(0,r), x+QPointF(r,0),
+                                                          x+QPointF(0,r), x-QPointF(r,0)});
+                            hit.badge.closeSubpath();
+                        }
+                    }
+                }
+            }
+            if (hit.badge.isEmpty() && !hit.area.intersects(plot) &&
+                visiblePart(a.p1(), a.p2(), plot).isNull() &&
+                (b.isNull() || visiblePart(b.p1(), b.p2(), plot).isNull())) continue;
+            hits.push_back(std::move(hit));
+        }
+        return hits;
+    }
+
+    const std::vector<ConflictHit>& screenConflicts(const QRect& plot) const {
+        Geometry view{dataGeneration, alignmentVersion, plot, zoomX, zoomY, panX, panY,
+                      timeStartSec, timeEndSec, useAlignedY()};
+        if (!conflictView || !conflictView->sameScale(view) || conflictView->x != panX || conflictView->y != panY) {
+            conflictHits = makeConflictHits(view);
+            conflictView = view;
+        }
+        return conflictHits;
+    }
+
+    void drawConflicts(QPainter& p, const Geometry& view, bool forExport) const {
+        const auto exported = forExport ? makeConflictHits(view) : std::vector<ConflictHit>{};
+        const auto& hits = forExport ? exported : screenConflicts(view.plot);
+        p.save();
+        p.setClipRect(view.plot);
+        for (bool selected : {false, true}) {
+            for (const auto& hit : hits) {
+                if (hit.selected != selected) continue;
+                const bool dim = conflictAnalysis && !activeConflict().empty() && !selected;
+                const bool headway = hit.type == Type::HeadwayViolation;
+                const bool headOn = hit.type == Type::SingleTrackHeadOn;
+                const bool platform = hit.type == Type::PlatformOverlap;
+                const auto color = conflictColor(hit.type);
+                const auto& a = hit.a;
+                const auto& b = hit.b;
+                p.setOpacity(dim ? 0.38 : 1.0);
+                QColor fill = headway ? QColor(245,158,11) : color;
+                fill.setAlpha(platform ? (selected ? 150 : 92) : selected ? 96 : headway ? 52 : 32);
+                p.fillPath(hit.area, fill);
+                if (platform) {
+                    p.setPen(QPen(color, selected ? 2.5 : 1.6));
+                    p.setBrush(Qt::NoBrush);
+                    p.drawPath(hit.area);
+                    const QPointF tick(0, selected ? 8.5 : 7);
+                    for (const auto& pt : {a.p1(), a.p2()}) p.drawLine(pt-tick, pt+tick);
+                    continue;
+                }
+                if (headway && !b.isNull()) {
+                    p.setPen(QPen(color, selected ? 2.8 : 1.8, Qt::DashLine));
+                    p.drawLine(a.p1(), b.p1());
+                    p.drawLine(a.p2(), b.p2());
+                } else {
+                    QColor glow = color;
+                    glow.setAlpha(selected ? 142 : 92);
+                    const double width = (headOn ? 6.5 : 6.0) + (selected ? 2.5 : 0);
+                    p.setPen(QPen(glow, width, Qt::SolidLine, Qt::RoundCap));
+                    p.drawLine(a);
+                    if (!b.isNull()) p.drawLine(b);
+                }
+                auto stroke = [&](const QLineF& line, QColor native) {
+                    p.setPen(QPen(native, selected ? 3.2 : 2.0, Qt::SolidLine, Qt::RoundCap));
+                    p.drawLine(line);
+                };
+                stroke(a, hit.colorA);
+                if (!b.isNull()) stroke(b, hit.colorB);
+            }
+            // Keep badges above the other strokes in this selection layer.
+            for (const auto& hit : hits) {
+                if (hit.selected != selected || hit.badge.isEmpty()) continue;
+                p.setOpacity(conflictAnalysis && !selected && !activeConflict().empty() ? 0.38 : 1);
+                p.setBrush(conflictColor(hit.type));
+                p.setPen(QPen(Qt::white, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                p.drawPath(hit.badge);
+                const auto& x = hit.center;
+                if (hit.type == Type::SingleTrackHeadOn) {
+                    for (double y : {-3.0, 3.0}) p.drawLine(x-QPointF(3,y), x+QPointF(3,y));
+                } else {
+                    for (double dx : {-3.5, 0.5})
+                        p.drawPolyline(QPolygonF{x+QPointF(dx,-2.6), x+QPointF(dx+2.6,0), x+QPointF(dx,2.6)});
+                }
             }
         }
-        return best;
+        p.restore();
     }
 
-    void drawConflictAnalysis(QPainter& p, const QRect& plot, double zx, double zy,
-                              double px, double py, bool forExport) const {
+    template <typename Emit>
+    static void emitOffAxisCap(const QPointF& anchor, bool isExit, const QColor& color,
+                               double width, const QRectF& clip, Emit&& emitStroke) {
+        constexpr double halfW = 9.0;
+        const QLineF full(anchor.x() - halfW, anchor.y(), anchor.x() + halfW, anchor.y());
+        if (!segmentIntersectsRect(full.p1(), full.p2(), clip)) return;
+        const QPen capPen(color, width + 0.2, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin);
+        if (!isExit) {
+            emitStroke(full, capPen);
+            return;
+        }
+        for (const auto& [l, r] : {std::pair{-9.0, -5.0}, std::pair{-2.0, 2.0}, std::pair{5.0, 9.0}}) {
+            emitStroke(QLineF(anchor.x() + l, anchor.y(), anchor.x() + r, anchor.y()), capPen);
+        }
+    }
+
+    void drawAnalysisRuns(QPainter& p, const QRect& plot, double zx, double zy,
+                              double px, double py) const {
         auto screen = [&](int64_t seconds, std::size_t station) {
             return QPointF(timeToX(seconds, plot, zx, px), stationY(station, plot, zy, py));
         };
+        const QRectF clip = QRectF(plot).adjusted(-10, -4, 10, 4);
         p.save();
-        p.setClipRect(plot);
+        p.setClipRect(plot.adjusted(0, -4, 0, 4));
         p.setBrush(Qt::NoBrush);
-        p.setPen(QPen(QColor(QStringLiteral("#CBD5E1")), 1.1));
         for (const auto& run : data.trainRuns) {
+            const bool involved = conflictTrains.count(run.trainId);
+            const QColor runColor = involved ? QColor(QtSessionBridge::toQString(run.colorHex)) : QColor("#CBD5E1");
+            const double runWidth = involved ? 1.8 : 1.1;
+            p.setPen(QPen(runColor, runWidth));
             for (const auto& seg : run.segments) {
                 if (seg.points.size() < 2) continue;
                 QPainterPath path;
                 const auto& first = seg.points.front();
-                path.moveTo(screen(first.timeSeconds, first.stationIndex));
-                for (std::size_t i = 1; i < seg.points.size(); ++i)
-                    path.lineTo(screen(seg.points[i].timeSeconds, seg.points[i].stationIndex));
+                const QPointF firstPt = screen(first.timeSeconds, first.stationIndex);
+                path.moveTo(firstPt);
+                QPointF lastPt = firstPt;
+                for (std::size_t i = 1; i < seg.points.size(); ++i) {
+                    lastPt = screen(seg.points[i].timeSeconds, seg.points[i].stationIndex);
+                    path.lineTo(lastPt);
+                }
                 p.drawPath(path);
+                auto drawCap = [&](const QLineF& l, const QPen& pen) { p.setPen(pen); p.drawLine(l); };
+                if (seg.startsOutsideAxis) emitOffAxisCap(firstPt, false, runColor, runWidth, clip, drawCap);
+                if (seg.endsOutsideAxis) emitOffAxisCap(lastPt, true, runColor, runWidth, clip, drawCap);
+                p.setPen(QPen(runColor, runWidth));
             }
-        }
-        p.setPen(QPen(QColor(QStringLiteral("#DC2626")), 4.5, Qt::SolidLine, Qt::RoundCap));
-        for (const auto& c : projectedConflicts) {
-            QPointF a = screen(c.start, c.fromStation);
-            QPointF b = screen(c.end, c.toStation);
-            if (globalConflicts[c.index].type == logic::GlobalConflictType::PlatformOverlap &&
-                b.x() - a.x() < 6.0) {
-                const double mid = (a.x() + b.x()) * 0.5;
-                a.setX(mid - 3.0);
-                b.setX(mid + 3.0);
-            }
-            const auto visible = visiblePart(a, b, QRectF(plot));
-            if (visible.isNull()) continue;
-            p.drawLine(visible);
-            if (!forExport) conflictHits.push_back({c.index, visible});
         }
         p.restore();
     }
@@ -2014,17 +2220,23 @@ struct DiagramCanvasWidget::State {
                 const QPen dwellPen(color, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
                 for (const auto& seg : run.segments) {
                     if (!limits.segments[&seg - run.segments.data()].overlaps(window)) continue;
-                    QPointF prev;
+                    QPointF firstPt, prev;
                     for (std::size_t k = 0; k < seg.points.size(); ++k) {
                         const auto& pt = seg.points[k];
                         const QPointF next(timeToX(pt.timeSeconds, plot, zx, x),
                                            stationY(pt.stationIndex, plot, zy, y));
+                        if (k == 0) firstPt = next;
                         if (k && segmentIntersectsRect(prev, next, visible)) {
                             const auto& a = seg.points[k - 1];
                             const bool dwell = a.stationIndex == pt.stationIndex && a.timeSeconds != pt.timeSeconds;
                             strokes.push_back({QLineF(prev, next), dwell ? dwellPen : pen});
                         }
                         prev = next;
+                    }
+                    if (seg.points.size() >= 2) {
+                        auto pushCap = [&](const QLineF& l, const QPen& p) { strokes.push_back({l, p}); };
+                        if (seg.startsOutsideAxis) emitOffAxisCap(firstPt, false, color, 1.8, visible, pushCap);
+                        if (seg.endsOutsideAxis) emitOffAxisCap(prev, true, color, 1.8, visible, pushCap);
                     }
                 }
             }
@@ -2066,6 +2278,79 @@ struct DiagramCanvasWidget::State {
         }
         painter.drawImage(QPointF(bounds.topLeft()) + QPointF(layer.x - x, layer.y - y), layer.image);
         return true;
+    }
+
+    // 纯屏幕叠加，不向运行线、车次标签或冲突命中缓存插入任何图元。
+    void drawSchedulePreview(QPainter& p, const Geometry& view) const {
+        p.save();
+        p.setRenderHint(QPainter::Antialiasing);
+        const QRectF plot(view.plot);
+        p.setClipRect(plot, Qt::IntersectClip);
+        QFont font = p.font();
+        font.setPointSizeF(8);
+        p.setFont(font);
+        for (const auto& run : schedulePreview) {
+            QColor color(QtSessionBridge::toQString(run.colorHex));
+            if (!color.isValid()) color = QColor("#2563EB");
+            QPen dash(color, 2.4, Qt::CustomDashLine, Qt::RoundCap, Qt::RoundJoin);
+            dash.setDashPattern({7.0, 4.5});
+            std::optional<QPointF> anchor;
+            for (const auto& segment : run.segments) {
+                if (segment.points.size() < 2) continue;
+                QPolygonF points;
+                for (const auto& pt : segment.points) {
+                    if (pt.stationIndex >= data.stationRows.size()) break;
+                    points.append(QPointF(timeToX(pt.timeSeconds, view.plot, view.zx, view.x),
+                                          stationY(pt.stationIndex, view.plot, view.zy, view.y)));
+                }
+                if (std::size_t(points.size()) != segment.points.size() ||
+                    !points.boundingRect().adjusted(-5, -5, 5, 5).intersects(plot)) continue;
+                p.setPen(QPen(QColor(255, 255, 255, 190), 4.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                p.drawPolyline(points);
+                p.setPen(dash);
+                p.drawPolyline(points);
+                p.setPen(QPen(color, 1.6));
+                p.setBrush(Qt::white);
+                for (qsizetype i = 0; i < points.size(); ++i) {
+                    if (!anchor && plot.contains(points[i])) anchor = points[i];
+                    if (segment.points[i].stopType == core::StopType::Stop)
+                        p.drawEllipse(points[i], 3.0, 3.0);
+                }
+                if (!anchor) {
+                    for (qsizetype i = 1; i < points.size() && !anchor; ++i) {
+                        const QLineF hop(points[i - 1], points[i]);
+                        QPointF hit;
+                        for (const auto& edge : {QLineF(plot.topLeft(), plot.bottomLeft()),
+                                                QLineF(plot.topLeft(), plot.topRight()),
+                                                QLineF(plot.topRight(), plot.bottomRight()),
+                                                QLineF(plot.bottomLeft(), plot.bottomRight())})
+                            if (hop.intersects(edge, &hit) == QLineF::BoundedIntersection) {
+                                anchor = hit;
+                                break;
+                            }
+                    }
+                }
+                auto cap = [&](const QLineF& line, const QPen& pen) {
+                    p.setPen(pen);
+                    p.drawLine(line);
+                };
+                if (segment.startsOutsideAxis) emitOffAxisCap(points.front(), false, color, 2, plot, cap);
+                if (segment.endsOutsideAxis) emitOffAxisCap(points.back(), true, color, 2, plot, cap);
+            }
+            if (!anchor) continue;
+            const QString text = QStringLiteral("预览 %1").arg(QtSessionBridge::toQString(run.trainNumber));
+            QRectF box = QFontMetricsF(font).boundingRect(text).adjusted(-5, -2, 5, 2);
+            box.moveTopLeft(*anchor + QPointF(6, -box.height() - 4));
+            if (box.top() < plot.top()) box.moveTop(anchor->y() + 4);
+            if (box.right() > plot.right()) box.moveRight(plot.right() - 1);
+            if (box.bottom() > plot.bottom()) box.moveBottom(plot.bottom() - 1);
+            p.setPen(QPen(color, 1));
+            p.setBrush(QColor(255, 255, 255, 235));
+            p.drawRoundedRect(box, 3, 3);
+            p.setPen(QColor("#1E293B"));
+            p.drawText(box, Qt::AlignCenter, text);
+        }
+        p.restore();
     }
 
     void drawTrainRun(QPainter& p,
@@ -2205,6 +2490,14 @@ struct DiagramCanvasWidget::State {
                         exit = line.p2();
                     }
                 }
+            }
+            if (!strokesCached && screenPts.size() >= 2) {
+                const QRectF capClip = plotRectF.adjusted(-10, -4, 10, 4);
+                auto drawCap = [&](const QLineF& l, const QPen& pen) { p.setPen(pen); p.drawLine(l); };
+                if (seg.startsOutsideAxis)
+                    emitOffAxisCap(screenPts.front(), false, lineColor, coreWidth, capClip, drawCap);
+                if (seg.endsOutsideAxis)
+                    emitOffAxisCap(screenPts.back(), true, lineColor, coreWidth, capClip, drawCap);
             }
 
             // 3. Stop / Pass station markers & minute labels
@@ -2439,10 +2732,17 @@ struct DiagramCanvasWidget::State {
                     labels.pending.push_back(std::move(label));
                     continue;
                 }
-                const auto box = old->box.translated(shift);
                 const auto anchor = old->useExit ? number.exit : number.entry;
-                if (bounds.contains(box) && std::abs(box.center().x() - anchor.x()) <= w + 12 &&
-                    std::abs(box.center().y() - anchor.y()) <= 4 * h + 24 && !box.contains(anchor))
+                const QPointF anchorDelta = anchor - old->anchor;
+                const bool pureShift =
+                    std::abs(anchorDelta.x() - shift.x()) <= 1.0 &&
+                    std::abs(anchorDelta.y() - shift.y()) <= 1.0;
+                const auto box = pureShift ? old->box.translated(shift)
+                                           : old->box.translated(anchorDelta);
+                const double maxDx = pureShift ? (w + 12.0) : std::max(24.0, 0.5 * w);
+                const double maxDy = pureShift ? (4.0 * h + 24.0) : (2.0 * h + 16.0);
+                if (bounds.contains(box) && std::abs(box.center().x() - anchor.x()) <= maxDx &&
+                    std::abs(box.center().y() - anchor.y()) <= maxDy && !box.contains(anchor))
                     label.candidates.push_back({box, anchor, old->row, old->useExit, true});
             }
             const auto& fan = number.fan;
@@ -2558,12 +2858,19 @@ struct DiagramCanvasWidget::State {
                     ++stats.reusedLabels;
                     continue;
                 }
-                const auto box = old->box.translated(shiftX, 0);
                 const auto anchor = old->useExit ? number.exit : number.entry;
+                const double anchorDeltaX = anchor.x() - old->anchor.x();
+                const bool pureHorizShift =
+                    std::abs(anchorDeltaX - shiftX) <= 1.0 &&
+                    std::abs(anchor.y() - old->anchor.y()) <= 1.0;
+                const QRectF box = pureHorizShift ? old->box.translated(shiftX, 0.0)
+                                                  : old->box.translated(anchorDeltaX, 0.0);
+                const double maxReuseDx = pureHorizShift ? std::max(185.0, 2.6 * width)
+                                                         : std::max(24.0, 0.45 * width);
                 const double edge = old->lower ? bottom.top() : top.bottom();
                 if (old->row >= 0 && old->row < rows && std::abs(anchor.y() - edge) <= maxLead &&
                     box.left() >= bandLeft && box.right() <= bandRight &&
-                    std::abs(box.center().x() - anchor.x()) <= std::max(185.0, 2.6 * width) &&
+                    std::abs(box.center().x() - anchor.x()) <= maxReuseDx &&
                     !obstacles.collidesWithBox(box.adjusted(-kBandBoxGapX, -1, kBandBoxGapX, 1)) &&
                     !obstacles.collidesWithLeader(box, kLeaderBoxMargin)) {
                     if (auto leader = findBestBandLeader(anchor, box, old->row, old->lower, edge,
@@ -2765,20 +3072,6 @@ struct DiagramCanvasWidget::State {
         }
     }
 
-    QRectF conflictBox(const logic::DiagramConflict& c, const QRect& plot, double zx, double zy,
-                       double px, double py) const {
-        if (c.hopIndex >= data.stationRows.size()) return {};
-        const double x1 = timeToX(c.startSeconds, plot, zx, px);
-        const double x2 = timeToX(c.endSeconds, plot, zx, px);
-        const double width = std::max(4.0, std::abs(x2 - x1));
-        const double left = (x1 + x2 - width) * 0.5;
-        const double y = stationY(c.hopIndex, plot, zy, py);
-        if (c.isStationConflict) return {left, y - 6.0, width, 12.0};
-        if (c.hopIndex + 1 >= data.stationRows.size()) return {};
-        const double end = stationY(c.hopIndex + 1, plot, zy, py);
-        return {left, std::min(y, end), width, std::max(4.0, std::abs(end - y))};
-    }
-
     void paintTo(QPainter& p,
                  const QRect& targetRect,
                  double overrideZoomX,
@@ -2802,7 +3095,6 @@ struct DiagramCanvasWidget::State {
         p.fillRect(targetRect, QColor(QStringLiteral("#FFFFFF")));
 
         if (!forExport) {
-            conflictHits.clear();
             numberHits.clear();
             netBadges.clear();
         }
@@ -2951,16 +3243,6 @@ struct DiagramCanvasWidget::State {
             }
         }
 
-        // 4. Conflicts overlay
-        if (!conflictAnalysis && showConflicts) {
-            for (const auto& conflict : data.conflicts) {
-                const auto box = conflictBox(conflict, plotRect, useZoomX, useZoomY, usePanX, usePanY);
-                if (!box.intersects(QRectF(plotRect))) continue;
-                p.setPen(QPen(conflict.isStationConflict ? QColor("#A21CAF") : QColor("#DC2626"), 1.2));
-                p.setBrush(conflict.isStationConflict ? QColor(217, 70, 239, 72) : QColor(239, 68, 68, 45));
-                p.drawRect(box);
-            }
-        }
         p.restore();  // restore strict plotRect clip
 
         // 5. Train polylines
@@ -2983,7 +3265,7 @@ struct DiagramCanvasWidget::State {
         std::vector<const logic::DiagramTrainRun*> hoveredRuns;
         std::vector<const logic::DiagramTrainRun*> selectedRuns, previewRuns;
         if (conflictAnalysis) {
-            drawConflictAnalysis(p, plotRect, useZoomX, useZoomY, usePanX, usePanY, forExport);
+            drawAnalysisRuns(p, plotRect, useZoomX, useZoomY, usePanX, usePanY);
         } else {
             normalRuns.reserve(data.trainRuns.size());
             for (const auto& run : data.trainRuns) {
@@ -3038,6 +3320,7 @@ struct DiagramCanvasWidget::State {
         for (const auto* run : previewRuns) {
             drawTrainRun(p, *run, plotRect, useZoomX, useZoomY, usePanX, usePanY, forExport, detailed, window, labels);
         }
+        if (conflictAnalysis || showConflicts) drawConflicts(p, view, forExport);
         const int band = numberBandHeight(targetRect.height(), forExport);
         if (!forExport) {
             phase.start();
@@ -3084,8 +3367,13 @@ struct DiagramCanvasWidget::State {
             if (forExport) return;
             numberHits.push_back({box, {label.trainId, label.text, anchor, anchor}});
             const auto it = old.placed.find(label.segment);
-            if (reuse && it != old.placed.end() && !it->second.inBand &&
-                it->second.box.translated(shift) == box) ++stats.reusedLabels;
+            if (reuse && it != old.placed.end() && !it->second.inBand) {
+                const QPointF anchorDelta = anchor - it->second.anchor;
+                if (it->second.box.translated(shift) == box ||
+                    it->second.box.translated(anchorDelta) == box) {
+                    ++stats.reusedLabels;
+                }
+            }
             int tier = label.exact ? label.exact->row : 0;
             for (const auto& candidate : label.candidates) {
                 if (candidate.rect == box && candidate.anchor == anchor) {
@@ -3109,6 +3397,7 @@ struct DiagramCanvasWidget::State {
             stats.labelLayoutMs = phase.nsecsElapsed() / 1e6;
         }
 
+        if (!forExport && !schedulePreview.empty()) drawSchedulePreview(p, view);
         if (!forExport && !conflictAnalysis && !highlightedOccTrainId.empty() && !highlightedOccId.empty()) {
             p.save();
             p.setRenderHint(QPainter::Antialiasing);
@@ -3529,6 +3818,7 @@ DiagramCanvasWidget::DiagramCanvasWidget(QWidget* parent)
         state_->panX = static_cast<double>(val);
         state_->hoveredNode.reset();
         state_->clampPan(rect());
+        if (state_->conflictAnalysis) emit conflictViewportChanged();
         update();
     });
     connect(state_->vScrollBar, &QScrollBar::valueChanged, this, [this](int val) {
@@ -3539,6 +3829,7 @@ DiagramCanvasWidget::DiagramCanvasWidget(QWidget* parent)
         state_->panY = static_cast<double>(val);
         state_->hoveredNode.reset();
         state_->clampPan(rect());
+        if (state_->conflictAnalysis) emit conflictViewportChanged();
         update();
     });
     state_->layoutAndSyncScrollBars(rect());
@@ -3641,9 +3932,96 @@ void DiagramCanvasWidget::commitCandidateSelection(TrainHitCandidate candidate) 
                               QtSessionBridge::toQString(candidate.stationId), candidate.preferredField);
 }
 
+void DiagramCanvasWidget::setSelectedConflictKey(const QString& key) {
+    if (selectedConflictKey() == key) return;
+    state_->selectedConflict = key.toStdString();
+    state_->conflictView.reset();
+    update();
+}
+
+QString DiagramCanvasWidget::selectedConflictKey() const {
+    return QtSessionBridge::toQString(state_->selectedConflict);
+}
+
+std::unordered_set<std::string> DiagramCanvasWidget::axisVisibleConflictKeys() const {
+    std::unordered_set<std::string> keys;
+    if (state_->conflictAnalysis)
+        for (const auto& item : state_->projectedConflicts)
+            keys.insert(state_->globalConflicts[item.index].conflictKey);
+    return keys;
+}
+
+std::unordered_set<std::string> DiagramCanvasWidget::viewportVisibleConflictKeys() const {
+    std::unordered_set<std::string> keys;
+    if (state_->conflictAnalysis)
+        for (const auto& hit : state_->screenConflicts(state_->plotRectForSize(rect())))
+            keys.insert(state_->globalConflicts[hit.index].conflictKey);
+    return keys;
+}
+
+std::vector<DiagramCanvasWidget::ConflictHitCandidate>
+DiagramCanvasWidget::hitTestConflictCandidates(const QPointF& pos) const {
+    using Type = logic::GlobalConflictType;
+    std::vector<ConflictHitCandidate> result;
+    const auto plot = state_->plotRectForSize(rect());
+    if (!state_->conflictAnalysis || !QRectF(plot).contains(pos)) return result;
+    std::unordered_map<std::string, std::size_t> found;
+    auto number = [&](const auto& id) {
+        const auto it = state_->trainNumbers.find(id);
+        return it == state_->trainNumbers.end() || it->second.isEmpty() ? QtSessionBridge::toQString(id) : it->second;
+    };
+    auto time = [&](int64_t seconds) {
+        return QtSessionBridge::toQString(logic::TimeFormatter::formatServiceTime(
+            core::ServiceTime{seconds}, true, state_->timeStyle));
+    };
+    for (const auto& hit : state_->screenConflicts(plot)) {
+        const double d = hit.distance(pos);
+        if (d > kHitThresholdPx) continue;
+        const auto& c = state_->globalConflicts[hit.index];
+        const auto [it, inserted] = found.emplace(c.conflictKey, result.size());
+        if (!inserted) {
+            auto& best = result[it->second].distancePx;
+            best = std::min(best, d);
+            continue;
+        }
+        QString label;
+        switch (c.type) {
+        case Type::SingleTrackHeadOn: label = QStringLiteral("单线对向相撞"); break;
+        case Type::HeadwayViolation: label = QStringLiteral("追踪间隔不足"); break;
+        case Type::IllegalOvertake: label = QStringLiteral("区间非法越行"); break;
+        case Type::PlatformOverlap: label = QStringLiteral("股道/站台重叠"); break;
+        }
+        result.push_back({c.conflictKey, c.type,
+            QStringLiteral("%1 · %2 vs %3").arg(label, number(c.trainA), number(c.trainB)),
+            time(c.startSeconds) + QStringLiteral("–") + time(c.endSeconds),
+            QtSessionBridge::toQString(c.sectionId.empty() ? c.stationId : c.sectionId),
+            State::conflictColor(c.type), d});
+    }
+    std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
+        return a.distancePx == b.distancePx ? a.conflictKey < b.conflictKey : a.distancePx < b.distancePx;
+    });
+    return result;
+}
+
+void DiagramCanvasWidget::commitPopupRow(int row) {
+    if (row < 0) return;
+    if (state_->popupConflicts.empty()) {
+        commitCandidateSelection(state_->candidates.at(row));
+    } else {
+        const auto key = QtSessionBridge::toQString(state_->popupConflicts.at(row).conflictKey);
+        state_->popup->hide();
+        setSelectedConflictKey(key);
+        emit conflictClicked(key);
+    }
+}
+
 bool DiagramCanvasWidget::eventFilter(QObject* watched, QEvent* event) {
     if (watched == state_->popup && event->type() == QEvent::Hide) {
         state_->pendingPopupCtrlCompare = false;
+        state_->previewConflict.clear();
+        state_->popupConflicts.clear();
+        state_->conflictView.reset();
+        update();
         setPreviewTrainId({});
         state_->lastEmittedHoverInfo.clear();
         emit hoveredInfoChanged({});
@@ -3656,7 +4034,7 @@ bool DiagramCanvasWidget::eventFilter(QObject* watched, QEvent* event) {
             if (event->type() == QEvent::KeyPress) {
                 const int row = state_->candidateList->currentRow();
                 if (key == Qt::Key_Escape || row < 0) state_->popup->hide();
-                else commitCandidateSelection(state_->candidates.at(row));
+                else commitPopupRow(row);
             }
             return true;
         }
@@ -3664,7 +4042,8 @@ bool DiagramCanvasWidget::eventFilter(QObject* watched, QEvent* event) {
     return QWidget::eventFilter(watched, event);
 }
 
-void DiagramCanvasWidget::showCandidatePopup(QPoint pos, std::vector<TrainHitCandidate> candidates) {
+void DiagramCanvasWidget::showCandidatePopup(QPoint pos, std::vector<TrainHitCandidate> candidates,
+                                             std::vector<ConflictHitCandidate> conflicts) {
     if (!state_->popup) {
         auto* popup = state_->popup = new QFrame(this, Qt::Popup);
         popup->setObjectName("trainCandidatePopup");
@@ -3681,6 +4060,12 @@ void DiagramCanvasWidget::showCandidatePopup(QPoint pos, std::vector<TrainHitCan
         connect(list, &QListWidget::itemEntered, list, [list](QListWidgetItem* item) { list->setCurrentItem(item); });
         connect(list, &QListWidget::currentRowChanged, this, [this](int row) {
             if (row < 0) return;
+            if (!state_->popupConflicts.empty()) {
+                state_->previewConflict = state_->popupConflicts.at(row).conflictKey;
+                state_->conflictView.reset();
+                update();
+                return;
+            }
             const auto& candidate = state_->candidates.at(row);
             setPreviewTrainId(candidate.trainId);
             state_->lastEmittedHoverInfo = QStringLiteral("预览 %1  %2  %3  %4")
@@ -3688,7 +4073,7 @@ void DiagramCanvasWidget::showCandidatePopup(QPoint pos, std::vector<TrainHitCan
             emit hoveredInfoChanged(state_->lastEmittedHoverInfo);
         });
         connect(list, &QListWidget::itemClicked, this, [this, list](QListWidgetItem* item) {
-            commitCandidateSelection(state_->candidates.at(list->row(item)));
+            commitPopupRow(list->row(item));
         });
     }
     state_->hoveredTrainId.clear();
@@ -3697,6 +4082,19 @@ void DiagramCanvasWidget::showCandidatePopup(QPoint pos, std::vector<TrainHitCan
     auto* popup = state_->popup;
     list->clear();
     state_->candidates = std::move(candidates);
+    state_->popupConflicts = std::move(conflicts);
+    for (const auto& c : state_->popupConflicts) {
+        QPixmap dot(14, 14);
+        dot.fill(Qt::transparent);
+        QPainter painter(&dot);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(c.color);
+        painter.drawEllipse(QRectF(2, 2, 10, 10));
+        painter.end();
+        auto* item = new QListWidgetItem(QIcon(dot), c.title + QStringLiteral("  ") + c.timeText, list);
+        item->setToolTip(c.locationText);
+    }
     for (const auto& c : state_->candidates) {
         QPixmap swatch(10, 14);
         swatch.fill(c.color);
@@ -3718,6 +4116,23 @@ void DiagramCanvasWidget::showCandidatePopup(QPoint pos, std::vector<TrainHitCan
     list->setFocus(Qt::PopupFocusReason);
 }
 
+void DiagramCanvasWidget::setSchedulePreviewRuns(const std::vector<logic::DiagramTrainRun>& runs) {
+    state_->schedulePreview = runs;
+    update();
+}
+
+void DiagramCanvasWidget::clearSchedulePreviewRuns() {
+    if (hasSchedulePreviewRuns()) setSchedulePreviewRuns({});
+}
+
+bool DiagramCanvasWidget::hasSchedulePreviewRuns() const {
+    return !state_->schedulePreview.empty();
+}
+
+const std::vector<logic::DiagramTrainRun>& DiagramCanvasWidget::schedulePreviewRuns() const {
+    return state_->schedulePreview;
+}
+
 void DiagramCanvasWidget::setDisplayData(const logic::DiagramDisplayData& data) {
     if (state_->popup) state_->popup->hide();
     state_->pendingPopupCandidates.clear();
@@ -3729,7 +4144,7 @@ void DiagramCanvasWidget::setDisplayData(const logic::DiagramDisplayData& data) 
     clearRelatedTrains();
     state_->data = data;
     state_->indexRuns();
-    state_->projectConflicts();
+    state_->rebuildConflictProjection();
     state_->netBadges.clear();
     state_->numberHits.clear();
     state_->hoveredNode.reset();
@@ -3754,6 +4169,7 @@ void DiagramCanvasWidget::setDisplayData(const logic::DiagramDisplayData& data) 
     cancelActiveDrag();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     update();
 }
 
@@ -3809,6 +4225,7 @@ void DiagramCanvasWidget::setTrainLabelMode(int mode) {
     state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     update();
 }
 
@@ -3821,6 +4238,7 @@ void DiagramCanvasWidget::setTrainLabelRows(int rows) {
     state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     update();
 }
 
@@ -3865,14 +4283,9 @@ void DiagramCanvasWidget::setShowConflicts(bool show) {
 void DiagramCanvasWidget::setConflictAnalysis(bool enabled,
                                               const std::vector<logic::GlobalConflict>& conflicts) {
     if (!enabled && !state_->conflictAnalysis) return;
+    if (state_->popup) state_->popup->hide();
+    state_->pendingPopupCandidates.clear();
     if (enabled != state_->conflictAnalysis) {
-        if (enabled) {
-            state_->savedZoomY = state_->zoomY;
-            state_->savedPanY = state_->panY;
-        } else {
-            state_->zoomY = state_->savedZoomY;
-            state_->panY = state_->savedPanY;
-        }
         state_->conflictAnalysis = enabled;
         cancelActiveDrag();
         state_->isPanning = false;
@@ -3887,7 +4300,10 @@ void DiagramCanvasWidget::setConflictAnalysis(bool enabled,
     }
     if (enabled) state_->globalConflicts = conflicts;
     else state_->globalConflicts.clear();
-    state_->projectConflicts();
+    state_->rebuildConflictProjection();
+    if (!state_->selectedConflict.empty() && !axisVisibleConflictKeys().count(state_->selectedConflict))
+        setSelectedConflictKey({});
+    if (enabled) emit conflictViewportChanged();
     unsetCursor();
     if (!state_->lastEmittedHoverInfo.isEmpty()) {
         state_->lastEmittedHoverInfo.clear();
@@ -3927,6 +4343,7 @@ void DiagramCanvasWidget::setTimeRange(core::ServiceTime start, core::ServiceTim
     state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     update();
 }
 
@@ -3967,6 +4384,7 @@ void DiagramCanvasWidget::setZoomFactors(double zx, double zy) {
     state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     update();
 }
 
@@ -4110,6 +4528,7 @@ void DiagramCanvasWidget::setStationAlignment(const StationAlignmentState& align
     state_->alignment = alignment;
     state_->invalidateAlignmentGeometry();
     state_->layoutAndSyncScrollBars(rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     update();
 }
 
@@ -4124,6 +4543,7 @@ void DiagramCanvasWidget::clearStationAlignment() {
     state_->invalidateAlignmentGeometry();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     update();
 }
 
@@ -4165,6 +4585,7 @@ bool DiagramCanvasWidget::panToTrainKeepingZoom(const core::TrainID& trainId) {
 void DiagramCanvasWidget::zoomXBy(double factor) {
     const QRect plotRect = state_->plotRectForSize(rect(), false);
     state_->zoomXAround(factor, plotRect.center().x(), rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     state_->hoveredNode.reset();
     update();
 }
@@ -4172,6 +4593,7 @@ void DiagramCanvasWidget::zoomXBy(double factor) {
 void DiagramCanvasWidget::zoomYBy(double factor) {
     const QRect plotRect = state_->plotRectForSize(rect(), false);
     state_->zoomYAround(factor, plotRect.center().y(), rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     state_->hoveredNode.reset();
     update();
 }
@@ -4184,6 +4606,7 @@ void DiagramCanvasWidget::resetZoom() {
     state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     update();
 }
 
@@ -4194,6 +4617,7 @@ void DiagramCanvasWidget::fitAllStations() {
     state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     update();
 }
 
@@ -4201,6 +4625,7 @@ void DiagramCanvasWidget::fitTimeWindow(core::ServiceTime start, core::ServiceTi
     if (end.seconds < start.seconds) return;
     state_->hoveredNode.reset();
     state_->fitHorizontalWindow(rect(), start.seconds, end.seconds, 60);
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     update();
 }
 
@@ -4230,6 +4655,7 @@ void DiagramCanvasWidget::fitToTrains() {
     state_->panY = 0.0;
     state_->hoveredNode.reset();
     state_->fitHorizontalWindow(rect(), minT - pad, maxT + pad, 1800);
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     update();
 }
 
@@ -4256,6 +4682,7 @@ void DiagramCanvasWidget::setHorizontalScrollOffset(double x) {
     state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     update();
 }
 
@@ -4264,6 +4691,7 @@ void DiagramCanvasWidget::setVerticalScrollOffset(double y) {
     state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     update();
 }
 
@@ -4307,6 +4735,7 @@ void DiagramCanvasWidget::resizeEvent(QResizeEvent* event) {
     state_->hoveredNode.reset();
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
 }
 
 void DiagramCanvasWidget::wheelEvent(QWheelEvent* event) {
@@ -4334,19 +4763,23 @@ void DiagramCanvasWidget::wheelEvent(QWheelEvent* event) {
         event->accept();
         return;
     }
+    const double dpr = devicePixelRatioF();
     if (zoomYMod) {
         const double factor = (delta > 0) ? 1.15 : (1.0 / 1.15);
         state_->zoomYAround(factor, pos.y(), rect());
+        state_->panY = std::round(state_->panY * dpr) / dpr;
     } else if (mods & Qt::ControlModifier) {
         const double factor = (delta > 0) ? 1.18 : (1.0 / 1.18);
         state_->zoomXAround(factor, pos.x(), rect());
+        state_->panX = std::round(state_->panX * dpr) / dpr;
     } else {
         double& offset = (mods & Qt::ShiftModifier) ? state_->panX : state_->panY;
         offset -= static_cast<double>(delta) * 0.8;
+        offset = std::round(offset * dpr) / dpr;
     }
-    state_->snapPan(devicePixelRatioF());
     state_->clampPan(rect());
     state_->layoutAndSyncScrollBars(rect());
+    if (state_->conflictAnalysis) emit conflictViewportChanged();
     state_->hoveredNode.reset();
     event->accept();
     update();
@@ -4361,9 +4794,23 @@ void DiagramCanvasWidget::mousePressEvent(QMouseEvent* event) {
     const QPointF pos = event->position();
     const QRect plotRect = state_->plotRectForSize(rect(), false);
     if (state_->conflictAnalysis) {
-        if (event->button() == Qt::LeftButton && plotRect.contains(pos.toPoint())) {
-            if (const auto* hit = state_->hitTestConflict(pos))
-                emit conflictClicked(QtSessionBridge::toQString(hit->conflictKey));
+        if (plotRect.contains(pos.toPoint()) &&
+            (event->button() == Qt::LeftButton || event->button() == Qt::MiddleButton)) {
+            auto hits = event->button() == Qt::LeftButton ? hitTestConflictCandidates(pos)
+                                                          : std::vector<ConflictHitCandidate>{};
+            if (hits.size() == 1) {
+                const auto key = QtSessionBridge::toQString(hits.front().conflictKey);
+                setSelectedConflictKey(key);
+                emit conflictClicked(key);
+            } else if (!hits.empty()) {
+                showCandidatePopup(pos.toPoint(), {}, std::move(hits));
+            } else {
+                state_->isPanning = true;
+                state_->panDragStart = pos;
+                state_->panOriginX = state_->panX;
+                state_->panOriginY = state_->panY;
+                setCursor(Qt::ClosedHandCursor);
+            }
         }
         event->accept();
         return;
@@ -4387,6 +4834,24 @@ void DiagramCanvasWidget::mousePressEvent(QMouseEvent* event) {
                                              event->globalPosition().toPoint());
         event->accept();
         return;
+    }
+
+    if (event->button() == Qt::RightButton) {
+        if (const auto* number = state_->hitTestNumber(pos)) {
+            emit trainContextMenuRequested(QtSessionBridge::toQString(number->segment.trainId),
+                                           event->globalPosition().toPoint());
+            event->accept();
+            return;
+        }
+        if (plotRect.contains(pos.toPoint())) {
+            const auto candidates = hitTestTrainCandidates(pos);
+            if (!candidates.empty()) {
+                emit trainContextMenuRequested(QtSessionBridge::toQString(candidates.front().trainId),
+                                               event->globalPosition().toPoint());
+                event->accept();
+                return;
+            }
+        }
     }
 
     if (event->button() == Qt::LeftButton) {
@@ -4504,10 +4969,18 @@ void DiagramCanvasWidget::mousePressEvent(QMouseEvent* event) {
 void DiagramCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
     const QPointF pos = event->position();
     const QRect plotRect = state_->plotRectForSize(rect(), false);
-    if (state_->conflictAnalysis) {
-        const auto* hit = plotRect.contains(pos.toPoint()) ? state_->hitTestConflict(pos) : nullptr;
-        setCursor(hit ? Qt::PointingHandCursor : Qt::ArrowCursor);
-        const QString info = hit ? QtSessionBridge::toQString(hit->description) : QString();
+    if (state_->conflictAnalysis && !state_->isPanning) {
+        const auto hits = hitTestConflictCandidates(pos);
+        setCursor(hits.empty() ? Qt::ArrowCursor : Qt::PointingHandCursor);
+        QString info;
+        if (hits.size() > 1) info = QStringLiteral("%1 条冲突，点击拆开选择").arg(hits.size());
+        else if (!hits.empty()) {
+            for (const auto& c : state_->globalConflicts) {
+                if (c.conflictKey != hits.front().conflictKey) continue;
+                info = QtSessionBridge::toQString(c.description);
+                break;
+            }
+        }
         if (info != state_->lastEmittedHoverInfo) {
             state_->lastEmittedHoverInfo = info;
             emit hoveredInfoChanged(info);
@@ -4557,6 +5030,7 @@ void DiagramCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
         state_->hoveredNode.reset();
         state_->clampPan(rect());
         state_->layoutAndSyncScrollBars(rect());
+        if (state_->conflictAnalysis) emit conflictViewportChanged();
         update();
         event->accept();
         return;
@@ -4608,11 +5082,9 @@ void DiagramCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
             info += QStringLiteral(" | 车次: %1").arg(hit->trainNumber);
         }
         if (!state_->conflictAnalysis && state_->showConflicts) {
-            for (const auto& conflict : state_->data.conflicts) {
-                const auto box = state_->conflictBox(conflict, plotRect, state_->zoomX, state_->zoomY,
-                                                     state_->panX, state_->panY);
-                if (box.contains(pos)) {
-                    info += QStringLiteral(" | 冲突: %1").arg(QtSessionBridge::toQString(conflict.reason));
+            for (const auto& hit : state_->screenConflicts(plotRect)) {
+                if (hit.distance(pos) <= kHitThresholdPx) {
+                    info += QStringLiteral(" | 冲突: %1").arg(QtSessionBridge::toQString(state_->data.conflicts[hit.index].reason));
                     break;
                 }
             }

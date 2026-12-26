@@ -27,6 +27,17 @@ namespace railweave::gui {
 
 class QtSessionBridge;
 
+/// 非模态消解面板通过工作台管理临时预览与冲突定位。
+struct SupportAssistFixHost {
+    QtSessionBridge* bridge = nullptr;
+    QWidget* parentWindow = nullptr;
+    std::function<void(const std::vector<logic::SchedulePreviewOverride>&,
+                       const logic::ScheduleConflictDiff&, const QString&)> applyPreview;
+    std::function<void()> clearPreview;
+    std::function<void(const logic::GlobalConflict&)> locateConflict;
+    std::function<void(const std::string& resolvedConflictKey)> onProposalApplied;
+};
+
 /// 供批量开行/推荐时刻窗回调返回的无冲突候选时间窗摘要。
 struct SupportConflictFreeSlot {
     core::ServiceTime departureTime;
@@ -85,11 +96,25 @@ public:
                                  const QString& sectionId,
                                  const QString& occId)>& /*onJumpToConflict*/ = {}) {}
 
+    virtual QString summarizeConflictMeetingHint(
+        const core::ProjectDocument& /*doc*/, const logic::GlobalConflict& /*conflict*/) const {
+        return {};
+    }
+
     virtual bool openConflictAssistFixDialog(QtSessionBridge* /*bridge*/,
                                              const logic::GlobalConflict& /*conflict*/,
                                              const logic::ConflictCheckOptions& /*checkOpts*/,
                                              QWidget* /*parent*/) {
         return false;
+    }
+
+    virtual QWidget* openNonModalConflictAssistFix(
+        const SupportAssistFixHost& host, const logic::GlobalConflict& conflict,
+        const logic::ConflictCheckOptions& checkOpts) {
+        if (host.bridge && openConflictAssistFixDialog(host.bridge, conflict, checkOpts, host.parentWindow)) {
+            if (host.onProposalApplied) host.onProposalApplied(conflict.conflictKey);
+        }
+        return nullptr;
     }
 
     virtual void openBatchRenumberDialog(QtSessionBridge* /*bridge*/,

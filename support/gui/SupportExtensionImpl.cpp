@@ -12,7 +12,10 @@
 #include "support/gui/NimbySaveWatcher.h"
 #include "support/import/NimbySaveSyncDiff.h"
 #include "support/logic/AssistScheduler.h"
+#include "support/logic/MeetingAnalyzer.h"
 
+#include <algorithm>
+#include <QStringList>
 #include <QDialog>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -274,6 +277,56 @@ private:
 
 }  // namespace
 
+QString SupportExtensionImpl::summarizeConflictMeetingHint(
+    const core::ProjectDocument& doc, const logic::GlobalConflict& conflict) const {
+    if (conflict.type != logic::GlobalConflictType::SingleTrackHeadOn || conflict.sectionId.empty())
+        return {};
+
+    const core::Line* first = nullptr;
+    for (const auto& [id, line] : doc.railwayNetwork.lines()) {
+        if (first && id >= first->id) continue;
+        const auto& sections = line.sectionIds;
+        if (std::find(sections.begin(), sections.end(), conflict.sectionId) != sections.end())
+            first = &line;
+    }
+
+    std::vector<logic::MeetingAnalysisRow> rows;
+    if (first) {
+        auto result = logic::MeetingAnalyzer::analyzeLine(doc, first->id, 0);
+        if (!result.success) return {};
+        rows = std::move(result.value);
+    } else {
+        const auto train = doc.trains.find(conflict.trainA);
+        if (train == doc.trains.end()) return {};
+        const auto& route = train->second.route;
+        std::vector<core::StationID> stations;
+        stations.reserve(route.occurrences.size());
+        for (const auto& stop : route.occurrences) stations.push_back(stop.stationId);
+        rows = logic::MeetingAnalyzer::analyzeCorridor(doc, stations, route.sectionIds, 0);
+    }
+
+    for (const auto& row : rows) {
+        if (row.kind != logic::MeetingEventKind::SectionCollision || row.sectionId != conflict.sectionId ||
+            row.candidateStations.empty()) continue;
+        if (!((row.trainA == conflict.trainA && row.trainB == conflict.trainB) ||
+              (row.trainA == conflict.trainB && row.trainB == conflict.trainA))) continue;
+
+        QStringList parts;
+        for (const auto& candidate : row.candidateStations) {
+            const auto& id = candidate.trainNeedsHoldIsA ? row.trainA : row.trainB;
+            const auto train = doc.trains.find(id);
+            const auto& number = train == doc.trains.end() || train->second.trainNumber.empty()
+                                     ? id : train->second.trainNumber;
+            parts << QStringLiteral("在「%1」(Lv %2) 让 %3 等待约 %4 秒")
+                         .arg(QtSessionBridge::toQString(candidate.stationName))
+                         .arg(candidate.stationLevel).arg(QtSessionBridge::toQString(number))
+                         .arg(candidate.waitSeconds);
+        }
+        return QStringLiteral("推荐避让/会车站：%1").arg(parts.join(QStringLiteral("；或")));
+    }
+    return {};
+}
+
 void SupportExtensionImpl::openMeetingAnalysisDialog(
     QtSessionBridge* bridge,
     QWidget* parent,
@@ -291,6 +344,30 @@ void SupportExtensionImpl::openMeetingAnalysisDialog(
                          });
     }
     dlg.exec();
+}
+
+QWidget* SupportExtensionImpl::openNonModalConflictAssistFix(
+    const SupportAssistFixHost& host, const logic::GlobalConflict& conflict,
+    const logic::ConflictCheckOptions& checkOpts) {
+    if (assistDialog_ && assistDialog_->isVisible() &&
+        assistDialog_->parentWidget() == host.parentWindow) {
+        assistDialog_->setHost(host);
+        assistDialog_->setTargetConflict(conflict, checkOpts);
+    } else {
+        if (assistDialog_ && assistDialog_->isVisible()) assistDialog_->close();
+        assistDialog_ = new AssistFixDialog(host, conflict, checkOpts);
+        assistDialog_->setAttribute(Qt::WA_DeleteOnClose);
+        if (auto* parent = host.parentWindow) {
+            const auto corner = parent->rect().bottomRight() - QPoint(24, 24);
+            assistDialog_->move(parent->mapToGlobal(QPoint(
+                qMax(0, corner.x() - assistDialog_->width()),
+                qMax(0, corner.y() - assistDialog_->height()))));
+        }
+    }
+    assistDialog_->show();
+    assistDialog_->raise();
+    assistDialog_->activateWindow();
+    return assistDialog_;
 }
 
 bool SupportExtensionImpl::openConflictAssistFixDialog(

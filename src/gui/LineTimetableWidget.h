@@ -29,18 +29,29 @@ public:
     }
     void clearDragPreview() { m->clearDragPreview(); }
     bool hasDragPreview() const { return m->hasDragPreview(); }
+    using MultiPreviewMap = LineTimetableModel::MultiPreviewMap;
+    void setSchedulePreview(const MultiPreviewMap& overrides) { m->setSchedulePreview(overrides); }
+    void clearSchedulePreview() { m->clearSchedulePreview(); }
+    bool hasSchedulePreview() const { return m->hasSchedulePreview(); }
     void setPinnedTrains(const std::vector<core::TrainID>& trainIds);
     bool pinnedOnlyEnabled() const { return state.filter.pinnedOnly; }
+    void setPinnedOnlyEnabled(bool enabled);
     void setFilter(LineFilter, bool sync, bool visible = false);
     void setStationRule(const QString&, std::optional<LinePreferences::Rule>);
     bool synchronized() const { return syncCanvas; }
+    QRect addTrainPromptRect() const;
+    void triggerAddEmptyTrain(bool oppositeDirection = false);
 signals:
+    void addEmptyTrainRequested(bool oppositeDirection);
     void stationAlignToggled(bool enabled);
     void cellLocationSelected(const railweave::core::TrainID&, const railweave::core::OccurrenceID&,
                               const railweave::core::StationID&, int preferredField);
     void syncWithDiagramToggled(bool enabled);
     void clearPinnedRequested();
     void trainSelectedInTable(const railweave::core::TrainID& trainId);
+    void copyTrainRequested(const railweave::core::TrainID& trainId);
+    void pasteTrainRequested();
+    void trainHeaderMenuRequested(const railweave::core::TrainID& trainId, const QPoint& globalPos);
     void hint(const QString&, bool);
     void editRequested(int, int, bool);
 

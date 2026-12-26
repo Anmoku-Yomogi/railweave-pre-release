@@ -21,6 +21,7 @@
 #include <QFileDialog>
 #include <QFontMetrics>
 #include <QFormLayout>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QItemSelectionModel>
@@ -37,6 +38,7 @@
 #include <QTableWidgetItem>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 
 #include <algorithm>
 #include <cstdio>
@@ -164,6 +166,113 @@ int syncedChildren(const core::ProjectDocument& doc, const core::TrainID& id) {
     });
 }
 
+void convertUntimedIntermediateStopsToPass(const core::RailwayNetwork& net,
+                                           core::Schedule& schedule) {
+    const std::size_t n = schedule.records.size();
+    if (n < 3) return;
+    std::optional<std::size_t> firstTimed;
+    std::optional<std::size_t> lastTimed;
+    std::size_t timedCount = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& rec = schedule.records[i];
+        if (rec.arrivalTime.has_value() || rec.departureTime.has_value()) {
+            if (!firstTimed.has_value()) firstTimed = i;
+            lastTimed = i;
+            ++timedCount;
+        }
+    }
+    if (timedCount < 2 || !firstTimed.has_value() || !lastTimed.has_value() ||
+        *lastTimed <= *firstTimed + 1) {
+        return;
+    }
+    for (std::size_t i = *firstTimed + 1; i < *lastTimed; ++i) {
+        auto& rec = schedule.records[i];
+        if (rec.stopType != core::StopType::Stop) continue;
+        if (rec.arrivalTime.has_value() || rec.departureTime.has_value()) continue;
+        if (rec.trackId.has_value() || !rec.platform.empty()) continue;
+        const auto* st = net.getStation(rec.stationId);
+        if (st && st->isSignalBox()) continue;
+        rec.stopType = core::StopType::Pass;
+        logic::TimetableService::normalizeRecord(rec, false, false);
+    }
+}
+
+std::size_t cascadeTailNoneFromLastTimedStop(core::Schedule& schedule, std::size_t idx) {
+    const std::size_t n = schedule.records.size();
+    if (n == 0 || idx + 1 != n) return 0;
+    std::optional<std::size_t> lastStopIdx;
+    for (std::size_t i = idx; i > 0; --i) {
+        const auto& rec = schedule.records[i - 1];
+        if (rec.stopType == core::StopType::Stop &&
+            (rec.arrivalTime.has_value() || rec.departureTime.has_value())) {
+            lastStopIdx = i - 1;
+            break;
+        }
+    }
+    if (!lastStopIdx.has_value()) {
+        auto& lastRec = schedule.records[idx];
+        lastRec.stopType = core::StopType::None;
+        lastRec.arrivalTime = std::nullopt;
+        lastRec.departureTime = std::nullopt;
+        lastRec.trackId.reset();
+        lastRec.platform.clear();
+        logic::TimetableService::normalizeRecord(lastRec, false, true);
+        return 0;
+    }
+    std::size_t extraCleared = 0;
+    for (std::size_t i = *lastStopIdx + 1; i < n; ++i) {
+        auto& rec = schedule.records[i];
+        rec.stopType = core::StopType::None;
+        rec.arrivalTime = std::nullopt;
+        rec.departureTime = std::nullopt;
+        rec.trackId.reset();
+        rec.platform.clear();
+        logic::TimetableService::normalizeRecord(rec, false, i + 1 == n);
+        if (i < idx) {
+            ++extraCleared;
+        }
+    }
+    return extraCleared;
+}
+
+class StopTypeComboBox final : public QComboBox {
+public:
+    StopTypeComboBox(QCheckBox* wheelSwitchCheck, QWidget* parent = nullptr)
+        : QComboBox(parent), wheelSwitchCheck_(wheelSwitchCheck) {
+        setFocusPolicy(Qt::StrongFocus);
+    }
+
+protected:
+    void wheelEvent(QWheelEvent* event) override {
+        if (view() && view()->isVisible()) {
+            QComboBox::wheelEvent(event);
+            return;
+        }
+        const bool enabled = wheelSwitchCheck_ && wheelSwitchCheck_->isChecked();
+        if (!enabled) {
+            event->ignore();
+            return;
+        }
+        int delta = event->angleDelta().y();
+        if (delta == 0) {
+            delta = event->pixelDelta().y();
+        }
+        event->accept();
+        const int n = count();
+        if (delta != 0 && n > 1) {
+            const int cur = currentIndex();
+            const int step = (delta > 0) ? -1 : 1;
+            const int nextIdx = (cur + step + n) % n;
+            if (nextIdx != cur) {
+                setCurrentIndex(nextIdx);
+            }
+        }
+    }
+
+private:
+    QCheckBox* wheelSwitchCheck_ = nullptr;
+};
+
 }  // namespace
 
 TimetableEditorDialog::TimetableEditorDialog(QtSessionBridge* bridge,
@@ -264,8 +373,15 @@ void TimetableEditorDialog::buildUi() {
     }
     initSkeletonBtn_->setMenu(initMenu);
 
+    editTrainNumberRangeBtn_ = new QPushButton(QStringLiteral("车次信息/种别…"), this);
+    editTrainNumberRangeBtn_->setObjectName(QStringLiteral("editTrainNumberRangeBtn"));
+    editTrainNumberRangeBtn_->setToolTip(QStringLiteral("编辑当前车次的种别、所属号段、车次号与名称"));
+    connect(editTrainNumberRangeBtn_, &QPushButton::clicked,
+            this, &TimetableEditorDialog::onEditTrainNumberRange);
+
     headerRow->addWidget(trainBadgeLabel_);
     headerRow->addWidget(trainInfoLabel_);
+    headerRow->addWidget(editTrainNumberRangeBtn_);
     headerRow->addSpacing(8);
     headerRow->addWidget(summaryLabel_, 1);
     headerRow->addWidget(exceed24Badge_);
@@ -298,6 +414,15 @@ void TimetableEditorDialog::buildUi() {
     batchRow->addWidget(cascadeCheck_);
     batchRow->addWidget(crossMidnightCombo_);
     batchRow->addWidget(showSecondsCheck_);
+    wheelStopSwitchCheck_ = new QCheckBox(QStringLiteral("滚轮切停站"), this);
+    wheelStopSwitchCheck_->setObjectName(QStringLiteral("wheelStopSwitchCheck"));
+    wheelStopSwitchCheck_->setToolTip(QStringLiteral(
+        "开启后，在停站类型列滚动鼠标滚轮可快捷切换停车/通过/无；关闭时滚轮仅滚动表格防误触"));
+    wheelStopSwitchCheck_->setChecked(AppSettings::instance().timetableWheelSwitchStopType());
+    connect(wheelStopSwitchCheck_, &QCheckBox::toggled, this, [](bool checked) {
+        AppSettings::instance().setTimetableWheelSwitchStopType(checked);
+    });
+    batchRow->addWidget(wheelStopSwitchCheck_);
     batchRow->addStretch();
     auto menu = [&](QString name, QString title) {
         auto button = new QToolButton(this);
@@ -778,7 +903,7 @@ void TimetableEditorDialog::refresh() {
         if (isSignalBox) stopItem->setBackground(sbRowBg);
         table_->setItem(row, 3, stopItem);
 
-        auto* stopCombo = new QComboBox(table_);
+        auto* stopCombo = new StopTypeComboBox(wheelStopSwitchCheck_, table_);
         if (!isSignalBox) {
             stopCombo->addItem(stopTypeDisplayText(core::StopType::Stop),
                                static_cast<int>(core::StopType::Stop));
@@ -1189,8 +1314,16 @@ void TimetableEditorDialog::onRowStopTypeChanged(int row, int stopTypeInt) {
         return;
     }
 
+    QString hintText;
+    if (isLast && newType == core::StopType::None) {
+        const std::size_t extraCleared = cascadeTailNoneFromLastTimedStop(sched, idx);
+        if (extraCleared > 0) {
+            hintText = QStringLiteral("已将末站及最后停站后的 %1 个站次设为无").arg(extraCleared);
+        }
+    }
+
     draftSchedule_ = std::move(sched);
-    markDraftDirty();
+    markDraftDirty(hintText);
 }
 
 void TimetableEditorDialog::onTableItemChanged(QTableWidgetItem* item) {
@@ -1245,6 +1378,7 @@ void TimetableEditorDialog::onTableItemChanged(QTableWidgetItem* item) {
                 restorePrev();
                 return;
             }
+            convertUntimedIntermediateStopsToPass(bridge_->document().railwayNetwork, quickRes.value);
             draftSchedule_ = std::move(quickRes.value);
             markDraftDirty();
             return;
@@ -1258,9 +1392,27 @@ void TimetableEditorDialog::onTableItemChanged(QTableWidgetItem* item) {
                 restorePrev();
                 return;
             }
+            convertUntimedIntermediateStopsToPass(bridge_->document().railwayNetwork, quickRes.value);
             draftSchedule_ = std::move(quickRes.value);
             markDraftDirty();
             return;
+        }
+
+        if (col == 5 && parsedTime.has_value() &&
+            sched.records[idx].stopType == core::StopType::Pass &&
+            !isFirst && !isLast &&
+            !sched.records[idx].arrivalTime.has_value() &&
+            !sched.records[idx].departureTime.has_value()) {
+            const auto* st = bridge_->document().railwayNetwork.getStation(sched.records[idx].stationId);
+            if (!st || !st->isSignalBox()) {
+                sched.records[idx].stopType = core::StopType::Stop;
+                sched.records[idx].departureTime = parsedTime;
+                logic::TimetableService::normalizeRecord(sched.records[idx], isFirst, isLast);
+                convertUntimedIntermediateStopsToPass(bridge_->document().railwayNetwork, sched);
+                draftSchedule_ = std::move(sched);
+                markDraftDirty();
+                return;
+            }
         }
 
         if (col == 4) {
@@ -1269,6 +1421,9 @@ void TimetableEditorDialog::onTableItemChanged(QTableWidgetItem* item) {
             sched.records[idx].departureTime = parsedTime;
         }
         logic::TimetableService::normalizeRecord(sched.records[idx], isFirst, isLast);
+        if (parsedTime.has_value() && sched.records[idx].stopType == core::StopType::Stop) {
+            convertUntimedIntermediateStopsToPass(bridge_->document().railwayNetwork, sched);
+        }
 
         draftSchedule_ = std::move(sched);
         markDraftDirty();
@@ -1401,9 +1556,357 @@ bool TimetableEditorDialog::quickSetArrivalAtRow(int row, const QString& timeTex
         setStatusWarning(QtSessionBridge::toQString(quickRes.errorMessage), true);
         return false;
     }
+    convertUntimedIntermediateStopsToPass(bridge_->document().railwayNetwork, quickRes.value);
     draftSchedule_ = std::move(quickRes.value);
     markDraftDirty();
     return true;
+}
+
+bool TimetableEditorDialog::reassignTrainNumberFromRange(const core::NumberRangeID& rangeId,
+                                                         const std::string& customNumber,
+                                                         bool syncBoundTrainType) {
+    if (!bridge_ || trainId_.empty()) {
+        return false;
+    }
+    const auto& doc = bridge_->document();
+    const auto trIt = doc.trains.find(trainId_);
+    if (trIt == doc.trains.end()) {
+        return false;
+    }
+    const core::Train train = trIt->second;
+
+    std::string newNumber;
+    if (!customNumber.empty()) {
+        const QString trimmed = QtSessionBridge::toQString(customNumber).trimmed();
+        if (trimmed.isEmpty()) {
+            setStatusWarning(QStringLiteral("车次号不能为空"), true);
+            return false;
+        }
+        newNumber = QtSessionBridge::fromQString(trimmed);
+    } else {
+        if (rangeId.empty()) {
+            setStatusWarning(QStringLiteral("请选择有效号段或输入自定义车次号"), true);
+            return false;
+        }
+        const auto allocRes = app::allocateUnusedTrainNumbers(doc, rangeId, 1);
+        if (!allocRes.success || allocRes.value.empty()) {
+            setStatusWarning(QtSessionBridge::toQString(allocRes.errorMessage), true);
+            return false;
+        }
+        newNumber = allocRes.value.front();
+    }
+
+    core::TrainTypeID newTypeId = train.trainTypeId;
+    if (syncBoundTrainType && !rangeId.empty()) {
+        if (const auto effTypeId = doc.getEffectiveNumberRangeTrainTypeId(rangeId);
+            effTypeId.has_value() && doc.trainTypes.count(*effTypeId) > 0) {
+            newTypeId = *effTypeId;
+        }
+    }
+
+    if (newNumber == train.trainNumber && newTypeId == train.trainTypeId) {
+        return true;
+    }
+
+    {
+        ScopedBoolGuard saving(savingSelf_);
+        auto cmd = std::make_unique<app::ModifyTrainCommand>(
+            train.id, newNumber, train.trainName, newTypeId, train.formation, train.directionLabel);
+        const auto res = bridge_->execute(std::move(cmd), false);
+        if (!res.success) {
+            setStatusWarning(QtSessionBridge::toQString(res.errorMessage), true);
+            return false;
+        }
+    }
+
+    const auto& latestDoc = bridge_->document();
+    if (auto latestIt = latestDoc.trains.find(trainId_); latestIt != latestDoc.trains.end()) {
+        core::Train displayTrain = latestIt->second;
+        displayTrain.schedule = draftSchedule_;
+        updateHeaderAndSummary(latestDoc, displayTrain);
+    }
+    updateConflict();
+    setStatusWarning(
+        QStringLiteral("已更新车次号为 %1").arg(QtSessionBridge::toQString(newNumber)), false);
+    return true;
+}
+
+void TimetableEditorDialog::onEditTrainNumberRange() {
+    if (!bridge_ || trainId_.empty()) {
+        return;
+    }
+    const auto& doc = bridge_->document();
+    const auto trIt = doc.trains.find(trainId_);
+    if (trIt == doc.trains.end()) {
+        return;
+    }
+    const core::Train train = trIt->second;
+
+    QString routeSummary = QStringLiteral("未配置运行路径");
+    if (!draftSchedule_.records.empty()) {
+        routeSummary = QStringLiteral("%1 → %2 · 共 %3 站")
+                           .arg(stationName(doc, draftSchedule_.records.front()),
+                                stationName(doc, draftSchedule_.records.back()))
+                           .arg(draftSchedule_.records.size());
+    } else if (train.route.occurrences.size() >= 2) {
+        routeSummary = QStringLiteral("%1 → %2 · 共 %3 站")
+                           .arg(formatStationLabel(doc.railwayNetwork, train.route.occurrences.front().stationId, false),
+                                formatStationLabel(doc.railwayNetwork, train.route.occurrences.back().stationId, false))
+                           .arg(train.route.occurrences.size());
+    }
+
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("trainInfoCardDialog"));
+    dlg.setWindowTitle(QStringLiteral("编辑车次信息 — %1")
+                           .arg(QtSessionBridge::toQString(train.trainNumber)));
+    dlg.setMinimumWidth(420);
+
+    auto* root = new QVBoxLayout(&dlg);
+    root->setContentsMargins(14, 14, 14, 14);
+    root->setSpacing(12);
+
+    // --- 顶部实时预览卡片头 ---
+    auto* cardHeader = new QFrame(&dlg);
+    cardHeader->setObjectName(QStringLiteral("trainInfoCardHeader"));
+    cardHeader->setStyleSheet(QStringLiteral(
+        "QFrame#trainInfoCardHeader { background: #FFFFFF; border: 1px solid #E2E8F0;"
+        " border-radius: 8px; }"));
+    auto* headerLayout = new QHBoxLayout(cardHeader);
+    headerLayout->setContentsMargins(12, 10, 12, 10);
+    headerLayout->setSpacing(10);
+
+    auto* previewBadge = new QLabel(cardHeader);
+    previewBadge->setObjectName(QStringLiteral("trainInfoPreviewBadge"));
+    previewBadge->setAlignment(Qt::AlignCenter);
+
+    auto* headerTextCol = new QVBoxLayout();
+    headerTextCol->setContentsMargins(0, 0, 0, 0);
+    headerTextCol->setSpacing(2);
+    auto* previewTitle = new QLabel(cardHeader);
+    previewTitle->setObjectName(QStringLiteral("trainInfoPreviewTitle"));
+    previewTitle->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 13px; color: #0F172A;"));
+    auto* previewRoute = new QLabel(routeSummary, cardHeader);
+    previewRoute->setObjectName(QStringLiteral("trainInfoPreviewRoute"));
+    previewRoute->setStyleSheet(QStringLiteral("font-size: 11px; color: #64748B;"));
+    headerTextCol->addWidget(previewTitle);
+    headerTextCol->addWidget(previewRoute);
+
+    headerLayout->addWidget(previewBadge, 0, Qt::AlignVCenter);
+    headerLayout->addLayout(headerTextCol, 1);
+    root->addWidget(cardHeader);
+
+    // --- 表单区 ---
+    auto* form = new QFormLayout();
+    form->setHorizontalSpacing(10);
+    form->setVerticalSpacing(8);
+
+    auto* rangeRow = new QHBoxLayout();
+    rangeRow->setSpacing(6);
+    auto* rangeCombo = new QComboBox(&dlg);
+    rangeCombo->setObjectName(QStringLiteral("trainNumberRangeCombo"));
+    rangeCombo->addItem(QStringLiteral("自定义 / 不限号段"), QString());
+    for (const core::TrainNumberRange* r : app::sortedNumberRangesHierarchical(doc)) {
+        rangeCombo->addItem(
+            QtSessionBridge::toQString(app::formatTrainNumberRangeTreeLabel(doc, *r)),
+            QtSessionBridge::toQString(r->id));
+    }
+    if (const auto matched = doc.findMostSpecificNumberRange(train.trainNumber)) {
+        const int idx = rangeCombo->findData(QtSessionBridge::toQString(*matched));
+        if (idx >= 0) {
+            QSignalBlocker blk(rangeCombo);
+            rangeCombo->setCurrentIndex(idx);
+        }
+    }
+    auto* allocBtn = new QPushButton(QStringLiteral("自动分配"), &dlg);
+    allocBtn->setObjectName(QStringLiteral("autoAllocateTrainNumberBtn"));
+    allocBtn->setEnabled(!rangeCombo->currentData().toString().isEmpty());
+    rangeRow->addWidget(rangeCombo, 1);
+    rangeRow->addWidget(allocBtn);
+
+    auto* numberEdit = new QLineEdit(QtSessionBridge::toQString(train.trainNumber), &dlg);
+    numberEdit->setObjectName(QStringLiteral("trainNumberEdit"));
+
+    auto* typeCombo = new QComboBox(&dlg);
+    typeCombo->setObjectName(QStringLiteral("trainTypeCombo"));
+    std::vector<const core::TrainType*> types;
+    types.reserve(doc.trainTypes.size());
+    for (const auto& [id, tt] : doc.trainTypes) {
+        (void)id;
+        types.push_back(&tt);
+    }
+    std::sort(types.begin(), types.end(),
+              [](const core::TrainType* a, const core::TrainType* b) {
+                  if (a->level != b->level) return a->level > b->level;
+                  return a->id < b->id;
+              });
+    for (const core::TrainType* tt : types) {
+        const QColor c(QtSessionBridge::toQString(doc.getEffectiveTrainTypeColor(tt->id)));
+        typeCombo->addItem(makeColorSwatchIcon(c),
+                           QtSessionBridge::toQString(tt->name),
+                           QtSessionBridge::toQString(tt->id));
+    }
+    if (const int idx = typeCombo->findData(QtSessionBridge::toQString(train.trainTypeId)); idx >= 0) {
+        typeCombo->setCurrentIndex(idx);
+    }
+
+    auto* nameEdit = new QLineEdit(QtSessionBridge::toQString(train.trainName), &dlg);
+    nameEdit->setObjectName(QStringLiteral("trainNameEdit"));
+    nameEdit->setPlaceholderText(QStringLiteral("可选，例如：复兴号 / 城际快车"));
+
+    auto* metaRow = new QHBoxLayout();
+    metaRow->setSpacing(6);
+    auto* dirCombo = new QComboBox(&dlg);
+    dirCombo->setObjectName(QStringLiteral("trainDirectionCombo"));
+    dirCombo->setEditable(true);
+    dirCombo->addItems({QString(), QStringLiteral("上行"), QStringLiteral("下行"),
+                        QStringLiteral("顺向"), QStringLiteral("逆向")});
+    dirCombo->setCurrentText(QtSessionBridge::toQString(train.directionLabel));
+    dirCombo->setMinimumWidth(96);
+
+    auto* formationEdit = new QLineEdit(QtSessionBridge::toQString(train.formation), &dlg);
+    formationEdit->setObjectName(QStringLiteral("trainFormationEdit"));
+    formationEdit->setPlaceholderText(QStringLiteral("编组备注（可选）"));
+    metaRow->addWidget(dirCombo);
+    metaRow->addWidget(new QLabel(QStringLiteral("编组:"), &dlg));
+    metaRow->addWidget(formationEdit, 1);
+
+    auto updatePreview = [&]() {
+        const auto& curDoc = bridge_->document();
+        const core::TrainTypeID selTypeId =
+            QtSessionBridge::fromQString(typeCombo->currentData().toString());
+        const core::TrainTypeID effTypeId = selTypeId.empty() ? train.trainTypeId : selTypeId;
+        QString diaName = QStringLiteral("车");
+        QString typeName = QStringLiteral("未分类");
+        if (auto tIt = curDoc.trainTypes.find(effTypeId); tIt != curDoc.trainTypes.end()) {
+            typeName = QtSessionBridge::toQString(tIt->second.name);
+            if (!tIt->second.diaName.empty()) {
+                diaName = QtSessionBridge::toQString(tIt->second.diaName);
+            } else if (!typeName.isEmpty()) {
+                diaName = typeName.left(1);
+            }
+        }
+        const QColor rawColor(QtSessionBridge::toQString(curDoc.getEffectiveTrainTypeColor(effTypeId)));
+        const QColor safeColor = rawColor.isValid() ? rawColor : QColor(QStringLiteral("#475569"));
+        const QString numText = numberEdit->text().trimmed().isEmpty()
+                                    ? QStringLiteral("未命名")
+                                    : numberEdit->text().trimmed();
+        previewBadge->setText(QStringLiteral("[%1] %2").arg(diaName, numText));
+        previewBadge->setStyleSheet(QStringLiteral(
+            "padding: 5px 10px; border-radius: 5px; font-weight: bold; font-size: 13px;"
+            " background: %1; color: %2;")
+            .arg(safeColor.name(), contrastTextColor(safeColor)));
+
+        const QString nameText = nameEdit->text().trimmed();
+        const QString dirText = dirCombo->currentText().trimmed();
+        QString titleText = nameText.isEmpty() ? typeName : QStringLiteral("%1 · %2").arg(nameText, typeName);
+        if (!dirText.isEmpty()) {
+            titleText += QStringLiteral(" [%1]").arg(dirText);
+        }
+        previewTitle->setText(titleText);
+    };
+    updatePreview();
+
+    auto applyNumberRange = [&](bool showWarning) {
+        const core::NumberRangeID rid =
+            QtSessionBridge::fromQString(rangeCombo->currentData().toString());
+        allocBtn->setEnabled(!rid.empty());
+        if (rid.empty()) return;
+        const auto& curDoc = bridge_->document();
+        const auto allocRes = app::allocateUnusedTrainNumbers(curDoc, rid, 1);
+        if (allocRes.success && !allocRes.value.empty()) {
+            numberEdit->setText(QtSessionBridge::toQString(allocRes.value.front()));
+        } else if (showWarning) {
+            QMessageBox::warning(&dlg, QStringLiteral("号段分配失败"),
+                                 QtSessionBridge::toQString(allocRes.errorMessage));
+        }
+        if (const auto effTypeId = curDoc.getEffectiveNumberRangeTrainTypeId(rid)) {
+            const int tIdx = typeCombo->findData(QtSessionBridge::toQString(*effTypeId));
+            if (tIdx >= 0) {
+                typeCombo->setCurrentIndex(tIdx);
+            }
+        }
+        updatePreview();
+    };
+
+    connect(rangeCombo, qOverload<int>(&QComboBox::currentIndexChanged), &dlg, [&](int) {
+        applyNumberRange(false);
+    });
+    connect(allocBtn, &QPushButton::clicked, &dlg, [&]() { applyNumberRange(true); });
+    connect(typeCombo, qOverload<int>(&QComboBox::currentIndexChanged), &dlg, [&](int) {
+        updatePreview();
+    });
+    connect(numberEdit, &QLineEdit::textChanged, &dlg, [&](const QString&) { updatePreview(); });
+    connect(nameEdit, &QLineEdit::textChanged, &dlg, [&](const QString&) { updatePreview(); });
+    connect(dirCombo, &QComboBox::currentTextChanged, &dlg, [&](const QString&) { updatePreview(); });
+
+    form->addRow(QStringLiteral("所属号段:"), rangeRow);
+    form->addRow(QStringLiteral("车次号 *:"), numberEdit);
+    form->addRow(QStringLiteral("列车种别:"), typeCombo);
+    form->addRow(QStringLiteral("列车名称:"), nameEdit);
+    form->addRow(QStringLiteral("方向标签:"), metaRow);
+    root->addLayout(form);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    if (auto* okBtn = buttons->button(QDialogButtonBox::Ok)) {
+        okBtn->setText(QStringLiteral("保存"));
+        okBtn->setDefault(true);
+    }
+    if (auto* cancelBtn = buttons->button(QDialogButtonBox::Cancel)) {
+        cancelBtn->setText(QStringLiteral("取消"));
+    }
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, [&]() {
+        if (numberEdit->text().trimmed().isEmpty()) {
+            QMessageBox::warning(&dlg, QStringLiteral("校验失败"), QStringLiteral("车次号不能为空。"));
+            return;
+        }
+        dlg.accept();
+    });
+    root->addWidget(buttons);
+
+    if (dlg.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    const std::string newNumber = QtSessionBridge::fromQString(numberEdit->text().trimmed());
+    const std::string newName = QtSessionBridge::fromQString(nameEdit->text().trimmed());
+    const core::TrainTypeID selectedTypeId =
+        QtSessionBridge::fromQString(typeCombo->currentData().toString());
+    const core::TrainTypeID resolvedTypeId =
+        selectedTypeId.empty() ? train.trainTypeId : selectedTypeId;
+    const std::string newDir = QtSessionBridge::fromQString(dirCombo->currentText().trimmed());
+    const std::string newFormation = QtSessionBridge::fromQString(formationEdit->text().trimmed());
+
+    if (newNumber == train.trainNumber && newName == train.trainName &&
+        resolvedTypeId == train.trainTypeId && newDir == train.directionLabel &&
+        newFormation == train.formation) {
+        return;
+    }
+    if (!resolvedTypeId.empty() && bridge_->document().trainTypes.count(resolvedTypeId) == 0) {
+        setStatusWarning(QStringLiteral("指定的列车种别不存在"), true);
+        return;
+    }
+
+    {
+        ScopedBoolGuard saving(savingSelf_);
+        auto cmd = std::make_unique<app::ModifyTrainCommand>(
+            train.id, newNumber, newName, resolvedTypeId, newFormation, newDir);
+        const auto res = bridge_->execute(std::move(cmd), false);
+        if (!res.success) {
+            setStatusWarning(QtSessionBridge::toQString(res.errorMessage), true);
+            return;
+        }
+    }
+
+    const auto& latestDoc = bridge_->document();
+    if (auto latestIt = latestDoc.trains.find(trainId_); latestIt != latestDoc.trains.end()) {
+        core::Train displayTrain = latestIt->second;
+        displayTrain.schedule = draftSchedule_;
+        updateHeaderAndSummary(latestDoc, displayTrain);
+    }
+    updateConflict();
+    setStatusWarning(
+        QStringLiteral("已更新车次 %1 的信息").arg(QtSessionBridge::toQString(newNumber)), false);
 }
 
 bool TimetableEditorDialog::rightClickToggleStopPass(int row) {

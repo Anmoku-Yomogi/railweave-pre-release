@@ -72,7 +72,6 @@ void SectionGraphicsItem::syncFromModel(
     const RenderFilterCache& filterCache,
     const QPointF& startPos,
     const QPointF& endPos,
-    const std::vector<core::Offset2D>* overrideControlPoints,
     const std::vector<core::Point2D>* overrideWaypoints) {
     const core::Section* sec = doc.railwayNetwork.getSection(sectionId_);
     auto layIt = layout.sectionLayouts.find(sectionId_);
@@ -93,6 +92,7 @@ void SectionGraphicsItem::syncFromModel(
 
     highlighted_ = false;
     dimmed_ = false;
+    routeHighlightColor_.reset();
     prepareGeometryChange();
     const auto& meta = metaIt->second;
     merged_ = meta.visualKind == TrackVisualKind::MergedDoubleTrack;
@@ -135,11 +135,26 @@ void SectionGraphicsItem::syncFromModel(
             dimmed_ = true;
         }
     }
+    const bool hasRouteHighlight = !options.highlightedRouteSections.empty();
+    if (hasRouteHighlight) {
+        const bool inRoute =
+            options.highlightedRouteSections.count(sectionId_) > 0 ||
+            (!mergedMateId_.empty() && options.highlightedRouteSections.count(mergedMateId_) > 0);
+        if (inRoute) {
+            highlighted_ = true;
+            dimmed_ = false;
+            routeHighlightColor_ = options.highlightedRouteColor.isValid()
+                                       ? options.highlightedRouteColor
+                                       : QColor("#2563EB");
+        } else {
+            highlighted_ = false;
+            dimmed_ = true;
+        }
+    }
 
     const auto& geometry = secondary_ ? layout.sectionLayouts.at(meta.mergedMateId) : scl;
-    const bool reverse = secondary_ &&
+    const bool reverse = secondary_ && !overrideWaypoints &&
         doc.railwayNetwork.getSection(meta.mergedMateId)->startStationId != sec->startStationId;
-    const auto& cps = overrideControlPoints ? *overrideControlPoints : geometry.controlPoints;
     const auto& wps = overrideWaypoints ? *overrideWaypoints : geometry.waypoints;
     adaptiveLod_ = options.adaptiveLod;
     startPos_ = startPos;
@@ -150,13 +165,13 @@ void SectionGraphicsItem::syncFromModel(
         const auto& pos = layout.stationLayouts.at(id).pos;
         return std::hypot(p.x() - pos.x, p.y() - pos.y) < 1e-3;
     };
-    if (!meta.avoidedVisualPoints.empty() && !overrideControlPoints && !overrideWaypoints &&
+    if (!meta.avoidedVisualPoints.empty() && !overrideWaypoints &&
         atStation(sec->startStationId, startPos) && atStation(sec->endStationId, endPos)) {
         centerPoints_ = meta.avoidedVisualPoints;
         parallelOffset_ = 0.0;
         path_ = centerPath_ = buildSmoothPolylinePath(centerPoints_, 16.0);
     } else {
-        centerPath_ = buildSectionCenterPath(startPos, endPos, cps, wps, reverse, centerPoints_);
+        centerPath_ = buildSectionCenterPath(startPos, endPos, wps, reverse, centerPoints_);
         path_ = offsetPath(parallelOffset_);
     }
 
@@ -260,9 +275,15 @@ bool SectionGraphicsItem::resolveHaloStyle(QColor& outColor, double& outExtra) c
         outColor.setAlpha(85);
         outExtra = 3.4;
     } else if (highlighted_) {
-        outColor = QColor("#F59E0B");
-        outColor.setAlpha(90);
-        outExtra = 4.5;
+        if (routeHighlightColor_.has_value()) {
+            outColor = *routeHighlightColor_;
+            outColor.setAlpha(95);
+            outExtra = 5.5;
+        } else {
+            outColor = QColor("#F59E0B");
+            outColor.setAlpha(90);
+            outExtra = 4.5;
+        }
     } else if (reachHighlightIntensity_ > 0) {
         outColor = QColor("#06B6D4");
         outColor.setAlpha(qRound(125 * reachHighlightIntensity_));
@@ -341,6 +362,8 @@ void SectionGraphicsItem::paintTrack(QPainter* painter, const StrokeGeometry& ge
     QColor drawColor = color_;
     if (dimmed_ && !isSelected() && !mouseHovered_) {
         drawColor.setAlpha(45);
+    } else if (highlighted_ && routeHighlightColor_.has_value()) {
+        drawColor.setAlpha(255);
     } else if (normal && reachHighlightSoftDim_) {
         drawColor.setAlpha(135);
     }
@@ -465,7 +488,6 @@ void SectionGraphicsItem::hoverLeaveEvent(QGraphicsSceneHoverEvent* event) {
 }
 
 QPainterPath buildSectionCenterPath(QPointF start, QPointF end,
-                                    const std::vector<core::Offset2D>& controls,
                                     const std::vector<core::Point2D>& waypoints,
                                     bool reverse, std::vector<QPointF>& points) {
     points.clear();
@@ -478,18 +500,8 @@ QPainterPath buildSectionCenterPath(QPointF start, QPointF end,
         if (reverse) std::reverse(points.begin(), points.end());
         return buildSmoothPolylinePath(points, 18.0);
     }
-    QPainterPath path(a);
-    if (controls.empty()) path.lineTo(b);
-    else if (controls.size() == 1)
-        path.quadTo((a + b) / 2 + QPointF(controls[0].x, controls[0].y), b);
-    else path.cubicTo(a + QPointF(controls[0].x, controls[0].y),
-                      b + QPointF(controls[1].x, controls[1].y), b);
-    if (reverse) path = path.toReversed();
-    if (!controls.empty()) {
-        const auto polygon = path.toFillPolygon();
-        points.assign(polygon.begin(), polygon.end());
-        if (points.size() > 2 && points.back() == start) points.pop_back();
-    }
+    QPainterPath path(start);
+    path.lineTo(end);
     return path;
 }
 
@@ -588,36 +600,22 @@ ControlPointHandleItem::ControlPointHandleItem(core::SectionID sectionId,
                                                std::size_t cpIndex,
                                                NetworkScene* scene,
                                                HandleKind kind)
-    : QGraphicsEllipseItem(kind == HandleKind::Waypoint ? -5.0 : -5.5,
-                           kind == HandleKind::Waypoint ? -5.0 : -5.5,
-                           kind == HandleKind::Waypoint ? 10.0 : 11.0,
-                           kind == HandleKind::Waypoint ? 10.0 : 11.0),
+    : QGraphicsEllipseItem(-5.0, -5.0, 10.0, 10.0),
       sectionId_(std::move(sectionId)),
       cpIndex_(cpIndex),
       scene_(scene),
       kind_(kind) {
     setFlag(ItemIsMovable, true);
     setFlag(ItemSendsGeometryChanges, true);
-    if (kind_ == HandleKind::Waypoint) {
-        setPen(QPen(QColor("#0D9488"), 1.8));
-        setBrush(QBrush(QColor("#F0FDFA")));
-        setToolTip(QStringLiteral("路径点：拖动调整区间走势，右键可删除"));
-        setZValue(21.0);
-    } else {
-        setPen(QPen(QColor("#2563EB"), 1.6));
-        setBrush(QBrush(QColor("#EFF6FF")));
-        setToolTip(QStringLiteral("贝塞尔控制点：拖动调整弯曲度"));
-        setZValue(20.0);
-    }
+    setPen(QPen(QColor("#0D9488"), 1.8));
+    setBrush(QBrush(QColor("#F0FDFA")));
+    setToolTip(QStringLiteral("路径点：拖动调整区间走势，右键可删除"));
+    setZValue(21.0);
 }
 
 QVariant ControlPointHandleItem::itemChange(GraphicsItemChange change, const QVariant& value) {
     if (change == ItemPositionHasChanged && !updatingFromModel_ && scene_) {
-        if (kind_ == HandleKind::Waypoint) {
-            scene_->onWaypointPreviewMoved(sectionId_, cpIndex_, value.toPointF());
-        } else {
-            scene_->onControlPointPreviewMoved(sectionId_, cpIndex_, value.toPointF());
-        }
+        scene_->onWaypointPreviewMoved(sectionId_, cpIndex_, value.toPointF());
     }
     return QGraphicsEllipseItem::itemChange(change, value);
 }
@@ -630,24 +628,23 @@ void ControlPointHandleItem::mousePressEvent(QGraphicsSceneMouseEvent* event) {
 void ControlPointHandleItem::mouseReleaseEvent(QGraphicsSceneMouseEvent* event) {
     QGraphicsEllipseItem::mouseReleaseEvent(event);
     if (!updatingFromModel_ && scene_ && pos() != dragStartPos_) {
-        if (kind_ == HandleKind::Waypoint) {
-            scene_->commitWaypointMove(sectionId_, cpIndex_, pos());
-        } else {
-            scene_->commitControlPointMove(sectionId_, cpIndex_, pos());
-        }
+        scene_->commitWaypointMove(sectionId_, cpIndex_, pos());
     }
 }
 
 void ControlPointHandleItem::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
-    if (kind_ != HandleKind::Waypoint || !scene_) {
+    if (!scene_) {
         QGraphicsEllipseItem::contextMenuEvent(event);
         return;
     }
     QMenu menu;
-    menu.addAction(QStringLiteral("删除此路径点"),
-                   [this]() { scene_->removeSectionWaypoint(sectionId_, cpIndex_); });
-    menu.addAction(QStringLiteral("清空全部路径点"),
-                   [this]() { scene_->resetSectionCurve(sectionId_); });
+    // 执行命令会同步重建手柄，菜单操作仅持有场景和区间快照。
+    menu.addAction(QStringLiteral("删除此路径点"), scene_,
+                   [scene = scene_, id = sectionId_, index = cpIndex_] {
+                       scene->removeSectionWaypoint(id, index);
+                   });
+    menu.addAction(QStringLiteral("清空全部路径点"), scene_,
+                   [scene = scene_, id = sectionId_] { scene->resetSectionCurve(id); });
     menu.exec(event->screenPos());
     event->accept();
 }

@@ -99,11 +99,11 @@ std::vector<QPointF> visualPoints(const core::NetworkLayout& layout, const core:
     const auto& sl = layout.sectionLayouts.at(sec.id);
     const auto a = pos(sec.startStationId), b = pos(sec.endStationId);
     std::vector<QPointF> pts;
-    if (sl.waypoints.empty() && sl.controlPoints.empty()) {
+    if (sl.waypoints.empty()) {
         pts = {a, b};
         if (meta.mergedCenterOffset != 0) pts = buildOffsetPolyline(pts, meta.mergedCenterOffset);
     } else {
-        auto path = buildSectionCenterPath(a, b, sl.controlPoints, sl.waypoints, false, pts);
+        auto path = buildSectionCenterPath(a, b, sl.waypoints, false, pts);
         if (meta.mergedCenterOffset != 0)
             path = buildSmoothPolylinePath(buildOffsetPolyline(pts, meta.mergedCenterOffset));
         const auto polygons = path.toSubpathPolygons();

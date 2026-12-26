@@ -56,7 +56,7 @@ enum class LineExtendEnd {
     Tail = 2
 };
 
-/// 铁路线路图场景：管理图元与数据映射、局部刷新、画布交互工具与控制点手柄。
+/// 铁路线路图场景：管理图元与数据映射、局部刷新、画布交互工具与路径点手柄。
 class NetworkScene : public QGraphicsScene {
     Q_OBJECT
 
@@ -178,12 +178,6 @@ public:
     void requestInlineRenameStation(const core::StationID& stationId);
     void requestOpenSignalBoxEditor(const core::StationID& stationId);
 
-    void onControlPointPreviewMoved(const core::SectionID& sectionId,
-                                    std::size_t cpIndex,
-                                    const QPointF& scenePos);
-    void commitControlPointMove(const core::SectionID& sectionId,
-                                std::size_t cpIndex,
-                                const QPointF& scenePos);
     void onWaypointPreviewMoved(const core::SectionID& sectionId,
                                 std::size_t wpIndex,
                                 const QPointF& scenePos);
@@ -197,6 +191,7 @@ public:
 
     // --- 路径叠加层与交互选路 ---
     RouteOverlay* routeOverlay() const { return routeOverlay_.get(); }
+    const std::optional<core::TrainID>& highlightedTrainId() const { return highlightedTrainId_; }
     void setHighlightedTrainRoute(const std::optional<core::TrainID>& trainId);
     void setPreviewRoute(const core::TrainRoute& route,
                          const QColor& color,
@@ -209,7 +204,6 @@ public:
     void deleteSelectedEntities();
     void duplicatePasteFromClipboard();
     void copySelectedToClipboard();
-    void addOrCycleControlPoints(const core::SectionID& sectionId);
     void insertSectionWaypoint(const core::SectionID& sectionId, const QPointF& scenePos);
     void removeSectionWaypoint(const core::SectionID& sectionId, std::size_t wpIndex);
     void resetSectionCurve(const core::SectionID& sectionId);
@@ -241,11 +235,18 @@ public:
     const std::optional<core::StationID>& pendingSectionStart() const {
         return pendingSectionStart_;
     }
+    bool hasPendingSectionStart() const { return pendingSectionStart_.has_value(); }
+    void finishQuickSectionRound();
     QPointF snapBranchPositionSmart(const core::StationID& fromStationId,
                                     const QPointF& rawScenePos,
                                     bool showGuides = true,
                                     double* outAngleDeg = nullptr) const;
-    bool quickCreateSectionBetween(const core::StationID& fromId, const core::StationID& toId);
+    bool quickCreateSectionBetween(const core::StationID& fromId, const core::StationID& toId,
+                                   bool interactive = true);
+    std::vector<core::SectionNetID> findCompatibleSectionNetsForQuickCreate(
+        const core::StationID& fromId, const core::StationID& toId, QuickSectionType type) const;
+    bool createSectionNetAndQuickConnect(const core::StationID& fromId, const core::StationID& toId,
+                                         const QString& name, bool doubleLine);
     bool quickModifySections(const std::vector<core::SectionID>& sectionIds,
                              const std::optional<core::StationID>& preferredStart = std::nullopt);
     bool quickModifySectionsBetween(const core::StationID& fromId, const core::StationID& toId);
@@ -264,6 +265,7 @@ signals:
     void toolModeChanged(EditorTool tool);
     void entitySelectionChanged();
     void blankCanvasClicked();
+    void highlightedTrainRouteChanged(const QString& trainId);
     void routePickStationClicked(const QString& stationId);
     void routePickSectionClicked(const QString& sectionId);
     void reachabilityHintChanged(const QString& text, bool isWarning);
@@ -295,6 +297,8 @@ private:
     void rebuildLineBadges();
     void syncRouteOverlay();
     void refreshControlPointHandles();
+    bool resolveQuickSectionConflict(const core::StationID& fromId, const core::StationID& toId,
+                                     const core::SectionNet& currentNet);
     void clearTransientPreviews();
     void clearSlideGuideLines();
     void clearSnapGuides() const;
@@ -369,6 +373,7 @@ private:
     std::vector<ControlPointHandleItem*> cpHandles_;
     std::unique_ptr<RouteOverlay> routeOverlay_;
     std::optional<core::TrainID> highlightedTrainId_;
+    std::optional<core::TrainID> lastEmittedHighlightedTrainId_;
     std::optional<PreviewOverlayState> previewRoute_;
     std::optional<core::StationID> pickAnchorStationId_;
 

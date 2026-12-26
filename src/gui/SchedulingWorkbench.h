@@ -6,6 +6,7 @@
 #include "gui/StationTimetablePage.h"
 #include <QPersistentModelIndex>
 #include "logic/DiagramService.h"
+#include "logic/ConflictChecker.h"
 #include "logic/TimeUtils.h"
 
 #include <QString>
@@ -21,8 +22,13 @@
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
+class QEvent;
+class QFrame;
 class QLabel;
 class QLineEdit;
+class QMenu;
+class QListWidget;
+class QTimer;
 class QPushButton;
 class QSpinBox;
 class QSplitter;
@@ -34,6 +40,7 @@ class QTableWidgetItem;
 class QToolButton;
 
 namespace railweave::gui {
+class BatchGeneratePanel;
 class LineTimetableWidget;
 
 class DiagramCanvasWidget;
@@ -54,6 +61,28 @@ public:
     bool selectPlanTrackForRow(std::size_t row, std::optional<core::StationTrackID> id);
     bool assignAxisCellTrack(const core::TrainID&, const core::OccurrenceID&,
                              std::optional<core::StationTrackID>);
+
+    core::TrainID insertEmptyTrainOnAxis(bool oppositeDirection = false);
+    bool rerouteTrainAlongCurrentAxisToRow(
+        const core::TrainID& tid, int targetAxisRow,
+        std::optional<core::ServiceTime> targetArrival = std::nullopt,
+        std::optional<core::ServiceTime> targetDeparture = std::nullopt,
+        bool allowOverwriteActiveTail = false);
+    bool setAxisCellStopType(const core::TrainID& tid,
+                             const core::OccurrenceID& occ,
+                             core::StopType stopType);
+    bool trimTrainRouteEndpointOnAxis(const core::TrainID& tid,
+                                      const core::OccurrenceID& occ,
+                                      bool asOrigin);
+    bool propagateAxisTimesFromCell(const core::TrainID& tid,
+                                    const core::OccurrenceID& occ,
+                                    bool forward);
+    bool editTrainInfoInline(const core::TrainID& tid,
+                             const std::string& number,
+                             const std::string& name,
+                             const core::TrainTypeID& typeId,
+                             const std::string& directionLabel,
+                             const std::string& formation);
 
     explicit SchedulingWorkbench(QtSessionBridge* bridge, QWidget* parent = nullptr);
     ~SchedulingWorkbench() override = default;
@@ -81,6 +110,16 @@ public:
     void applyDefaultDwellSetting(int seconds);
     void setParamSectionExpanded(bool expanded);
     bool hasUnsavedPlanChanges() const { return planDirty_; }
+    bool isPlanPreviewActive() const { return previewSource_ == PreviewSource::SchedulePlan; }
+    bool isPlanPreviewStale() const { return planPreviewStale_; }
+    const logic::ScheduleConflictDiff& currentPlanConflictDiff() const { return previewDiff_; }
+    void flushPlanPreviewNow();
+    void applySchedulePreview(const std::vector<logic::SchedulePreviewOverride>& overrides,
+                              const logic::ScheduleConflictDiff& diff, const QString& label);
+    void clearSchedulePreview();
+    bool copyAxisTrain(const core::TrainID& trainId);
+    bool hasCopiedAxisTrain() const;
+    core::TrainID pasteAxisTrain();
     core::TrainID duplicateTrain(const core::TrainID& srcId,
                                  const std::string& newNumber,
                                  int64_t shiftSeconds = 0,
@@ -102,13 +141,19 @@ public:
     StationTimetablePage* stationTimetablePage() const { return stationTimetablePage_; }
     LineTimetableWidget* lineTimetableWidget() const { return lineTable_; }
     QTableView* axisTimetableTable() const { return axisTimetableTable_; }
+    BatchGeneratePanel* batchGeneratePanel() const { return batchPanel_; }
+    QPushButton* previewPlanButton() const { return previewPlanBtn_; }
+    QPushButton* cancelPlanButton() const { return cancelPlanBtn_; }
     QTableWidget* planTable() const { return planTable_; }
     QTabWidget* leftTabs() const { return leftTabs_; }
-    QTabWidget* bottomTabs() const { return bottomTabs_; }
+    QToolButton* editorMoreButton() const { return editorMoreBtn_; }
     void showEditorPage(int index);
     TrainTypesPage* trainTypesPage() const { return trainTypesPage_; }
     void showTrainTypesPage();
-    void showBottomPage(int index);
+    void showSchedulePlanPage();
+    void showBatchGeneratePage();
+    void showRouteConfigPage();
+    void showTrainInTimetable(const core::TrainID& trainId);
     GlobalConflictPanel* globalConflictPanel() const { return globalConflictPanel_; }
     QString diagramToolHint() const;
     void showGlobalConflictTab();
@@ -122,7 +167,6 @@ public:
     QCheckBox* showSignalBoxesCheck() const { return showSignalBoxesCheck_; }
     QCheckBox* showExternalLabelsCheck() const { return showExternalLabelsCheck_; }
     QCheckBox* parallelNetsCheckBox() const { return parallelNetsCheck_; }
-    QPushButton* numberRangeBtn() const { return numberRangeBtn_; }
     QPushButton* batchRenumberBtn() const { return batchRenumberBtn_; }
     RoutePanel* routePanel() const { return routePanel_; }
     TrainPickerWidget* axisTrainPicker() const { return axisTrainPicker_; }
@@ -145,10 +189,15 @@ public:
 
 signals:
     void switchToNetworkRequested();
+    void switchToNetworkWithToolRequested(int editorToolInt);
+    void showTrainRouteOnNetworkRequested(const QString& trainId);
     void requestPickRouteOnNetwork(const QString& trainId);
     void openTimetableDialogRequested(const QString& trainId, const QString& occId);
     void statusHintChanged(const QString& text, bool isError);
     void diagramToolHintChanged(const QString& text);
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private slots:
     void onDataChanged(const std::vector<railweave::core::DataChangedEvent>& events);
@@ -176,8 +225,6 @@ private slots:
     void onSchedTrainChanged(const railweave::core::TrainID& trainId);
     void onQuickNewTrain();
     void onDuplicateCurrentTrain();
-    void onOpenCurrentTimetable();
-    void onOpenCurrentRouteConfig();
     void onTemplateOnlyToggled(bool checked);
     void onSyncWithBaseToggled(bool checked);
     void onNumberRangeManager();
@@ -200,8 +247,20 @@ private slots:
                                  bool cascadeFollowing);
 
 private:
+    struct AxisExtension {
+        std::size_t pivot = 0;
+        bool overwrites = false;
+        std::vector<std::size_t> rows;
+        std::vector<const core::Section*> sections;
+    };
+    std::optional<AxisExtension> planAxisExtension(const core::TrainID&, int, bool);
+    std::vector<const core::Section*> chooseAxisSections(
+        const std::vector<std::size_t>& axisIndices, const core::SectionID* incoming,
+        bool requireConnected);
     void pickPlanTrack(int row, int col);
     void onAxisTrackMenu(const QPoint& pos);
+    void onAxisHeaderMenu(const core::TrainID& trainId, const QPoint& globalPos);
+    void openEditTrainInfoDialog(const core::TrainID& tid);
     bool commitAxisTrack(const core::TrainID&, const core::OccurrenceID&,
                          std::optional<core::StationTrackID>, const std::string& legacy);
     std::optional<core::ScheduleRecord> planTrackRecord(std::size_t row) const;
@@ -212,6 +271,9 @@ private:
 
     void buildUi();
     void connectSignals();
+    void setupDiagramEmptyGuideCard();
+    void refreshDiagramEmptyGuideCard();
+    void positionDiagramEmptyGuideCard();
 
     bool initializeDiagramAxis();
     void focusCurrentTrain(bool onlyIfOutsideAxis);
@@ -220,9 +282,9 @@ private:
 
     void applyCanvasDrag(const QString&, const QString&, bool, qint64, bool, bool preview);
     struct StationFullscreenSnapshot {
-        bool editorVisible, editorMaximized, bottomVisible, bottomMaximized;
-        int editorWidth, editorTab, bottomHeight, bottomTab;
-        QList<int> horizontalSizes, verticalSizes;
+        bool editorVisible, editorMaximized;
+        int editorWidth, editorTab;
+        QList<int> horizontalSizes;
         double panX, panY;
         QPersistentModelIndex currentIndex;
         int scrollX, scrollY;
@@ -230,7 +292,7 @@ private:
     };
     std::optional<StationFullscreenSnapshot> stationFullscreen_;
     void finishStationFullscreen(bool restoreContent);
-    struct FocusSnapshot {
+    struct ConflictOriginSnapshot {
         logic::DiagramAxis axis;
         bool valid, inverted;
         int mode, candidate, range;
@@ -239,16 +301,39 @@ private:
         core::DiagramID diagram;
         core::ServiceTime start, end;
         double zoomX, zoomY, panX, panY;
+    };
+    struct FocusSnapshot : ConflictOriginSnapshot {
         std::vector<std::pair<QCheckBox*, bool>> displayOptions;
         int trainLabelMode, trainLabelRows, externalLabelMode, stopNodeMode;
         TrainFilterCriteria axisFilter, scheduleFilter;
         QString stationSearch;
         int stopFilter;
-        int editorTab, bottomTab, editorWidth, bottomHeight;
-        bool editorVisible, bottomVisible, maximized, editorMaximized;
-        QList<int> horizontalSizes, verticalSizes;
+        int editorTab, editorWidth;
+        bool editorVisible, editorMaximized;
+        QList<int> horizontalSizes;
     };
     std::optional<FocusSnapshot> focusSnapshot_;
+    struct ConflictCompareSnapshot : ConflictOriginSnapshot {
+        std::vector<core::TrainID> pinnedTrains;
+        core::TrainID currentTrainId;
+        bool pinnedOnly, editorVisible, editorMaximized;
+        int editorTab;
+        QList<int> horizontalSizes;
+        std::optional<ConflictOriginSnapshot> originBeforeCompare;
+    };
+    std::optional<ConflictOriginSnapshot> conflictOriginSnapshot_;
+    std::optional<ConflictCompareSnapshot> conflictCompareSnapshot_;
+    void saveAxisView(ConflictOriginSnapshot& view) const;
+    void restoreAxisControls(const ConflictOriginSnapshot& view);
+    void restoreAxisView(const ConflictOriginSnapshot& view);
+    void refreshConflictCanvas();
+    void syncConflictVisibility();
+    void rememberConflictOrigin();
+    void locateConflict(const logic::GlobalConflict& c);
+    void returnFromConflictOrigin();
+    void adjustConflictTrain(const QString& trainId, const QString& occId, const QString& stationId);
+    void enterConflictCompare(const logic::GlobalConflict& c);
+    void exitConflictCompare();
     QComboBox* trainLabelMode_ = nullptr;
     QSpinBox* trainLabelRows_ = nullptr;
     QComboBox* externalLabelMode_ = nullptr;
@@ -292,6 +377,28 @@ private:
     QtSessionBridge* bridge_ = nullptr;
     bool syncingTrainSelection_ = false;
     bool populating_ = false;
+    void previewPlan();
+    void projectSchedulePreview();
+    void resetPreviewResults();
+    void invalidatePlanPreview();
+    void updatePreviewBar();
+    core::OperationResult<core::Schedule> generateCurrentSchedule(const core::Train& train) const;
+    enum class PreviewSource { None, SchedulePlan, ExternalAssist };
+    PreviewSource previewSource_ = PreviewSource::None;
+    std::vector<logic::SchedulePreviewOverride> previewOverrides_;
+    logic::ScheduleConflictDiff previewDiff_;
+    std::unordered_map<core::OccurrenceID, core::ScheduleRecord> draftTimes_;
+    bool planPreviewStale_ = false;
+    bool applyingPlan_ = false;
+    QTimer* planPreviewDebounceTimer_ = nullptr;
+    QWidget* planPreviewBar_ = nullptr;
+    QLabel* planPreviewStatusLabel_ = nullptr;
+    QListWidget* planPreviewConflictList_ = nullptr;
+    QPushButton* planPreviewRefreshBtn_ = nullptr;
+    void updatePlanSummary();
+    std::optional<core::Schedule> previewSchedule_;
+    QPushButton* previewPlanBtn_ = nullptr;
+    QPushButton* cancelPlanBtn_ = nullptr;
     bool planDirty_ = false;
 
     // 当前运行图纵轴与显示数据状态
@@ -303,6 +410,8 @@ private:
     core::DiagramID currentDiagramConfigId_;
 
     // 当前排图计划与按列车 ID 缓存的未提交草稿
+    void addAxisClipboardActions(QMenu& menu, const core::TrainID& trainId);
+    std::optional<core::TrainID> copiedAxisTrainId_;
     core::TrainID currentTrainId_;
     logic::TrainSchedulePlan currentPlan_;
     std::unordered_map<core::TrainID, logic::TrainSchedulePlan> planCache_;
@@ -347,47 +456,38 @@ private:
     QPushButton* deleteDiagramConfigBtn_ = nullptr;
 
     // 主布局与左侧选项卡
-    void setBottomMaximized(bool maximized);
+    void syncEditorButtons();
     QWidget* editorPane_ = nullptr;
     QLabel* editorTitle_ = nullptr;
-    QToolButton* bottomCollapseBtn_ = nullptr;
+    QToolButton* editorMoreBtn_ = nullptr;
     void updateStationAlignmentAvailability();
     void collapseEditor();
-    void collapseBottom();
-    QWidget* bottomPane_ = nullptr;
     std::vector<QToolButton*> editorButtons_;
-    std::vector<QToolButton*> bottomButtons_;
-    QToolButton* bottomMaximizeBtn_ = nullptr;
     void rememberLayout();
     void setEditorMaximized(bool maximized);
     void refreshTrainDetails();
     void saveTrainProperties();
-    QWidget* upperPane_ = nullptr;
+    QWidget* conflictTabWidget_ = nullptr;
     QToolButton* editorMaximizeBtn_ = nullptr;
     std::vector<core::TrainID> pinnedCompareTrains_;
     void refreshCompare();
     QLineEdit *numberEdit_, *nameEdit_, *formationEdit_, *directionEdit_;
     QComboBox* typeEdit_ = nullptr;
     QPushButton* savePropertiesBtn_ = nullptr;
-    TrainPickerWidget* batchPicker_ = nullptr;
+    BatchGeneratePanel* batchPanel_ = nullptr;
     bool editorMaximized_ = false;
     int editorWidth_ = 0;
-    int bottomHeight_ = 300;
 
     QSplitter* mainSplitter_ = nullptr;
     QTabWidget* leftTabs_ = nullptr;
 
-    // Tab 0: 列车排图与单站停站
+    // 排图与单站停站
     TrainPickerWidget* schedTrainPicker_ = nullptr;
-    QPushButton* quickNewTrainBtn_ = nullptr;
-    QPushButton* duplicateTrainBtn_ = nullptr;
-    QPushButton* detailTimetableBtn_ = nullptr;
-    QPushButton* configRouteBtn_ = nullptr;
     QCheckBox* templateOnlyCheck_ = nullptr;
     QCheckBox* syncWithBaseCheck_ = nullptr;
-    QPushButton* numberRangeBtn_ = nullptr;
     QPushButton* batchRenumberBtn_ = nullptr;
 
+    QToolButton* trainPropsToggleBtn_ = nullptr;
     QToolButton* paramToggleBtn_ = nullptr;
     QWidget* paramContentWidget_ = nullptr;
     QComboBox* anchorModeCombo_ = nullptr;
@@ -413,16 +513,22 @@ private:
     TrainTypesPage* trainTypesPage_ = nullptr;
     // indexOf 需要实际加入页签的滚动容器。
     QWidget* lineTabWidget_ = nullptr;
+    QWidget* planTabWidget_ = nullptr;
+    QWidget* trainsTabWidget_ = nullptr;
+    QWidget* batchTabWidget_ = nullptr;
     QWidget* trainTypesTabWidget_ = nullptr;
     QWidget* stationTabWidget_ = nullptr;
     QWidget* routeTabWidget_ = nullptr;
     QPushButton* pickRouteOnNetworkBtn_ = nullptr;
     RoutePanel* routePanel_ = nullptr;
 
-    // 右侧运行图画布与底部时刻表选项卡
-    QSplitter* verticalSplitter_ = nullptr;
+    // 运行图画布和时刻表
     DiagramCanvasWidget* diagramCanvas_ = nullptr;
-    QTabWidget* bottomTabs_ = nullptr;
+    QFrame* diagramEmptyGuideCard_ = nullptr;
+    QLabel* diagramEmptyTitleLabel_ = nullptr;
+    QLabel* diagramEmptyDescLabel_ = nullptr;
+    QPushButton* diagramEmptyActionBtn_ = nullptr;
+    int diagramEmptyTargetTool_ = 0;
     LineTimetableWidget* lineTable_ = nullptr;
     QTableView* axisTimetableTable_ = nullptr;
     StationTimetablePage* stationTimetablePage_ = nullptr;

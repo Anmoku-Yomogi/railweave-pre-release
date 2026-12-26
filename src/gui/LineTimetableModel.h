@@ -18,7 +18,7 @@ struct LineFilter {
 };
 struct LineLayout {
     LinePreferences prefs;
-    LinePreferences::Density density = LinePreferences::Compact;
+    LinePreferences::Density density = LinePreferences::Standard;
     bool expanded = true, signalsVisible = true;
     QHash<QString, LinePreferences::Rule> overrides;
     QSet<QString> unfolded;
@@ -55,8 +55,13 @@ public:
     };
     struct DragPreviewCell {
         std::optional<core::ServiceTime> arrival, departure;
+        std::optional<core::StopType> scheduleStopType{};
     };
     using PreviewMap = std::unordered_map<core::OccurrenceID, DragPreviewCell>;
+    using MultiPreviewMap = std::unordered_map<core::TrainID, PreviewMap>;
+    void setSchedulePreview(const MultiPreviewMap& overrides);
+    void clearSchedulePreview();
+    bool hasSchedulePreview() const { return !schedulePreview.empty(); }
     void setDragPreview(const core::TrainID&, const PreviewMap&);
     void clearDragPreview();
     bool hasDragPreview() const { return !preview.empty(); }
@@ -93,6 +98,7 @@ public:
 private:
     core::TrainID previewTrain;
     PreviewMap preview;
+    MultiPreviewMap schedulePreview;
     void rebuild();
     struct TrainInfo {
         QString name, range = "—", rangeTip = "—";

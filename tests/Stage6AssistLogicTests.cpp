@@ -3,7 +3,8 @@
 #include "logic/ConflictChecker.h"
 #include "support/logic/MeetingAnalyzer.h"
 #include "logic/RunTimeCalibrator.h"
-
+#include "logic/DiagramService.h"
+#include <chrono>
 #include <cassert>
 #include <iostream>
 #include <string>
@@ -389,6 +390,61 @@ void testMeetingAnalyzer() {
     assert(foundCollisionBC);
 }
 
+void testSlotIndex() {
+    auto doc = buildSingleTrackCorridorDoc();
+    constexpr int64_t start = 6 * 3600;
+    for (int i = 0; i < 120; ++i) {
+        const auto id = "service_" + std::to_string(i);
+        const bool reverse = i % 4 == 1;
+        const bool unrelated = i % 4 == 3;
+        const auto from = unrelated ? "st_C" : reverse ? "st_B" : "st_A";
+        const auto to = unrelated ? "st_D" : reverse ? "st_A" : "st_B";
+        const auto depart = start + (i / 4) * 2100 + (i % 4 == 0 ? -60 : 60);
+        const auto duration = i % 4 == 0 ? 720 : 300;
+        doc.trains[id] = makeCustomTrain(id, id, "tt_local", {from, to},
+            {unrelated ? "sec_CD" : "sec_AB"},
+            {reverse ? TraversalDirection::EndToStart : TraversalDirection::StartToEnd},
+            {stopRec({}, depart), stopRec(depart + duration, {})});
+    }
+    Train probe;
+    probe.id = "__assist_slot_probe__";
+    probe.trainTypeId = "tt_local";
+    probe.route = doc.trains.at("service_0").route;
+    ConflictCheckOptions opts;
+    opts.checkPlatformOverlap = true;
+    const auto begin = std::chrono::steady_clock::now();
+    const auto slots = AssistScheduler::findConflictFreeSlots(doc, probe.route, probe.trainTypeId,
+        ServiceTime{start}, ServiceTime{start + 18 * 3600}, 300, opts);
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    std::cout << "120 trains / 217 slots: " << std::chrono::duration<double, std::milli>(elapsed).count() << " ms\n";
+    assert(slots.size() == 217 && elapsed < std::chrono::milliseconds(500));
+
+    auto plan = DiagramService::buildDefaultSchedulePlan(doc, probe);
+    DiagramService::applyStopPresetToPlan(doc, plan, 2, doc.trainTypes.at(probe.trainTypeId).defaultStopLevel);
+    std::unordered_set<int64_t> times;
+    std::unordered_set<GlobalConflictType> types;
+    for (const auto& slot : slots) {
+        const auto t = slot.departureTime.seconds;
+        assert(t >= start && t <= start + 18 * 3600 && (t - start) % 300 == 0);
+        assert(times.insert(t).second);
+        plan.anchorTime = slot.departureTime;
+        const auto schedule = DiagramService::generateScheduleFromPlan(doc, probe, plan);
+        assert(schedule.success);
+        probe.schedule = schedule.value;
+        doc.trains[probe.id] = probe;
+        int expected = 0;
+        for (const auto& c : ConflictChecker::checkAll(doc, opts)) {
+            if (c.trainA != probe.id && c.trainB != probe.id) continue;
+            types.insert(c.type);
+            ++expected;
+        }
+        assert(slot.conflictCount == expected);
+    }
+    assert(types.count(GlobalConflictType::HeadwayViolation));
+    assert(types.count(GlobalConflictType::IllegalOvertake));
+    assert(types.count(GlobalConflictType::SingleTrackHeadOn));
+}
+
 void testAssistSchedulerFixesAndSlots() {
     std::cout << "[Test] AssistScheduler...\n";
     ProjectDocument doc = buildSingleTrackCorridorDoc();
@@ -675,6 +731,7 @@ int main() {
     testConflictCheckerAllFourAndIncremental();
     testMeetingAnalyzer();
     testAssistSchedulerFixesAndSlots();
+    testSlotIndex();
     testNimbyWriteBackCompatibleFixes();
     std::cout << "All Stage6AssistLogicTests passed!\n";
     return 0;

@@ -471,7 +471,7 @@ QWidget* NimbySaveImportDialog::buildStep2SelectPage() {
 
     chkIncludePlannedTracks_ = new QCheckBox(
         QStringLiteral("包含蓝图规划轨道"), netAdvancedPanel_);
-    chkIncludePlannedTracks_->setChecked(false);
+    chkIncludePlannedTracks_->setChecked(true);
     chkIncludePlannedTracks_->setToolTip(
         QStringLiteral("勾选后将游戏内尚未施工的蓝图规划轨道（state=1）也纳入连线生成"));
 

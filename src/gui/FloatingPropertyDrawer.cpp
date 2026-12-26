@@ -530,9 +530,7 @@ void FloatingPropertyDrawer::buildSectionPage() {
 
     auto* curveRow = new QHBoxLayout();
     curveRow->setSpacing(6);
-    auto* toggleCpBtn = new QPushButton(QStringLiteral("切换控制点"), page);
-    auto* resetCurveBtn = new QPushButton(QStringLiteral("重置直线"), page);
-    curveRow->addWidget(toggleCpBtn, 1);
+    auto* resetCurveBtn = new QPushButton(QStringLiteral("重置为直线"), page);
     curveRow->addWidget(resetCurveBtn, 1);
 
     secInsertSignalBoxBtn_ = new QPushButton(QStringLiteral("在此区间插入信号场"), page);
@@ -556,7 +554,7 @@ void FloatingPropertyDrawer::buildSectionPage() {
     form->addRow(QStringLiteral("SectionNet:"), secNetCombo_);
     form->addRow(QStringLiteral("平行偏移:"), secOffsetSpin_);
     form->addRow(QStringLiteral("线条颜色:"), secColorBtn_);
-    form->addRow(QStringLiteral("曲线:"), secCurveInfoLabel_);
+    form->addRow(QStringLiteral("线形:"), secCurveInfoLabel_);
     form->addRow(QString(), curveRow);
     form->addRow(QString(), secInsertSignalBoxBtn_);
 
@@ -636,9 +634,6 @@ void FloatingPropertyDrawer::buildSectionPage() {
                          false);
     });
 
-    connect(toggleCpBtn, &QPushButton::clicked, this, [this]() {
-        if (scene_ && !currentSectionId_.empty()) scene_->addOrCycleControlPoints(currentSectionId_);
-    });
     connect(resetCurveBtn, &QPushButton::clicked, this, [this]() {
         if (scene_ && !currentSectionId_.empty()) scene_->resetSectionCurve(currentSectionId_);
     });
@@ -1270,9 +1265,9 @@ void FloatingPropertyDrawer::populateSectionPage(const core::SectionID& id) {
         if (it != lay->sectionLayouts.end()) {
             secOffsetSpin_->setValue(it->second.parallelOffset);
             secCurveInfoLabel_->setText(
-                it->second.controlPoints.empty()
+                it->second.waypoints.empty()
                     ? QStringLiteral("直线")
-                    : QStringLiteral("%1 个控制点").arg(it->second.controlPoints.size()));
+                    : QStringLiteral("%1 个路径点").arg(it->second.waypoints.size()));
         }
     }
     populating_ = false;

@@ -13,6 +13,7 @@
 #include <QPointF>
 #include <QRectF>
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 namespace railweave::gui {
@@ -45,7 +46,9 @@ public:
     void ensureAdaptiveBoundsForViewZoom();
     void setReachHighlight(double intensity, bool softDim);
     const core::SectionID& sectionId() const { return sectionId_; }
+    const core::SectionID& mergedMateId() const { return mergedMateId_; }
     const QPainterPath& renderedPath() const { return path_; }
+    bool isHighlighted() const { return highlighted_; }
     bool isDimmed() const { return dimmed_; }
     bool isSecondary() const { return secondary_; }
     std::uint64_t geometryVersion() const { return geometryVersion_; }
@@ -68,7 +71,6 @@ public:
                        const RenderFilterCache& filterCache,
                        const QPointF& startPos,
                        const QPointF& endPos,
-                       const std::vector<core::Offset2D>* overrideControlPoints = nullptr,
                        const std::vector<core::Point2D>* overrideWaypoints = nullptr);
 
     QRectF boundingRect() const override;
@@ -133,6 +135,7 @@ private:
     double lineWidth_ = 3.8;
     bool highlighted_ = false;
     bool dimmed_ = false;
+    std::optional<QColor> routeHighlightColor_;
     double reachHighlightIntensity_ = 0.0;
     bool reachHighlightSoftDim_ = false;
     bool mouseHovered_ = false;
@@ -140,7 +143,6 @@ private:
 
 /// 图元和避让缓存共用的未偏移路径。直线无需填充折线点。
 QPainterPath buildSectionCenterPath(QPointF start, QPointF end,
-                                    const std::vector<core::Offset2D>& controls,
                                     const std::vector<core::Point2D>& waypoints,
                                     bool reverse, std::vector<QPointF>& points);
 
@@ -152,19 +154,18 @@ std::vector<QPointF> buildOffsetPolyline(const std::vector<QPointF>& centerPts,
 QPainterPath buildSmoothPolylinePath(const std::vector<QPointF>& pts,
                                      double cornerRadius = 18.0);
 
-/// 选中区间后显示的贝塞尔曲线控制点或路径锚点手柄。
+/// 选中区间后显示的路径点手柄。
 class ControlPointHandleItem : public QGraphicsEllipseItem {
 public:
     enum { Type = UserType + 3 };
     enum class HandleKind {
-        BezierControlPoint,
         Waypoint
     };
 
     ControlPointHandleItem(core::SectionID sectionId,
                            std::size_t cpIndex,
                            NetworkScene* scene,
-                           HandleKind kind = HandleKind::BezierControlPoint);
+                           HandleKind kind = HandleKind::Waypoint);
 
     int type() const override { return Type; }
     HandleKind kind() const { return kind_; }
@@ -183,7 +184,7 @@ private:
     core::SectionID sectionId_;
     std::size_t cpIndex_ = 0;
     NetworkScene* scene_ = nullptr;
-    HandleKind kind_ = HandleKind::BezierControlPoint;
+    HandleKind kind_ = HandleKind::Waypoint;
     bool updatingFromModel_ = false;
     QPointF dragStartPos_;
 };

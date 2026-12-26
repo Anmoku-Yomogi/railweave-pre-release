@@ -9,6 +9,7 @@
 #include <QPointF>
 #include <QRectF>
 #include <QString>
+#include <optional>
 
 namespace railweave::gui {
 
@@ -112,6 +113,8 @@ public:
     bool hasInterlockingRules() const { return hasInterlockingRules_; }
     bool isLocked() const { return locked_; }
     bool isHighlighted() const { return highlighted_; }
+    bool isDimmed() const { return dimmed_; }
+    bool isRoutePassed() const { return routePassed_; }
     bool isHoverHighlighted() const { return hoverHighlight_ || mouseHovered_; }
     bool isMouseHovered() const { return mouseHovered_; }
     NetworkScene* networkScene() const { return scene_; }
@@ -168,6 +171,9 @@ private:
     bool locked_ = false;
     bool keyObject_ = false;
     bool highlighted_ = false;
+    bool dimmed_ = false;
+    bool routePassed_ = false;
+    std::optional<QColor> routeHighlightColor_;
     bool hoverHighlight_ = false;
     bool mouseHovered_ = false;
     bool updatingFromModel_ = false;

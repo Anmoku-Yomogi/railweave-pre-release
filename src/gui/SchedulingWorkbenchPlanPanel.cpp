@@ -3,6 +3,7 @@
 
 #include "app/TrainCommands.h"
 #include "gui/AppSettings.h"
+#include "gui/BatchGenerateTrainsDialog.h"
 #include "gui/DiagramCanvasWidget.h"
 #include "gui/GuiUtils.h"
 #include "gui/QtSessionBridge.h"
@@ -19,6 +20,7 @@
 #include <QDoubleSpinBox>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
@@ -28,6 +30,7 @@
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QToolButton>
+#include <QTimer>
 #include <algorithm>
 #include <memory>
 #include <tuple>
@@ -78,6 +81,7 @@ void SchedulingWorkbench::selectTrainForScheduling(const core::TrainID& trainId)
         return;
     }
 
+    if (previewSource_ != PreviewSource::None) clearSchedulePreview();
     cacheCurrentPlan();
     currentTrainId_ = trainId;
     setPlanDirty(false);
@@ -134,7 +138,51 @@ void SchedulingWorkbench::setStationStopTypeInPlan(std::size_t row,
     }
 }
 
+core::OperationResult<core::Schedule> SchedulingWorkbench::generateCurrentSchedule(
+    const core::Train& train) const {
+    const auto& doc = bridge_->document();
+    const auto& net = doc.railwayNetwork;
+    const auto& route = train.route;
+    const auto n = route.occurrences.size();
+    auto invalid = [] {
+        return core::OperationResult<core::Schedule>::fail(
+            "INVALID_SCHEDULE_ROUTE", "列车路径已失效，请检查站序和区间后重新预览。");
+    };
+    if (n < 2 || route.sectionIds.size() + 1 != n || currentPlan_.stationRules.size() != n)
+        return invalid();
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& occ = route.occurrences[i];
+        const auto& rule = currentPlan_.stationRules[i];
+        if (!net.getStation(occ.stationId) || rule.occurrenceId != occ.occurrenceId ||
+            rule.stationId != occ.stationId) return invalid();
+        if (i + 1 < n) {
+            const auto* sec = net.getSection(route.sectionIds[i]);
+            if (!sec || !trainHopDirection(net, route, i, *sec)) return invalid();
+        }
+    }
+    if (draftTimes_.empty())
+        return logic::DiagramService::generateScheduleFromPlan(doc, train, currentPlan_);
+
+    // 预览中直接改到发时刻仅锁定草稿行，重算和写入共用同一份输入。
+    auto candidate = train;
+    auto& records = candidate.schedule.records;
+    for (const auto& [id, draft] : draftTimes_) {
+        const auto it = std::find_if(records.begin(), records.end(),
+            [&](const auto& r) { return r.occurrenceId == id; });
+        if (it == records.end()) records.push_back(draft);
+        else *it = draft;
+    }
+    return logic::DiagramService::generateScheduleFromPlan(doc, candidate, currentPlan_);
+}
+
 bool SchedulingWorkbench::applyCurrentSchedulePlan() {
+    if (planPreviewStale_) {
+        previewPlan();
+        emit statusHintChanged(planPreviewStale_
+            ? QStringLiteral("预览已失效，无法重新推算，请检查车次和路径。")
+            : QStringLiteral("原预览已失效，已按最新数据重新预览，请核对后再写入。"), true);
+        return false;
+    }
     if (!bridge_ || currentTrainId_.empty()) {
         emit statusHintChanged(QStringLiteral("请先选择要排图的目标列车。"), true);
         return false;
@@ -166,7 +214,7 @@ bool SchedulingWorkbench::applyCurrentSchedulePlan() {
     currentPlan_.anchorTime = parsedAnchor.value;
     cacheCurrentPlan();
 
-    auto schedRes = logic::DiagramService::generateScheduleFromPlan(doc, train, currentPlan_);
+    auto schedRes = generateCurrentSchedule(train);
     if (!schedRes.success) {
         emit statusHintChanged(QtSessionBridge::toQString(schedRes.errorMessage), true);
         QMessageBox::warning(this, QStringLiteral("生成时刻表失败"),
@@ -176,6 +224,7 @@ bool SchedulingWorkbench::applyCurrentSchedulePlan() {
 
     auto cmd = std::make_unique<app::ModifyScheduleCommand>(
         train.id, std::move(schedRes.value), "应用自定义排图计划");
+    ScopedBoolGuard applying(applyingPlan_);
     auto execRes = bridge_->execute(std::move(cmd), false);
     if (!execRes.success) {
         emit statusHintChanged(QtSessionBridge::toQString(execRes.errorMessage), true);
@@ -184,6 +233,7 @@ bool SchedulingWorkbench::applyCurrentSchedulePlan() {
         return false;
     }
 
+    clearSchedulePreview();
     setPlanDirty(false);
     diagramCanvas_->setSelectedTrainId(train.id);
     emit statusHintChanged(
@@ -202,6 +252,7 @@ void SchedulingWorkbench::applyDefaultDwellSetting(int seconds) {
     currentPlan_.defaultDwellSeconds = clamped;
     if (!currentTrainId_.empty()) {
         cacheCurrentPlan();
+        if (isPlanPreviewActive()) setPlanDirty(true);
     }
 }
 
@@ -216,8 +267,128 @@ void SchedulingWorkbench::setParamSectionExpanded(bool expanded) {
     }
 }
 
+void SchedulingWorkbench::flushPlanPreviewNow() {
+    if (isPlanPreviewActive() && !planPreviewStale_) previewPlan();
+}
+
+void SchedulingWorkbench::invalidatePlanPreview() {
+    planPreviewStale_ = true;
+    resetPreviewResults();
+    updatePreviewBar();
+}
+
+void SchedulingWorkbench::updatePreviewBar() {
+    planPreviewBar_->show();
+    planPreviewConflictList_->clear();
+    planPreviewStatusLabel_->setStyleSheet(planPreviewStale_
+        ? QStringLiteral("color: #C2410C; font-weight: bold;") : QStringLiteral("color: #1E40AF;"));
+    planPreviewRefreshBtn_->setStyleSheet(planPreviewStale_
+        ? QStringLiteral("color: #9A3412; background: #FFEDD5; font-weight: bold;") : QString());
+    if (planPreviewStale_) {
+        planPreviewStatusLabel_->setText(QStringLiteral("外部数据已变动，当前预览已失效，请重新预览或取消"));
+        return;
+    }
+    planPreviewStatusLabel_->setText(QStringLiteral("预计消除 %1 条 · 新增 %2 条 · 仍存在 %3 条")
+        .arg(previewDiff_.resolved.size()).arg(previewDiff_.introduced.size()).arg(previewDiff_.persisting.size()));
+    auto append = [this](const QString& prefix, const auto& group, const QColor& color) {
+        for (const auto& c : group) {
+            const QString text = QStringLiteral("[%1] %2–%3  %4").arg(prefix,
+                formatCompactTime(core::ServiceTime{c.startSeconds}),
+                formatCompactTime(core::ServiceTime{c.endSeconds}), QtSessionBridge::toQString(c.description));
+            auto* item = new QListWidgetItem(text, planPreviewConflictList_);
+            item->setToolTip(text);
+            item->setForeground(color);
+            item->setData(Qt::UserRole, QtSessionBridge::toQString(c.conflictKey));
+        }
+    };
+    append(QStringLiteral("消除"), previewDiff_.resolved, QColor("#047857"));
+    append(QStringLiteral("新增"), previewDiff_.introduced, QColor("#B91C1C"));
+    append(QStringLiteral("仍存在"), previewDiff_.persisting, QColor("#475569"));
+}
+
+void SchedulingWorkbench::previewPlan() {
+    if (!bridge_) return;
+    planPreviewDebounceTimer_->stop();
+    auto fail = [this](const QString& message) {
+        if (isPlanPreviewActive()) {
+            resetPreviewResults();
+            planPreviewStatusLabel_->setText((planPreviewStale_ ? QStringLiteral("预览已失效。") : QString()) + message);
+            planPreviewStatusLabel_->setStyleSheet(QStringLiteral("color: #C2410C;"));
+        }
+        emit statusHintChanged(message, true);
+    };
+    const auto& doc = bridge_->document();
+    const auto it = doc.trains.find(currentTrainId_);
+    if (it == doc.trains.end()) return fail(QStringLiteral("请重新选择目标列车。"));
+    const auto anchor = logic::TimeParser::parseServiceTime(
+        QtSessionBridge::fromQString(anchorTimeEdit_->text().trimmed()));
+    if (!anchor.success) {
+        return fail(QtSessionBridge::toQString(anchor.errorMessage));
+    }
+    syncCurrentPlanFromUiParams();
+    auto result = generateCurrentSchedule(it->second);
+    if (!result.success) return fail(QtSessionBridge::toQString(result.errorMessage));
+    auto overrides = isTemplateTrainManualUiEnabled()
+        ? logic::DiagramService::expandPreviewWithSyncedChildren(doc, currentTrainId_, result.value)
+        : std::vector<logic::SchedulePreviewOverride>{{currentTrainId_, result.value}};
+    auto opts = AppSettings::instance().conflictOptions();
+    for (const auto& key : AppSettings::instance().ignoredConflictKeys())
+        opts.ignoredConflictKeys.insert(QtSessionBridge::fromQString(key));
+    const auto diff = logic::ConflictChecker::compareSchedulePreview(doc, overrides, opts);
+    previewSource_ = PreviewSource::SchedulePlan;
+    planPreviewStale_ = false;
+    previewSchedule_ = std::move(result.value);
+    applySchedulePreview(overrides, diff, {});
+    refreshPlanTableTimesOnly();
+}
+
+void SchedulingWorkbench::updatePlanSummary() {
+    cancelPlanBtn_->setEnabled(planDirty_ || isPlanPreviewActive());
+    if (!bridge_ || currentPlan_.stationRules.empty()) return;
+    const auto& trains = bridge_->document().trains;
+    const auto it = trains.find(currentTrainId_);
+    if (it == trains.end()) return;
+    const auto& schedule = previewSchedule_ ? *previewSchedule_ : it->second.schedule;
+    std::optional<core::ServiceTime> first, last;
+    for (const auto& record : schedule.records) {
+        if (record.stopType == core::StopType::None) continue;
+        if (!first) first = record.departureTime ? record.departureTime : record.arrivalTime;
+        if (record.arrivalTime || record.departureTime)
+            last = record.arrivalTime ? record.arrivalTime : record.departureTime;
+    }
+    QString duration = QStringLiteral("待试算");
+    if (first && last && first->isValid() && last->seconds >= first->seconds) {
+        const auto mins = (last->seconds - first->seconds + 59) / 60;
+        duration = mins < 60 ? QStringLiteral("%1 分").arg(mins)
+                             : QStringLiteral("%1 小时 %2 分").arg(mins / 60).arg(mins % 60);
+        if (planDirty_ && !previewSchedule_) duration += QStringLiteral("（现行）");
+    }
+    int stops = 0, passes = 0, synced = 0;
+    for (const auto& rule : currentPlan_.stationRules) {
+        if (rule.stopType == core::StopType::Stop) ++stops;
+        if (rule.stopType == core::StopType::Pass) ++passes;
+    }
+    if (isTemplateTrainManualUiEnabled()) {
+        for (const auto& entry : trains)
+            if (entry.second.baseTrainId == currentTrainId_ && entry.second.syncWithBase) ++synced;
+    }
+    const auto scope = synced ? QStringLiteral("本车 + %1 趟同步派生班次").arg(synced)
+                              : QStringLiteral("仅本车");
+    auto summary = QStringLiteral("预计总历时 %1 · 停站 %2 / 通过 %3 · 影响范围：%4")
+        .arg(duration).arg(stops).arg(passes).arg(scope);
+    if (previewSchedule_) summary += QStringLiteral(" · 试算预览");
+    if (planDirty_ || previewSchedule_) summary += QStringLiteral(" · 待写入");
+    planSummaryLabel_->setText(summary);
+}
+
 void SchedulingWorkbench::setPlanDirty(bool dirty) {
     planDirty_ = dirty;
+    if (dirty && isPlanPreviewActive() && !planPreviewStale_) {
+        planPreviewDebounceTimer_->start();
+        planPreviewStatusLabel_->setText(QStringLiteral("正在重新推算…"));
+        planPreviewConflictList_->clear();
+    }
+    updatePlanSummary();
     if (applyPlanBtn_) {
         applyPlanBtn_->setText(planDirty_
                                    ? QStringLiteral("写入时刻表 *")
@@ -240,6 +411,7 @@ bool SchedulingWorkbench::confirmDiscardOrSavePlan(const QString& actionLabel) {
         return applyCurrentSchedulePlan();
     }
     if (choice == QMessageBox::Discard) {
+        clearSchedulePreview();
         // 切换车次前会缓存当前方案，先从已保存的时刻表还原，避免切回后恢复已丢弃的草稿。
         planCache_.erase(currentTrainId_);
         loadPlanForTrain(currentTrainId_);
@@ -263,24 +435,6 @@ bool SchedulingWorkbench::switchEditingTrain(core::TrainID trainId) {
 
 void SchedulingWorkbench::onSchedTrainChanged(const core::TrainID& tid) {
     if (switchEditingTrain(tid) && !focusSnapshot_) focusCurrentTrain(true);
-}
-
-void SchedulingWorkbench::onOpenCurrentTimetable() {
-    if (currentTrainId_.empty()) {
-        emit statusHintChanged(QStringLiteral("请先选择一趟列车。"), true);
-        return;
-    }
-    emit openTimetableDialogRequested(QtSessionBridge::toQString(currentTrainId_), QString());
-}
-
-void SchedulingWorkbench::onOpenCurrentRouteConfig() {
-    if (currentTrainId_.empty()) {
-        emit statusHintChanged(QStringLiteral("请先选择一趟列车。"), true);
-        return;
-    }
-    showEditorPage(leftTabs_->indexOf(routeTabWidget_));
-    routePanel_->loadTrainForEditing(currentTrainId_);
-    emit requestPickRouteOnNetwork(QtSessionBridge::toQString(currentTrainId_));
 }
 
 void SchedulingWorkbench::onTemplateOnlyToggled(bool checked) {
@@ -356,7 +510,7 @@ void SchedulingWorkbench::saveTrainProperties() {
 }
 
 void SchedulingWorkbench::refreshTrainDetails() {
-    batchPicker_->setCurrentTrainId(currentTrainId_, false);
+    batchPanel_->setBaseTrainId(currentTrainId_);
     typeEdit_->clear();
     const bool valid = bridge_ && bridge_->document().trains.count(currentTrainId_);
     savePropertiesBtn_->setEnabled(valid);
@@ -500,6 +654,7 @@ void SchedulingWorkbench::onPlanTableItemChanged(QTableWidgetItem* item) {
         rule.platform = QtSessionBridge::fromQString(item->text().trimmed());
     } else if (colInt == PlanLock) {
         rule.lockExistingTimes = (item->checkState() == Qt::Checked);
+        if (!rule.lockExistingTimes) draftTimes_.erase(rule.occurrenceId);
     } else if ((colInt == PlanArrival || colInt == PlanDeparture) && bridge_ && !currentTrainId_.empty()) {
         if (isSignalBoxRow) {
             ScopedBoolGuard guard(populating_);
@@ -539,7 +694,17 @@ void SchedulingWorkbench::onPlanTableItemChanged(QTableWidgetItem* item) {
             return;
         }
 
-        core::Schedule sched = train.schedule;
+        core::Schedule sched = previewSchedule_ ? *previewSchedule_ : train.schedule;
+        if (isPlanPreviewActive()) {
+            if (!previewSchedule_ || planPreviewStale_) {
+                QSignalBlocker b(planTable_);
+                item->setText(prevText);
+                emit statusHintChanged(QStringLiteral("请先重新预览再调整时刻。"), true);
+                return;
+            }
+            if (auto draft = draftTimes_.find(rule.occurrenceId); draft != draftTimes_.end())
+                sched.records[row] = draft->second;
+        }
         if (sched.records.size() != n) {
             sched = logic::TimetableService::initializeSchedule(
                 doc, train.route, train.trainTypeId, logic::ScheduleInitMode::Blank,
@@ -564,6 +729,15 @@ void SchedulingWorkbench::onPlanTableItemChanged(QTableWidgetItem* item) {
         }
 
         sched = std::move(quickRes.value);
+        if (isPlanPreviewActive()) {
+            draftTimes_[rule.occurrenceId] = sched.records[row];
+            rule.lockExistingTimes = true;
+            rule.stopType = sched.records[row].stopType;
+            QSignalBlocker blocker(planTable_);
+            planTable_->item(rowInt, PlanLock)->setCheckState(Qt::Checked);
+            setStationStopTypeInPlan(row, rule.stopType, rule.customDwellSeconds);
+            return;
+        }
         for (std::size_t k = 0; k < sched.records.size() && k < currentPlan_.stationRules.size(); ++k) {
             currentPlan_.stationRules[k].stopType = sched.records[k].stopType;
             ScopedBoolGuard guard(populating_);
@@ -588,6 +762,7 @@ void SchedulingWorkbench::onPlanTableItemChanged(QTableWidgetItem* item) {
             emit statusHintChanged(QtSessionBridge::toQString(execRes.errorMessage), true);
             return;
         }
+        previewSchedule_.reset();
         refreshPlanTableTimesOnly();
         applyPlanTableFilter();
         return;
@@ -607,7 +782,7 @@ std::optional<core::ScheduleRecord> SchedulingWorkbench::planTrackRecord(std::si
     const auto& rule = currentPlan_.stationRules[row];
     const auto* st = doc.railwayNetwork.getStation(rule.stationId);
     if (!st || !st->hasStationYard() || rule.stopType == core::StopType::None) return {};
-    auto preview = logic::DiagramService::generateScheduleFromPlan(doc, it->second, currentPlan_);
+    auto preview = generateCurrentSchedule(it->second);
     core::ScheduleRecord rec;
     if (preview.success && row < preview.value.records.size()) rec = preview.value.records[row];
     rec.stationId = rule.stationId;
@@ -761,6 +936,12 @@ void SchedulingWorkbench::repopulateSchedTrainCombo() {
     const auto& doc = bridge_->document();
 
     if (!currentTrainId_.empty() && doc.trains.count(currentTrainId_) == 0) {
+        if (isPlanPreviewActive()) {
+            // 删除目标后等待用户显式换车或取消，防止写到自动选中的下一车。
+            schedTrainPicker_->refresh();
+            schedTrainPicker_->setCurrentTrainId({}, false);
+            return;
+        }
         currentTrainId_.clear();
         setPlanDirty(false);
     }
@@ -798,7 +979,10 @@ static bool syncSavedTracks(logic::TrainSchedulePlan& plan, const core::Schedule
 }
 
 void SchedulingWorkbench::loadPlanForTrain(const core::TrainID& trainId) {
+    if (!isPlanPreviewActive()) previewSchedule_.reset();
+    cancelPlanBtn_->setEnabled(planDirty_ || isPlanPreviewActive());
     if (!bridge_ || trainId.empty()) {
+        setPlanDirty(false);
         currentPlan_ = logic::TrainSchedulePlan{};
         syncTemplateControlsFromCurrentTrain();
         syncPlanUiFromCurrentPlan();
@@ -840,6 +1024,7 @@ void SchedulingWorkbench::loadPlanForTrain(const core::TrainID& trainId) {
         }
     }
 
+    draftTimes_.clear();
     currentPlan_ = logic::DiagramService::buildDefaultSchedulePlan(doc, train);
     cacheCurrentPlan();
     setPlanDirty(false);
@@ -1172,10 +1357,8 @@ void SchedulingWorkbench::populatePlanTable() {
         planTable_->setItem(r, PlanDeparture, depItem);
     }
 
-    planSummaryLabel_->setText(
-        QStringLiteral("共 %1 站（%2 个区间）。调整参数或单站停站后点击“生成并写入时刻表”。")
-            .arg(n)
-            .arg(n > 0 ? n - 1 : 0));
+    if (previewSchedule_) refreshPlanTableTimesOnly();
+    else updatePlanSummary();
     applyPlanTableFilter();
 }
 
@@ -1189,7 +1372,7 @@ void SchedulingWorkbench::refreshPlanTableTimesOnly() {
         return;
     }
     const core::Train& train = trIt->second;
-    if (!planDirty_ && syncSavedTracks(currentPlan_, train.schedule)) {
+    if (!previewSchedule_ && !planDirty_ && syncSavedTracks(currentPlan_, train.schedule)) {
         cacheCurrentPlan();
         populatePlanTable();
         return;
@@ -1200,23 +1383,18 @@ void SchedulingWorkbench::refreshPlanTableTimesOnly() {
     QSignalBlocker bTable(planTable_);
     for (std::size_t i = 0; i < n && i < static_cast<std::size_t>(planTable_->rowCount()); ++i) {
         const int r = static_cast<int>(i);
-        const core::ScheduleRecord* recPtr =
-            (i < train.schedule.records.size()) ? &train.schedule.records[i] : nullptr;
-        if (QTableWidgetItem* arrItem = planTable_->item(r, PlanArrival)) {
-            if (arrItem->flags().testFlag(Qt::ItemIsEditable)) {
-                const QString arrStr = recPtr ? formatCompactTime(recPtr->arrivalTime) : QString();
-                arrItem->setText(arrStr);
-                arrItem->setData(Qt::UserRole, arrStr);
-            }
-        }
-        if (QTableWidgetItem* depItem = planTable_->item(r, PlanDeparture)) {
-            if (depItem->flags().testFlag(Qt::ItemIsEditable)) {
-                const QString depStr = recPtr ? formatCompactTime(recPtr->departureTime) : QString();
-                depItem->setText(depStr);
-                depItem->setData(Qt::UserRole, depStr);
-            }
+        const auto& records = previewSchedule_ ? previewSchedule_->records : train.schedule.records;
+        for (const auto col : {PlanArrival, PlanDeparture}) {
+            auto* item = planTable_->item(r, col);
+            if (!item || !item->flags().testFlag(Qt::ItemIsEditable)) continue;
+            const auto value = i >= records.size() ? QString()
+                : formatCompactTime(col == PlanArrival ? records[i].arrivalTime : records[i].departureTime);
+            item->setText(value);
+            item->setData(Qt::UserRole, value);
+            item->setBackground(previewSchedule_ ? QBrush(QColor("#DBEAFE")) : QBrush());
         }
     }
+    updatePlanSummary();
 }
 
 void SchedulingWorkbench::filterPlanStations(const QString& keyword, int stopFilterIndex) {

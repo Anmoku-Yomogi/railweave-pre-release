@@ -66,12 +66,15 @@ public:
 
     WorkspaceMode workspaceMode() const { return workspaceMode_; }
     void setWorkspaceMode(WorkspaceMode mode);
+    void showTrainRouteOnNetwork(const core::TrainID& trainId,
+                                 bool fromSchedulingWorkbench = false);
 
     void openSecondaryDrawer(DrawerPage page);
     void closeSecondaryDrawer();
     void runGlobalValidation();
     bool openProjectFile(const QString& filePath, bool promptForRecovery = true);
     void openSignalBoxEditor(const core::StationID& stationId);
+    void openBatchRenameStationsDialog();
     QAction* shortcutAction(const QString& id) const { return shortcutActions_.value(id, nullptr); }
     QAction* settingsAction() const { return actSettings_; }
     QMenu* viewMenu() const { return viewMenu_; }
@@ -138,12 +141,18 @@ private slots:
 
 private:
     void setupCentralWorkspace();
+    void setupNetworkEmptyGuideCard();
+    void refreshNetworkEmptyGuideCard();
+    void setupAddStationBar();
+    void refreshAddStationBar();
     void setupQuickSectionBar();
     void refreshQuickSectionBar();
     void setupBuildLineBar();
     void refreshBuildLineBar();
     void setupExtendLineBar();
     void refreshExtendLineBar();
+    void setupTrainRouteViewBar();
+    void refreshTrainRouteViewBar();
     void setupActionsMenusAndBars();
     void setupStatusBar();
     bool confirmDiscardIfDirty();
@@ -174,6 +183,9 @@ private:
     WorkspaceMode workspaceMode_ = WorkspaceMode::Network;
 
     QWidget* canvasContainer_ = nullptr;
+    QFrame* networkEmptyGuideCard_ = nullptr;
+    QPushButton* btnGuideAddFirstStation_ = nullptr;
+    QPushButton* btnGuideImportNimby_ = nullptr;
     MinimapWidget* minimap_ = nullptr;
     QFrame* viewCapsule_ = nullptr;
     QToolButton* btnCapsuleMinimap_ = nullptr;
@@ -195,6 +207,7 @@ private:
     QToolButton* btnOverviewStations_ = nullptr;
     QToolButton* btnOverviewSections_ = nullptr;
     QToolButton* btnOverviewLines_ = nullptr;
+    QToolButton* btnOverviewTrains_ = nullptr;
     QToolButton* btnOverviewValidation_ = nullptr;
     QToolButton* btnOverviewMore_ = nullptr;
 
@@ -219,7 +232,13 @@ private:
     QAction* actBuildLine_ = nullptr;
     QAction* actSplitSection_ = nullptr;
     QAction* actPickRoute_ = nullptr;
-    QAction* actCurve_ = nullptr;
+
+    QWidget* addStationBar_ = nullptr;
+    QComboBox* cmbAddStationLevel_ = nullptr;
+    QCheckBox* chkAddStationRenameImmediately_ = nullptr;
+    QPushButton* btnBatchRenameStations_ = nullptr;
+    QPushButton* btnAddStationDone_ = nullptr;
+    QLabel* lblAddStationHint_ = nullptr;
 
     QWidget* quickSectionBar_ = nullptr;
     QToolButton* btnQuickCreateMode_ = nullptr;
@@ -231,6 +250,8 @@ private:
     QLabel* lblQuickSecRt_ = nullptr;
     QSpinBox* spnQuickSecRunTime_ = nullptr;
     QPushButton* btnQuickApplySelected_ = nullptr;
+    QPushButton* btnQuickFinishRound_ = nullptr;
+    QPushButton* btnQuickExitTool_ = nullptr;
     QLabel* lblQuickSecHint_ = nullptr;
 
     QComboBox* cmbBuildLineNet_ = nullptr;
@@ -252,6 +273,12 @@ private:
     QPushButton* btnExtendSearch_ = nullptr;
     QPushButton* btnExtendDone_ = nullptr;
     QLabel* lblExtendLineHint_ = nullptr;
+
+    QFrame* trainRouteViewBar_ = nullptr;
+    QLabel* lblTrainRouteView_ = nullptr;
+    QPushButton* btnTrainRouteBackToSched_ = nullptr;
+    QPushButton* btnTrainRouteClear_ = nullptr;
+    bool trainRouteReturnToScheduling_ = false;
 
     QAction* actUndo_ = nullptr;
     QAction* actRedo_ = nullptr;

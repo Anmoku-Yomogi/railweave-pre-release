@@ -82,7 +82,7 @@ public:
         const std::vector<core::SectionID>& sectionIds,
         double spacing = 8.0);
 
-    /// 将选中区间的贝塞尔曲线控制点重置为直线。
+    /// 将选中区间的路径点清空并重置为直线。
     static std::unique_ptr<EditorCommand> buildResetCurvesCommand(
         const core::ProjectDocument& doc,
         const core::LayoutID& layoutId,

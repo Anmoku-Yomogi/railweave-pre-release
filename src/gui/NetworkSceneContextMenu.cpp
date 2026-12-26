@@ -123,6 +123,12 @@ void NetworkScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
         return;
     }
 
+    for (auto* handle : cpHandles_) {
+        if (handle->contains(handle->mapFromScene(event->scenePos()))) {
+            sendEvent(handle, event);
+            return;
+        }
+    }
     if (auto* stItem = stationItemAt(event->scenePos())) {
         if (!stItem->isSelected()) {
             selectEntities({stItem->stationId()}, {});
@@ -137,63 +143,28 @@ void NetworkScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
         StayOpenMenu menu;
 
         // 1. 最上方：车站与信号场新建与引出
-        QAction* actChainStation = menu.addAction(
-            IconFactory::make(IconId::BranchStationChain),
-            QStringLiteral("连续新建车站 (%1)").arg(quickSectionTypeLabel(branchSectionType_)),
-            [this, sid]() {
-                startBranchNewStationFrom(sid, true, core::StationKind::Station);
-            });
-        QAction* actBranchStation = menu.addAction(
-            IconFactory::make(IconId::BranchStation),
-            (isSb ? QStringLiteral("从此信号场引出新车站 (%1)")
-                  : QStringLiteral("从此站引出新车站 (%1)"))
-                .arg(quickSectionTypeLabel(branchSectionType_)),
-            [this, sid]() {
-                startBranchNewStationFrom(sid, false, core::StationKind::Station);
-            });
-        QAction* actBranchSignalBox = menu.addAction(
-            IconFactory::make(IconId::AddSignalBox),
-            (isSb ? QStringLiteral("从此信号场引出信号场 (%1)")
-                  : QStringLiteral("从此站引出信号场 (%1)"))
-                .arg(quickSectionTypeLabel(branchSectionType_)),
-            [this, sid]() {
-                startBranchNewStationFrom(sid, false, core::StationKind::SignalBox);
-            });
-
-        auto* branchTypeMenu = new StayOpenMenu(
-            QStringLiteral("引出新车站默认区间类型"), &menu);
-        branchTypeMenu->setIcon(IconFactory::make(IconId::QuickSection));
-        menu.addMenu(branchTypeMenu);
-        auto* branchTypeGroup = new QActionGroup(branchTypeMenu);
-        branchTypeGroup->setExclusive(true);
-        const QuickSectionType allTypes[] = {
-            QuickSectionType::Bidirectional,
-            QuickSectionType::DoubleTrack,
-            QuickSectionType::ForwardOnly,
-            QuickSectionType::BackwardOnly,
+        auto addBranchMenu = [&](IconId icon, const QString& title, bool continuous,
+                                 core::StationKind kind) {
+            auto* sub = menu.addMenu(IconFactory::make(icon), title);
+            for (auto t : {QuickSectionType::Bidirectional, QuickSectionType::DoubleTrack,
+                           QuickSectionType::ForwardOnly, QuickSectionType::BackwardOnly}) {
+                auto* action = sub->addAction(quickSectionTypeLabel(t));
+                action->setCheckable(true);
+                action->setChecked(t == branchSectionType_);
+                connect(action, &QAction::triggered, this, [this, sid, t, continuous, kind]() {
+                    updateProjectEditorDefaults(t, defaultNewStationLevel_);
+                    startBranchNewStationFrom(sid, continuous, kind);
+                });
+            }
         };
-        for (QuickSectionType t : allTypes) {
-            QAction* act = branchTypeMenu->addAction(quickSectionTypeLabel(t));
-            act->setCheckable(true);
-            act->setChecked(branchSectionType_ == t);
-            act->setProperty("stayOpen", true);
-            branchTypeGroup->addAction(act);
-            connect(act, &QAction::triggered, this,
-                    [this, t, isSb, actChainStation, actBranchStation, actBranchSignalBox]() {
-                        updateProjectEditorDefaults(t, defaultNewStationLevel_);
-                        const QString typeLabel = quickSectionTypeLabel(t);
-                        actChainStation->setText(
-                            QStringLiteral("连续新建车站 (%1)").arg(typeLabel));
-                        actBranchStation->setText(
-                            (isSb ? QStringLiteral("从此信号场引出新车站 (%1)")
-                                  : QStringLiteral("从此站引出新车站 (%1)"))
-                                .arg(typeLabel));
-                        actBranchSignalBox->setText(
-                            (isSb ? QStringLiteral("从此信号场引出信号场 (%1)")
-                                  : QStringLiteral("从此站引出信号场 (%1)"))
-                                .arg(typeLabel));
-                    });
-        }
+        addBranchMenu(IconId::BranchStationChain, QStringLiteral("连续新建车站"),
+                      true, core::StationKind::Station);
+        addBranchMenu(IconId::BranchStation,
+                      isSb ? QStringLiteral("从此信号场引出新车站") : QStringLiteral("从此站引出新车站"),
+                      false, core::StationKind::Station);
+        addBranchMenu(IconId::AddSignalBox,
+                      isSb ? QStringLiteral("从此信号场引出信号场") : QStringLiteral("从此站引出信号场"),
+                      false, core::StationKind::SignalBox);
         auto* defaultLvlMenu = new StayOpenMenu(
             QStringLiteral("新建车站默认等级 (Lv.%1)").arg(defaultNewStationLevel_), &menu);
         menu.addMenu(defaultLvlMenu);
@@ -355,8 +326,6 @@ void NetworkScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event) {
         QMenu menu;
         menu.addAction(QStringLiteral("在此处添加路径点"),
                        [this, secId, clickScenePos]() { insertSectionWaypoint(secId, clickScenePos); });
-        menu.addAction(QStringLiteral("切换曲线控制点 (0/1/2 点)"),
-                       [this, secId]() { addOrCycleControlPoints(secId); });
         menu.addAction(hasWps ? QStringLiteral("清空路径点（重置为直线）")
                               : QStringLiteral("重置为直线"),
                        [this, secId]() { resetSectionCurve(secId); });

@@ -20,6 +20,20 @@ class DiagramCanvasWidget : public QWidget {
     Q_OBJECT
 
 public:
+    struct ConflictHitCandidate {
+        std::string conflictKey;
+        logic::GlobalConflictType type = logic::GlobalConflictType::SingleTrackHeadOn;
+        QString title;
+        QString timeText;
+        QString locationText;
+        QColor color;
+        double distancePx = 0.0;
+    };
+    std::vector<ConflictHitCandidate> hitTestConflictCandidates(const QPointF& pos) const;
+    void setSelectedConflictKey(const QString& conflictKey);
+    QString selectedConflictKey() const;
+    std::unordered_set<std::string> axisVisibleConflictKeys() const;
+    std::unordered_set<std::string> viewportVisibleConflictKeys() const;
     struct RenderStats {
         double totalPaintMs = 0.0;
         double lineLayerMs = 0.0;
@@ -44,7 +58,7 @@ public:
 
     struct StationAlignmentState {
         bool active = false;
-        bool hideStationLabels = true;
+        bool hideStationLabels = false;
         std::vector<double> stationScreenY;
         int totalStations = 0;
         int alignedStations = 0;
@@ -80,6 +94,10 @@ public:
     void setPreviewTrainId(const core::TrainID& trainId);
 
     void setDisplayData(const logic::DiagramDisplayData& data);
+    void setSchedulePreviewRuns(const std::vector<logic::DiagramTrainRun>& runs);
+    void clearSchedulePreviewRuns();
+    bool hasSchedulePreviewRuns() const;
+    const std::vector<logic::DiagramTrainRun>& schedulePreviewRuns() const;
     void setPinnedCompareTrains(const std::vector<core::TrainID>& trainIds);
     void clearPinnedCompareTrains();
     const std::vector<core::TrainID>& pinnedCompareTrains() const;
@@ -149,12 +167,14 @@ public:
 signals:
     void alignedVerticalWheelRequested(int pixelDelta);
     void alignedVerticalScrollRequested(int value);
+    void conflictViewportChanged();
     void conflictClicked(const QString& conflictKey);
     void trainCompareToggleRequested(const QString& trainId);
     void trainClicked(const QString& trainId);
     void trainLocationClicked(const QString& trainId, const QString& occurrenceId,
                               const QString& stationId, int preferredField);
     void trainDoubleClicked(const QString& trainId);
+    void trainContextMenuRequested(const QString& trainId, const QPoint& globalPos);
     void stationContextMenuRequested(const QString& stationId, const QPoint& globalPos);
     void trainNodeDragPreviewChanged(const QString& trainId, const QString& occurrenceId,
                                      bool isArrival, qint64 deltaSeconds, bool cascadeFollowing);
@@ -182,7 +202,9 @@ protected:
 
 private:
     void commitCandidateSelection(TrainHitCandidate candidate);
-    void showCandidatePopup(QPoint pos, std::vector<TrainHitCandidate> candidates);
+    void commitPopupRow(int row);
+    void showCandidatePopup(QPoint pos, std::vector<TrainHitCandidate> candidates,
+                            std::vector<ConflictHitCandidate> conflicts = {});
     bool eventFilter(QObject* watched, QEvent* event) override;
     struct State;
     std::unique_ptr<State> state_;

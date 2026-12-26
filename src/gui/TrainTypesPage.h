@@ -3,8 +3,10 @@
 #include "core/Data.h"
 
 #include <QWidget>
+#include <optional>
 #include <vector>
 
+class QLabel;
 class QPushButton;
 class QTreeWidget;
 
@@ -20,6 +22,8 @@ public:
     explicit TrainTypesPage(QtSessionBridge* bridge, QWidget* parent = nullptr);
 
     QTreeWidget* tree() const { return tree_; }
+    bool bindTrainTypeToNumberRange(const core::TrainTypeID& typeId,
+                                    const std::optional<core::NumberRangeID>& rangeId);
 
 public slots:
     void refresh();
@@ -30,21 +34,23 @@ private slots:
     void onCreateChild();
     void onEditSelected();
     void onDeleteSelected();
-    void onResetDefaults();
+    void onManageNumberRanges();
 
 private:
     void buildUi();
     void openTrainTypeDialog(bool isNew, const core::TrainType& initial);
+    void updateInfoBar();
+    void selectTypeInTree(const core::TrainTypeID& typeId);
     core::TrainTypeID selectedTypeId() const;
 
     QtSessionBridge* bridge_ = nullptr;
     bool populating_ = false;
     QTreeWidget* tree_ = nullptr;
+    QLabel* infoBar_ = nullptr;
     QPushButton* addRootBtn_ = nullptr;
     QPushButton* addChildBtn_ = nullptr;
-    QPushButton* editBtn_ = nullptr;
     QPushButton* deleteBtn_ = nullptr;
-    QPushButton* resetBtn_ = nullptr;
+    QPushButton* numberRangeManageBtn_ = nullptr;
 };
 
 }  // namespace railweave::gui

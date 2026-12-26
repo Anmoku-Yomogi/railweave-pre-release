@@ -185,9 +185,11 @@ void MainWindow::syncLeftRailDrawerButtons(std::optional<DrawerPage> activePage)
     setBtn(btnOverviewStations_, activePage == DrawerPage::Stations);
     setBtn(btnOverviewSections_, activePage == DrawerPage::Sections);
     setBtn(btnOverviewLines_, activePage == DrawerPage::Lines);
+    setBtn(btnOverviewTrains_, activePage == DrawerPage::Trains);
     setBtn(btnOverviewValidation_, activePage == DrawerPage::Validation);
     const bool isMore = activePage.has_value() && *activePage != DrawerPage::Stations &&
                         *activePage != DrawerPage::Sections && *activePage != DrawerPage::Lines &&
+                        *activePage != DrawerPage::Trains &&
                         *activePage != DrawerPage::Validation;
     setBtn(btnOverviewMore_, isMore);
 }
@@ -752,19 +754,6 @@ void MainWindow::setupActionsMenusAndBars() {
     shortcutActions_.insert(QStringLiteral("tool.splitSection"), actSplitSection_);
     shortcutActions_.insert(QStringLiteral("tool.pickRoute"), actPickRoute_);
 
-    actCurve_ = new QAction(IconFactory::make(IconId::CurveCycle),
-                            QStringLiteral("切换区间曲线控制点 (0/1/2)"), this);
-    actCurve_->setToolTip(QStringLiteral("切换区间曲线控制点 — 为选中区间增减贝塞尔弧度控制点"));
-    addAction(actCurve_);
-    connect(actCurve_, &QAction::triggered, this, [this]() {
-        const auto secs = scene_->selectedSectionIds();
-        if (secs.size() == 1) {
-            scene_->addOrCycleControlPoints(secs.front());
-        } else {
-            statusBar()->showMessage(QStringLiteral("请先选中 1 条区间以切换曲线控制点"), 3000);
-        }
-    });
-
     const QColor railNormal("#475569");
     const QColor railActive("#E60033");
 
@@ -817,8 +806,8 @@ void MainWindow::setupActionsMenusAndBars() {
         {actAddStation_, actAddSignalBox_, actSplitSection_});
     btnSlotSection_ = makeGroupSlot(
         IconId::QuickSection, QStringLiteral("区间"),
-        QStringLiteral("区间编辑工具 — 点击展开：快速区间、添加区间、切换曲线控制点"),
-        {actQuickSection_, actAddSection_, actCurve_});
+        QStringLiteral("区间编辑工具 — 点击展开：快速区间、添加区间"),
+        {actQuickSection_, actAddSection_});
     btnSlotLine_ = makeGroupSlot(
         IconId::BuildLine, QStringLiteral("线路"),
         QStringLiteral("线路与构路工具 — 点击展开：构建逻辑线路、画布选点构路"),
@@ -863,6 +852,10 @@ void MainWindow::setupActionsMenusAndBars() {
     btnOverviewLines_ = makeOverviewBtn(
         IconId::DrawerLines, QStringLiteral("线路"),
         QStringLiteral("线路总览抽屉 — 浏览逻辑线路、高亮重点与调整属性"), DrawerPage::Lines);
+    btnOverviewTrains_ = makeOverviewBtn(
+        IconId::DrawerTrains, QStringLiteral("车次"),
+        QStringLiteral("车次总览抽屉 — 浏览列车并在线路图上高亮查看运行路径"), DrawerPage::Trains);
+    btnOverviewTrains_->setObjectName(QStringLiteral("btnOverviewTrains"));
     btnOverviewValidation_ = makeOverviewBtn(
         IconId::DrawerValidation, QStringLiteral("校验"),
         QStringLiteral("工程校验抽屉 — 查看分级拓扑与规则检查结果"), DrawerPage::Validation);
@@ -879,7 +872,6 @@ void MainWindow::setupActionsMenusAndBars() {
     moreMenu->addSeparator();
     addMorePage(IconId::DrawerRoutes, QStringLiteral("列车路径管理"), DrawerPage::Routes);
     addMorePage(IconId::DrawerTrainTypes, QStringLiteral("列车种别管理"), DrawerPage::TrainTypes);
-    addMorePage(IconId::DrawerTrains, QStringLiteral("列车与时刻表"), DrawerPage::Trains);
     addMorePage(IconId::DrawerStationTimetable, QStringLiteral("车站时刻表查询"),
                 DrawerPage::StationTimetable);
 

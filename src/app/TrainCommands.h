@@ -123,6 +123,7 @@ private:
     core::TrainTypeID oldTypeId_;
     std::string oldFormation_;
     std::string oldDirLabel_;
+    std::vector<std::pair<core::TrainID, core::TrainTypeID>> oldSyncedChildrenTypes_;
 };
 
 class DeleteTrainCommand : public EditorCommand {
@@ -178,6 +179,7 @@ private:
     bool oldSyncWithBase_ = false;
     int64_t oldBaseTimeOffsetSeconds_ = 0;
     std::optional<core::Schedule> oldScheduleIfResynced_;
+    std::optional<core::TrainTypeID> oldTrainTypeIfResynced_;
 };
 
 /// 设置或替换列车运行路径：执行 RouteDiff 对齐并同步保留/清理时刻表，整体可一步撤销。
@@ -186,7 +188,8 @@ public:
     SetTrainRouteCommand(core::TrainID trainId,
                          core::TrainRoute newRoute,
                          bool reconcileSchedule = true,
-                         std::string customDesc = {});
+                         std::string customDesc = {},
+                         bool initNewRecordsAsStop = false);
 
     std::string description() const override {
         return customDesc_.empty() ? "设置列车路径" : customDesc_;
@@ -198,6 +201,7 @@ private:
     core::TrainID trainId_;
     core::TrainRoute newRoute_;
     bool reconcileSchedule_ = true;
+    bool initNewRecordsAsStop_ = false;
     std::string customDesc_;
 
     core::TrainRoute oldRoute_;

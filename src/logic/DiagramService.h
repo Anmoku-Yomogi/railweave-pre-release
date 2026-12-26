@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Data.h"
+#include "logic/ConflictChecker.h"
 #include "logic/PathFinder.h"
 
 #include <cstddef>
@@ -128,6 +129,13 @@ struct DiagramConflict {
     int64_t endSeconds = 0;
     std::string reason;
     bool isStationConflict = false;
+    GlobalConflictType type = GlobalConflictType::SingleTrackHeadOn;
+    int64_t trainAEnterSeconds = 0;
+    int64_t trainALeaveSeconds = 0;
+    int64_t trainBEnterSeconds = 0;
+    int64_t trainBLeaveSeconds = 0;
+    bool trainAReverse = false;
+    bool trainBReverse = false;
 };
 
 /// 与当前运行图纵轴严格对齐的时刻表矩阵单元格。
@@ -207,6 +215,14 @@ struct TrainSchedulePlan {
 /// 运行图纵轴构建、轨道投影与自定义单站排图服务（纯 C++17，无 Qt 依赖）。
 class DiagramService {
 public:
+    static std::vector<SchedulePreviewOverride> expandPreviewWithSyncedChildren(
+        const core::ProjectDocument& doc, const core::TrainID& baseTrainId,
+        const core::Schedule& baseSchedule);
+    static std::vector<DiagramTrainRun> buildPreviewTrainRuns(
+        const core::ProjectDocument& doc, const DiagramAxis& axis,
+        const std::vector<SchedulePreviewOverride>& overrides,
+        const DiagramRenderOptions& opts = {});
+
     static std::vector<TrainRelationSummary> analyzeRelatedTrains(
         const core::ProjectDocument& doc, const DiagramDisplayData& displayData,
         const core::TrainID& targetTrainId);

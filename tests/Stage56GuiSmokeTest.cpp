@@ -7,6 +7,7 @@
 #include "gui/AppSettings.h"
 #include "support/gui/AssistDialogs.h"
 #include "gui/DiagramCanvasWidget.h"
+#include "gui/LineTimetableWidget.h"
 #include "gui/MainWindow.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/SchedulingWorkbench.h"
@@ -18,6 +19,8 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QLabel>
+#include <QListWidget>
+#include <QPointer>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QSettings>
@@ -206,9 +209,11 @@ int main(int argc, char* argv[]) {
     wb->selectLineAxis("line_main");
     auto* canvas = wb->diagramCanvas();
     canvas->setTimeRange(ServiceTime{7*3600 + 45*60}, ServiceTime{8*3600 + 30*60});
+    canvas->resetZoom();
     canvas->setDragEditEnabled(true);
-    wb->showBottomPage(0);
-    wb->findChild<QToolButton*>("bottomMaximizeBtn")->click();
+    wb->showSchedulePlanPage();
+    wb->findChild<QToolButton*>("editorMaximizeBtn")->click();
+    assert(canvas->isHidden() && wb->planTable()->isVisible());
     wb->showGlobalConflictTab();
     QApplication::processEvents();
     const int initialConflicts = wb->globalConflictPanel()->conflictCount();
@@ -219,10 +224,14 @@ int main(int argc, char* argv[]) {
         assert(!canvas->simulateDragPoint("tr_k901", "ok1", false, 60, false));
         auto redPoint = [canvas]() {
             const QImage image = canvas->grab().toImage();
-            for (int y = image.height()/2; y > 0; --y)
-                for (int x = 0; x < image.width(); ++x)
-                    if (image.pixelColor(x,y) == QColor(0xdc, 0x26, 0x26))
-                        return QPointF(x, y) / image.devicePixelRatio();
+            const double dpr = image.devicePixelRatio();
+            for (int y = image.height() - 1; y >= 0; y -= 2)
+                for (int x = 0; x < image.width(); x += 2) {
+                    const QPointF pt(x / dpr, y / dpr);
+                    if (image.pixelColor(x, y) != Qt::white &&
+                        !canvas->hitTestConflictCandidates(pt).empty())
+                        return pt;
+                }
             return QPointF(-1, -1);
         };
         const auto point = redPoint();
@@ -239,6 +248,10 @@ int main(int argc, char* argv[]) {
         auto* detail = panel->findChild<QLabel*>("conflictDetailLabel");
         assert(detail && detail->isVisible() && detail->text().contains(QStringLiteral("单线对向")));
         assert(detail->text().contains("K901") && detail->text().contains("L102"));
+        assert(detail->text().contains(QStringLiteral("推荐避让/会车站")));
+        assert(detail->text().contains(QStringLiteral("小倉")) || detail->text().contains(QStringLiteral("諫早")));
+        assert(detail->text().contains(QStringLiteral("K901 等待约 720 秒")));
+        assert(detail->text().contains(QStringLiteral("L102 等待约 300 秒")));
         assert(panel->findChild<QPushButton*>("assistFixBtn")->isEnabled());
         assert(wb->schedTrainPicker()->currentTrainId() == before);
 
@@ -251,7 +264,7 @@ int main(int argc, char* argv[]) {
         wrong.occA = wrong.occB = "other_occurrence";
         canvas->setConflictAnalysis(true, {wrong});
         assert(redPoint().x() < 0);
-        wb->findChild<QToolButton*>("bottomCollapseBtn")->click();
+        wb->findChild<QToolButton*>("editorCollapseBtn")->click();
         assert(canvas->isDragEditEnabled());
         wb->showGlobalConflictTab();
         assert(redPoint().x() >= 0);
@@ -309,8 +322,9 @@ int main(int argc, char* argv[]) {
         assert(canvas->zoomY() > 2.0 && canvas->zoomX() == 2.0);
         wheel(canvas->width()/2, -120, Qt::ControlModifier);
         assert(canvas->zoomX() < 2.0);
-        for (int page : {0, 2}) {
-            wb->showBottomPage(page);
+        for (int page = 0; page < wb->leftTabs()->count(); ++page) {
+            if (page == 3) wb->showGlobalConflictTab();
+            else wb->showEditorPage(page);
             QApplication::processEvents();
             canvas->setZoomFactors(2.0, 2.0);
             canvas->setHorizontalScrollOffset(100.0);
@@ -325,7 +339,9 @@ int main(int argc, char* argv[]) {
             wheel(canvas->width()/2, -120, Qt::ControlModifier);
             assert(canvas->zoomX() < 2.0);
         }
-        wb->findChild<QToolButton*>("bottomCollapseBtn")->click();
+        wb->findChild<QToolButton*>("editorCollapseBtn")->click();
+        assert(canvas->isVisible() && canvas->isDragEditEnabled());
+        wb->showGlobalConflictTab();
         canvas->resetZoom();
     }
 
@@ -493,6 +509,108 @@ int main(int argc, char* argv[]) {
                origRun1DepB);
         assert(assistWin.bridge()->document().trains.at("tr_nimby_2").schedule.records[1].departureTime->seconds ==
                origRun2DepB);
+    }
+
+    // 5.3 非模态智能消解与工作台共用预览
+    {
+        auto* bridge = assistWin.bridge();
+        auto* panel = wb->globalConflictPanel();
+        wb->selectLineAxis("line_main");
+        wb->showGlobalConflictTab();
+        panel->refreshAll();
+        auto* filter = panel->typeFilterCombo();
+        const auto type = QStringLiteral("单线对向相撞");
+        filter->setCurrentText(type);
+        QApplication::processEvents();
+        assert(filter->currentText() == type && panel->conflictCount() >= 2);
+        const auto before = panel->filteredConflicts();
+        const auto total = ConflictChecker::checkAll(bridge->document(), {}).size();
+        auto* open = panel->findChild<QPushButton*>("assistFixBtn");
+        auto openRow = [&](int row) {
+            panel->table()->selectRow(row);
+            assert(panel->selectedConflict() && open && open->isEnabled());
+            open->click();
+            QApplication::processEvents();
+            auto* dlg = assistWin.findChild<AssistFixDialog*>("assistFixDialog");
+            assert(dlg && !dlg->isModal() && dlg->isVisible());
+            return dlg;
+        };
+        QPointer<AssistFixDialog> dlg = openRow(0);
+        auto* list = dlg->findChild<QListWidget*>("assistConflictDiffList");
+        auto* summary = dlg->findChild<QLabel*>("assistConflictDiffSummary");
+        auto* apply = dlg->findChild<QPushButton*>("applyBtn");
+        auto* banner = dlg->findChild<QLabel*>("assistStaleBanner");
+        auto* recompute = dlg->findChild<QPushButton*>("assistRecomputeBtn");
+        assert(list && summary && apply && banner && recompute);
+        auto checkPreview = [&] {
+            assert(canvas->hasSchedulePreviewRuns() && wb->lineTimetableWidget()->hasSchedulePreview());
+            assert(list->count() > 0 && list->item(0)->text().startsWith(QStringLiteral("[消除]")));
+            assert(summary->text().contains(QStringLiteral("预计消除")));
+            assert(apply->isEnabled() && !dlg->isProposalsStale());
+        };
+        checkPreview();
+        const QPointF pos = list->visualItemRect(list->item(0)).center();
+        for (auto event : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+            QMouseEvent mouse(event, pos, list->viewport()->mapToGlobal(pos), Qt::LeftButton,
+                              event == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,
+                              Qt::NoModifier);
+            QApplication::sendEvent(list->viewport(), &mouse);
+        }
+        QApplication::processEvents();
+        assert(list->currentRow() == 0 && dlg->isVisible() && !dlg->isModal());
+        checkPreview();
+        assert(openRow(1) == dlg);
+        assert(assistWin.findChildren<AssistFixDialog*>("assistFixDialog").size() == 1);
+        assert(openRow(0) == dlg);
+        dlg->setTrainLocked(before.front().trainA, true);
+        dlg->setTrainLocked(before.front().trainB, true);
+        assert(!canvas->hasSchedulePreviewRuns() && !wb->lineTimetableWidget()->hasSchedulePreview());
+        assert(!list->count() && summary->text().isEmpty() && !apply->isEnabled());
+        dlg->setTrainLocked(before.front().trainA, false);
+        dlg->setTrainLocked(before.front().trainB, false);
+        checkPreview();
+
+        auto changed = bridge->document().trains.at(k901Train.id).schedule;
+        changed.records.front().departureTime->seconds += 30;
+        assert(bridge->execute(std::make_unique<ModifyScheduleCommand>(k901Train.id, changed), false).success);
+        QApplication::processEvents();
+        assert(dlg->isProposalsStale() && banner->isVisible() && recompute->isVisible());
+        assert(!apply->isEnabled() && !dlg->applyProposalAt(0) && !list->count());
+        assert(!canvas->hasSchedulePreviewRuns() && !wb->lineTimetableWidget()->hasSchedulePreview());
+        assert(bridge->undo().success);
+        QApplication::processEvents();
+        assert(dlg->isProposalsStale());
+        const auto undoText = bridge->session().undoText();
+        const auto redoText = bridge->session().redoText();
+        const bool dirty = bridge->session().isDirty();
+        recompute->click();
+        checkPreview();
+        assert(!banner->isVisible() && !recompute->isVisible());
+        dlg->close();
+        QApplication::processEvents();
+        assert(!dlg || !dlg->isVisible());
+        assert(!canvas->hasSchedulePreviewRuns() && !wb->lineTimetableWidget()->hasSchedulePreview());
+        assert(bridge->session().isDirty() == dirty && bridge->session().undoText() == undoText);
+        assert(bridge->session().canRedo() && bridge->session().redoText() == redoText);
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+        dlg = openRow(0);
+        auto* commit = dlg->findChild<QPushButton*>("applyBtn");
+        assert(commit && commit->isEnabled());
+        commit->click();
+        QApplication::processEvents();
+        assert(!dlg || !dlg->isVisible());
+        assert(!canvas->hasSchedulePreviewRuns() && !wb->lineTimetableWidget()->hasSchedulePreview());
+        assert(filter->currentText() == type && panel->filteredConflicts().size() < before.size());
+        assert(ConflictChecker::checkAll(bridge->document(), {}).size() < total);
+        const auto next = panel->selectedConflict();
+        assert(next && next->conflictKey == before[1].conflictKey);
+        assert(bridge->undo().success);
+        QApplication::processEvents();
+        assert(ConflictChecker::checkAll(bridge->document(), {}).size() == total);
+        assert(panel->filteredConflicts().size() == before.size());
+        for (size_t i = 0; i < before.size(); ++i)
+            assert(panel->filteredConflicts()[i].conflictKey == before[i].conflictKey);
     }
 
     std::cout << "Stage56GuiSmokeTest: ALL PASSED!\n";

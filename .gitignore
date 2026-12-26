@@ -11,6 +11,7 @@ design/*
 !design/ArchitectureDesign.md
 
 # Local scratch, backups, personal saves
+cache/
 Changes.txt
 *.bak
 *.rwrecovery

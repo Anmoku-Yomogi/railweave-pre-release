@@ -2,6 +2,7 @@
 
 #include "core/Data.h"
 
+#include <QColor>
 #include <QPointF>
 #include <QRectF>
 #include <algorithm>
@@ -118,6 +119,10 @@ struct RenderOptions {
     std::unordered_set<core::LineID> hiddenLines;
     std::optional<core::LineID> highlightedLineId;
     std::optional<core::SectionNetID> highlightedNetId;
+    std::unordered_set<core::SectionID> highlightedRouteSections;
+    std::unordered_set<core::StationID> highlightedRouteStations;
+    std::unordered_set<core::StationID> highlightedRouteStopStations;
+    QColor highlightedRouteColor;
 
     bool operator==(const RenderOptions& o) const {
         return coloringMode == o.coloringMode &&
@@ -133,7 +138,11 @@ struct RenderOptions {
                hiddenNets == o.hiddenNets &&
                hiddenLines == o.hiddenLines &&
                highlightedLineId == o.highlightedLineId &&
-               highlightedNetId == o.highlightedNetId;
+               highlightedNetId == o.highlightedNetId &&
+               highlightedRouteSections == o.highlightedRouteSections &&
+               highlightedRouteStations == o.highlightedRouteStations &&
+               highlightedRouteStopStations == o.highlightedRouteStopStations &&
+               highlightedRouteColor == o.highlightedRouteColor;
     }
 
     bool operator!=(const RenderOptions& o) const { return !(*this == o); }

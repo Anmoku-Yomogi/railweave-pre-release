@@ -538,8 +538,30 @@ OperationResult<void> ModifyTrainCommand::execute(ProjectDocument& doc) {
     it->second.formation = formation_;
     it->second.directionLabel = directionLabel_;
 
+    oldSyncedChildrenTypes_.clear();
     events_ = {{DataChangedEvent::EntityType::Train,
                 DataChangedEvent::ChangeType::Modified, trainId_}};
+
+    if (!trainTypeId_.empty()) {
+        std::vector<TrainID> childIds;
+        for (const auto& [cid, tr] : doc.trains) {
+            if (cid != trainId_ && tr.baseTrainId.has_value() && *tr.baseTrainId == trainId_ &&
+                tr.syncWithBase) {
+                childIds.push_back(cid);
+            }
+        }
+        std::sort(childIds.begin(), childIds.end());
+        for (const auto& cid : childIds) {
+            Train& child = doc.trains.at(cid);
+            if (child.trainTypeId != trainTypeId_) {
+                oldSyncedChildrenTypes_.emplace_back(cid, child.trainTypeId);
+                child.trainTypeId = trainTypeId_;
+                events_.push_back({DataChangedEvent::EntityType::Train,
+                                   DataChangedEvent::ChangeType::Modified, cid});
+            }
+        }
+    }
+
     undoEvents_ = events_;
     return OperationResult<void>::ok();
 }
@@ -554,6 +576,12 @@ OperationResult<void> ModifyTrainCommand::undo(ProjectDocument& doc) {
     it->second.trainTypeId = oldTypeId_;
     it->second.formation = oldFormation_;
     it->second.directionLabel = oldDirLabel_;
+    for (const auto& [cid, oldChildTypeId] : oldSyncedChildrenTypes_) {
+        auto cIt = doc.trains.find(cid);
+        if (cIt != doc.trains.end()) {
+            cIt->second.trainTypeId = oldChildTypeId;
+        }
+    }
     return OperationResult<void>::ok();
 }
 
@@ -566,6 +594,17 @@ bool ModifyTrainCommand::mergeWith(const EditorCommand* other) {
     trainTypeId_ = rhs->trainTypeId_;
     formation_ = rhs->formation_;
     directionLabel_ = rhs->directionLabel_;
+    for (const auto& [cid, oldChildTypeId] : rhs->oldSyncedChildrenTypes_) {
+        const bool alreadyRecorded = std::any_of(
+            oldSyncedChildrenTypes_.begin(), oldSyncedChildrenTypes_.end(),
+            [&](const auto& entry) { return entry.first == cid; });
+        if (!alreadyRecorded) {
+            oldSyncedChildrenTypes_.emplace_back(cid, oldChildTypeId);
+            events_.push_back({DataChangedEvent::EntityType::Train,
+                               DataChangedEvent::ChangeType::Modified, cid});
+        }
+    }
+    undoEvents_ = events_;
     return true;
 }
 
@@ -685,6 +724,7 @@ OperationResult<void> SetTrainTemplateOptionsCommand::execute(ProjectDocument& d
     oldSyncWithBase_ = it->second.syncWithBase;
     oldBaseTimeOffsetSeconds_ = it->second.baseTimeOffsetSeconds;
     oldScheduleIfResynced_.reset();
+    oldTrainTypeIfResynced_.reset();
 
     it->second.isTemplateOnly = isTemplateOnly_;
     it->second.baseTrainId = baseTrainId_;
@@ -694,9 +734,13 @@ OperationResult<void> SetTrainTemplateOptionsCommand::execute(ProjectDocument& d
     events_ = {{DataChangedEvent::EntityType::Train,
                 DataChangedEvent::ChangeType::Modified, trainId_}};
 
-    // 若开启随基底同步，立即根据基底车次更新一次停站与偏移时刻
+    // 若开启随基底同步，立即根据基底车次更新一次种别与停站偏移时刻
     if (it->second.syncWithBase && baseTrainId_) {
         const auto& base = doc.trains.at(*baseTrainId_);
+        if (!base.trainTypeId.empty() && it->second.trainTypeId != base.trainTypeId) {
+            oldTrainTypeIfResynced_ = it->second.trainTypeId;
+            it->second.trainTypeId = base.trainTypeId;
+        }
         if (it->second.route.occurrences.size() == base.schedule.records.size()) {
             oldScheduleIfResynced_ = it->second.schedule;
             buildDerivedScheduleFromBase(base.schedule, it->second.route,
@@ -719,6 +763,9 @@ OperationResult<void> SetTrainTemplateOptionsCommand::undo(ProjectDocument& doc)
     it->second.baseTrainId = oldBaseTrainId_;
     it->second.syncWithBase = oldSyncWithBase_;
     it->second.baseTimeOffsetSeconds = oldBaseTimeOffsetSeconds_;
+    if (oldTrainTypeIfResynced_.has_value()) {
+        it->second.trainTypeId = *oldTrainTypeIfResynced_;
+    }
     if (oldScheduleIfResynced_) {
         it->second.schedule = *oldScheduleIfResynced_;
     }
@@ -728,10 +775,12 @@ OperationResult<void> SetTrainTemplateOptionsCommand::undo(ProjectDocument& doc)
 SetTrainRouteCommand::SetTrainRouteCommand(TrainID trainId,
                                            TrainRoute newRoute,
                                            bool reconcileSchedule,
-                                           std::string customDesc)
+                                           std::string customDesc,
+                                           bool initNewRecordsAsStop)
     : trainId_(std::move(trainId)),
       newRoute_(std::move(newRoute)),
       reconcileSchedule_(reconcileSchedule),
+      initNewRecordsAsStop_(initNewRecordsAsStop),
       customDesc_(std::move(customDesc)) {}
 
 OperationResult<void> SetTrainRouteCommand::execute(ProjectDocument& doc) {
@@ -771,7 +820,9 @@ OperationResult<void> SetTrainRouteCommand::execute(ProjectDocument& doc) {
         for (std::size_t i = 0; i < it->second.schedule.records.size(); ++i) {
             auto& rec = it->second.schedule.records[i];
             const Station* st = doc.railwayNetwork.getStation(rec.stationId);
-            if (st && st->isSignalBox() && rec.stopType == StopType::Stop) {
+            if (initNewRecordsAsStop_ && !keptOldIds.count(rec.occurrenceId)) {
+                rec.stopType = st && st->isSignalBox() ? StopType::Pass : StopType::Stop;
+            } else if (st && st->isSignalBox() && rec.stopType == StopType::Stop) {
                 rec.stopType = StopType::Pass;
                 TimetableService::normalizeRecord(rec, false, false);
             }

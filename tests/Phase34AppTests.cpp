@@ -535,6 +535,127 @@ void testMultiLevelNumberRangeHierarchyPersistenceAndValidation() {
     std::cout << "  [OK] testMultiLevelNumberRangeHierarchyPersistenceAndValidation\n";
 }
 
+void testDerivedTrainTypeSyncAndUndo() {
+    ProjectSession session;
+    const LayoutID layId = session.activeLayoutId();
+
+    assert(session.execute(
+               std::make_unique<CreateStationCommand>(Station{"st_1", "甲站", "甲", 6, ""}, layId,
+                                                      Point2D{0.0, 0.0}),
+               false)
+               .success);
+    assert(session.execute(
+               std::make_unique<CreateStationCommand>(Station{"st_2", "乙站", "乙", 6, ""}, layId,
+                                                      Point2D{200.0, 0.0}),
+               false)
+               .success);
+    Section sec{"sec_12", "甲乙", "st_1", "st_2", Duration(300), SectionDirection::Bidirectional,
+                RailwayNetwork::kDefaultNetId, std::nullopt};
+    assert(session.execute(std::make_unique<CreateSectionCommand>(sec, layId), false).success);
+
+    TrainType ttLocal{"tt_sync_local", "普通", "普", std::nullopt, 0, 0, 1.0, "#334155",
+                      LineStyleEnum::Solid};
+    TrainType ttExp{"tt_sync_exp", "特急", "特", std::nullopt, 5, 0, 0.85, "#DC2626",
+                    LineStyleEnum::Solid};
+    TrainType ttRapid{"tt_sync_rapid", "快速", "快", std::nullopt, 3, 0, 0.9, "#2563EB",
+                      LineStyleEnum::Solid};
+    assert(session.execute(std::make_unique<CreateTrainTypeCommand>(ttLocal), false).success);
+    assert(session.execute(std::make_unique<CreateTrainTypeCommand>(ttExp), false).success);
+    assert(session.execute(std::make_unique<CreateTrainTypeCommand>(ttRapid), false).success);
+
+    auto makeTrain = [](const TrainID& id, const std::string& num, const TrainTypeID& typeId,
+                        std::optional<TrainID> baseId, bool sync, int64_t offsetSec) {
+        Train tr;
+        tr.id = id;
+        tr.trainNumber = num;
+        tr.trainTypeId = typeId;
+        tr.baseTrainId = baseId;
+        tr.syncWithBase = sync;
+        tr.baseTimeOffsetSeconds = offsetSec;
+        tr.route.occurrences = {{id + "_o1", "st_1"}, {id + "_o2", "st_2"}};
+        tr.route.sectionIds = {"sec_12"};
+        tr.route.directions = {TraversalDirection::StartToEnd};
+        tr.schedule.id = "sched_" + id;
+        tr.schedule.records = {
+            {id + "_o1", "st_1", std::nullopt, ServiceTime(28800 + offsetSec), StopType::Stop, "1"},
+            {id + "_o2", "st_2", ServiceTime(29100 + offsetSec), std::nullopt, StopType::Stop, "2"},
+        };
+        return tr;
+    };
+
+    assert(session.execute(std::make_unique<CreateTrainCommand>(
+                               makeTrain("tr_base", "K1", "tt_sync_local", std::nullopt, false, 0)),
+                           false)
+               .success);
+    assert(session.execute(std::make_unique<CreateTrainCommand>(
+                               makeTrain("tr_child_sync", "K3", "tt_sync_local", "tr_base", true, 1800)),
+                           false)
+               .success);
+    assert(session.execute(std::make_unique<CreateTrainCommand>(
+                               makeTrain("tr_child_unsync", "K5", "tt_sync_local", "tr_base", false, 3600)),
+                           false)
+               .success);
+
+    // 1. 基底改种别 -> 开启 syncWithBase 的派生车次同步变更，未开启的保持不变
+    assert(session.execute(std::make_unique<ModifyTrainCommand>(
+                               "tr_base", "K1", "", "tt_sync_exp", "", ""),
+                           false)
+               .success);
+    assert(session.document().trains.at("tr_base").trainTypeId == "tt_sync_exp");
+    assert(session.document().trains.at("tr_child_sync").trainTypeId == "tt_sync_exp");
+    assert(session.document().trains.at("tr_child_unsync").trainTypeId == "tt_sync_local");
+
+    // Undo / Redo 精确恢复与重放
+    assert(session.undo().success);
+    assert(session.document().trains.at("tr_base").trainTypeId == "tt_sync_local");
+    assert(session.document().trains.at("tr_child_sync").trainTypeId == "tt_sync_local");
+    assert(session.document().trains.at("tr_child_unsync").trainTypeId == "tt_sync_local");
+
+    assert(session.redo().success);
+    assert(session.document().trains.at("tr_base").trainTypeId == "tt_sync_exp");
+    assert(session.document().trains.at("tr_child_sync").trainTypeId == "tt_sync_exp");
+    assert(session.document().trains.at("tr_child_unsync").trainTypeId == "tt_sync_local");
+
+    // 连续合并修改后撤销应回到合并前的原始种别
+    assert(session.execute(std::make_unique<ModifyTrainCommand>(
+                               "tr_base", "K1", "特快A", "tt_sync_rapid", "", ""),
+                           true)
+               .success);
+    assert(session.document().trains.at("tr_base").trainTypeId == "tt_sync_rapid");
+    assert(session.document().trains.at("tr_child_sync").trainTypeId == "tt_sync_rapid");
+    assert(session.undo().success);
+    assert(session.document().trains.at("tr_base").trainTypeId == "tt_sync_local");
+    assert(session.document().trains.at("tr_child_sync").trainTypeId == "tt_sync_local");
+    assert(session.redo().success);
+    assert(session.document().trains.at("tr_base").trainTypeId == "tt_sync_rapid");
+    assert(session.document().trains.at("tr_child_sync").trainTypeId == "tt_sync_rapid");
+
+    // 2. 派生车次先解除同步并改为其他种别，再通过 SetTrainTemplateOptionsCommand 重开同步 -> 立即拉齐种别
+    assert(session.execute(std::make_unique<SetTrainTemplateOptionsCommand>(
+                               "tr_child_sync", false, std::optional<TrainID>("tr_base"), false, 1800),
+                           false)
+               .success);
+    assert(session.execute(std::make_unique<ModifyTrainCommand>(
+                               "tr_child_sync", "K3", "", "tt_sync_local", "", ""),
+                           false)
+               .success);
+    assert(session.document().trains.at("tr_child_sync").trainTypeId == "tt_sync_local");
+
+    assert(session.execute(std::make_unique<SetTrainTemplateOptionsCommand>(
+                               "tr_child_sync", false, std::optional<TrainID>("tr_base"), true, 1800),
+                           false)
+               .success);
+    assert(session.document().trains.at("tr_child_sync").syncWithBase);
+    assert(session.document().trains.at("tr_child_sync").trainTypeId == "tt_sync_rapid");
+
+    // Undo 精确还原原种别与同步开关
+    assert(session.undo().success);
+    assert(!session.document().trains.at("tr_child_sync").syncWithBase);
+    assert(session.document().trains.at("tr_child_sync").trainTypeId == "tt_sync_local");
+
+    std::cout << "  [OK] testDerivedTrainTypeSyncAndUndo\n";
+}
+
 }  // namespace
 
 int main() {
@@ -543,6 +664,7 @@ int main() {
     testCascadeDeletionClearsTrainRoutesAtomically();
     testNumberRangeValidationAllocationAndBatchGenerateSyncUndo();
     testMultiLevelNumberRangeHierarchyPersistenceAndValidation();
+    testDerivedTrainTypeSyncAndUndo();
     // Stage 7A M3: 拆入信号场同步迁移既有车次与时刻表 + 禁停/进路命令行拦截
     {
         ProjectSession session;
@@ -597,6 +719,25 @@ int main() {
         assert(migrated.schedule.records[1].stopType == StopType::Pass);
         assert(!migrated.schedule.records[1].arrivalTime.has_value());
         assert(migrated.schedule.records[2].arrivalTime == ServiceTime(29400));
+
+        {
+            auto doc = session.document();
+            auto& fresh = doc.trains.at("T1");
+            fresh.route = {};
+            fresh.schedule.records.clear();
+            SetTrainRouteCommand init("T1", migrated.route, true, {}, true);
+            assert(init.execute(doc).success);
+            auto& rows = fresh.schedule.records;
+            assert(rows.size() == 3 && rows[0].stopType == StopType::Stop &&
+                   rows[1].stopType == StopType::Pass && rows[2].stopType == StopType::Stop);
+            for (const auto& row : rows) assert(!row.arrivalTime && !row.departureTime);
+            rows.front().departureTime = ServiceTime(28800);
+            SetTrainRouteCommand keep("T1", migrated.route, true, {}, true);
+            assert(keep.execute(doc).success);
+            assert(rows.front().departureTime == ServiceTime(28800));
+            assert(keep.undo(doc).success && rows.front().departureTime == ServiceTime(28800));
+            assert(init.undo(doc).success && fresh.route.occurrences.empty() && rows.empty());
+        }
 
         // 禁止在 ModifyScheduleCommand 中将信号场设为 Stop
         Schedule badSched = migrated.schedule;

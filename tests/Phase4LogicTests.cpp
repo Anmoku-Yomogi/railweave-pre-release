@@ -1,5 +1,6 @@
 #include "logic/StationTrackQuery.h"
 #include "logic/ConflictChecker.h"
+#include "logic/DiagramService.h"
 #include "core/Data.h"
 #include "logic/TimeUtils.h"
 #include "logic/TimetableService.h"
@@ -802,6 +803,114 @@ void testSignalBoxTimetableGuards() {
 
 }  // namespace
 
+static void testSchedulePreviewConflictDiffAndRuns() {
+    auto doc = makeSampleDoc();
+    auto& net = doc.railwayNetwork;
+    auto station = *net.getStation("sB");
+    station.yard.layers.push_back({"L", "Ground", 0, ""});
+    StationTrack track;
+    track.id = track.code = "1";
+    track.layerId = "L";
+    station.yard.tracks.push_back(track);
+    assert(net.updateStation(station).success);
+    for (const std::string id : {"AB", "BC"}) {
+        Section sec;
+        sec.id = sec.name = id;
+        sec.sectionNetId = RailwayNetwork::kDefaultNetId;
+        sec.startStationId = id == "AB" ? "sA" : "sB";
+        sec.endStationId = id == "AB" ? "sB" : "sC";
+        sec.direction = SectionDirection::Bidirectional;
+        assert(net.addSection(sec).success);
+    }
+    for (const std::string id : {"A", "B", "template"}) {
+        auto& tr = doc.trains[id];
+        tr.id = tr.trainNumber = id;
+        tr.isTemplateOnly = id == "template";
+        tr.route.occurrences = {{id+"a", "sA"}, {id+"b", "sB"}, {id+"c", "sC"}};
+        tr.route.sectionIds = {"AB", "BC"};
+        tr.route.directions.assign(2, TraversalDirection::StartToEnd);
+        const int delta = id == "B" ? 60 : 0;
+        tr.schedule.records = {
+            {id+"a", "sA", {}, ServiceTime{delta}, StopType::Stop, ""},
+            {id+"b", "sB", ServiceTime{600+delta}, ServiceTime{720+delta}, StopType::Stop, "", "1"},
+            {id+"c", "sC", ServiceTime{1200+delta}, {}, StopType::Stop, ""}};
+    }
+    auto& reverse = doc.trains["C"];
+    reverse.id = reverse.trainNumber = "C";
+    reverse.route.occurrences = {{"Cb", "sB"}, {"Ca", "sA"}};
+    reverse.route.sectionIds = {"AB"};
+    reverse.route.directions = {TraversalDirection::EndToStart};
+    reverse.schedule.records = {{"Cb", "sB", {}, ServiceTime{120}, StopType::Stop, ""},
+                                {"Ca", "sA", ServiceTime{720}, {}, StopType::Stop, ""}};
+    auto& child = doc.trains.at("B");
+    child.syncWithBase = true;
+    child.baseTrainId = "template";
+    child.baseTimeOffsetSeconds = 90;
+    auto proposal = doc.trains.at("template").schedule;
+    proposal.records[0].departureTime = ServiceTime{110};
+    proposal.records[1].arrivalTime = ServiceTime{310};
+    proposal.records[1].departureTime = ServiceTime{650};
+    proposal.records[1].trackId.reset();
+    auto changes = DiagramService::expandPreviewWithSyncedChildren(doc, "template", proposal);
+    assert(changes.size() == 2 && changes[0].trainId == "template" && changes[1].trainId == "B");
+    const auto& records = changes[1].schedule.records;
+    assert(records[0].departureTime == ServiceTime{200} && !records[0].arrivalTime);
+    assert(records[1].arrivalTime == ServiceTime{400} && records[1].departureTime == ServiceTime{740});
+    assert(records[1].occurrenceId == "Bb" && records[1].trackId == "1");
+    assert(records[2].arrivalTime == ServiceTime{1290} && !records[2].departureTime);
+    ConflictCheckOptions opts;
+    opts.checkPlatformOverlap = true;
+    const auto before = ConflictChecker::checkAll(doc, opts);
+    auto edited = doc;
+    for (const auto& item : changes) edited.trains.at(item.trainId).schedule = item.schedule;
+    const auto after = ConflictChecker::checkAll(edited, opts);
+    const auto diff = ConflictChecker::compareSchedulePreview(doc, changes, opts);
+    std::unordered_set<std::string> oldKeys, newKeys;
+    for (const auto& c : before) oldKeys.insert(c.conflictKey);
+    for (const auto& c : after) newKeys.insert(c.conflictKey);
+    auto verify = [](const auto& actual, const auto& reference, const auto& keys, bool present) {
+        std::size_t i = 0;
+        for (const auto& c : reference) {
+            if (bool(keys.count(c.conflictKey)) != present) continue;
+            assert(i < actual.size());
+            const auto& a = actual[i++];
+            assert(a.conflictKey == c.conflictKey && a.description == c.description && a.type == c.type);
+            assert(a.stationId == c.stationId && a.sectionId == c.sectionId && a.trainA == c.trainA &&
+                   a.trainB == c.trainB && a.occA == c.occA && a.occB == c.occB);
+            assert(a.startSeconds == c.startSeconds && a.endSeconds == c.endSeconds &&
+                   a.trainAStartSeconds == c.trainAStartSeconds && a.trainAEndSeconds == c.trainAEndSeconds &&
+                   a.trainBStartSeconds == c.trainBStartSeconds && a.trainBEndSeconds == c.trainBEndSeconds);
+            assert(a.overlapSeconds == c.overlapSeconds && a.actualGapSeconds == c.actualGapSeconds &&
+                   a.requiredGapSeconds == c.requiredGapSeconds && a.byTrackId == c.byTrackId &&
+                   a.trackLabel == c.trackLabel);
+        }
+        assert(i && i == actual.size());
+    };
+    verify(diff.resolved, before, newKeys, false);
+    verify(diff.introduced, after, oldKeys, false);
+    verify(diff.persisting, after, oldKeys, true);
+    assert(diff.resolved.front().type == GlobalConflictType::HeadwayViolation);
+    assert(diff.introduced.front().type == GlobalConflictType::IllegalOvertake);
+    bool platform = false, opposite = false;
+    for (const auto& c : diff.persisting) {
+        if (c.type == GlobalConflictType::PlatformOverlap && c.byTrackId) platform = true;
+        if (c.type == GlobalConflictType::SingleTrackHeadOn && c.endSeconds == 400) opposite = true;
+    }
+    assert(platform && opposite);
+    const auto axis = DiagramService::buildAxisFromTrain(net, child);
+    assert(axis.success);
+    const auto runs = DiagramService::buildPreviewTrainRuns(doc, axis.value, changes);
+    assert(runs.size() == 1 && runs.front().trainId == "B" && runs.front().segments.size() == 1);
+    const auto& points = runs.front().segments.front().points;
+    assert(points.size() == 4 && points.front().timeSeconds == 200 && points[1].timeSeconds == 400 &&
+           points[2].timeSeconds == 740 && points.back().timeSeconds == 1290);
+    assert(child.schedule.records[0].departureTime == ServiceTime{60});
+    assert(child.schedule.records[1].arrivalTime == ServiceTime{660});
+    assert(doc.trains.at("template").schedule.records[0].departureTime == ServiceTime{0});
+    verify(ConflictChecker::checkAll(doc, opts), before, oldKeys, true);
+    assert(ConflictChecker::compareSchedulePreview(doc, {changes.front()}, opts).persisting.empty());
+}
+
 static void testTrackQueryAndConflicts() {
     auto doc = makeSampleDoc();
     auto& net = doc.railwayNetwork;
@@ -897,6 +1006,31 @@ static void testTrackQueryAndConflicts() {
         assert(sample.railwayNetwork.updateSection(section).success);
         assert(has(Level::Medium, 30, Type::HeadwayViolation));
         assert(!has(Level::Light, 180, Type::HeadwayViolation));
+        auto verifyDiagram = [&](Type type, const TrainID& other, int64_t firstStart, int64_t firstEnd,
+                                 int64_t otherStart, int64_t otherEnd) {
+            auto axis = DiagramService::buildAxisFromTrain(sample.railwayNetwork, sample.trains.at("A"));
+            assert(axis.success);
+            DiagramRenderOptions options;
+            options.checkPlatformOverlap = true;
+            options.safetyHeadwaySeconds = 180;
+            const auto diagram = DiagramService::buildDisplayData(sample, axis.value, options);
+            for (const auto& item : diagram.conflicts) {
+                if (item.type != type || (item.sectionId != "L1" && !item.isStationConflict)) continue;
+                const bool aFirst = item.trainA == "A" && item.trainB == other;
+                if (!aFirst && !(item.trainB == "A" && item.trainA == other)) continue;
+                assert(item.isStationConflict == (type == Type::PlatformOverlap));
+                assert(item.trainAEnterSeconds == (aFirst ? firstStart : otherStart));
+                assert(item.trainALeaveSeconds == (aFirst ? firstEnd : otherEnd));
+                assert(item.trainBEnterSeconds == (aFirst ? otherStart : firstStart));
+                assert(item.trainBLeaveSeconds == (aFirst ? otherEnd : firstEnd));
+                assert(item.trainAReverse == (!aFirst && other == "C"));
+                assert(item.trainBReverse == (aFirst && other == "C"));
+                return true;
+            }
+            return false;
+        };
+        assert(verifyDiagram(Type::HeadwayViolation, "B", 0, 600, 60, 660));
+        assert(verifyDiagram(Type::PlatformOverlap, "B", 600, 720, 660, 780));
         times[1].arrivalTime = ServiceTime{540};
         assert(has(Level::Light, 180, Type::IllegalOvertake));
         auto& reverse = sample.trains["C"];
@@ -908,11 +1042,40 @@ static void testTrackQueryAndConflicts() {
         reverse.schedule.records = {{"cb", "sB", {}, ServiceTime{120}, StopType::Stop, ""},
                                     {"ca", "sA", ServiceTime{720}, {}, StopType::Stop, ""}};
         assert(has(Level::Light, 180, Type::SingleTrackHeadOn));
+        assert(verifyDiagram(Type::SingleTrackHeadOn, "C", 0, 600, 120, 720));
+        assert(verifyDiagram(Type::IllegalOvertake, "B", 0, 600, 60, 540));
+
+        // B now enters first. The normalized key still names A first.
+        auto& recordsA = sample.trains.at("A").schedule.records;
+        recordsA.front().departureTime = ServiceTime{60};
+        recordsA[1].arrivalTime = ServiceTime{570};
+        times.front().departureTime = ServiceTime{0};
+        times[1].arrivalTime = ServiceTime{600};
+        std::unordered_set<Type> checked;
+        for (const auto& detail : ConflictChecker::checkAll(sample)) {
+            if (detail.sectionId != "L1" || detail.trainA != "A") continue;
+            const bool opposing = detail.trainB == "C";
+            assert(detail.trainAStartSeconds == 60 && detail.trainAEndSeconds == 570);
+            assert(detail.trainBStartSeconds == (opposing ? 120 : 0));
+            assert(detail.trainBEndSeconds == (opposing ? 720 : 600));
+            const bool gap = detail.type == Type::HeadwayViolation;
+            assert(detail.actualGapSeconds == (gap ? 30 : -1));
+            assert(detail.requiredGapSeconds == (gap ? 180 : -1));
+            assert(detail.overlapSeconds == (gap ? 0 : opposing ? 450 : 510));
+            assert(!detail.byTrackId && detail.trackLabel.empty());
+            checked.insert(detail.type);
+        }
+        assert(checked.count(Type::HeadwayViolation) && checked.count(Type::IllegalOvertake) &&
+               checked.count(Type::SingleTrackHeadOn));
     }
     const auto conflicts = overlaps();
     assert(conflicts.size() == 1);
     const auto& c = conflicts.front();
     assert(c.startSeconds == 660 && c.endSeconds == 720);
+    assert(c.trainAStartSeconds == 600 && c.trainAEndSeconds == 720);
+    assert(c.trainBStartSeconds == 660 && c.trainBEndSeconds == 780);
+    assert(c.byTrackId && c.trackLabel == yard.tracks[3].displayLabel());
+    assert(c.overlapSeconds == 60 && c.actualGapSeconds == -1 && c.requiredGapSeconds == -1);
     for (const auto* token : {"KA", "KB", "[依据: 股道ID]", "00:11", "00:12"})
         assert(c.description.find(token) != std::string::npos);
     const auto options = Query::queryReachableTracks(doc, "sB", "L1", "R1", StopType::Stop,
@@ -950,6 +1113,7 @@ static void testTrackQueryAndConflicts() {
 }
 
 int main() {
+    testSchedulePreviewConflictDiffAndRuns();
     testTrackQueryAndConflicts();
     testTimeParserAndFormatter();
     testInitializeNormalizeAndSwitchStopType();
