@@ -113,11 +113,18 @@ static void testAboutTopoDia(MainWindow& window) {
         for (auto* label : dialog->findChildren<QLabel*>()) labels << label->text();
         assert(labels.contains(QStringLiteral("TopoDia")));
         assert(labels.contains(QStringLiteral(TOPODIA_APP_VERSION)));
+        const QString allText = labels.join(QStringLiteral("\n"));
+        assert(allText.contains(QStringLiteral("Qt 6")));
+        assert(allText.contains(QStringLiteral("Network")));
+        assert(allText.contains(QStringLiteral("LGPLv3")));
+        assert(allText.contains(QStringLiteral("Zstd")));
 #ifdef TOPODIA_SUPPORT_ENABLED
         assert(labels.contains(QStringLiteral("Support 版")) && !labels.contains(QStringLiteral("Free 版")));
 #else
         assert(labels.contains(QStringLiteral("Free 版")) && !labels.contains(QStringLiteral("Support 版")));
 #endif
+        auto* openLicensesBtn = dialog->findChild<QPushButton*>(QStringLiteral("btnOpenLicensesDir"));
+        assert(openLicensesBtn && openLicensesBtn->isEnabled());
         auto* buttons = dialog->findChild<QDialogButtonBox*>();
         assert(buttons && buttons->button(QDialogButtonBox::Close));
         inspected = true;
@@ -2240,6 +2247,26 @@ static void testAiAssistantWorkflow() {
     assert(server && !server->isListening() && !window.aiStatusPillButton()->isVisible());
     assert(!window.aiProposalBanner()->isVisible());
     auto config = AiServerConfig::fromSettings();
+    const bool support = isSupportEditionEnabled();
+    auto* permissions = menu->findChild<QMenu*>("menuAiPermissions");
+    assert(permissions && menu->actions().contains(permissions->menuAction()));
+    auto* readOnly = permissions->findChild<QAction*>("actAiPermReadOnly");
+    auto* write = permissions->findChild<QAction*>("actAiPermPropose");
+    auto* danger = permissions->findChild<QAction*>("actAiPermDangerous");
+    assert(readOnly && write && danger && readOnly->isChecked() && !write->isChecked());
+    assert(danger->isVisible() == support && !danger->isEnabled() && !danger->isChecked());
+    assert(!config.allowDangerousOperations && !AppSettings::instance().aiServerAllowDangerousOperations());
+    write->trigger();
+    assert(write->isChecked() && !readOnly->isChecked() && server->policy().allowWriteProposals);
+    assert(AppSettings::instance().aiServerAllowWriteProposals() && danger->isEnabled() == support);
+    if (support) {
+        danger->trigger();
+        assert(danger->isChecked() && server->policy().allowDangerousOperations);
+        assert(AiServerConfig::fromSettings().allowDangerousOperations);
+    }
+    readOnly->trigger();
+    assert(!danger->isEnabled() && !danger->isChecked() && !server->policy().allowDangerousOperations);
+    assert(!AppSettings::instance().aiServerAllowDangerousOperations() && !server->config().allowWriteProposals);
     assert(config.port == 17890 && config.requireAuth && !config.allowWriteProposals);
     assert(config.authToken.size() == 32 && config.authToken == AppSettings::instance().aiServerAuthToken());
     for (auto id : {"ai_a","ai_b"}) {
@@ -2300,13 +2327,28 @@ static void testAiAssistantWorkflow() {
                       "list_support_yard_templates","propose_create_station","propose_apply_yard_template",
                       "propose_create_section","propose_create_line","propose_create_train_type_or_range",
                       "propose_batch_generate_trains","propose_batch_modify_or_delete_trains",
-                      "propose_batch_renumber_trains","propose_conflict_assist_fix"})
+                      "propose_batch_renumber_trains","propose_conflict_assist_fix","list_template_trains",
+                      "get_template_train_detail","propose_update_template_train","propose_manage_train_template_link"})
         assert(!catalog.contains(name));
+    const auto freeTrains = post(R"({"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"list_trains","arguments":{}}})");
+    assert(freeTrains.contains("\"isError\":false") && freeTrains.contains("trains") && !freeTrains.contains("templateLink"));
     assert(post(R"({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"propose_create_station",
         "arguments":{"name":"unavailable"}}})").contains("\"isError\":true"));
     assert(server->service().pendingProposals().empty());
 #endif
     assert(post(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})").contains("propose_create_train"));
+    assert(prompt.contains("discard_pending_proposal") && prompt.contains("get_diagnostics_and_recent_errors"));
+    QTimer::singleShot(0,&window,[] {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        assert(box && box->icon() == QMessageBox::Warning);
+        box->accept();
+    });
+    QMessageBox::warning(&window,"MCP warning title","MCP warning body");
+    emit bridge->statusMessage("MCP command failed",true);
+    const auto diagnostics = post(R"({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"get_diagnostics_and_recent_errors"}})");
+    assert(diagnostics.contains("dialog_warning") && diagnostics.contains("MCP warning title") &&
+           diagnostics.contains("MCP warning body") && diagnostics.contains("command_error") &&
+           diagnostics.contains("MCP command failed"));
     const QByteArray create = R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"propose_create_train",
         "arguments":{"trainNumber":"AI1","originStationId":"ai_a","destinationStationId":"ai_b","departureTime":"08:00"}}})";
     auto propose = [&] {
@@ -2336,6 +2378,57 @@ static void testAiAssistantWorkflow() {
     assert(server->service().pendingProposals().empty() && !window.aiProposalBanner()->isVisible());
     assert(bridge->document().trains.empty() && bridge->session().canRedo());
     propose();
+    auto risk = server->service().pendingProposals().front();
+    server->service().clearPendingProposals();
+    risk.isHighRisk = true;
+    risk.highRiskReason = "测试高危原因";
+    AiExternalToolProvider provider;
+    provider.callExtraTool = [risk](const auto&,const auto&,const auto&,const auto&,const auto&,auto stage) {
+        return railweave::json::JsonValue(railweave::json::JsonObject{{"proposalId",stage(risk)}});
+    };
+    server->service().setExternalToolProvider(std::move(provider));
+    auto stageRisk = [&](bool allowed) {
+        using railweave::json::JsonObject;
+        auto policy = server->policy();
+        policy.allowDangerousOperations = allowed;
+        auto response = server->service().handleJsonRpcRequest(JsonObject{{"jsonrpc","2.0"},{"id",11},
+            {"method","tools/call"},{"params",JsonObject{{"name","propose_test_risk"}}}},
+            bridge->document(),bridge->activeLayoutId(),policy);
+        assert(response.find("result")->find("isError")->asBool() == !allowed);
+    };
+    stageRisk(false);
+    assert(server->service().pendingProposals().empty());
+    stageRisk(true);
+    emit server->proposalsChanged();
+    QTimer::singleShot(0,&window,[&] {
+        auto* dialog = window.findChild<AiProposalReviewDialog*>("dlgAiProposalReview");
+        assert(dialog && dialog->findChild<QListWidget*>()->item(0)->text().contains("[高危]"));
+        assert(dialog->findChild<QTextEdit*>()->toPlainText().startsWith("⚠ 高危操作警告：测试高危原因"));
+        for (bool accept : {false,true}) {
+            bool shown = false;
+            QTimer::singleShot(0,dialog,[&] {
+                auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                assert(box && box->objectName() == "msgAiHighRiskConfirm" && box->icon() == QMessageBox::Warning);
+                assert(box->text().contains("测试高危原因") && box->text().contains(QString::fromStdString(risk.title)));
+                assert(box->defaultButton() == box->escapeButton() && box->defaultButton()->text() == "取消");
+                shown = true;
+                for (auto* button : box->buttons()) {
+                    if (box->buttonRole(button) == (accept ? QMessageBox::AcceptRole : QMessageBox::RejectRole)) {
+                        button->click();
+                        return;
+                    }
+                }
+                assert(false);
+            });
+            dialog->findChild<QPushButton*>(accept ? "btnMergeAllAiProposals" : "btnMergeAiProposal")->click();
+            assert(shown && bridge->document().trains.size() == (accept ? 1u : 0u));
+            assert(server->service().pendingProposals().size() == (accept ? 0u : 1u));
+        }
+        dialog->accept();
+    });
+    window.openAiProposalReviewDialog();
+    assert(bridge->undo().success && bridge->document().trains.empty());
+    propose();
     bridge->newProject();
     assert(server->service().pendingProposals().empty() && !window.aiProposalBanner()->isVisible());
     QTimer::singleShot(0,&window,[&] {
@@ -2347,6 +2440,18 @@ static void testAiAssistantWorkflow() {
         assert(tabs && tabs->count() == 2 && tabs->currentIndex() == 0);
         assert(autoCopy && autoCopy->isEnabled() && preview && preview->isReadOnly());
         assert(preview->toPlainText() == prompt);
+        auto* check = dialog->findChild<QCheckBox*>("chkAiAllowDangerous");
+        assert(check && check->isVisible() == support && !check->isChecked());
+        if (support) {
+            assert(check->isEnabled());
+            check->click();
+            assert(danger->isChecked() && server->policy().allowDangerousOperations);
+            assert(AppSettings::instance().aiServerAllowDangerousOperations() && preview->toPlainText().contains("已开启"));
+            readOnly->trigger();
+            assert(!check->isEnabled() && !check->isChecked());
+            write->trigger();
+            assert(check->isEnabled() && preview->toPlainText() == prompt);
+        }
         autoCopy->click();
         assert(QApplication::clipboard()->text() == prompt);
         tabs->setCurrentIndex(1);

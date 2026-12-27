@@ -1214,6 +1214,11 @@ void MainWindow::refreshAiStatus() {
     const auto& proposals = aiMcpServer_->service().pendingProposals();
     const int count = int(proposals.size());
     const bool listening = aiMcpServer_->isListening();
+    const auto& config = aiMcpServer_->config();
+    aiPermReadOnly_->setChecked(!config.allowWriteProposals);
+    aiPermPropose_->setChecked(config.allowWriteProposals);
+    aiPermDangerous_->setEnabled(aiPermDangerous_->isVisible() && config.allowWriteProposals);
+    aiPermDangerous_->setChecked(config.allowDangerousOperations);
     aiToggle_->setChecked(listening);
     aiReview_->setText(tr("查看待审 AI 修改总览 (%1)…").arg(count));
     aiProposalBanner_->setVisible(count > 0);
@@ -1222,7 +1227,8 @@ void MainWindow::refreshAiStatus() {
     btnAiStatusPill_->setVisible(listening);
     const auto port = aiMcpServer_->serverPort();
     btnAiStatusPill_->setText(aiMcpServer_->config().allowWriteProposals ?
-        tr("AI: 可提案 (%1 · 待审 %2)").arg(port).arg(count) : tr("AI: 只读 (%1)").arg(port));
+        (config.allowDangerousOperations ? tr("AI: 可提案·含高危 (%1 · 待审 %2)") :
+         tr("AI: 可提案 (%1 · 待审 %2)")).arg(port).arg(count) : tr("AI: 只读 (%1)").arg(port));
 }
 
 void MainWindow::setupStatusBar() {

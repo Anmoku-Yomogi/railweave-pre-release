@@ -20,8 +20,11 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QContextMenuEvent>
+#include <QCoreApplication>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QFrame>
 #include <QGraphicsItem>
 #include <QHBoxLayout>
@@ -37,6 +40,7 @@
 #include <QStatusBar>
 #include <QToolBar>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <functional>
@@ -262,19 +266,45 @@ void MainWindow::showAboutTopoDia() {
     layout->addWidget(description);
     auto* licenses = new QLabel(QStringLiteral(
         "<b>开源组件与许可</b><br><br>"
-        "界面动态链接 Qt 6 Widgets（LGPLv3 / BSD 等开源许可）。"
-        "TopoDia 还使用了 Zstd 等开源组件。<br>"
-        "完整许可文本与源码获取说明随安装包提供。"), &dialog);
+        "界面与本地 AI 接口动态链接 <b>Qt 6（Widgets / Network，LGPLv3 / BSD 等开源许可）</b>；<br>"
+        "运行时附带 <b>MinGW-w64 / GCC 运行库（GPLv3 含 GCC 运行库例外）</b> "
+        "并动态加载 <b>Zstd（BSD-3-Clause）</b>。<br>"
+        "完整开源许可文本、第三方声明与 Qt 6 对应源码获取说明随安装包存放于安装目录的 "
+        "<code>licenses</code> 文件夹。"), &dialog);
     licenses->setWordWrap(true);
     licenses->setTextInteractionFlags(Qt::TextSelectableByMouse);
     licenses->setStyleSheet(QStringLiteral("background: palette(alternate-base); color: palette(text);"
                                           "border: 1px solid palette(midlight); border-radius: 8px;"
                                           "padding: 14px;"));
     layout->addWidget(licenses);
+    auto* bottomRow = new QHBoxLayout;
+    auto* btnOpenLicenses = new QPushButton(QStringLiteral("打开开源许可目录…"), &dialog);
+    btnOpenLicenses->setObjectName(QStringLiteral("btnOpenLicensesDir"));
+    connect(btnOpenLicenses, &QPushButton::clicked, &dialog, [&dialog]() {
+        const QStringList candidates = {
+            QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/licenses")),
+            QDir::cleanPath(QDir::currentPath() + QStringLiteral("/packaging/licenses")),
+            QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../packaging/licenses")),
+        };
+        for (const QString& dirPath : candidates) {
+            if (QDir(dirPath).exists()) {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(dirPath));
+                return;
+            }
+        }
+        QMessageBox::information(
+            &dialog,
+            QStringLiteral("开源许可目录"),
+            QStringLiteral("当前开发调试环境中未找到 licenses 文件夹。\n\n"
+                           "完整开源许可文本与第三方声明随安装包部署在程序目录下的 licenses 文件夹。"));
+    });
+    bottomRow->addWidget(btnOpenLicenses);
+    bottomRow->addStretch();
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
     buttons->button(QDialogButtonBox::Close)->setText(QStringLiteral("关闭"));
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    layout->addWidget(buttons);
+    bottomRow->addWidget(buttons);
+    layout->addLayout(bottomRow);
     dialog.setMinimumWidth(460);
     dialog.exec();
 }
@@ -809,6 +839,25 @@ void MainWindow::setupActionsMenusAndBars() {
         QApplication::clipboard()->setText(prompt);
         statusBar()->showMessage(tr("已复制自动接入提示词。内容可能包含访问令牌，请勿公开分享。"),5000);
     })->setObjectName("actAiCopyAutoPrompt");
+    auto* permissions = aiMenu_->addMenu(tr("权限设置"));
+    permissions->setObjectName("menuAiPermissions");
+    aiPermReadOnly_ = permissions->addAction(tr("仅只读查询"));
+    aiPermReadOnly_->setObjectName("actAiPermReadOnly");
+    aiPermPropose_ = permissions->addAction(isSupportEditionEnabled() ?
+        tr("允许提交修改提案") : tr("允许提交单车次修改提案"));
+    aiPermPropose_->setObjectName("actAiPermPropose");
+    permissions->addSeparator()->setVisible(isSupportEditionEnabled());
+    aiPermDangerous_ = permissions->addAction(tr("允许高危操作（解绑模板车次 / 批量删车）"));
+    aiPermDangerous_->setObjectName("actAiPermDangerous");
+    aiPermDangerous_->setVisible(isSupportEditionEnabled());
+    for (auto* action : {aiPermReadOnly_,aiPermPropose_,aiPermDangerous_}) action->setCheckable(true);
+    connect(aiPermReadOnly_,&QAction::triggered,this,[this] { aiMcpServer_->applyPermissionConfig(false,false); });
+    connect(aiPermPropose_,&QAction::triggered,this,[this] {
+        aiMcpServer_->applyPermissionConfig(true,aiPermDangerous_->isChecked());
+    });
+    connect(aiPermDangerous_,&QAction::triggered,this,[this](bool checked) {
+        aiMcpServer_->applyPermissionConfig(aiMcpServer_->config().allowWriteProposals,checked);
+    });
     aiToggle_ = aiMenu_->addAction(tr("开启本地 AI 服务"));
     aiToggle_->setObjectName("actAiToggleServer");
     aiToggle_->setCheckable(true);

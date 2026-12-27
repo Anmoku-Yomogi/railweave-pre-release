@@ -774,11 +774,12 @@ void testAiBridgeProposals() {
     buildSampleNetwork(session);
     const auto& doc = session.document();
     AiBridgeService service;
+    const ProjectDocument* target = &doc;
     AiBridgeAccessPolicy policy;
     auto rpc = [&](const std::string& method, JsonObject params = {}) {
         auto response = service.handleJsonRpcRequest(
             JsonObject{{"jsonrpc","2.0"},{"id",17},{"method",method},{"params",params}},
-            doc,kLayoutId,policy,42);
+            *target,kLayoutId,policy,42);
         assert(response.find("result") && response.find("id")->asInt() == 17);
         return *response.find("result");
     };
@@ -794,10 +795,13 @@ void testAiBridgeProposals() {
     assert(rpc("initialize").find("protocolVersion")->asString() == "2025-03-26");
     assert(rpc("ping").asObject().empty());
     auto definitions = rpc("tools/list");
-    assert(definitions.find("tools")->asArray().size() == 13);
+    assert(definitions.find("tools")->asArray().size() == 13 + 2);
     for (const auto& tool : definitions.find("tools")->asArray()) {
         assert(tool.find("inputSchema")->find("properties")->find("timetableId"));
         assert(!tool.find("description")->asString().empty());
+        const auto& name = tool.find("name")->asString();
+        if (name.rfind("propose_",0) != 0 && name != "discard_pending_proposal")
+            assert(tool.find("inputSchema")->find("properties")->find("includePendingDraft")->find("default")->asBool());
     }
     assert(call("get_project_summary").find("stations")->asInt() == 4);
     assert(call("list_stations",{{"kind","station"},{"query","B站"},{"minLevel",1}})
@@ -810,6 +814,34 @@ void testAiBridgeProposals() {
         {"viaStationIds",JsonArray{"st_B"}},{"queryStationId","st_B"}}).find("routes")
         ->asArray().at(0).find("yards")->asArray().size() == 1);
     assert(call("list_conflicts").find("conflicts")->asArray().empty());
+
+    auto sections = call("list_sections_and_nets",{{"netId",RailwayNetwork::kDefaultNetId},
+        {"stationId","st_B"},{"query","B站"},{"limit",1},{"offset",1}});
+    assert(sections.find("totalSections")->asInt() == 2 && !sections.find("hasMore")->asBool());
+    assert(sections.find("sections")->asArray().front().find("sectionId")->asString() == "sec_BC");
+    assert(call("list_sections_and_nets",{{"netId","missing"}}).find("totalSections")->asInt() == 0);
+    assert(call("list_sections_and_nets",{{"query","sec_CD"}}).find("totalSections")->asInt() == 1);
+    auto summary = call("list_sections_and_nets",{{"summaryOnly",true},{"limit",1}});
+    assert(summary.find("sections")->asArray().empty() && summary.find("summaryOnly")->asBool());
+    assert(summary.find("missingBaseRunSecondsCount")->asInt() == 0);
+    assert(summary.find("missingMinHeadwaySecondsCount")->asInt() == 3);
+    assert(summary.find("nets")->asArray().front().find("sectionCount")->asInt() == 3);
+    auto stations = call("list_stations",{{"hasYard",false},{"minConnectedSections",2},{"limit",1}});
+    assert(stations.find("total")->asInt() == 2 && stations.find("hasMore")->asBool());
+    assert(stations.find("stations")->asArray().front().find("stationId")->asString() == "st_B");
+    assert(call("list_stations",{{"offset",4}}).find("stations")->asArray().empty());
+    assert(call("list_conflicts",{{"stationId","st_B"}}).find("note")->asString().find("heavy") != std::string::npos);
+    assert(call("get_train_timetable",{},true).find("error")->asString() == "缺少参数 trainId 或 trainNumber");
+    assert(!call("get_project_summary").find("healthOverview"));
+    auto overview = call("get_project_summary",{{"includeHealthOverview",true}});
+    const auto& health = *overview.find("healthOverview");
+    assert(health.find("connectedComponents")->find("count")->asInt() == 1);
+    assert(health.find("connectedComponents")->find("topComponentSizes")->asArray().front().asInt() == 4);
+    for (auto key : {"isolatedStationCount","duplicateStationNameCount","asymmetricSectionCount","missingBaseRunSecondsCount"})
+        assert(health.find(key)->asInt() == 0);
+    assert(health.find("missingMinHeadwaySecondsCount")->asInt() == 3);
+    assert(health.find("conflictCountsByType")->find("platform_overlap")->asInt() == 0);
+    assert(health.find("warningCountsByCode")->isObject() && !overview.find("allowDangerousOperations")->asBool());
 
     JsonObject create{{"trainNumber","AI101"},{"lineId","line_1"},{"departureTime","08:00"},
                       {"trainTypeId","tt_local"},{"defaultDwellSeconds",60}};
@@ -843,6 +875,99 @@ void testAiBridgeProposals() {
         assert(compact.find(noise) == std::string::npos);
     assert(call("list_trains",{{"lineId","line_1"},{"limit",1}}).find("total")->asInt() == 1);
     assert(call("get_train_timetable",{{"trainNumber","AI103"}}).find("stops")->asArray().size() == 4);
+    {
+        auto sample = doc;
+        target = &sample;
+        auto& net = sample.railwayNetwork;
+        auto b = *net.getStation("st_B");
+        b.yard.layers.push_back({"layer","站场",0,{}});
+        StationTrack track;
+        track.id = track.code = "1";
+        track.layerId = "layer";
+        b.yard.tracks.push_back(track);
+        b.yard.attachments = {{"sec_AB","layer",StationThroatSide::Left,0},{"sec_BC","layer",StationThroatSide::Right,0}};
+        b.yard.links = {{"sec_AB","1",StationThroatSide::Left},{"sec_BC","1",StationThroatSide::Right}};
+        assert(net.updateStation(b).success);
+        assert(call("list_stations",{{"hasYard",true}}).find("total")->asInt() == 1);
+        auto& original = sample.trains.at(id);
+        original.schedule.records[1].trackId = "1";
+        original.schedule.records[1].stopType = StopType::Stop;
+        auto second = original;
+        second.id = "second";
+        second.trainNumber = "AI201";
+        sample.trains.emplace(second.id,second);
+        for (const std::string via : {"via1","via2"}) {
+            assert(net.addStation(makeStation(via,via)).success);
+            assert(net.addSection(makeSection("in_"+via,RailwayNetwork::kDefaultNetId,"st_C",via)).success);
+            assert(net.addSection(makeSection("out_"+via,RailwayNetwork::kDefaultNetId,via,"st_D")).success);
+        }
+        JsonObject routeArgs{{"originStationId","st_A"},{"destinationStationId","st_D"},{"queryStationId","st_B"},
+            {"occupancyStartTime","08:02"},{"occupancyEndTime",29000},{"maxOccupanciesPerTrack",1}};
+        auto route = call("find_route_and_tracks",routeArgs);
+        const auto& details = route.find("queriedStationYard")->find("tracks")->asArray().at(0);
+        assert(details.find("totalOccupancies")->asInt() == 2 && details.find("truncated")->asBool());
+        assert(details.find("occupancies")->asArray().size() == 1);
+        assert(route.find("routes")->asArray().size() == 3);
+        for (const auto& path : route.find("routes")->asArray()) {
+            assert(!path.find("queriedStationYard") && path.find("reachableTrackIds")->asArray().at(0).asString() == "1");
+            assert(!path.find("yards")->asArray().at(0).find("tracks"));
+        }
+        routeArgs["occupancyStartTime"] = "09:00";
+        routeArgs["occupancyEndTime"] = "10:00";
+        assert(call("find_route_and_tracks",routeArgs).find("queriedStationYard")->find("tracks")
+            ->asArray().at(0).find("totalOccupancies")->asInt() == 0);
+        policy.conflictLevel = ConflictAnalysisLevel::Heavy;
+        auto clashes = call("list_conflicts",{{"limit",1},{"stationId","st_B"}});
+        assert(clashes.find("level")->asString() == "heavy" && clashes.find("total")->asInt() >= 1);
+        const auto& clash = clashes.find("conflicts")->asArray().at(0);
+        assert(clash.find("type")->asString() == "platform_overlap" && !clash.find("conflictKey")->asString().empty());
+        auto hits = call("list_trains",{{"hasConflict",true},{"stationId","st_B"},{"sectionId","sec_AB"},{"limit",1}});
+        assert(hits.find("total")->asInt() == 2 && hits.find("hasMore")->asBool());
+        assert(call("list_trains",{{"limit",999}}).find("appliedLimit")->asInt() == 200);
+        assert(call("list_trains",{{"hasConflict",false}}).find("total")->asInt() == 0);
+        for (auto key : {"stationId","sectionId"})
+            assert(call("list_trains",{{key,"missing"}}).find("total")->asInt() == 0);
+        policy.conflictLevel = ConflictAnalysisLevel::Light;
+        auto types = call("list_train_types_and_ranges");
+        bool counted = false;
+        for (const auto& item : types.find("trainTypes")->asArray())
+            if (item.find("trainTypeId")->asString() == "tt_local") counted = item.find("trainCount")->asInt() == 2;
+        assert(counted);
+        original.schedule.records[2].stopType = StopType::Pass;
+        auto lean = call("get_train_timetable",{{"trainId",id},{"includePassStops",false},{"includeRoute",false}});
+        assert(!lean.find("route") && !lean.find("extra") && !lean.find("syncWithBase") && !lean.find("baseTrainId"));
+        assert(lean.find("stops")->asArray().size() < 4);
+        for (const auto& stop : lean.find("stops")->asArray()) assert(stop.find("stopType")->asString() != "pass");
+        AiExternalToolProvider extension;
+        extension.decorateTrainJson = [](const ProjectDocument&,const Train& t,JsonObject& row) { row["extra"] = t.id; };
+        service.setExternalToolProvider(std::move(extension));
+        assert(call("get_train_timetable",{{"trainId",id}}).find("extra")->asString() == id);
+        assert(call("list_trains").find("trains")->asArray().front().find("extra")->asString() == id);
+        service.setExternalToolProvider({});
+        original.baseTrainId = "base";
+        original.syncWithBase = true;
+        auto refused = call("propose_update_train_schedule",{{"trainId",id},{"shiftSeconds",15}},true);
+        assert(refused.find("error")->asString() ==
+            "该车次已绑定模板并开启自动同步，直接修改会在模板同步时被覆盖；请在 Support 版修改对应模板，或先解绑同步/调整偏移后再编辑");
+        assert(service.pendingProposals().empty());
+        original.baseTrainId.reset();
+        original.syncWithBase = false;
+        sample.trains.at("second").trainNumber = original.trainNumber;
+        for (auto& entry : sample.trains) entry.second.trainTypeId = "missing";
+        auto issues = call("get_diagnostics_and_recent_errors",{{"errorCode","TRAIN_MISSING_TYPE"},{"limit",1},{"offset",1}});
+        assert(issues.find("countsByErrorCode")->find("DUPLICATE_TRAIN_NUMBER")->asInt() == 1);
+        assert(issues.find("blockingCountsByErrorCode")->find("TRAIN_MISSING_TYPE")->asInt() == 2);
+        assert(issues.find("totalMatchedIssues")->asInt() == 2 && issues.find("totalReturnedIssues")->asInt() == 1);
+        assert(!issues.find("hasMore")->asBool() && issues.find("offset")->asInt() == 1);
+        const auto& issue = issues.find("validationIssues")->asArray().at(0);
+        assert(issue.find("errorCode")->asString() == "TRAIN_MISSING_TYPE");
+        const auto& entity = issue.find("relatedEntities")->asArray().at(0);
+        assert(entity.find("kind")->asString() == "train" && entity.find("name")->asString() == "AI103");
+        auto noWarnings = call("get_diagnostics_and_recent_errors",{{"includeWarnings",false},{"limit",1}});
+        assert(!noWarnings.find("countsByErrorCode")->find("DUPLICATE_TRAIN_NUMBER"));
+        assert(noWarnings.find("warningCount")->asInt() == 0 && noWarnings.find("hasMore")->asBool());
+        target = &doc;
+    }
     JsonObject update{{"trainId",id},{"shiftSeconds",120},
         {"updates",JsonArray{JsonObject{{"stationId","st_B"},{"stopType","pass"}}}}};
     auto undo = session.undoText();
@@ -866,6 +991,61 @@ void testAiBridgeProposals() {
     assert(service.removePendingProposal(changeId) && service.pendingProposals().empty());
     assert(session.undoText() == undo && doc.trains.at(id).schedule.records[0].departureTime == ServiceTime{28800});
     assert(session.undo().success && doc.trains.empty());
+
+    call("discard_pending_proposal",{{"clearAll",true}},true);
+    policy.allowWriteProposals = true;
+    call("discard_pending_proposal",{},true);
+    call("discard_pending_proposal",{{"clearAll",true},{"proposalId","x"}},true);
+    call("list_trains",{{"includePendingDraft","false"}},true);
+    auto first = call("propose_create_train",create);
+    const auto trainId = first.find("createdTrainId")->asString();
+    assert(!trainId.empty() && first.find("trainNumber")->asString() == "AI101");
+    create["trainNumber"] = "AI105";
+    create["departureTime"] = "09:00";
+    auto second = call("propose_create_train",create);
+    const auto otherId = second.find("createdTrainId")->asString();
+    assert(otherId != trainId && doc.trains.empty());
+    auto draft = call("list_trains",{{"includePendingDraft",true}});
+    assert(draft.find("total")->asInt() == 2 && draft.find("includingPendingProposals")->asInt() == 2);
+    assert(call("get_train_timetable",{{"trainId",trainId}}).find("stops")->asArray().size() == 4);
+    auto liveOnly = call("list_trains",{{"includePendingDraft",false}});
+    assert(liveOnly.find("total")->asInt() == 0 && liveOnly.find("includingPendingProposals")->asInt() == 0);
+    auto all = service.buildMergeAllProposalsCommand(doc,kLayoutId);
+    assert(all && doc.trains.empty() && session.execute(std::move(all),false).success);
+    assert(doc.trains.size() == 2 && doc.trains.count(trainId) && doc.trains.count(otherId));
+    service.clearPendingProposals();
+    assert(session.undo().success && doc.trains.empty());
+
+    auto parent = call("propose_create_train",create);
+    auto child = call("propose_update_train_schedule",{{"trainId",*parent.find("createdTrainId")},{"shiftSeconds",60}});
+    const auto childId = child.find("proposalId")->asString();
+    assert(child.find("dependsOnEarlierPending")->asBool());
+    auto edited = service.pendingProposals().back();
+    edited.candidateTrain->trainName = "待审";
+    assert(service.updatePendingProposal(edited,doc,policy,kLayoutId));
+    assert(!service.pendingProposals().back().hasBlockingErrors);
+    std::string reason;
+    assert(!service.buildMergeProposalCommand(childId,doc,kLayoutId,&reason));
+    assert(reason.find("依赖前置") != std::string::npos && service.diagnostics().back().category == "merge_error");
+    auto removed = call("discard_pending_proposal",{{"proposalId",*parent.find("proposalId")}});
+    assert(removed.find("removedCount")->asInt() == 1 && removed.find("remainingProposalCount")->asInt() == 1);
+    assert(removed.find("proposals")->asArray().front().find("hasBlockingErrors")->asBool());
+    assert(!service.buildMergeAllProposalsCommand(doc,kLayoutId,&reason) && !reason.empty());
+    for (int i=0; i<31; ++i) service.recordDiagnostic("09:01:02","command_error","操作失败",std::to_string(i));
+    service.recordDiagnostic("09:01:03","dialog_warning","警告","请检查");
+    auto report = call("get_diagnostics_and_recent_errors");
+    assert(report.find("validationIssues")->isArray() && report.find("blockingErrorCount")->asInt() == 0);
+    assert(report.find("recentGuiErrors")->asArray().size() == 30);
+    assert(report.find("pendingProposalErrors")->asArray().size() == 1);
+    const auto& failed = report.find("pendingProposalErrors")->asArray().front();
+    assert(failed.find("proposalId")->asString() == childId && failed.find("lastMergeError")->asString() == reason);
+    auto filtered = call("get_diagnostics_and_recent_errors",{{"includeWarnings",false},{"limit",1}});
+    assert(filtered.find("recentGuiErrors")->asArray().size() == 1);
+    assert(filtered.find("recentGuiErrors")->asArray().front().find("message")->asString() == "30");
+    service.clearDiagnostics();
+    assert(service.diagnostics().empty());
+    assert(call("discard_pending_proposal",{{"clearAll",true}}).find("removedCount")->asInt() == 1);
+    assert(service.pendingProposals().empty() && doc.trains.empty());
 }
 
 }  // namespace

@@ -21,7 +21,7 @@ private:
     void selectProposal(int row);
     void applyEdits();
     void showSummary();
-    bool mergeCurrent();
+    void merge(bool all);
     AiMcpServer* server_;
     QtSessionBridge* bridge_;
     QListWidget* list_;
@@ -33,6 +33,7 @@ private:
     QTableWidget* table_;
     app::AiChangeProposal current_;
     bool loading_ = false;
+    bool publishingEdit_ = false;
     bool invalidTime_ = false;
 };
 }  // namespace railweave::gui

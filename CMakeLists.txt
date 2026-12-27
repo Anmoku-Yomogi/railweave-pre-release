@@ -224,7 +224,22 @@ add_library(railweave_gui STATIC
 )
 
 set_target_properties(railweave_gui PROPERTIES AUTOMOC ON)
-target_compile_definitions(railweave_gui PUBLIC TOPODIA_APP_VERSION="beta-1.1.0-pre9")
+if(NOT DEFINED TOPODIA_APP_VERSION OR TOPODIA_APP_VERSION STREQUAL "")
+    set(_topodia_default_version "beta-1.1.0-pre12")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/version/version.md")
+        file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/version/version.md" _topodia_ver_lines LIMIT_COUNT 1 ENCODING UTF-8)
+        if(_topodia_ver_lines)
+            list(GET _topodia_ver_lines 0 _topodia_ver_first_line)
+            if(_topodia_ver_first_line MATCHES "^##[ ]+([^ \r\n]+)")
+                set(_topodia_default_version "${CMAKE_MATCH_1}")
+            endif()
+        endif()
+    endif()
+    set(TOPODIA_APP_VERSION "${_topodia_default_version}" CACHE STRING "TopoDia application version string" FORCE)
+else()
+    set(TOPODIA_APP_VERSION "${TOPODIA_APP_VERSION}" CACHE STRING "TopoDia application version string")
+endif()
+target_compile_definitions(railweave_gui PUBLIC TOPODIA_APP_VERSION="${TOPODIA_APP_VERSION}")
 target_link_libraries(railweave_gui PUBLIC
     railweave_app
     railweave_import

@@ -519,6 +519,14 @@ void AppSettings::setAiServerAuthToken(const QString& token) {
     makeAppQSettings().setValue("ai/authToken", token);
 }
 
+bool AppSettings::aiServerAllowDangerousOperations() const {
+    return makeAppQSettings().value("ai/allowDangerousOperations",false).toBool();
+}
+
+void AppSettings::setAiServerAllowDangerousOperations(bool allow) {
+    makeAppQSettings().setValue("ai/allowDangerousOperations",allow);
+}
+
 bool AppSettings::aiServerAllowWriteProposals() const {
     return makeAppQSettings().value("ai/allowWriteProposals", false).toBool();
 }

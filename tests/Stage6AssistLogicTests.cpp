@@ -498,18 +498,37 @@ void testSupportAiTools(ProjectDocument sample) {
         return data;
     };
     auto list = rpc("tools/list");
-    assert(list.find("tools")->asArray().size() == 26);
+    assert(list.find("tools")->asArray().size() == 26 + 2 + 4);
     for (const auto& entry : list.find("tools")->asArray())
         assert(entry.find("inputSchema")->find("properties")->find("timetableId"));
     auto analysis = call("analyze_conflicts_advanced",{{"sectionId","sec_BC"},{"limit",1}});
     assert(analysis.find("total")->asInt() == 1);
     const auto key = analysis.find("conflicts")->asArray().at(0).find("conflictKey")->asString();
     assert(!key.empty());
+    assert(analysis.find("countsByType")->find("single_track_head_on")->asInt() == 1);
+    assert(analysis.find("topSections")->asArray().at(0).find("sectionId")->asString() == "sec_BC");
+    assert(analysis.find("topStations")->isArray() && !analysis.find("hasMore")->asBool());
+    auto summary = call("analyze_conflicts_advanced",{{"conflictTypes",A{"single_track_head_on"}},
+        {"conflictKey",key},{"summaryOnly",true}});
+    assert(summary.find("summaryOnly")->asBool() && summary.find("conflicts")->asArray().empty());
+    assert(summary.find("total")->asInt() == 1 && summary.find("topSections")->dump() == analysis.find("topSections")->dump());
+    auto past = call("analyze_conflicts_advanced",{{"offset",1},{"limit",1},{"conflictKey",key}});
+    assert(past.find("offset")->asInt() == 1 && past.find("appliedLimit")->asInt() == 1 &&
+           past.find("conflicts")->asArray().empty() && past.find("total")->asInt() == 1);
+    assert(call("analyze_conflicts_advanced",{{"conflictTypes",A{"platform_overlap"}},{"conflictKey",key}})
+        .find("total")->asInt() == 0);
+    call("analyze_conflicts_advanced",{{"conflictTypes",A{"bad"}}},true);
     auto slots = call("find_conflict_free_slots",{{"lineId","line_1"},{"lineDirection","backward"},
                       {"startTime","10:00"},{"endTime",37200},{"stepSeconds",60}});
     assert(!slots.find("slots")->asArray().empty());
+    assert(slots.find("routeStationCount")->asInt() == 4 && slots.find("routeSectionCount")->asInt() == 3);
+    assert(slots.find("fallbackRunTimeSectionCount")->asInt() == 0 && slots.find("warnings")->asArray().empty());
     auto events = call("analyze_single_track_meeting",{{"lineId","line_1"}});
     assert(!events.find("events")->asArray().empty());
+    assert(events.find("analyzedSingleTrackSectionCount")->asInt() == 3);
+    auto empty = call("analyze_single_track_meeting",{{"stationIds",A{"st_C","st_D"}},{"sectionIds",A{"sec_CD"}}});
+    assert(empty.find("events")->asArray().empty() && empty.find("analyzedSingleTrackSectionCount")->asInt() == 1 &&
+           !empty.find("emptyReason")->asString().empty());
     assert(!call("analyze_single_track_meeting",{{"stationIds",A{"st_A","st_B","st_C"}},
         {"sectionIds",A{"sec_AB","sec_BC"}}}).find("events")->asArray().empty());
     auto yards = call("list_support_yard_templates",{});
@@ -525,11 +544,23 @@ void testSupportAiTools(ProjectDocument sample) {
         assert(call(name,args,true).find("error")->asString().find("只读") != std::string::npos);
         assert(service.pendingProposals().empty() && !session.canUndo());
         policy.allowWriteProposals = true;
+        const bool deleting = name == "propose_batch_modify_or_delete_trains" && args.at("action").asString() == "delete";
+        if (deleting) {
+            assert(!policy.allowDangerousOperations);
+            assert(call(name,args,true).find("error")->asString().find("允许高危操作") != std::string::npos);
+            assert(service.pendingProposals().empty());
+            policy.allowDangerousOperations = true;
+        }
         const auto data = call(name,args);
+        assert(data.find("isHighRisk")->asBool() == deleting);
+        if (deleting) assert(!data.find("highRiskReason")->asString().empty());
         assert(service.pendingProposals().size() == 1 && !session.canUndo());
         const auto p = service.pendingProposals().front();
         assert(p.id == data.find("proposalId")->asString() && p.baseDocumentRevision == 42);
         assert(p.kind == AiProposalKind::CustomMacro && p.sourceTool == name && p.customCommandBuilder);
+        assert(!p.createdEntities.empty());
+        for (const auto& [key,value] : p.createdEntities)
+            assert(data.find(key) && data.find(key)->dump() == value.dump());
         assert(!p.diffRows.empty() && !p.title.empty() && !p.summary.empty());
         if (p.hasBlockingErrors) std::cerr << name << ": " << data.dump() << std::endl;
         assert(!p.hasBlockingErrors);
@@ -604,12 +635,22 @@ void testSupportAiTools(ProjectDocument sample) {
     });
     exercise("propose_batch_modify_or_delete_trains",{{"action","delete"},{"trainIds",A{"t_exp","t_loc"}}},
              [&] { assert(live.trains.empty()); });
+    policy.allowDangerousOperations = false;
     exercise("propose_batch_renumber_trains",{{"numberRangeId","numbers"},{"parity","odd"}},[&] {
         assert(live.trains.at("t_exp").trainNumber == "X11" && live.trains.at("t_loc").trainNumber == "X13");
     });
     exercise("propose_conflict_assist_fix",{{"conflictKey",key},{"lockedTrainIds",A{"t_exp"}}},
              [&] { assert(ConflictChecker::checkAll(live).empty()); });
     assert(covered.size() == 9);
+    for (auto id : {"t_exp","t_loc"})
+        call("propose_update_train_schedule",{{"trainId",id},{"shiftSeconds",std::string(id) == "t_exp" ? 430 : 10},
+             {"updates",A{O{{"stationId","st_B"},{"platform","P1"}}}}});
+    call("propose_batch_generate_trains",{{"baseTrainId","t_exp"},{"startTime","08:05"},{"endTime","08:16"},{"intervalSeconds",600}});
+    auto hotspots = call("analyze_conflicts_advanced",{{"limit",1}});
+    assert(hotspots.find("hasMore")->asBool() && hotspots.find("conflicts")->asArray().size() == 1);
+    assert(hotspots.find("countsByType")->find("platform_overlap")->asInt() == 1);
+    assert(hotspots.find("topStations")->asArray().at(0).find("stationId")->asString() == "st_B");
+    service.clearPendingProposals();
     call("propose_create_station",{{"name","错误"},{"level",11}},true);
     call("propose_create_station",{{"name","错误"},{"x","0"}},true);
     call("propose_create_train_type_or_range",{{"entity","train_type"},{"name","错误"},{"runTimeFactor",0}},true);
@@ -622,6 +663,63 @@ void testSupportAiTools(ProjectDocument sample) {
     call("propose_batch_renumber_trains",{{"numberRangeId","numbers"},{"stepOverride",100}},true);
     call("propose_conflict_assist_fix",{{"conflictKey",key},{"candidateIndex",999}},true);
     assert(service.pendingProposals().empty() && !session.canUndo());
+
+    // Every call checks the serialized live document against the original snapshot.
+    const auto x = call("propose_create_station",{{"name","Draft X"}});
+    const auto y = call("propose_create_station",{{"name","Draft Y"}});
+    const auto xid = x.find("createdStationId")->asString(), yid = y.find("createdStationId")->asString();
+    assert(xid != yid && xid == x.find("stationId")->asString());
+    call("propose_apply_yard_template",{{"stationIds",A{xid}},{"templateId","support_double_6_hub"}});
+    auto link = call("propose_create_section",{{"fromStationId",xid},{"toStationId",yid},
+                     {"mode","double"},{"newNetName","Draft Net"}});
+    const auto& sections = link.find("createdSectionIds")->asArray();
+    assert(sections.size() == 2 && sections[0].asString() != sections[1].asString());
+    assert(link.find("sectionNetId")->asString() == link.find("createdNetId")->asString());
+    auto line = call("propose_create_line",{{"name","Draft XY"},{"stationIds",A{xid,yid}},{"sectionIds",A{sections[0]}}});
+    const auto lineId = line.find("createdLineId")->asString();
+    auto base = call("propose_create_train",{{"trainNumber","D901"},{"lineId",lineId},{"departureTime","10:00"}});
+    const auto trainId = base.find("createdTrainId")->asString();
+    O batch{{"baseTrainId",trainId},{"startTime","10:10"},{"endTime","10:20"},{"intervalSeconds",600}};
+    auto tail = call("propose_batch_generate_trains",batch);
+    assert(call("discard_pending_proposal",{{"proposalId",*tail.find("proposalId")}}).find("remainingProposalCount")->asInt() == 6);
+    auto generated = call("propose_batch_generate_trains",batch);
+    const auto& ids = generated.find("createdTrainIds")->asArray();
+    const auto& numbers = generated.find("createdTrainNumbers")->asArray();
+    assert(ids.size() == 2 && numbers.size() == 2 && ids[0].asString() != ids[1].asString());
+    assert(call("list_stations",{{"query","Draft"}}).find("stations")->asArray().size() == 2);
+    assert(call("list_lines",{}).dump().find(lineId) != std::string::npos);
+    assert(call("list_trains",{{"lineId",lineId}}).find("total")->asInt() == 3);
+    assert(call("list_support_yard_templates",{{"includePendingDraft",false}}).find("includingPendingProposals")->asInt() == 0);
+    auto report = call("get_diagnostics_and_recent_errors",{});
+    assert(report.find("includingPendingProposals")->asInt() == 7 && report.find("blockingErrorCount")->asInt() == 0);
+    assert(report.find("pendingProposalErrors")->asArray().empty() && !session.canUndo());
+    auto pending = call("list_pending_proposals",{});
+    const auto& segment = pending.find("proposals")->asArray().at(3);
+    assert(segment.find("dependsOnEarlierPending")->asBool() && !segment.find("hasBlockingErrors")->asBool());
+    assert(segment.find("createdEntities")->find("createdSectionIds")->dump() == link.find("createdSectionIds")->dump());
+    std::string reason;
+    assert(!service.buildMergeProposalCommand(segment.find("proposalId")->asString(),live,layout,&reason));
+    assert(reason.find("依赖前置") != std::string::npos);
+    auto all = service.buildMergeAllProposalsCommand(live,layout,&reason);
+    assert(all && reason.empty() && snapshot() == original && session.execute(std::move(all),false).success);
+    const auto merged = snapshot();
+    const auto& net = live.railwayNetwork;
+    assert(net.getStation(xid)->yard.tracks.size() == 6 && net.getStation(yid));
+    assert(net.getSectionNet(link.find("createdNetId")->asString()));
+    for (const auto& id : sections) assert(net.getSection(id.asString()));
+    assert(net.getLine(lineId) && live.trains.at(trainId).trainNumber == "D901");
+    for (size_t i=0; i<ids.size(); ++i) assert(live.trains.at(ids[i].asString()).trainNumber == numbers[i].asString());
+    assert(session.undo().success && snapshot() == original && !session.canUndo());
+    assert(session.redo().success && snapshot() == merged && !session.canRedo());
+    assert(session.undo().success && snapshot() == original);
+    call("discard_pending_proposal",{{"proposalId",*x.find("proposalId")}});
+    assert(service.pendingProposals().at(2).hasBlockingErrors);
+    auto broken = call("get_diagnostics_and_recent_errors",{});
+    bool found = false;
+    for (const auto& failure : broken.find("pendingProposalErrors")->asArray())
+        if (failure.find("proposalId")->asString() == link.find("proposalId")->asString())
+            found = failure.find("hasBlockingErrors")->asBool();
+    assert(found && !service.buildMergeAllProposalsCommand(live,layout,&reason) && snapshot() == original);
 }
 
 void testAssistSchedulerFixesAndSlots() {
@@ -731,6 +829,137 @@ void testAssistSchedulerFixesAndSlots() {
     assert(eightOClockHasConflict);
 }
 
+void testTemplateTools(ProjectDocument doc) {
+    using namespace railweave::app;
+    using namespace railweave::json;
+    using O = JsonObject;
+    using A = JsonArray;
+    auto section = *doc.railwayNetwork.getSection("sec_CD");
+    section.baseRunTime.reset();
+    assert(doc.railwayNetwork.updateSection(section).success);
+    ProjectSession session;
+    session.loadDocument(std::move(doc),false);
+    const auto& live = session.document();
+    const auto layout = session.activeLayoutId();
+    auto snapshot = [&] { return railweave::persistence::ProjectWriter::serializeToString(live,0).value; };
+    const auto original = snapshot();
+    AiBridgeService service;
+    service.setExternalToolProvider(createSupportAiToolProvider({}));
+    AiBridgeAccessPolicy policy;
+    policy.conflictLevel = ConflictAnalysisLevel::Heavy;
+    auto call = [&](const std::string& name, O args, bool error = false) {
+        auto rpc = service.handleJsonRpcRequest(O{{"jsonrpc","2.0"},{"id",1},{"method","tools/call"},
+            {"params",O{{"name",name},{"arguments",args}}}},live,layout,policy,1);
+        const auto& r = *rpc.find("result");
+        if (r.find("isError")->asBool() != error) std::cerr << name << r.dump() << std::endl;
+        assert(r.find("isError")->asBool() == error && snapshot() == original);
+        JsonValue data;
+        std::string reason;
+        assert(JsonValue::parse(r.find("content")->asArray().at(0).find("text")->asString(),data,reason));
+        return data;
+    };
+    auto merge = [&](auto verify) {
+        std::string reason;
+        auto all = service.buildMergeAllProposalsCommand(live,layout,&reason);
+        if (!all) std::cerr << reason << std::endl;
+        assert(all && reason.empty() && session.execute(std::move(all),false).success);
+        service.clearPendingProposals();
+        verify();
+        assert(session.undo().success && snapshot() == original && !session.canUndo());
+        policy.allowDangerousOperations = false;
+    };
+    const std::string link = "propose_manage_train_template_link";
+    const std::string batch = "propose_batch_modify_or_delete_trains";
+    const std::string update = "propose_update_template_train";
+    const A ids{"tr_loc_1"};
+    auto dangerous = [&](const std::string& tool, O args) {
+        assert(!policy.allowDangerousOperations);
+        assert(call(tool,args,true).find("error")->asString().find("允许高危操作") != std::string::npos);
+        assert(service.pendingProposals().empty());
+        policy.allowDangerousOperations = true;
+        auto data = call(tool,args);
+        assert(data.find("isHighRisk")->asBool() && !data.find("highRiskReason")->asString().empty());
+        const auto& p = service.pendingProposals().back();
+        assert(p.isHighRisk && p.highRiskReason == data.find("highRiskReason")->asString());
+        return p.highRiskReason;
+    };
+    auto slots = call("find_conflict_free_slots",{{"lineId","line_1"},{"startTime",36000},{"endTime",36100}});
+    assert(slots.find("fallbackRunTimeSectionCount")->asInt() == 1 && slots.find("warnings")->asArray().size() == 1);
+    auto list = call("list_template_trains",{{"query","tpl_"},{"trainTypeId","tt_local"},{"limit",1}});
+    assert(list.find("total")->asInt() == 1 && list.find("templates")->asArray().at(0).find("syncedChildCount")->asInt() == 2);
+    auto detail = call("get_template_train_detail",{{"trainNumber","TPL-L"},{"childrenLimit",1},{"childrenOffset",1}});
+    assert(detail.find("totalChildren")->asInt() == 2 && !detail.find("childrenHasMore")->asBool());
+    assert(detail.find("children")->asArray().at(0).find("trainId")->asString() == "tr_loc_2");
+    assert(detail.find("route") && detail.find("validationIssues") && detail.find("stops")->asArray().size() == 3);
+    call("get_template_train_detail",{{"trainId","t_exp"}},true);
+    call("list_template_trains",{{"limit",201}},true);
+    auto trains = call("list_trains",{{"query","L101"}});
+    assert(trains.find("trains")->asArray().at(0).find("templateLink")->find("baseTrainNumber")->asString() == "TPL-L");
+    auto child = [&] { return call("get_train_timetable",{{"trainId","tr_loc_1"}}); };
+    assert(child().find("templateLink")->find("baseTimeOffsetSeconds")->asInt() == 29220);
+    policy.allowWriteProposals = true;
+    call(update,{{"trainNumber","TPL-L"}},true);
+    auto edit = call(update,{{"trainId","tpl_loc"},{"trainTypeId","tt_express"},{"shiftSeconds",60},
+        {"updates",A{O{{"index",1},{"departure",430}}}}});
+    assert(!edit.find("hasBlockingErrors")->asBool() && edit.find("affectedSyncedChildCount")->asInt() == 2);
+    assert(edit.find("affectedSyncedChildNumbers")->asArray().size() == 2);
+    assert(child().find("departure")->asString() == "08:08:00" && child().find("trainTypeId")->asString() == "tt_express");
+    merge([&] {
+        for (auto id : {"tpl_loc","tr_loc_1","tr_loc_2"}) {
+            const auto& t = live.trains.at(id);
+            assert(t.trainTypeId == "tt_express" && t.schedule.records[1].departureTime->seconds == t.baseTimeOffsetSeconds+430);
+        }
+    });
+    auto first = [&]() -> const Train& { return live.trains.at("tr_loc_1"); };
+    dangerous(link,{{"action","detach"},{"trainIds",ids}});
+    call("propose_update_train_schedule",{{"trainId","tr_loc_1"},{"shiftSeconds",60}});
+    assert(service.pendingProposals().back().dependsOnEarlierPending);
+    merge([&] {
+        assert(!first().syncWithBase && first().baseTrainId == "tpl_loc");
+        assert(first().schedule.records.front().departureTime->seconds == 29280);
+    });
+    for (bool shift : {false,true}) {
+        if (shift) call(batch,{{"action","shift"},{"trainIds",ids},{"shiftSeconds",90}});
+        else call(link,{{"action","adjust_offset"},{"trainIds",ids},{"offsetDeltaSeconds",90}});
+        auto preview = child();
+        assert(preview.find("departure")->asString() == "08:08:30");
+        assert(preview.find("templateLink")->find("baseTimeOffsetSeconds")->asInt() == 29310);
+        merge([&] {
+            assert(first().syncWithBase && first().baseTimeOffsetSeconds == 29310);
+            assert(first().schedule.records.front().departureTime->seconds == 29310);
+            assert(first().schedule.records.back().arrivalTime->seconds == 29970);
+        });
+    }
+    dangerous(link,{{"action","detach"},{"trainIds",ids}});
+    call(link,{{"action","adjust_offset"},{"trainIds",ids},{"baseTimeOffsetSeconds",29310}});
+    assert(child().find("departure")->asString() == "08:08:30");
+    call(link,{{"action","resync"},{"trainIds",ids}});
+    merge([&] { assert(first().syncWithBase && first().schedule.records.front().departureTime->seconds == 29310); });
+    dangerous(link,{{"action","detach"},{"trainIds",ids},{"clearBaseTrainId",true}});
+    assert(!child().find("templateLink"));
+    call(link,{{"action","attach"},{"baseTrainId","tpl_loc"},{"trainIds",ids},{"baseTimeOffsetSeconds",30000}});
+    merge([&] { assert(first().syncWithBase && first().baseTrainId == "tpl_loc" &&
+                       first().schedule.records.front().departureTime->seconds == 30000); });
+    call(link,{{"action","attach"},{"baseTrainId","tr_loc_1"},{"trainIds",ids}},true);
+    assert(dangerous(batch,{{"action","delete"},{"trainIds",A{"tpl_loc"}}}).find("2 趟") != std::string::npos);
+    merge([&] { assert(!live.trains.count("tpl_loc") && !first().syncWithBase); });
+
+    auto opts = ConflictChecker::optionsForLevel(policy.conflictLevel,policy.safetyHeadwaySeconds);
+    const auto conflicts = ConflictChecker::checkAll(live,opts);
+    assert(!conflicts.empty());
+    const auto fixes = AssistScheduler::generateConflictFixes(live,conflicts.front(),{"t_exp"},opts,false);
+    int local = -1;
+    for (size_t i = 0; i < fixes.size(); ++i)
+        for (const auto& e : fixes[i].edits)
+            if (e.trainId == first().id && !e.baseOffsetDeltaSeconds &&
+                e.updatedSchedule.records.front().departureTime == first().schedule.records.front().departureTime &&
+                e.updatedSchedule.records[1].departureTime->seconds != 29580) local = int(i);
+    assert(local >= 0);
+    assert(dangerous("propose_conflict_assist_fix",{{"conflictKey",conflicts.front().conflictKey},
+        {"lockedTrainIds",A{"t_exp"}},{"candidateIndex",local}}).find("L101") != std::string::npos);
+    merge([&] { assert(!first().syncWithBase && first().schedule.records[1].departureTime->seconds != 29580); });
+}
+
 void testNimbyWriteBackCompatibleFixes() {
     std::cout << "[Test] AssistScheduler NIMBY write-back compatible mode...\n";
     ProjectDocument doc = buildSingleTrackCorridorDoc();
@@ -814,6 +1043,7 @@ void testNimbyWriteBackCompatibleFixes() {
     doc.trains[run1.id] = run1;
     doc.trains[run2.id] = run2;
     doc.trains[expTrain.id] = expTrain;
+    testTemplateTools(doc);
 
     ConflictCheckOptions opts;
     opts.defaultMinHeadwaySeconds = 180;

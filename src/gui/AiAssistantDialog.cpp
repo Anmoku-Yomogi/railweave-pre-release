@@ -6,6 +6,7 @@
 #include <QTabWidget>
 #include <QApplication>
 #include <QCheckBox>
+#include <QSignalBlocker>
 #include <QClipboard>
 #include <QComboBox>
 #include <QFormLayout>
@@ -50,6 +51,12 @@ AiAssistantDialog::AiAssistantDialog(AiMcpServer* server, QWidget* parent) : QDi
         : tr("允许提交修改提案（Free 限单车次，需人工审阅合并）")});
     mode->setCurrentIndex(initial.allowWriteProposals ? 1 : 0);
     form->addRow(tr("权限"),mode);
+    auto* dangerous = new QCheckBox(tr("允许高危操作（解绑模板车次 / 批量删车等，合并需二次确认）"));
+    dangerous->setObjectName("chkAiAllowDangerous");
+    form->addRow(dangerous);
+    dangerous->setVisible(support);
+    dangerous->setEnabled(support && initial.allowWriteProposals);
+    dangerous->setChecked(support && initial.allowDangerousOperations);
     auto* tokens = new QHBoxLayout;
     auto* token = new QLineEdit(initial.authToken);
     token->setEchoMode(QLineEdit::PasswordEchoOnEdit);
@@ -120,7 +127,8 @@ AiAssistantDialog::AiAssistantDialog(AiMcpServer* server, QWidget* parent) : QDi
 
     auto config = [=] {
         return AiServerConfig{quint16(automatic->isChecked() ? 0 : port->value()),!skip->isChecked(),
-                              token->text().trimmed(),mode->currentIndex() == 1};
+                              token->text().trimmed(),mode->currentIndex() == 1,
+                              support && mode->currentIndex() == 1 && dangerous->isChecked()};
     };
     auto update = [=] {
         bool running = server->isListening();
@@ -155,12 +163,23 @@ AiAssistantDialog::AiAssistantDialog(AiMcpServer* server, QWidget* parent) : QDi
         QString error;
         if (!server->start(config(),&error)) QMessageBox::warning(this,tr("无法启动服务"),error);
     });
-    connect(server,&AiMcpServer::listeningChanged,this,update);
+    connect(server,&AiMcpServer::listeningChanged,this,[=] {
+        QSignalBlocker blockMode(mode), blockDanger(dangerous);
+        const auto& cfg = server->config();
+        mode->setCurrentIndex(cfg.allowWriteProposals ? 1 : 0);
+        dangerous->setEnabled(support && cfg.allowWriteProposals);
+        dangerous->setChecked(support && cfg.allowDangerousOperations);
+        update();
+    });
     connect(kind,&QComboBox::currentIndexChanged,this,update);
     connect(port,&QSpinBox::valueChanged,this,apply);
     connect(automatic,&QCheckBox::toggled,this,apply);
     connect(skip,&QCheckBox::toggled,this,apply);
-    connect(mode,&QComboBox::currentIndexChanged,this,apply);
+    auto applyPermissions = [=] {
+        server->applyPermissionConfig(mode->currentIndex() == 1,support && dangerous->isChecked());
+    };
+    connect(mode,&QComboBox::currentIndexChanged,this,applyPermissions);
+    connect(dangerous,&QCheckBox::toggled,this,applyPermissions);
     connect(token,&QLineEdit::editingFinished,this,apply);
     connect(refresh,&QPushButton::clicked,this,[=] { token->setText(AppSettings::generateAiToken()); apply(); });
     connect(copyToken,&QPushButton::clicked,this,[=] { QApplication::clipboard()->setText(token->text()); });

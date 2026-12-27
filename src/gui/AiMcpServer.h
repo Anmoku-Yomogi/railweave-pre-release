@@ -16,6 +16,7 @@ struct AiServerConfig {
     bool requireAuth = true;
     QString authToken;
     bool allowWriteProposals = false;
+    bool allowDangerousOperations = false;
     static AiServerConfig fromSettings();
     void save() const;
 };
@@ -31,8 +32,11 @@ class AiMcpServer : public QObject {
     Q_OBJECT
 public:
     explicit AiMcpServer(QtSessionBridge* bridge, QObject* parent = nullptr);
+    ~AiMcpServer() override;
+    void recordGuiDiagnostic(const QString& category, const QString& title, const QString& message);
     bool start(AiServerConfig config, QString* error = nullptr);
     void stop();
+    void applyPermissionConfig(bool allowWriteProposals, bool allowDangerousOperations);
     bool isListening() const;
     quint16 serverPort() const;
     QString serverAddress() const;
@@ -51,6 +55,7 @@ signals:
     void proposalsChanged();
     void listeningChanged();
 private:
+    bool eventFilter(QObject* obj, QEvent* event) override;
     void acceptClient(QTcpSocket* socket);
     QtSessionBridge* bridge_;
     QTcpServer* listener_;

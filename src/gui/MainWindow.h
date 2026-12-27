@@ -188,6 +188,9 @@ private:
     void refreshAiStatus();
     AiMcpServer* aiMcpServer_ = nullptr;
     QMenu* aiMenu_ = nullptr;
+    QAction* aiPermReadOnly_ = nullptr;
+    QAction* aiPermPropose_ = nullptr;
+    QAction* aiPermDangerous_ = nullptr;
     QAction* aiToggle_ = nullptr;
     QAction* aiReview_ = nullptr;
     QWidget* aiProposalBanner_ = nullptr;

@@ -4,7 +4,10 @@
 #include "gui/QtSessionBridge.h"
 #include "gui/SupportExtension.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QEvent>
+#include <QMessageBox>
 #include <QElapsedTimer>
 #include <QHostAddress>
 #include <QJsonDocument>
@@ -28,7 +31,8 @@ bool localHost(const QByteArray& host, quint16 port) {
 AiServerConfig AiServerConfig::fromSettings() {
     auto& settings = AppSettings::instance();
     return {quint16(settings.aiServerPort()),settings.aiServerRequireAuth(),
-            settings.aiServerAuthToken(),settings.aiServerAllowWriteProposals()};
+            settings.aiServerAuthToken(),settings.aiServerAllowWriteProposals(),
+            isSupportEditionEnabled() && settings.aiServerAllowWriteProposals() && settings.aiServerAllowDangerousOperations()};
 }
 
 void AiServerConfig::save() const {
@@ -37,24 +41,59 @@ void AiServerConfig::save() const {
     settings.setAiServerRequireAuth(requireAuth);
     settings.setAiServerAuthToken(authToken);
     settings.setAiServerAllowWriteProposals(allowWriteProposals);
+    settings.setAiServerAllowDangerousOperations(isSupportEditionEnabled() && allowWriteProposals && allowDangerousOperations);
 }
 
 AiMcpServer::AiMcpServer(QtSessionBridge* bridge, QObject* parent)
-    : QObject(parent), bridge_(bridge), listener_(new QTcpServer(this)) {
+    : QObject(parent), bridge_(bridge), listener_(new QTcpServer(this)), config_(AiServerConfig::fromSettings()) {
     if (auto* extension = activeSupportExtension(); extension && isSupportEditionEnabled())
         service_.setExternalToolProvider(extension->createAiExternalToolProvider());
     connect(listener_, &QTcpServer::newConnection, this, [this] {
         while (auto* socket = listener_->nextPendingConnection()) acceptClient(socket);
     });
     connect(bridge_, &QtSessionBridge::dataChanged, this, [this] { ++revision_; });
+    connect(bridge_, &QtSessionBridge::statusMessage, this, [this](const QString& msg, bool isError) {
+        if (isError && !msg.trimmed().isEmpty()) recordGuiDiagnostic("command_error",tr("操作失败"),msg);
+    });
+    if (auto* app = QCoreApplication::instance()) app->installEventFilter(this);
     connect(bridge_, &QtSessionBridge::documentReset, this, [this] {
         ++revision_;
         service_.clearPendingProposals();
+        service_.clearDiagnostics();
         emit proposalsChanged();
     });
 }
 
+AiMcpServer::~AiMcpServer() {
+    if (auto* app = QCoreApplication::instance()) app->removeEventFilter(this);
+}
+
+void AiMcpServer::recordGuiDiagnostic(const QString& category, const QString& title, const QString& message) {
+    const auto time = QTime::currentTime().toString("HH:mm:ss").toStdString();
+    const auto heading = title.left(200).toStdString();
+    const auto body = message.left(1000).toStdString();
+    const auto& records = service_.diagnostics();
+    if (!records.empty()) {
+        const auto& last = records.back();
+        if (last.time == time && last.category == category.toStdString() &&
+            last.title == heading && last.message == body) return;
+    }
+    service_.recordDiagnostic(time,category.toStdString(),heading,body);
+}
+
+bool AiMcpServer::eventFilter(QObject* obj, QEvent* event) {
+    if (event->type() != QEvent::Show) return false;
+    auto* box = qobject_cast<QMessageBox*>(obj);
+    if (!box || (box->icon() != QMessageBox::Warning && box->icon() != QMessageBox::Critical)) return false;
+    QStringList parts{box->text(),box->informativeText(),box->detailedText()};
+    parts.removeAll(QString());
+    recordGuiDiagnostic(box->icon() == QMessageBox::Critical ? "dialog_error" : "dialog_warning",
+                        box->windowTitle(),parts.join('\n'));
+    return false;
+}
+
 bool AiMcpServer::start(AiServerConfig config, QString* error) {
+    config.allowDangerousOperations &= isSupportEditionEnabled() && config.allowWriteProposals;
     if (config.port && config.port < 1024) {
         if (error) *error = tr("端口须为 0 或 1024–65535");
         return false;
@@ -75,6 +114,15 @@ bool AiMcpServer::start(AiServerConfig config, QString* error) {
     return true;
 }
 
+void AiMcpServer::applyPermissionConfig(bool allowWriteProposals, bool allowDangerousOperations) {
+    config_.allowWriteProposals = allowWriteProposals;
+    config_.allowDangerousOperations = isSupportEditionEnabled() && allowWriteProposals && allowDangerousOperations;
+    auto& settings = AppSettings::instance();
+    settings.setAiServerAllowWriteProposals(config_.allowWriteProposals);
+    settings.setAiServerAllowDangerousOperations(config_.allowDangerousOperations);
+    emit listeningChanged();
+}
+
 void AiMcpServer::stop() {
     listener_->close();
     for (auto* socket : listener_->findChildren<QTcpSocket*>()) socket->abort();
@@ -87,7 +135,8 @@ QString AiMcpServer::serverAddress() const { return listener_->serverAddress().t
 
 app::AiBridgeAccessPolicy AiMcpServer::policy() const {
     auto& settings = AppSettings::instance();
-    return {config_.allowWriteProposals,settings.effectiveConflictLevel(),settings.conflictSafetyHeadwaySeconds()};
+    return {config_.allowWriteProposals,settings.effectiveConflictLevel(),settings.conflictSafetyHeadwaySeconds(),
+            config_.allowWriteProposals && config_.allowDangerousOperations};
 }
 
 QString AiMcpServer::compactContext() const {
@@ -108,9 +157,13 @@ QString AiMcpServer::autoInstallPrompt(const AiServerConfig& config, bool isSupp
               "协议 MCP (Model Context Protocol) / Streamable HTTP，使用 JSON-RPC 2.0 POST %1/mcp\n"
               "健康检查 GET %1/health\n%2\n"
               "当前权限为%3。版本范围为%4。所有写入工具只生成待审提案，不会直接修改工程，须由我在界面审阅后手动合并。\n"
+              "你可在用户审阅前连续调用多个写入提案工具（后续查询与提案会自动叠加在已有待审草稿之上），如需撤回草稿可调用 discard_pending_proposal；当用户提到软件报错或校验异常时，请先调用 get_diagnostics_and_recent_errors 获取最新报错与校验详情再辅助排查修复。\n"
               "请按你当前运行环境的标准 MCP 配置方式注册。支持热重载时请直接生效，如需重启客户端请告知我。"
               "配置完成后请立即调用 get_project_summary 验证连通性并汇报当前工程概况。"
-              "请妥善保管访问令牌，不要公开发布或泄露。").arg(host,auth,permission,scope);
+              "请妥善保管访问令牌，不要公开发布或泄露。").arg(host,auth,permission,scope)
+        + (isSupportEdition && config.allowWriteProposals
+            ? tr("\n解绑模板车次、批量删车等高危操作需用户在「AI 助手 → 权限设置」中显式开启，当前%1。")
+                .arg(config.allowDangerousOperations ? tr("已开启") : tr("未开启")) : QString());
 }
 
 QString AiMcpServer::buildAutoInstallPrompt() const {
@@ -234,7 +287,7 @@ void AiMcpServer::acceptClient(QTcpSocket* socket) {
         const auto* result = reply.find("result");
         const bool failed = reply.find("error") || (result && result->find("isError") && result->find("isError")->asBool());
         const bool changed = count() != before;
-        send(200,"OK",reply,failed ? tr("调用失败") : changed ? tr("已生成待审提案") : tr("成功"));
+        send(200,"OK",reply,failed ? tr("调用失败") : changed ? tr("待审提案已更新") : tr("成功"));
         if (changed) emit proposalsChanged();
     };
     connect(socket,&QTcpSocket::readyRead,this,receive);

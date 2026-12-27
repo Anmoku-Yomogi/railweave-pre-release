@@ -1,0 +1,116 @@
+TopoDia 第三方开源组件与许可声明 (Third-Party Open Source Notices)
+====================================================================
+
+本文件随 TopoDia（Free 版 / Support 版）Windows 安装包一同分发，列明随程序分发或动态加载的第三方开源组件、版权声明、适用许可条款及对应源码获取方式。各原始许可协议全文位于本文件夹（licenses/）内。
+
+This file accompanies the TopoDia (Free / Support) Windows installer packages and lists third-party open-source components redistributed or dynamically loaded with the application, along with copyright notices, applicable license terms, and corresponding source code instructions. Full upstream license texts are stored in this folder (licenses/).
+
+--------------------------------------------------------------------
+1. Qt 6.11.2 (Open Source, Dynamically Linked)
+--------------------------------------------------------------------
+
+版权声明 / Copyright:
+  Copyright (C) The Qt Company Ltd. and other contributors.
+
+适用许可 / Licenses:
+  - Qt 核心与界面/网络/SVG 模块及配套插件采用 GNU Lesser General Public License v3.0
+    (LGPL-3.0-only)。请参见本目录中的 LICENSE.LGPLv3.txt 与 LICENSE.GPLv3.txt。
+  - Windows 入口静态库组件 Qt6EntryPoint (EntryPointPrivate) 与 Qt 官方翻译资源
+    (translations/qt_*.qm) 适用 BSD-3-Clause 许可条款。
+  - 官方许可说明 / Official licensing docs:
+    https://doc.qt.io/qt-6.11/licensing.html
+    https://www.qt.io/development/open-source-lgpl-obligations
+
+涉及的 Qt 模块、插件与翻译资源 / Distributed Qt Modules, Plugins & Translations:
+  - 核心动态库 / Libraries:
+      Qt6Core.dll, Qt6Gui.dll, Qt6Widgets.dll, Qt6Network.dll, Qt6Svg.dll
+  - 插件 / Plugins:
+      platforms/qwindows.dll
+      styles/qmodernwindowsstyle.dll
+      generic/qtuiotouchplugin.dll
+      iconengines/qsvgicon.dll
+      imageformats/qsvg.dll, qgif.dll, qico.dll, qjpeg.dll
+      networkinformation/qnetworklistmanager.dll
+      tls/qcertonlybackend.dll, tls/qschannelbackend.dll
+  - 翻译资源 / Translations:
+      translations/qt_*.qm
+
+Qt 内嵌常见第三方组件声明 / Common Third-Party Components Bundled Inside Qt:
+  - FreeType: FreeType License (FTL)
+  - HarfBuzz: MIT License
+  - libjpeg: Independent JPEG Group (IJG) License / BSD-3-Clause
+  - Public Suffix List (in QtNetwork): Mozilla Public License 2.0 (MPL-2.0)
+  - xsvg (in QtSvg): HPND-sell-variant
+  - Wintab: Wintab redistribution notice (permitting redistribution with Qt)
+  - sRGB ICC Color Profile: Original sRGB profile notice (permitting redistribution;
+    modifications must preserve identification requirements)
+
+对应源码获取说明 / Corresponding Source Code (LGPLv3 / GPLv3 §6):
+  TopoDia 使用官方未修改的 Qt 6.11.2 开源版（MinGW 64 位）动态链接库。
+  与本次构建完全匹配的 Qt 6.11.2 官方完整源代码归档可从以下地址免费获取：
+    https://download.qt.io/official_releases/qt/6.11/6.11.2/single/qt-everywhere-src-6.11.2.tar.xz
+  正式发布页亦会同步提供对应版本的源码获取指引与版本信息。
+
+  TopoDia dynamically links against unmodified official Qt 6.11.2 Open Source
+  (MinGW 64-bit) libraries. The complete corresponding source code archive
+  matching this build is available free of charge at:
+    https://download.qt.io/official_releases/qt/6.11/6.11.2/single/qt-everywhere-src-6.11.2.tar.xz
+  The official release page also provides matching source code instructions.
+
+用户替换与调试权利说明 / User Replacement & Debugging Rights (LGPLv3 §4):
+  TopoDia 以动态链接方式使用上述 Qt 6.11.2 动态库（.dll）。用户可在安装目录内自行
+  替换接口兼容的修改版 Qt 6.11.2 动态库并运行本程序；本软件许可不禁止为调试此类
+  修改而进行的必要逆向工程。
+
+  TopoDia dynamically links to the Qt 6.11.2 libraries (.dll) listed above. Users
+  may replace them with interface-compatible modified versions of Qt 6.11.2 and
+  run TopoDia with those modified libraries. The application license does not
+  prohibit reverse engineering to the extent necessary to debug such modifications.
+
+--------------------------------------------------------------------
+2. Zstandard (libzstd.dll)
+--------------------------------------------------------------------
+
+版权声明 / Copyright:
+  Copyright (c) Meta Platforms, Inc. and affiliates.
+
+使用方式 / Usage:
+  TopoDia 在导入/导出压缩存档时通过动态加载方式使用 libzstd.dll。
+  TopoDia dynamically loads libzstd.dll for compressed archive import/export.
+
+适用许可 / License:
+  BSD-3-Clause License
+  请参见本目录中的 LICENSE.Zstd-BSD-3-Clause.txt。
+  See LICENSE.Zstd-BSD-3-Clause.txt in this directory.
+
+--------------------------------------------------------------------
+3. MinGW-w64 & GCC Runtime Libraries
+--------------------------------------------------------------------
+
+随附文件 / Distributed Files:
+  - libgcc_s_seh-1.dll
+  - libstdc++-6.dll
+  - libwinpthread-1.dll
+
+适用许可 / Licenses:
+  - GCC Runtime Library (libgcc, libstdc++):
+      GNU General Public License v3.0 with GCC Runtime Library Exception 3.1.
+      请参见本目录中的 LICENSE.GPLv3.txt 与 LICENSE.GCC-Runtime-Exception.txt。
+      See LICENSE.GPLv3.txt and LICENSE.GCC-Runtime-Exception.txt.
+  - MinGW-w64 Runtime:
+      请参见本目录中的 LICENSE.MinGW-w64-runtime.txt。
+      See LICENSE.MinGW-w64-runtime.txt.
+  - winpthreads (libwinpthread-1.dll):
+      请参见本目录中的 LICENSE.winpthreads-COPYING.txt。
+      See LICENSE.winpthreads-COPYING.txt.
+
+--------------------------------------------------------------------
+4. 本目录许可文件清单 / License Files in This Directory
+--------------------------------------------------------------------
+  - THIRD_PARTY_NOTICES.txt           (本说明文件 / This notice file)
+  - LICENSE.LGPLv3.txt                (GNU LGPL v3.0)
+  - LICENSE.GPLv3.txt                 (GNU GPL v3.0)
+  - LICENSE.GCC-Runtime-Exception.txt (GCC Runtime Library Exception 3.1)
+  - LICENSE.MinGW-w64-runtime.txt     (MinGW-w64 Runtime License)
+  - LICENSE.winpthreads-COPYING.txt   (winpthreads License)
+  - LICENSE.Zstd-BSD-3-Clause.txt     (Zstandard BSD-3-Clause License)

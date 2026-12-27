@@ -25,6 +25,7 @@
 #include "logic/ConflictChecker.h"
 
 #include <QApplication>
+#include <QAction>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -33,6 +34,7 @@
 #include <QListWidget>
 #include <QPointer>
 #include <QMouseEvent>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QSettings>
 #include <QTabWidget>
@@ -222,13 +224,13 @@ static void testSupportAiHttp() {
     noAuth.requireAuth = false;
     assert(!AiMcpServer::clientConfigSnippet("YAML",noAuth).contains("headers"));
     assert(!AiMcpServer::autoInstallPrompt(noAuth,true).contains(cfg.authToken));
-    auto post = [&](const QByteArray& body) {
+    auto post = [&](const QByteArray& body, const QByteArray& path = "/") {
         QTcpSocket client;
         QEventLoop loop;
         QObject::connect(&client,&QTcpSocket::disconnected,&loop,&QEventLoop::quit);
         QTimer::singleShot(5000,&loop,&QEventLoop::quit);
         client.connectToHost(QHostAddress::LocalHost,server->serverPort());
-        client.write("POST / HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(server->serverPort()) +
+        client.write("POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(server->serverPort()) +
             "\r\nX-TopoDia-Token: " + cfg.authToken.toUtf8() + "\r\nContent-Type: application/json\r\nContent-Length: " +
             QByteArray::number(body.size()) + "\r\n\r\n" + body);
         loop.exec();
@@ -241,6 +243,8 @@ static void testSupportAiHttp() {
     const auto tools = post(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
     assert(tools.startsWith("HTTP/1.1 200") && tools.contains("list_support_yard_templates") &&
            tools.contains("propose_create_station") && tools.contains("propose_conflict_assist_fix"));
+    for (auto name : {"list_template_trains","get_template_train_detail","propose_update_template_train",
+                      "propose_manage_train_template_link"}) assert(tools.contains(name));
     auto snapshot = [&] { return railweave::persistence::ProjectWriter::serializeToString(bridge->document(),0).value; };
     const auto before = snapshot();
     const QByteArray params = R"("method":"tools/call","params":{"name":"propose_create_station","arguments":{"name":"AI-Hub","templateId":"support_double_6_hub"}}})";
@@ -265,6 +269,112 @@ static void testSupportAiHttp() {
     for (const auto& [id,s] : bridge->document().railwayNetwork.stations())
         if (s.name == "AI-Hub" && s.yard.tracks.size() == 6) found = true;
     assert(found && bridge->undo().success && snapshot() == before);
+    using namespace railweave::json;
+    auto call = [&](const std::string& name, JsonObject args, bool expectError = false) {
+        JsonValue request = JsonObject{{"jsonrpc","2.0"},{"id",3},{"method","tools/call"},
+            {"params",JsonObject{{"name",name},{"arguments",args}}}};
+        const auto response = post(QByteArray::fromStdString(request.dump()),"/mcp");
+        assert(response.startsWith("HTTP/1.1 200"));
+        JsonValue rpc, data;
+        std::string error;
+        assert(JsonValue::parse(response.mid(response.indexOf("\r\n\r\n")+4).toStdString(),rpc,error));
+        const auto& result = *rpc.find("result");
+        assert(result.find("isError")->asBool() == expectError);
+        assert(JsonValue::parse(result.find("content")->asArray().at(0).find("text")->asString(),data,error));
+        return data;
+    };
+    QTimer::singleShot(0,&window,[] {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        assert(box && box->icon() == QMessageBox::Warning);
+        box->accept();
+    });
+    QMessageBox::warning(&window,"Support warning","Support warning text");
+    emit bridge->statusMessage("Support failed command",true);
+    auto report = call("get_diagnostics_and_recent_errors",{});
+    bool warning = false, failure = false;
+    for (const auto& row : report.find("recentGuiErrors")->asArray()) {
+        if (row.find("category")->asString() == "dialog_warning" && row.find("title")->asString() == "Support warning")
+            warning = row.find("message")->asString() == "Support warning text";
+        if (row.find("category")->asString() == "command_error" && row.find("message")->asString() == "Support failed command")
+            failure = true;
+    }
+    assert(warning && failure);
+    Station station;
+    station.id = station.name = "existing";
+    assert(bridge->execute(std::make_unique<CreateStationCommand>(station,bridge->activeLayoutId(),Point2D{})).success);
+    const auto initial = snapshot();
+    auto created = call("propose_create_station",{{"name","AI endpoint"}});
+    const auto end = created.find("createdStationId")->asString();
+    auto section = call("propose_create_section",{{"fromStationId",station.id},{"toStationId",end},{"mode","double"}});
+    const auto& sectionIds = section.find("createdSectionIds")->asArray();
+    assert(sectionIds.size() == 2);
+    auto line = call("propose_create_line",{{"name","AI line"},{"stationIds",JsonArray{station.id,end}},
+                                            {"sectionIds",JsonArray{sectionIds[0]}}});
+    assert(pending.size() == 3 && snapshot() == initial);
+    QTimer::singleShot(0,&window,[&] {
+        auto* dialog = window.findChild<AiProposalReviewDialog*>("dlgAiProposalReview");
+        assert(dialog && pending.back().dependsOnEarlierPending && !pending.back().hasBlockingErrors);
+        auto* button = dialog->findChild<QPushButton*>("btnMergeAllAiProposals");
+        assert(button);
+        button->click();
+        dialog->accept();
+    });
+    window.openAiProposalReviewDialog();
+    const auto& net = bridge->document().railwayNetwork;
+    assert(pending.empty() && net.getStation(end) && net.getLine(line.find("createdLineId")->asString()));
+    for (const auto& id : sectionIds) assert(net.getSection(id.asString()));
+    assert(bridge->undo().success && snapshot() == initial);
+    assert(bridge->redo().success);
+    auto base = call("propose_create_train",{{"trainNumber","D901"},{"lineId",*line.find("createdLineId")},
+        {"departureTime","10:00"}});
+    auto generated = call("propose_batch_generate_trains",{{"baseTrainId",*base.find("createdTrainId")},
+        {"startTime","10:10"},{"endTime","10:20"},{"intervalSeconds",600},{"markBaseAsTemplateOnly",true},
+        {"syncChildrenWithBase",true},{"linkToBase",true}});
+    const auto id = generated.find("createdTrainIds")->asArray().at(0).asString();
+    std::string reason;
+    auto setup = server->service().buildMergeAllProposalsCommand(bridge->document(),bridge->activeLayoutId(),&reason);
+    assert(setup && reason.empty() && bridge->execute(std::move(setup),false).success);
+    server->service().clearPendingProposals();
+    emit server->proposalsChanged();
+    const auto linked = snapshot();
+    auto trains = call("list_trains",{});
+    assert(trains.find("trains")->asArray().at(0).find("templateLink")->find("syncWithBase")->asBool());
+    auto* danger = window.findChild<QAction*>("actAiPermDangerous");
+    assert(danger && danger->isEnabled() && !danger->isChecked() && !server->policy().allowDangerousOperations);
+    JsonObject detach{{"action","detach"},{"trainIds",JsonArray{id}}};
+    auto denied = call("propose_manage_train_template_link",detach,true);
+    assert(denied.find("error")->asString().find("允许高危操作") != std::string::npos && pending.empty());
+    danger->trigger();
+    assert(server->policy().allowDangerousOperations);
+    auto risk = call("propose_manage_train_template_link",detach);
+    assert(risk.find("isHighRisk")->asBool() && pending.size() == 1 && pending.front().isHighRisk);
+    QTimer::singleShot(0,&window,[&] {
+        auto* dialog = window.findChild<AiProposalReviewDialog*>("dlgAiProposalReview");
+        assert(dialog && dialog->findChild<QListWidget*>()->item(0)->text().contains("[高危]"));
+        for (bool confirm : {false,true}) {
+            bool shown = false;
+            QTimer::singleShot(0,dialog,[&] {
+                auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                assert(box && box->objectName() == "msgAiHighRiskConfirm");
+                assert(box->text().contains(QString::fromStdString(pending.front().highRiskReason)));
+                shown = true;
+                for (auto* button : box->buttons()) {
+                    if (box->buttonRole(button) == (confirm ? QMessageBox::AcceptRole : QMessageBox::RejectRole)) {
+                        button->click();
+                        return;
+                    }
+                }
+                assert(false);
+            });
+            dialog->findChild<QPushButton*>("btnMergeAiProposal")->click();
+            assert(shown && pending.empty() == confirm && bridge->document().trains.at(id).syncWithBase == !confirm);
+            if (!confirm) assert(snapshot() == linked);
+        }
+        dialog->accept();
+    });
+    window.openAiProposalReviewDialog();
+    assert(pending.empty() && bridge->undo().success && snapshot() == linked);
+    danger->trigger();
     server->stop();
 }
 

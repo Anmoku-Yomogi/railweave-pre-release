@@ -5,6 +5,7 @@
 #include "core/Validation.h"
 #include "logic/RouteService.h"
 #include "logic/TimeUtils.h"
+#include "logic/TimetableService.h"
 #include "support/logic/AssistScheduler.h"
 #include "support/logic/MeetingAnalyzer.h"
 #include "support/logic/SupportStationYardTemplates.h"
@@ -73,13 +74,30 @@ O property(const std::string& key, const std::string& tool) {
         {"numberingMode",{"sequential","number_range","custom_prefix"}},{"parity",{"any","odd","even"}}
     };
     static const std::unordered_set<std::string> flags{
-        "onlySupport","applyPlatformAppearances","newNetIsDoubleLine","includeReverse",
+        "includeChildren","clearBaseTrainId","summaryOnly","onlySupport","applyPlatformAppearances","newNetIsDoubleLine","includeReverse",
         "markBaseAsTemplateOnly","syncChildrenWithBase","linkToBase","nimbyWriteBackCompatible"};
     static const std::unordered_set<std::string> positive{
         "baseRunSeconds","step","seqStep","stepOverride","limit"};
     static const std::unordered_set<std::string> nonnegative{
         "minStationLevel","safetyHeadwaySeconds","minHeadwaySeconds","startNumber","endNumber",
-        "customStartSeq","candidateIndex"};
+        "customStartSeq","candidateIndex","offset","childrenOffset","index"};
+    if (key == "action" && tool == "propose_manage_train_template_link")
+        return {{"type","string"},{"enum",A{"detach","adjust_offset","attach","resync"}}};
+    if (key == "childrenLimit" || (key == "limit" && tool == "list_template_trains"))
+        return {{"type","integer"},{"minimum",1},{"maximum",200}};
+    if (key == "conflictTypes")
+        return {{"type","array"},{"items",O{{"type","string"},{"enum",A{"single_track_head_on",
+            "headway_violation","illegal_overtake","platform_overlap"}}}}};
+    if (key == "updates") {
+        O props;
+        for (auto k : {"index","stationId","occurrenceId","stopType","arrival","departure","trackId","platform"})
+            props[k] = property(k,tool);
+        return {{"type","array"},{"items",O{{"type","object"},{"properties",props},
+            {"required",A{}},{"additionalProperties",false}}}};
+    }
+    if (key == "stopType") return {{"type","string"},{"enum",A{"stop","pass","none"}}};
+    if (key == "arrival" || key == "departure") return {{"type",A{"string","integer","null"}}};
+    if (key == "offsetDeltaSeconds" || key == "baseTimeOffsetSeconds") return {{"type","integer"}};
     if (key == "level" && tool != "propose_create_station")
         return {{"type","string"},{"enum",A{"light","medium","heavy"}}};
     if (choices.count(key)) return {{"type","string"},{"enum",choices.at(key)}};
@@ -114,8 +132,15 @@ J tool(const std::string& name, const std::string& description, const std::strin
 
 const A& catalog() {
     static const A tools{
+        tool("list_template_trains","分页查询模板和有派生车次的基底","query trainTypeId limit offset"),
+        tool("get_template_train_detail","按 ID 或车次号查看模板时刻与派生车次",
+             "trainId trainNumber includeChildren childrenLimit childrenOffset"),
+        tool("propose_update_template_train","修改模板或基底并同步派生车次，改号须指定 trainId，停站序号从 0 开始",
+             "trainId trainNumber trainName trainTypeId formation directionLabel shiftSeconds updates"),
+        tool("propose_manage_train_template_link","批量解绑（高危）、调整偏移、绑定或恢复模板同步",
+             "action trainIds clearBaseTrainId offsetDeltaSeconds baseTimeOffsetSeconds baseTrainId",{"action","trainIds"}),
         tool("analyze_conflicts_advanced","按车次、车站或区间筛选冲突，默认 heavy，最多 200 条",
-             "level safetyHeadwaySeconds trainId stationId sectionId limit"),
+             "level safetyHeadwaySeconds trainId stationId sectionId conflictKey conflictTypes offset summaryOnly limit"),
         tool("find_conflict_free_slots","按线路或起终点和途经站搜索候选发车时刻",
              "lineId lineDirection originStationId destinationStationId viaStationIds trainTypeId startTime endTime stepSeconds level",
              {"startTime","endTime"}),
@@ -151,17 +176,17 @@ bool nonblank(const J& v) {
     return v.isString() && v.asString().find_first_not_of(" \t\r\n") != std::string::npos;
 }
 
-void validate(const J& schema, const O& args) {
+void validate(const J& schema, const O& args, bool nested = false) {
     for (const auto& key : schema.find("required")->asArray())
         check(args.count(key.asString()),"缺少参数 " + key.asString());
     for (const auto& [key,v] : args) {
-        if (key == "timetableId" && v.isString()) continue;
+        if (key == "timetableId" && v.isString() && !nested) continue;
         const auto* spec = schema.find("properties")->find(key);
         check(spec,"未知参数 " + key);
         const auto& type = *spec->find("type");
         const auto error = "参数类型或范围错误 " + key;
         if (type.isArray()) {
-            check(v.isInt() || nonblank(v),error);
+            check(v.isInt() || nonblank(v) || (nested && (v.isNull() || v.isString())),error);
         } else if (type.asString() == "integer") {
             check(v.isInt() && v.asInt() >= std::numeric_limits<int>::min() &&
                   v.asInt() <= std::numeric_limits<int>::max(),error);
@@ -172,12 +197,25 @@ void validate(const J& schema, const O& args) {
         } else if (type.asString() == "boolean") {
             check(v.isBool(),error);
         } else if (type.asString() == "array") {
-            check(v.isArray() && std::all_of(v.asArray().begin(),v.asArray().end(),nonblank),error);
+            check(v.isArray(),error);
+            const auto& item = *spec->find("items");
+            for (const auto& entry : v.asArray()) {
+                if (key == "updates") {
+                    check(entry.isObject(),error);
+                    validate(item,entry.asObject(),true);
+                } else {
+                    check(nonblank(entry),error);
+                    if (auto* choices = item.find("enum"))
+                        check(std::any_of(choices->asArray().begin(),choices->asArray().end(),
+                            [&](const J& x) { return x.asString() == entry.asString(); }),error);
+                }
+            }
             const auto size = int64_t(v.asArray().size());
             if (auto* min = spec->find("minItems")) check(size >= min->asInt(),error);
             if (auto* max = spec->find("maxItems")) check(size <= max->asInt(),error);
         } else {
-            check(nonblank(v) || (v.isString() && (key == "prefix" || key == "summary" || key == "shortName" ||
+            check(nonblank(v) || (v.isString() && (key == "trackId" || key == "platform" ||
+                  key == "trainName" || key == "formation" || key == "prefix" || key == "summary" || key == "shortName" ||
                   key == "diaName" || key == "directionLabel" || key == "customPrefix")),error);
             if (auto* options = spec->find("enum"))
                 check(std::any_of(options->asArray().begin(),options->asArray().end(),
@@ -259,24 +297,194 @@ void checkCorridor(const RailwayNetwork& net, const Ids& stations, const Ids& se
     }
 }
 
+using Children = std::vector<const Train*>;
+Children childrenOf(const Doc& doc, const Train& base) {
+    Children children;
+    for (const auto& [id,t] : doc.trains)
+        if (id != base.id && t.baseTrainId == base.id) children.push_back(&t);
+    std::sort(children.begin(),children.end(),[](auto a, auto b) { return a->id < b->id; });
+    return children;
+}
+
+int syncedCount(const Children& children) {
+    return int(std::count_if(children.begin(),children.end(),[](auto t) { return t->syncWithBase; }));
+}
+
+void decorateTrain(const Doc& doc, const Train& t, O& out) {
+    if (t.baseTrainId) {
+        auto base = doc.trains.find(*t.baseTrainId);
+        out["templateLink"] = O{{"baseTrainId",*t.baseTrainId},
+            {"baseTrainNumber",base == doc.trains.end() ? "" : base->second.trainNumber},
+            {"syncWithBase",t.syncWithBase},{"baseTimeOffsetSeconds",t.baseTimeOffsetSeconds}};
+    }
+    const auto children = childrenOf(doc,t);
+    if (!children.empty()) {
+        out["derivedChildCount"] = int(children.size());
+        out["syncedChildCount"] = syncedCount(children);
+    }
+}
+
+const Train& templateTarget(const Doc& doc, const O& a) {
+    const Train* target = nullptr;
+    if (a.count("trainId")) {
+        auto it = doc.trains.find(text(a,"trainId"));
+        if (it != doc.trains.end()) target = &it->second;
+    } else {
+        check(a.count("trainNumber"),"缺少参数 trainId 或 trainNumber");
+        for (const auto& [id,t] : doc.trains) {
+            if (t.trainNumber != text(a,"trainNumber")) continue;
+            check(!target,"车次号重复，请改用 trainId");
+            target = &t;
+        }
+    }
+    check(target,"找不到车次");
+    check(target->isTemplateOnly || !childrenOf(doc,*target).empty(),"目标车次不是模板或基底车次");
+    return *target;
+}
+
+J clockText(const std::optional<ServiceTime>& time) {
+    return time ? J(time->format(true)) : J();
+}
+
+std::string stationLabel(const Doc& doc, const StationID& id) {
+    const auto* s = doc.railwayNetwork.getStation(id);
+    return s ? s->name : id;
+}
+
+O trainTimes(const Train& t) {
+    const auto& r = t.schedule.records;
+    return {{"trainId",t.id},{"trainNumber",t.trainNumber},
+        {"departure",r.empty() ? J() : clockText(r.front().departureTime)},
+        {"arrival",r.empty() ? J() : clockText(r.back().arrivalTime)}};
+}
+
+O templateSummary(const Doc& doc, const Train& t, int count, int synced) {
+    auto out = trainTimes(t);
+    const auto& r = t.schedule.records;
+    const auto origin = r.empty() ? "" : r.front().stationId;
+    const auto dest = r.empty() ? "" : r.back().stationId;
+    out.insert({{"trainName",t.trainName},{"trainTypeId",t.trainTypeId},{"isTemplateOnly",t.isTemplateOnly},
+        {"formation",t.formation},{"directionLabel",t.directionLabel},
+        {"derivedChildCount",count},{"syncedChildCount",synced},
+        {"originStationId",origin},{"origin",stationLabel(doc,origin)},
+        {"destinationStationId",dest},{"destination",stationLabel(doc,dest)},
+        {"stopCount",int64_t(TimetableService::computeSummary(t.schedule).stopCount)}});
+    return out;
+}
+
+J templateList(const Doc& doc, const O& a) {
+    std::map<TrainID,std::pair<int,int>> counts;
+    for (const auto& [id,t] : doc.trains) {
+        if (t.isTemplateOnly) counts.try_emplace(id);
+        if (t.baseTrainId && *t.baseTrainId != id && doc.trains.count(*t.baseTrainId)) {
+            auto& n = counts[*t.baseTrainId];
+            ++n.first;
+            if (t.syncWithBase) ++n.second;
+        }
+    }
+    const auto q = text(a,"query"), type = text(a,"trainTypeId");
+    const int offset = integer(a,"offset"), limit = integer(a,"limit",50);
+    A rows;
+    int total = 0;
+    for (const auto& [id,n] : counts) {
+        const auto& t = doc.trains.at(id);
+        if (!type.empty() && type != t.trainTypeId) continue;
+        if (id.find(q) == std::string::npos && t.trainNumber.find(q) == std::string::npos &&
+            t.trainName.find(q) == std::string::npos) continue;
+        if (total++ >= offset && int(rows.size()) < limit)
+            rows.emplace_back(templateSummary(doc,t,n.first,n.second));
+    }
+    return O{{"templates",rows},{"total",total},{"offset",offset},{"appliedLimit",limit},{"hasMore",total-offset > limit}};
+}
+
+O stopInfo(const Doc& doc, const ScheduleRecord& r) {
+    return {{"stationId",r.stationId},{"stationName",stationLabel(doc,r.stationId)},
+        {"occurrenceId",r.occurrenceId},{"stopType",r.stopType == StopType::Stop ? "stop" :
+            r.stopType == StopType::Pass ? "pass" : "none"},
+        {"arrival",clockText(r.arrivalTime)},{"departure",clockText(r.departureTime)},
+        {"trackId",r.trackId ? J(*r.trackId) : J()},{"platform",r.platform}};
+}
+
+J templateDetail(const Doc& doc, const O& a) {
+    const auto& t = templateTarget(doc,a);
+    const auto children = childrenOf(doc,t);
+    auto out = templateSummary(doc,t,int(children.size()),syncedCount(children));
+    A stations, directions, stops, issues;
+    for (const auto& occ : t.route.occurrences)
+        stations.emplace_back(O{{"stationId",occ.stationId},{"name",stationLabel(doc,occ.stationId)},
+            {"occurrenceId",occ.occurrenceId}});
+    for (auto d : t.route.directions) directions.emplace_back(d == TraversalDirection::StartToEnd ? "forward" : "backward");
+    out["route"] = O{{"stations",stations},{"sectionIds",A(t.route.sectionIds.begin(),t.route.sectionIds.end())},
+                     {"directions",directions}};
+    for (const auto& r : t.schedule.records) stops.emplace_back(stopInfo(doc,r));
+    for (const auto& issue : TimetableService::validateTrainTimetable(doc,t)) issues.emplace_back(issue.message);
+    out["stops"] = std::move(stops);
+    out["validationIssues"] = std::move(issues);
+    if (field(a,"includeChildren").asBool(true)) {
+        const int offset = integer(a,"childrenOffset"), limit = integer(a,"childrenLimit",50);
+        A rows;
+        for (size_t i = offset; i < children.size() && int(rows.size()) < limit; ++i) {
+            auto row = trainTimes(*children[i]);
+            row["syncWithBase"] = children[i]->syncWithBase;
+            row["baseTimeOffsetSeconds"] = children[i]->baseTimeOffsetSeconds;
+            rows.emplace_back(std::move(row));
+        }
+        out["children"] = std::move(rows);
+        out["totalChildren"] = int(children.size());
+        out["childrenOffset"] = offset;
+        out["childrenAppliedLimit"] = limit;
+        out["childrenHasMore"] = int(children.size())-offset > limit;
+    }
+    return out;
+}
+
+A hotspots(const Doc& doc, const std::map<std::string,int>& counts, bool station) {
+    std::vector<std::pair<std::string,int>> sorted(counts.begin(),counts.end());
+    std::sort(sorted.begin(),sorted.end(),[](const auto& l, const auto& r) {
+        return l.second != r.second ? l.second > r.second : l.first < r.first;
+    });
+    A rows;
+    for (const auto& [id,n] : sorted) {
+        const auto* section = station ? nullptr : doc.railwayNetwork.getSection(id);
+        auto name = station ? stationLabel(doc,id) : section ? section->name : id;
+        if (section && name.empty()) name = stationLabel(doc,section->startStationId) + " – " + stationLabel(doc,section->endStationId);
+        rows.emplace_back(O{{station ? "stationId" : "sectionId",id},{"name",name},{"count",n}});
+        if (rows.size() == 10) break;
+    }
+    return rows;
+}
+
 J query(const std::string& name, const O& a, const Doc& doc, const Policy& policy,
         const SupportAiToolDeps& deps) {
     A rows;
+    if (name == "list_template_trains") return templateList(doc,a);
+    if (name == "get_template_train_detail") return templateDetail(doc,a);
     if (name == "analyze_conflicts_advanced") {
+        const auto types = ids(a,"conflictTypes",false);
+        const int offset = integer(a,"offset");
+        const bool summary = field(a,"summaryOnly").asBool();
+        O counts{{"single_track_head_on",0},{"headway_violation",0},{"illegal_overtake",0},{"platform_overlap",0}};
+        std::map<std::string,int> stations, sections;
         const auto opts = options(a,policy,ConflictAnalysisLevel::Heavy);
         const int limit = std::min(200,integer(a,"limit",50));
         int total = 0;
         for (const auto& c : ConflictChecker::checkAll(doc,opts)) {
             if (!matches(c,a)) continue;
-            if (++total > limit) continue;
             const char* kind = c.type == GlobalConflictType::SingleTrackHeadOn ? "single_track_head_on" :
                 c.type == GlobalConflictType::HeadwayViolation ? "headway_violation" :
                 c.type == GlobalConflictType::IllegalOvertake ? "illegal_overtake" : "platform_overlap";
+            if (!types.empty() && std::find(types.begin(),types.end(),kind) == types.end()) continue;
+            counts[kind] = counts.at(kind).asInt()+1;
+            if (!c.stationId.empty()) ++stations[c.stationId];
+            if (!c.sectionId.empty()) ++sections[c.sectionId];
+            if (++total <= offset || summary || int(rows.size()) >= limit) continue;
             rows.emplace_back(O{{"conflictKey",c.conflictKey},{"type",kind},{"trainA",c.trainA},{"trainB",c.trainB},
                 {"stationId",c.stationId},{"sectionId",c.sectionId},{"start",c.startSeconds},{"end",c.endSeconds},
                 {"description",c.description}});
         }
-        return O{{"conflicts",rows},{"total",total}};
+        return O{{"conflicts",rows},{"total",total},{"countsByType",counts},{"summaryOnly",summary},
+            {"topStations",hotspots(doc,stations,true)},{"topSections",hotspots(doc,sections,false)},
+            {"offset",offset},{"appliedLimit",limit},{"hasMore",total-offset > limit}};
     }
     if (name == "find_conflict_free_slots") {
         auto type = text(a,"trainTypeId");
@@ -287,22 +495,34 @@ J query(const std::string& name, const O& a, const Doc& doc, const Policy& polic
         const auto start = timeArg(a.at("startTime")), end = timeArg(a.at("endTime"));
         const auto step = integer(a,"stepSeconds",300);
         check(end >= start && (end-start).seconds / step < 10000,"时间窗无效或超过 10000 个采样点");
-        for (const auto& s : AssistScheduler::findConflictFreeSlots(doc,route(doc,a),type,start,end,step,
+        const auto path = route(doc,a);
+        int fallback = 0;
+        for (const auto& id : path.sectionIds) {
+            const auto* section = doc.railwayNetwork.getSection(id);
+            if (!section || !section->baseRunTime) ++fallback;
+        }
+        A warnings;
+        if (fallback) warnings.emplace_back(std::to_string(fallback)+" 个区间缺少基准运行时分，已采用默认值，候选时刻仅供参考");
+        for (const auto& s : AssistScheduler::findConflictFreeSlots(doc,path,type,start,end,step,
                 options(a,policy,policy.conflictLevel)))
             rows.emplace_back(O{{"departureTime",s.departureTime.format(true)},{"departureSeconds",s.departureTime.seconds},
                 {"conflictCount",s.conflictCount},{"summary",s.summary}});
-        return O{{"slots",rows}};
+        return O{{"slots",rows},{"routeStationCount",int(path.occurrences.size())},
+            {"routeSectionCount",int(path.sectionIds.size())},{"fallbackRunTimeSectionCount",fallback},{"warnings",warnings}};
     }
     if (name == "analyze_single_track_meeting") {
         std::vector<MeetingAnalysisRow> events;
+        Ids hops;
         const auto minLevel = integer(a,"minStationLevel");
         if (a.count("lineId")) {
             check(!a.count("stationIds") && !a.count("sectionIds"),"线路与显式走廊不可混用");
             events = take(MeetingAnalyzer::analyzeLine(doc,text(a,"lineId"),minLevel));
+            hops = doc.railwayNetwork.getLine(text(a,"lineId"))->sectionIds;
         } else {
             auto stations = ids(a,"stationIds",false), sections = ids(a,"sectionIds",false);
             checkCorridor(doc.railwayNetwork,stations,sections);
             events = MeetingAnalyzer::analyzeCorridor(doc,stations,sections,minLevel);
+            hops = std::move(sections);
         }
         for (const auto& e : events) {
             A candidates;
@@ -314,7 +534,17 @@ J query(const std::string& name, const O& a, const Doc& doc, const Policy& polic
                 {"sectionId",e.sectionId},{"stationId",e.stationId},{"trainA",e.trainA},{"trainB",e.trainB},
                 {"time",e.timeSeconds},{"summary",e.summary},{"candidateStations",candidates}});
         }
-        return O{{"events",rows}};
+        int single = 0;
+        for (const auto& id : hops) {
+            const auto* sec = doc.railwayNetwork.getSection(id);
+            if (!sec) continue;
+            const auto* net = doc.railwayNetwork.getSectionNet(sec->sectionNetId);
+            if (sec->direction == SectionDirection::Bidirectional || (net && !net->isDoubleLine)) ++single;
+        }
+        O result{{"events",rows},{"analyzedSingleTrackSectionCount",single}};
+        if (events.empty()) result["emptyReason"] = single ? "所选单线区间内无对向交会、区间冲突或同向越行事件" :
+            "所选线路或走廊内无单线区间，均为复线或单向区间";
+        return result;
     }
     for (const auto& t : templates(deps)) {
         const std::string target = t.targetKind == StationYardTemplateTargetKind::Station ? "station" :
@@ -356,6 +586,7 @@ void stationPlan(Plan& plan, const O& a, const Doc& doc, const LayoutID& layout,
     if (plan.proposal.sourceTool == "propose_create_station") {
         Station s;
         s.id = newId(doc.railwayNetwork.stations(),"station");
+        plan.proposal.createdEntities = {{"createdStationId",s.id},{"stationId",s.id}};
         s.name = text(a,"name");
         s.shortName = text(a,"shortName");
         s.level = integer(a,"level");
@@ -385,6 +616,7 @@ void stationPlan(Plan& plan, const O& a, const Doc& doc, const LayoutID& layout,
         targets.push_back(s);
     } else {
         plan.proposal.title = "批量套用站场模板";
+        plan.proposal.createdEntities["stationIds"] = a.at("stationIds");
         for (const auto& id : ids(a,"stationIds")) {
             const auto* s = doc.railwayNetwork.getStation(id);
             check(s,"站点不存在 " + id);
@@ -425,6 +657,7 @@ void sectionPlan(Plan& plan, const O& a, const Doc& doc, const LayoutID& layout,
         check(!a.count("netId"),"不能同时指定既有线网和新线网");
         SectionNet n;
         n.id = newId(net.sectionNets(),"net");
+        plan.proposal.createdEntities["createdNetId"] = n.id;
         n.name = text(a,"newNetName");
         n.isDoubleLine = field(a,"newNetIsDoubleLine").asBool(mode != "single");
         plan.add<CreateSectionNetCommand>(n);
@@ -438,6 +671,8 @@ void sectionPlan(Plan& plan, const O& a, const Doc& doc, const LayoutID& layout,
     }
     plan.row(from->name + "—" + to->name,"无",mode + " · " + std::to_string(s.baseRunTime->seconds) + " 秒");
     if (s.minHeadway) plan.row("最小追踪间隔","无",std::to_string(s.minHeadway->seconds) + " 秒");
+    plan.proposal.createdEntities["sectionNetId"] = s.sectionNetId;
+    plan.proposal.createdEntities["createdSectionIds"] = A{s.id};
     if (mode != "double") {
         s.direction = mode == "forward" ? SectionDirection::ForwardOnly :
             mode == "backward" ? SectionDirection::BackwardOnly : SectionDirection::Bidirectional;
@@ -445,6 +680,7 @@ void sectionPlan(Plan& plan, const O& a, const Doc& doc, const LayoutID& layout,
         return;
     }
     const auto back = newId(net.sections(),"section");
+    plan.proposal.createdEntities["createdSectionIds"] = A{s.id,back};
     const auto hand = deps.doubleTrackHandedness ? deps.doubleTrackHandedness() : DoubleTrackHandedness::Left;
     plan.steps.emplace_back([=](const Doc& live) {
         return buildCreateDoubleTrackCommand(live,s.startStationId,s.endStationId,s.sectionNetId,
@@ -469,6 +705,7 @@ void linePlan(Plan& plan, const O& a, const Doc& doc, const LayoutID& layout) {
     const auto& net = doc.railwayNetwork;
     Line line;
     line.id = newId(net.lines(),"line");
+    plan.proposal.createdEntities = {{"createdLineId",line.id},{"lineId",line.id}};
     line.name = text(a,"name");
     if (a.count("parentLineId")) {
         line.parentLineId = text(a,"parentLineId");
@@ -514,6 +751,7 @@ void typeOrRangePlan(Plan& plan, const O& a, const Doc& doc) {
         check(a.count("name"),"缺少种别名");
         TrainType t;
         t.id = newId(doc.trainTypes,"type");
+        plan.proposal.createdEntities["createdTrainTypeId"] = t.id;
         t.name = text(a,"name");
         t.diaName = text(a,"diaName",t.name);
         t.runTimeFactor = field(a,"runTimeFactor").asDouble(1.0);
@@ -533,6 +771,7 @@ void typeOrRangePlan(Plan& plan, const O& a, const Doc& doc) {
         check(a.count("label") && a.count("startNumber") && a.count("endNumber"),"号段须提供名称和起止编号");
         TrainNumberRange r;
         r.id = newId(doc.trainNumberRanges,"range");
+        plan.proposal.createdEntities["createdNumberRangeId"] = r.id;
         r.label = text(a,"label");
         r.prefix = text(a,"prefix");
         r.startNumber = integer(a,"startNumber");
@@ -596,7 +835,8 @@ void generatePlan(Plan& plan, const O& a, const Doc& doc) {
     const bool link = field(a,"linkToBase").asBool();
     check(link || (!mark && !sync),"设为模板或同步子车次时须开启 linkToBase");
     Ids generated;
-    for (int i=0; i<count; ++i) generated.push_back(newId(doc.trains,"train"));
+    for (int i=0; i<count; ++i) generated.push_back(newId(doc.trains,"batch_train"));
+    plan.proposal.createdEntities["createdTrainIds"] = A(generated.begin(),generated.end());
     plan.proposal.title = "按 " + train.trainNumber + " 批量生成 " + std::to_string(count) + " 趟车次";
     plan.row("生成方式","无",sync ? "跟随基底同步" : link ? "关联基底" : "独立复制");
     if (mark && !train.isTemplateOnly) plan.row(train.trainNumber,"运行车次","仅模板");
@@ -614,13 +854,187 @@ std::string firstTime(const Train& t) {
     return "未定时";
 }
 
-void modifyPlan(Plan& plan, const O& a, const Doc& doc) {
+std::optional<ServiceTime> editTime(const J& v) {
+    if (v.isNull() || (v.isString() && v.asString().empty())) return {};
+    return v.isInt() ? timeArg(v) : take(TimeParser::parseServiceTime(v.asString()));
+}
+
+std::string describeStop(const ScheduleRecord& r) {
+    std::string label = r.stopType == StopType::Stop ? "停车" : r.stopType == StopType::Pass ? "通过" : "未设";
+    if (r.arrivalTime) label += " 到 "+r.arrivalTime->format(true);
+    if (r.departureTime) label += " 发 "+r.departureTime->format(true);
+    if (r.trackId) label += " 股道 "+*r.trackId;
+    if (!r.platform.empty()) label += " 站台 "+r.platform;
+    return label;
+}
+
+void updateTemplatePlan(Plan& plan, const O& a, const Doc& doc) {
+    const auto& t = templateTarget(doc,a);
+    plan.proposal.title = "修改模板或基底车次 " + t.trainNumber;
+    plan.proposal.createdEntities["trainId"] = t.id;
+    auto changed = [&](const char* key, const char* label, const std::string& old) {
+        auto value = text(a,key,old);
+        if (old != value) plan.row(label,old,value);
+        return value;
+    };
+    auto number = changed("trainNumber","车次号",t.trainNumber);
+    auto name = changed("trainName","车次名",t.trainName);
+    auto type = changed("trainTypeId","种别",t.trainTypeId);
+    auto formation = changed("formation","编组",t.formation);
+    auto direction = changed("directionLabel","方向",t.directionLabel);
+    check(type == t.trainTypeId || doc.trainTypes.count(type),"种别不存在");
+    if (!plan.proposal.diffRows.empty())
+        plan.add<ModifyTrainCommand>(t.id,number,name,type,formation,direction);
+
+    const int delta = integer(a,"shiftSeconds");
+    const A noUpdates;
+    const auto it = a.find("updates");
+    const auto& updates = it == a.end() ? noUpdates : it->second.asArray();
+    const size_t n = t.schedule.records.size();
+    if (delta || !updates.empty()) {
+        check(n > 0,"模板时刻表为空");
+        auto schedule = delta ? take(TimetableService::shiftSchedule(t.schedule,delta,0,n-1)) : t.schedule;
+        std::unordered_set<size_t> edited;
+        for (const auto& item : updates) {
+            const auto& e = item.asObject();
+            check(e.count("index") || e.count("stationId") || e.count("occurrenceId"),"请指定停站位置");
+            size_t index = n;
+            for (size_t i = 0; i < n; ++i) {
+                const auto& r = schedule.records[i];
+                if ((e.count("index") && size_t(integer(e,"index")) != i) ||
+                    (e.count("stationId") && text(e,"stationId") != r.stationId) ||
+                    (e.count("occurrenceId") && text(e,"occurrenceId") != r.occurrenceId)) continue;
+                check(index == n,"停站定位不唯一，请指定 index 或 occurrenceId");
+                index = i;
+            }
+            check(index < n,"未找到指定停站");
+            check(edited.insert(index).second,"同一停站重复指定");
+            auto& r = schedule.records[index];
+            if (e.count("stopType")) r.stopType = text(e,"stopType") == "stop" ? StopType::Stop :
+                text(e,"stopType") == "pass" ? StopType::Pass : StopType::None;
+            if (e.count("arrival")) r.arrivalTime = editTime(e.at("arrival"));
+            if (e.count("departure")) r.departureTime = editTime(e.at("departure"));
+            if (e.count("trackId")) {
+                r.trackId = text(e,"trackId");
+                if (r.trackId->empty()) r.trackId.reset();
+            }
+            if (e.count("platform")) r.platform = text(e,"platform");
+            TimetableService::normalizeRecord(r,index == 0,index+1 == n);
+        }
+        bool modified = false;
+        for (size_t i = 0; i < n; ++i) {
+            const auto& before = t.schedule.records[i];
+            const auto& after = schedule.records[i];
+            if (before.arrivalTime == after.arrivalTime && before.departureTime == after.departureTime &&
+                before.stopType == after.stopType && before.platform == after.platform && before.trackId == after.trackId) continue;
+            modified = true;
+            if (edited.count(i)) plan.row(stationLabel(doc,before.stationId)+"（第 "+std::to_string(i+1)+" 站）",
+                                          describeStop(before),describeStop(after));
+        }
+        if (modified) {
+            if (delta) plan.row("模板整体平移（秒）","0",std::to_string(delta));
+            if (updates.empty()) plan.add<ShiftScheduleCommand>(t.id,delta,size_t(0),n-1);
+            else plan.add<ModifyScheduleCommand>(t.id,schedule,"修改模板时刻");
+        }
+    }
+    check(!plan.steps.empty(),"请提供至少一项有效改动");
+    A numbers;
+    std::string sample;
+    int count = 0;
+    for (auto* child : childrenOf(doc,t)) {
+        if (!child->syncWithBase) continue;
+        if (++count <= 5) {
+            numbers.emplace_back(child->trainNumber);
+            if (!sample.empty()) sample += "、";
+            sample += child->trainNumber;
+        }
+    }
+    plan.row("受影响同步子车次: "+std::to_string(count)+" 趟",t.trainNumber,sample);
+    plan.response = {{"affectedSyncedChildCount",count},{"affectedSyncedChildNumbers",numbers}};
+}
+
+void markRisk(Plan& plan, const Policy& policy, const std::string& action, const std::string& reason) {
+    check(policy.allowDangerousOperations,action+"属于高危操作，请先在「AI 助手 → 权限设置」中开启「允许高危操作」后再重试");
+    plan.proposal.isHighRisk = true;
+    plan.proposal.highRiskReason = reason;
+}
+
+void checkBase(const Doc& doc, const Train& t, const TrainID& baseId) {
+    std::unordered_set<TrainID> visited{t.id};
+    auto id = baseId;
+    for (;;) {
+        check(visited.insert(id).second,"模板绑定不能循环引用");
+        check(doc.trains.count(id),"基底车次不存在 "+id);
+        const auto& base = doc.trains.at(id);
+        if (id == baseId) {
+            check(t.route.occurrences.size() == base.schedule.records.size(),"基底与子车次停站数不一致");
+            for (size_t i = 0; i < t.route.occurrences.size(); ++i)
+                check(t.route.occurrences[i].stationId == base.schedule.records[i].stationId,"基底与子车次站序不一致");
+        }
+        if (!base.baseTrainId) break;
+        id = *base.baseTrainId;
+    }
+}
+
+void adjustOffset(Plan& plan, const Doc& doc, const Train& t, int64_t delta) {
+    check(delta != 0,"偏移量未改变");
+    if (t.syncWithBase) checkBase(doc,t,*t.baseTrainId);
+    const auto offset = t.baseTimeOffsetSeconds + delta;
+    plan.add<SetTrainTemplateOptionsCommand>(t.id,false,t.baseTrainId,t.syncWithBase,offset);
+    // Synchronized trains are rebuilt by SetTrainTemplateOptionsCommand itself.
+    if (!t.syncWithBase && !t.schedule.records.empty())
+        plan.add<ShiftScheduleCommand>(t.id,delta,size_t(0),t.schedule.records.size()-1);
+    plan.row(t.trainNumber+" 相对偏移（秒）",std::to_string(t.baseTimeOffsetSeconds),std::to_string(offset));
+}
+
+void linkPlan(Plan& plan, const O& a, const Doc& doc, const Policy& policy) {
+    const auto action = text(a,"action");
+    const bool detach = action == "detach", adjust = action == "adjust_offset", attach = action == "attach";
+    const auto targets = ids(a,"trainIds");
+    if (detach) markRisk(plan,policy,"解绑模板车次","将解除 "+std::to_string(targets.size())+
+        " 趟子车次与模板车次的自动同步绑定，后续模板修改将不再同步到这些车次");
+    check(detach || !a.count("clearBaseTrainId"),"仅解绑时可指定 clearBaseTrainId");
+    check(attach == bool(a.count("baseTrainId")),"仅绑定时必须指定 baseTrainId");
+    check(adjust || !a.count("offsetDeltaSeconds"),"仅调整偏移时可指定 offsetDeltaSeconds");
+    check(attach || adjust || !a.count("baseTimeOffsetSeconds"),"仅绑定或调整偏移时可指定 baseTimeOffsetSeconds");
+    check(!adjust || a.count("offsetDeltaSeconds")+a.count("baseTimeOffsetSeconds") == 1,
+          "offsetDeltaSeconds 与 baseTimeOffsetSeconds 必须二选一");
+    plan.proposal.title = detach ? "解绑模板车次" : adjust ? "调整模板偏移" : attach ? "绑定模板车次" : "恢复模板同步";
+    plan.proposal.createdEntities["trainIds"] = a.at("trainIds");
+    for (const auto& id : targets) {
+        check(doc.trains.count(id),"车次不存在 "+id);
+        const auto& t = doc.trains.at(id);
+        check(!t.isTemplateOnly,"目标不能是模板专用车次");
+        check(attach || t.baseTrainId,"车次尚未绑定基底 "+id);
+        if (detach) {
+            const bool clear = field(a,"clearBaseTrainId").asBool();
+            plan.add<SetTrainTemplateOptionsCommand>(id,false,clear ? std::nullopt : t.baseTrainId,false,
+                clear ? 0 : t.baseTimeOffsetSeconds);
+            plan.row(t.trainNumber,*t.baseTrainId,clear ? "解除同步并清除基底" : "停止同步，保留基底");
+        } else if (adjust) {
+            adjustOffset(plan,doc,t,a.count("offsetDeltaSeconds") ? integer(a,"offsetDeltaSeconds") :
+                         integer(a,"baseTimeOffsetSeconds")-t.baseTimeOffsetSeconds);
+        } else {
+            const auto base = attach ? text(a,"baseTrainId") : *t.baseTrainId;
+            checkBase(doc,t,base);
+            const auto offset = a.count("baseTimeOffsetSeconds") ? integer(a,"baseTimeOffsetSeconds") : t.baseTimeOffsetSeconds;
+            plan.add<SetTrainTemplateOptionsCommand>(id,false,std::optional<TrainID>{base},true,offset);
+            plan.row(t.trainNumber,t.baseTrainId.value_or("无"),"同步至 "+base+"，偏移 "+std::to_string(offset)+" 秒");
+        }
+    }
+}
+
+void modifyPlan(Plan& plan, const O& a, const Doc& doc, const Policy& policy) {
     const bool shift = text(a,"action") == "shift";
     check(shift == bool(a.count("shiftSeconds")),"仅平移时必须提供 shiftSeconds");
     const int delta = integer(a,"shiftSeconds");
     check(!shift || delta,"平移量不能为零");
+    if (!shift) markRisk(plan,policy,"批量删除车次","将删除 "+std::to_string(a.at("trainIds").asArray().size())+" 趟车次");
+    int detached = 0;
+    bool deletesBase = false;
     plan.proposal.title = shift ? "批量平移车次" : "批量删除车次";
     const auto targets = ids(a,"trainIds");
+    plan.proposal.createdEntities["trainIds"] = a.at("trainIds");
     for (const auto& id : targets) {
         check(doc.trains.count(id),"车次不存在 " + id);
         const auto& train = doc.trains.at(id);
@@ -629,11 +1043,21 @@ void modifyPlan(Plan& plan, const O& a, const Doc& doc) {
             check(!train.syncWithBase || !train.baseTrainId ||
                   std::find(targets.begin(),targets.end(),*train.baseTrainId) == targets.end(),
                   "同步子车次会随基底平移，请勿重复指定");
-            plan.add<ShiftScheduleCommand>(id,delta,size_t(0),train.schedule.records.size()-1);
-        } else plan.add<DeleteTrainCommand>(id);
+            if (train.syncWithBase && train.baseTrainId) adjustOffset(plan,doc,train,delta);
+            else plan.add<ShiftScheduleCommand>(id,delta,size_t(0),train.schedule.records.size()-1);
+            const int synced = syncedCount(childrenOf(doc,train));
+            if (synced) plan.row("连带同步子车次: "+std::to_string(synced)+" 趟",train.trainNumber,"随基底平移");
+        } else {
+            const auto children = childrenOf(doc,train);
+            deletesBase |= train.isTemplateOnly || !children.empty();
+            for (auto* child : children)
+                if (child->syncWithBase && std::find(targets.begin(),targets.end(),child->id) == targets.end()) ++detached;
+            plan.add<DeleteTrainCommand>(id);
+        }
         plan.row(train.trainNumber + " (" + id + ")",firstTime(train),
                  shift ? "平移 " + std::to_string(delta) + " 秒" : "删除");
     }
+    if (deletesBase) plan.proposal.highRiskReason += "，包含模板或基底，将连带解除 "+std::to_string(detached)+" 趟派生子车次的同步绑定";
 }
 
 void renumberPlan(Plan& plan, const O& a, const Doc& doc) {
@@ -657,12 +1081,17 @@ void renumberPlan(Plan& plan, const O& a, const Doc& doc) {
     check(!changes.hasBlockingIssues(),changes.issues.empty() ? "号段容量不足" : changes.issues.front());
     check(changes.changedCount,"没有需要改号的车次");
     plan.proposal.title = "批量重新编号";
-    for (const auto& item : changes.items)
-        if (item.changed) plan.row(item.trainId,item.oldTrainNumber,item.newTrainNumber);
+    A changed;
+    for (const auto& item : changes.items) {
+        if (!item.changed) continue;
+        changed.emplace_back(item.trainId);
+        plan.row(item.trainId,item.oldTrainNumber,item.newTrainNumber);
+    }
+    plan.proposal.createdEntities["trainIds"] = std::move(changed);
     plan.steps.emplace_back([changes](const Doc& live) { return take(buildBatchRenumberCommand(live,changes)); });
 }
 
-void fixPlan(Plan& plan, const O& a, const Doc& doc, const ConflictCheckOptions& opts) {
+void fixPlan(Plan& plan, const O& a, const Doc& doc, const ConflictCheckOptions& opts, const Policy& policy) {
     const auto conflicts = ConflictChecker::checkAll(doc,opts);
     const auto target = std::find_if(conflicts.begin(),conflicts.end(),[&](const auto& c) { return matches(c,a); });
     check(target != conflicts.end(),"未找到匹配冲突，请重新分析");
@@ -682,14 +1111,24 @@ void fixPlan(Plan& plan, const O& a, const Doc& doc, const ConflictCheckOptions&
     const auto& selected = fixes[index];
     plan.proposal.title = "消解冲突 · " + selected.title;
     plan.row("冲突",target->description,selected.rationale);
+    A affected;
     for (const auto& edit : selected.edits) {
+        affected.emplace_back(edit.trainId);
         const auto& tr = doc.trains.at(edit.trainId);
+        if (tr.baseTrainId && tr.syncWithBase && !edit.baseOffsetDeltaSeconds) {
+            check(policy.allowDangerousOperations,"该冲突消解方案需要取消同步子车次的模板绑定（高危操作），请开启「允许高危操作」或改用 nimbyWriteBackCompatible=true / 改选其他候选方案。权限入口为「AI 助手 → 权限设置」");
+            plan.proposal.isHighRisk = true;
+            plan.proposal.highRiskReason += "将自动取消 "+tr.trainNumber+" 与模板的同步，以保留局部消解改动。";
+            plan.add<SetTrainTemplateOptionsCommand>(tr.id,tr.isTemplateOnly,tr.baseTrainId,false,tr.baseTimeOffsetSeconds);
+            plan.row(tr.trainNumber,"随模板同步","已自动取消与模板同步以保留本次消解改动");
+        }
         if (edit.baseOffsetDeltaSeconds)
             plan.add<SetTrainTemplateOptionsCommand>(tr.id,tr.isTemplateOnly,tr.baseTrainId,tr.syncWithBase,
                                                      tr.baseTimeOffsetSeconds + edit.baseOffsetDeltaSeconds);
         plan.add<ModifyScheduleCommand>(tr.id,edit.updatedSchedule,edit.summary);
         plan.row(tr.trainNumber,firstTime(tr),edit.summary);
     }
+    plan.proposal.createdEntities["trainIds"] = std::move(affected);
 }
 
 
@@ -727,13 +1166,32 @@ void preview(Plan& plan, const Doc& doc, const Factory& build, const ConflictChe
     if (p.sourceTool == "propose_batch_generate_trains") {
         std::unordered_set<std::string> numbers;
         for (const auto& [id,t] : doc.trains) numbers.insert(t.trainNumber);
-        for (const auto& [id,t] : sandbox.trains) {
-            if (doc.trains.count(id)) continue;
+        A createdNumbers;
+        for (const auto& id : p.createdEntities.at("createdTrainIds").asArray()) {
+            const auto& t = sandbox.trains.at(id.asString());
             check(numbers.insert(t.trainNumber).second,"生成的车次号重复 " + t.trainNumber);
+            createdNumbers.emplace_back(t.trainNumber);
             plan.row(t.trainNumber,"无",firstTime(t));
         }
+        p.createdEntities["createdTrainNumbers"] = std::move(createdNumbers);
     }
-    const auto issues = validation::ProjectValidator::validateAll(sandbox);
+    if (p.sourceTool == "propose_batch_modify_or_delete_trains") {
+        for (const auto& value : p.createdEntities.at("trainIds").asArray()) {
+            const auto& before = doc.trains.at(value.asString());
+            if (!before.syncWithBase || !before.baseTrainId || !sandbox.trains.count(before.id)) continue;
+            const auto& after = sandbox.trains.at(before.id);
+            const auto delta = after.baseTimeOffsetSeconds-before.baseTimeOffsetSeconds;
+            const auto expected = take(TimetableService::shiftSchedule(before.schedule,delta,0,before.schedule.records.size()-1));
+            check(after.schedule.records.size() == expected.records.size(),"同步子车次停站数发生变化");
+            for (size_t i = 0; i < expected.records.size(); ++i) {
+                const auto& r = expected.records[i];
+                const auto& actual = after.schedule.records[i];
+                check(r.arrivalTime == actual.arrivalTime && r.departureTime == actual.departureTime,
+                      "子车次 "+before.trainNumber+" 与基底时刻不一致，无法精确平移，请先重新同步");
+            }
+        }
+    }
+    const auto issues = validation::ProjectValidator::validateAll(sandbox,false);
     p.hasBlockingErrors = validation::ProjectValidator::hasBlockingErrors(issues);
     for (const auto& issue : issues) p.validationIssues.push_back(issue.errorCode + " " + issue.message);
     const auto before = ConflictChecker::checkAll(doc,opts);
@@ -767,11 +1225,13 @@ J propose(const std::string& name, const O& a, const Doc& doc, const LayoutID& l
     else if (name == "propose_create_line") linePlan(plan,a,doc,layout);
     else if (name == "propose_create_train_type_or_range") typeOrRangePlan(plan,a,doc);
     else if (name == "propose_batch_generate_trains") generatePlan(plan,a,doc);
-    else if (name == "propose_batch_modify_or_delete_trains") modifyPlan(plan,a,doc);
+    else if (name == "propose_update_template_train") updateTemplatePlan(plan,a,doc);
+    else if (name == "propose_manage_train_template_link") linkPlan(plan,a,doc,policy);
+    else if (name == "propose_batch_modify_or_delete_trains") modifyPlan(plan,a,doc,policy);
     else if (name == "propose_batch_renumber_trains") renumberPlan(plan,a,doc);
     else if (name == "propose_conflict_assist_fix") {
         opts = options(a,policy,ConflictAnalysisLevel::Heavy);
-        fixPlan(plan,a,doc,opts);
+        fixPlan(plan,a,doc,opts,policy);
     } else throw std::invalid_argument("未知提案工具");
     p.summary = text(a,"summary",p.title);
     Factory build = [title=p.title,steps=std::move(plan.steps)](const Doc& live) {
@@ -780,6 +1240,7 @@ J propose(const std::string& name, const O& a, const Doc& doc, const LayoutID& l
         return macro;
     };
     preview(plan,doc,build,opts);
+    p.conflictOptions = opts;
     const auto baseline = std::make_shared<const std::string>(dependencies(doc,name,layout));
     const bool usesLayout = name == "propose_create_station" || name == "propose_create_section" ||
                             name == "propose_create_line" || name == "propose_apply_yard_template";
@@ -792,6 +1253,9 @@ J propose(const std::string& name, const O& a, const Doc& doc, const LayoutID& l
         catch (const std::invalid_argument&) { return {}; }
     };
     auto& out = plan.response;
+    out.insert(p.createdEntities.begin(),p.createdEntities.end());
+    out["isHighRisk"] = p.isHighRisk;
+    out["highRiskReason"] = p.highRiskReason;
     out["title"] = p.title;
     out["kind"] = int(p.kind);
     out["status"] = "pending_review";
@@ -807,6 +1271,7 @@ J propose(const std::string& name, const O& a, const Doc& doc, const LayoutID& l
 
 app::AiExternalToolProvider createSupportAiToolProvider(SupportAiToolDeps deps) {
     app::AiExternalToolProvider provider;
+    provider.decorateTrainJson = decorateTrain;
     provider.listExtraTools = [](const Policy&) { return catalog(); };
     provider.callExtraTool = [deps=std::move(deps)](const std::string& name, const O& args, const Doc& doc,
             const LayoutID& layout, const Policy& policy, std::function<std::string(AiChangeProposal)> stage)

@@ -176,6 +176,8 @@ public:
     void setAiServerAuthToken(const QString& token);
     bool aiServerAllowWriteProposals() const;
     void setAiServerAllowWriteProposals(bool allow);
+    bool aiServerAllowDangerousOperations() const;
+    void setAiServerAllowDangerousOperations(bool allow);
     static QString generateAiToken();
     void resetToDefaults();
     void resetShortcutsToDefaults();
