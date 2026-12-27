@@ -1,5 +1,6 @@
 #include "app/Commands.h"
 #include "gui/StationTrackEditorDialog.h"
+#include "logic/StationYardTemplates.h"
 #include "gui/StationTrackCanvasWidget.h"
 #include "app/LayoutFormatter.h"
 #include "core/Persistence.h"
@@ -2107,6 +2108,116 @@ static void testStationTrackEditor() {
     assert(net.getStation("A")->yard.layers.empty());
 }
 
+static void testDefaultYardTemplates() {
+    auto& settings = AppSettings::instance();
+    const auto original = settings.defaultYardTemplateIdsByLevel();
+    std::array<QString, 11> ids;
+    {
+        SettingsDialog dialog;
+        auto* table = dialog.findChild<QTableWidget*>("tblDefaultYardTemplates");
+        assert(table && table->rowCount() == 11 && table->columnCount() == 2);
+        auto* tabs = dialog.findChild<QTabWidget*>();
+        assert(tabs && tabs->indexOf(table->parentWidget()) >= 0);
+        tabs->setCurrentWidget(table->parentWidget());
+        dialog.show();
+        QApplication::processEvents();
+        auto* manage = dialog.findChild<QPushButton*>("btnSettingsManageCustomYardTemplates");
+        assert(manage && manage->isVisible() == isSupportEditionEnabled());
+        for (int level = 0; level <= 10; ++level) {
+            auto* combo = dialog.defaultYardTemplateCombo(level);
+            assert(combo && combo == table->cellWidget(level, 1));
+            assert((combo->findData("support_two_level_cross") > 0) == isSupportEditionEnabled());
+            ids[level] = level % 2 ? "free_single_3_turnback" : "free_single_2_passing";
+            const int index = combo->findData(ids[level]);
+            assert(index > 0);
+            combo->setCurrentIndex(index);
+        }
+        assert(QMetaObject::invokeMethod(&dialog, "onSaveClicked"));
+        assert(dialog.result() == QDialog::Accepted);
+    }
+    settings.setDefaultYardTemplateIdsByLevel({});
+    settings.load();
+    assert(settings.defaultYardTemplateIdsByLevel() == ids);
+    {
+        SettingsDialog dialog;
+        for (int level = 0; level <= 10; ++level)
+            assert(dialog.defaultYardTemplateCombo(level)->currentData().toString() == ids[level]);
+        assert(QMetaObject::invokeMethod(&dialog, "onResetAllDefaults"));
+        for (int level = 0; level <= 10; ++level)
+            assert(dialog.defaultYardTemplateCombo(level)->currentIndex() == 0);
+        dialog.reject();
+    }
+
+    QtSessionBridge bridge;
+    auto& doc = bridge.session().mutableDocumentUnchecked();
+    auto& net = doc.railwayNetwork;
+    assert(net.addStation({"H", "枢纽", "", 3, ""}).success);
+    {
+        StationTrackEditorDialog editor(&bridge, "H");
+        editor.show();
+        QApplication::processEvents();
+        auto* banner = editor.findChild<QWidget*>("bannerDefaultYardTemplate");
+        assert(banner && banner->isVisible());
+        auto* save = editor.findChild<QPushButton*>("btnSaveCustomYardTemplate");
+        auto* manage = editor.findChild<QPushButton*>("btnManageCustomYardTemplates");
+        assert(save && save->isVisible() == isSupportEditionEnabled());
+        assert(manage && manage->isVisible() == isSupportEditionEnabled());
+        auto* apply = banner->findChild<QPushButton*>("btnApplyDefaultYardTemplate");
+        assert(apply && apply->isVisible());
+        const auto blank = editor.draftStation().yard;
+        apply->click();
+        const auto applied = editor.draftStation().yard;
+        assert(banner->isHidden() && applied.tracks.size() == 3);
+        assert(editor.localUndo() && editor.draftStation().yard == blank);
+        assert(editor.localRedo() && editor.draftStation().yard == applied);
+        assert(net.getStation("H")->yard.tracks.empty());
+        assert(editor.commitChanges() && net.getStation("H")->yard == applied);
+    }
+    {
+        Station station{"S", "已有股道", "", 2, ""};
+        station.yard.layers = {{"base", "地面", 0, ""}};
+        station.yard.tracks = {{"old", "base", "1", "旧股道", 0, {}}};
+        assert(net.addStation(station).success);
+        auto& train = doc.trains["K1"];
+        train.id = train.trainNumber = "K1";
+        train.schedule = {"K1", {{"occ", "S", {}, {}, StopType::Stop, "旧文本", "old"}}};
+        StationTrackEditorDialog editor(&bridge, "S");
+        assert(!editor.findChild<QWidget*>("bannerDefaultYardTemplate"));
+        const auto* tpl = railweave::logic::findBuiltInFreeStationYardTemplate("free_single_2_passing");
+        assert(tpl && editor.applyTemplate(*tpl, true));
+        const auto applied = editor.draftStation().yard;
+        assert(applied.tracks.size() == 2 && !applied.findTrack("old"));
+        assert(train.schedule.records.front().trackId == "old");
+        assert(editor.commitChanges() && net.getStation("S")->yard == applied);
+        const auto& first = applied.tracks.front();
+        assert(train.schedule.records.front().trackId == first.id);
+        assert(train.schedule.records.front().platform == first.displayLabel());
+        assert(bridge.undo().success && net.getStation("S")->yard == station.yard);
+        assert(train.schedule.records.front().trackId == "old");
+        assert(train.schedule.records.front().platform == "旧文本");
+    }
+    {
+        SettingsDialog dialog;
+        auto* table = dialog.findChild<QTableWidget*>("tblDefaultYardTemplates");
+        assert(table);
+        QPushButton* clear = nullptr;
+        for (auto* button : table->parentWidget()->findChildren<QPushButton*>())
+            if (button->text() == QStringLiteral("全部清空")) clear = button;
+        assert(clear);
+        clear->click();
+        for (int level = 0; level <= 10; ++level)
+            assert(dialog.defaultYardTemplateCombo(level)->currentIndex() == 0);
+        assert(QMetaObject::invokeMethod(&dialog, "onSaveClicked"));
+        assert(dialog.result() == QDialog::Accepted);
+        settings.setDefaultYardTemplateIdsByLevel(ids);
+        settings.load();
+        for (int level = 0; level <= 10; ++level)
+            assert(settings.defaultYardTemplateIdForLevel(level).isEmpty());
+    }
+    settings.setDefaultYardTemplateIdsByLevel(original);
+    settings.save();
+}
+
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     QTemporaryDir settingsDir;
@@ -2115,6 +2226,7 @@ int main(int argc, char* argv[]) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
     testStationTrackGeometryAndThroats();
     testStationTrackEditor();
+    testDefaultYardTemplates();
     testQuickSectionMenusAndNets();
     testDemoProjectGuide();
     testParallelLineSelection();
@@ -2135,6 +2247,14 @@ int main(int argc, char* argv[]) {
 
     MainWindow win;
     win.show();
+    auto* initYards = win.findChild<QAction*>("actBatchInitBlankYards");
+    assert(initYards);
+    bool inManageMenu = false;
+    for (auto* action : win.menuBar()->actions()) {
+        if (action->menu() && action->text().startsWith(QStringLiteral("管理")))
+            inManageMenu = action->menu()->actions().contains(initYards);
+    }
+    assert(inManageMenu);
 
     auto* bridge = win.bridge();
     auto* scene = win.scene();

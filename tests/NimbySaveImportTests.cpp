@@ -721,7 +721,7 @@ void testRealNimbySaveFileIfPresent() {
     const auto parsed = NimbySaveStationImporter::parseSaveFile(RAILWEAVE_NIMBY_TEST_SAVE, hint);
     assert(parsed.success);
     assert(parsed.value.verifiedRegistry);
-    assert(parsed.value.saveRelease == "1.19.10");
+    assert(parsed.value.saveRelease == "1.19.10" || parsed.value.saveRelease == "1.20.5");
     assert(parsed.value.stations.size() == 1562);
     assert(parsed.value.signals.size() > 15000);
 
@@ -1328,8 +1328,13 @@ void testRealNimbySaveFileIfPresent() {
                   << " templates=" << ttPlan.plannedTemplateTrainCount
                   << " dispatched=" << ttPlan.plannedDispatchedTrainCount << "\n";
         assert(ttPlan.routableLineCount == 102);
-        assert(ttPlan.plannedTemplateTrainCount == 66);
-        assert(ttPlan.plannedDispatchedTrainCount == 960);
+        if (parsed.value.saveRelease == "1.20.5") {
+            assert(ttPlan.plannedTemplateTrainCount == 70);
+            assert(ttPlan.plannedDispatchedTrainCount == 990);
+        } else {
+            assert(ttPlan.plannedTemplateTrainCount == 66);
+            assert(ttPlan.plannedDispatchedTrainCount == 960);
+        }
         // 实档下行在香椎至福岡间有两个经由点，应从大井进站才能合法转往天神。
         bool checkedGenkai = false;
         for (const auto& item : ttPlan.items) {
@@ -3569,7 +3574,7 @@ void testM2ZstdCodecRoundTripHeaderAndFingerprint() {
     assert(decompressZstdFrame(emptyComp.data(), emptyComp.size(), emptyDecomp, err));
     assert(emptyDecomp.empty());
 
-    // 2. isVerified11910Header 正负例
+    // 2. 写回版本白名单仅接受两种完整的 12 字节文件头
     const std::vector<uint8_t> validHeader = {
         0x4E, 0x4D, 0x42, 0x59, 0x02, 0x00, 0x01, 0x00, 0x13, 0x00, 0x0A, 0x00, 0x01, 0x02};
     assert(isVerified11910Header(validHeader));
@@ -3581,6 +3586,38 @@ void testM2ZstdCodecRoundTripHeaderAndFingerprint() {
     std::vector<uint8_t> badMagicHeader = validHeader;
     badMagicHeader[0] = 0x00;
     assert(!isVerified11910Header(badMagicHeader));
+
+    const std::vector<uint8_t> header1205 = {
+        0x4E, 0x4D, 0x42, 0x59, 0x02, 0x00, 0x01, 0x00, 0x14, 0x00, 0x05, 0x00};
+    assert(!isVerified1205Header(validHeader));
+    assert(!isVerified11910Header(header1205));
+    assert(isVerified1205Header(header1205));
+    std::string release;
+    assert(isVerifiedSupportedSaveHeader(validHeader, &release));
+    assert(release == "1.19.10");
+    assert(isVerifiedSupportedSaveHeader(header1205, &release));
+    assert(release == "1.20.5");
+
+    const auto checkRejected = [](const std::vector<uint8_t>& header) {
+        assert(!isVerified11910Header(header));
+        assert(!isVerified1205Header(header));
+        assert(!isVerifiedSupportedSaveHeader(header));
+    };
+    checkRejected(badVersionHeader);
+    checkRejected(shortHeader);
+    checkRejected(badMagicHeader);
+    for (uint8_t patch : {0x00, 0x04, 0x06}) {
+        auto unverified = header1205;
+        unverified[10] = patch;
+        checkRejected(unverified);
+    }
+    auto header1210 = header1205;
+    header1210[8] = 0x15;
+    header1210[10] = 0x00;
+    checkRejected(header1210);
+    auto badContainer = header1205;
+    badContainer[4] = 0x03;
+    checkRejected(badContainer);
 
     // 3. computeSaveFileFingerprint（临时模拟存档文件 + 真实存档文件若存在）
     std::vector<uint8_t> fakeSaveBytes = validHeader;
@@ -4704,6 +4741,7 @@ void testShikokuCrossover() {
 #endif
     const auto parsed = NimbySaveStationImporter::parseSaveFile(path.u8string(), hint);
     assert(parsed.success);
+    assert(parsed.value.saveRelease == "1.19.10" || parsed.value.saveRelease == "1.20.5");
     assert(parsed.value.signals.size() > 8000);
     for (auto kind : {NimbySignalKind::BlockSignal, NimbySignalKind::PathSignal,
                       NimbySignalKind::BlockBalise}) {

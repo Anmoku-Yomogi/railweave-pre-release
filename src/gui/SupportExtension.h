@@ -4,6 +4,7 @@
 #include "core/Data.h"
 #include "import/NimbySaveStationImporter.h"
 #include "logic/ConflictChecker.h"
+#include "logic/StationYardTemplates.h"
 
 #include <QObject>
 #include <QPointF>
@@ -79,6 +80,10 @@ class SupportExtension {
 public:
     virtual ~SupportExtension() = default;
 
+    virtual std::vector<logic::StationYardTemplate> extraStationYardTemplates() const { return {}; }
+    virtual bool openSaveCustomYardTemplateDialog(const core::Station&, QWidget*) { return false; }
+    virtual bool openManageCustomYardTemplatesDialog(QWidget*) { return false; }
+
     virtual import::NimbyStationImportOptions::StationTagEvaluator
     createCustomStationTagEvaluator() const { return {}; }
     virtual QWidget* createCustomTagRulesSettingsSection(
@@ -148,5 +153,21 @@ SupportExtension* activeSupportExtension();
 void registerSupportExtension(SupportExtension* extension);
 bool isSupportEditionEnabled();
 bool isTemplateTrainManualUiEnabled();
+
+inline std::vector<logic::StationYardTemplate> availableStationYardTemplates() {
+    auto templates = logic::builtInFreeStationYardTemplates();
+    auto* extension = activeSupportExtension();
+    if (isSupportEditionEnabled() && extension) {
+        for (auto& tpl : extension->extraStationYardTemplates())
+            templates.push_back(std::move(tpl));
+    }
+    return templates;
+}
+
+inline QString yardTemplateLabel(const logic::StationYardTemplate& tpl) {
+    const auto name = QString::fromStdString(tpl.name);
+    if (!tpl.isSupportOnly) return name;
+    return (tpl.isBuiltIn ? QStringLiteral("[Support] ") : QStringLiteral("[自定义] ")) + name;
+}
 
 }  // namespace railweave::gui

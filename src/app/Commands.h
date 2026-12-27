@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Data.h"
+#include "logic/StationYardTemplates.h"
 
 #include <functional>
 #include <memory>
@@ -87,6 +88,18 @@ struct StationTrackUsageRef {
 std::vector<StationTrackUsageRef> collectStationTrackUsages(
     const core::ProjectDocument& doc, const core::StationID& stationId,
     const core::StationTrackID& trackId);
+
+struct BatchApplyYardTemplatesSummary {
+    int updatedStationCount = 0;
+    int skippedExistingYardCount = 0;
+    int skippedUnconfiguredLevelCount = 0;
+};
+
+std::unique_ptr<MacroCommand> buildBatchApplyStationYardTemplatesCommand(
+    const core::ProjectDocument& doc,
+    const core::LayoutID& layoutId,
+    const std::unordered_map<int, const logic::StationYardTemplate*>& templateByLevel,
+    BatchApplyYardTemplatesSummary* outSummary = nullptr, bool applyPlatformAppearances = false);
 
 using TrackReassignments = std::unordered_map<core::StationTrackID, std::optional<core::StationTrackID>>;
 

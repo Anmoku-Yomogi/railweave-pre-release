@@ -3,6 +3,9 @@
 #include "gui/StationTrackCanvasWidget.h"
 #include "gui/SupportExtension.h"
 
+#include "gui/AppSettings.h"
+#include <QHeaderView>
+#include <QTableWidget>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -250,7 +253,8 @@ bool StationTrackEditorDialog::removeTrack(StationTrackID id, std::optional<Stat
     auto before = snapshot();
     // 如果改派目标也被删掉，原车次直接指向最终目标。
     for (auto& pair : deletedTrackReassignments_) if (pair.second == id) pair.second = target;
-    deletedTrackReassignments_[id] = target;
+    const auto* original = bridge_->document().railwayNetwork.getStation(draftStation_.id);
+    if (original && original->yard.findTrack(id)) deletedTrackReassignments_[id] = target;
     eraseWhere(yard.links, [&](const auto& l) { return l.trackId == id; });
     eraseWhere(yard.tracks, [&](const auto& t) { return t.id == id; });
     if (isSupportEditionEnabled()) {
@@ -400,6 +404,159 @@ bool StationTrackEditorDialog::applyStraightPreset() {
     return finish(std::move(before));
 }
 
+void StationTrackEditorDialog::refreshDefaultTemplate() {
+    defaultTemplate_.reset();
+    const auto id = AppSettings::instance().defaultYardTemplateIdForLevel(draftStation_.level);
+    if (!id.isEmpty() && draftStation_.yard.tracks.empty() && draftStation_.isPassengerStation()) {
+        for (auto& tpl : availableStationYardTemplates()) {
+            if (tpl.id == id.toStdString() && logic::isTemplateApplicableToStation(tpl, draftStation_.kind)) {
+                defaultTemplate_ = std::move(tpl);
+                break;
+            }
+        }
+    }
+    if (!defaultTemplate_ && defaultTemplateBanner_) defaultTemplateBanner_->hide();
+    if (defaultTemplate_ && defaultTemplateLabel_)
+        defaultTemplateLabel_->setText(tr("当前 %1 级车站已配置默认模板「%2」")
+            .arg(draftStation_.level).arg(yardTemplateLabel(*defaultTemplate_)));
+}
+
+void StationTrackEditorDialog::openApplyTemplateDialog() {
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("套用站场模板"));
+    dialog.resize(880, 420);
+    auto* root = new QVBoxLayout(&dialog);
+    auto* body = new QHBoxLayout;
+    root->addLayout(body, 1);
+    auto* list = new QListWidget;
+    body->addWidget(list, 2);
+    auto* preview = new QVBoxLayout;
+    body->addLayout(preview, 3);
+    auto* heading = new QLabel;
+    auto* description = new QLabel;
+    heading->setTextFormat(Qt::PlainText);
+    heading->setWordWrap(true);
+    description->setTextFormat(Qt::PlainText);
+    description->setWordWrap(true);
+    preview->addWidget(heading);
+    preview->addWidget(description);
+    auto* table = new QTableWidget(0, 6);
+    table->setHorizontalHeaderLabels({tr("层次"), tr("编号"), tr("名称"), tr("方向"), tr("形态"), tr("能力")});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->verticalHeader()->hide();
+    table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setStretchLastSection(true);
+    preview->addWidget(table, 1);
+    const auto available = availableStationYardTemplates();
+    std::vector<const logic::StationYardTemplate*> templates;
+    for (const auto& tpl : available) {
+        if (!logic::isTemplateApplicableToStation(tpl, draftStation_.kind)) continue;
+        templates.push_back(&tpl);
+        list->addItem(QString::fromStdString(tpl.category) + " · " + yardTemplateLabel(tpl));
+    }
+    if (templates.empty()) return;
+    connect(list, &QListWidget::currentRowChanged, &dialog, [=](int index) {
+        if (index < 0) return;
+        const auto& tpl = *templates[index];
+        heading->setText(tr("%1  ·  %2  ·  %3 层").arg(QString::fromStdString(tpl.name),
+            QString::fromStdString(tpl.category)).arg(tpl.layers.size()));
+        auto details = QString::fromStdString(tpl.description);
+        if (isSupportEditionEnabled() && !tpl.platformAppearances.empty())
+            details += tr("\n含 %1 组预设站台外观").arg(tpl.platformAppearances.size());
+        description->setText(details);
+        table->setRowCount(0);
+        for (const auto& layer : tpl.layers) {
+            for (const auto& track : layer.tracks) {
+                QStringList tags;
+                if (track.capabilities.canStopPassenger) tags << tr("办客");
+                if (track.capabilities.canPassThrough) tags << tr("通过");
+                if (track.capabilities.canTurnback) tags << tr("折返");
+                if (track.capabilities.canStoreTrain) tags << tr("存车");
+                const QStringList cells{QString::fromStdString(layer.name), QString::fromStdString(track.code),
+                    QString::fromStdString(track.name),
+                    track.direction == StationTrackDirection::Bidirectional ? tr("双向") :
+                    track.direction == StationTrackDirection::LeftToRight ? tr("左 → 右") : tr("右 → 左"),
+                    track.endKind == StationTrackEndKind::Through ? tr("贯通") : tr("尽头"), tags.join(" · ")};
+                const int row = table->rowCount();
+                table->insertRow(row);
+                for (int col = 0; col < cells.size(); ++col)
+                    table->setItem(row, col, new QTableWidgetItem(cells[col]));
+            }
+        }
+    });
+    list->setCurrentRow(0);
+    auto* buttons = new QDialogButtonBox;
+    buttons->addButton(tr("套用模板"), QDialogButtonBox::AcceptRole);
+    buttons->addButton(tr("取消"), QDialogButtonBox::RejectRole);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    root->addWidget(buttons);
+    if (dialog.exec() == QDialog::Accepted && list->currentRow() >= 0)
+        applyTemplate(*templates[list->currentRow()]);
+}
+
+bool StationTrackEditorDialog::applyTemplate(const logic::StationYardTemplate& tpl, bool skipConfirm) {
+    if (!bridge_ || tpl.layers.empty() || (tpl.isSupportOnly && !isSupportEditionEnabled()) ||
+        !logic::isTemplateApplicableToStation(tpl, draftStation_.kind))
+        return false;
+    const auto& doc = bridge_->document();
+    const auto* original = doc.railwayNetwork.getStation(draftStation_.id);
+    if (!original) return false;
+    auto result = logic::applyStationYardTemplate(doc, bridge_->activeLayoutId(), draftStation_, tpl,
+                                                  &draftStation_.yard.attachments);
+    // 只保存工程原始 ID 到最终草稿 ID 的映射。已清空的绑定不因编号重现而复活。
+    app::TrackReassignments merged;
+    for (const auto& track : original->yard.tracks) {
+        auto prev = deletedTrackReassignments_.find(track.id);
+        const auto current = prev == deletedTrackReassignments_.end()
+            ? std::optional<StationTrackID>(track.id) : prev->second;
+        merged[track.id] = current ? result.reassignments.at(*current) : std::nullopt;
+    }
+    if (!skipConfirm && !draftStation_.yard.tracks.empty()) {
+        auto message = tr("将用「%1」替换当前站场及咽喉连线。").arg(QString::fromStdString(tpl.name));
+        if (isSupportEditionEnabled() && !result.platformAppearances.empty())
+            message += tr("\n当前站台外观将替换为 %1 组预设外观。").arg(result.platformAppearances.size());
+        int affected = 0, cleared = 0;
+        for (const auto& entry : doc.trains) {
+            bool hit = false;
+            for (const auto& rec : entry.second.schedule.records) {
+                if (rec.stationId != draftStation_.id || !rec.trackId || !merged.count(*rec.trackId)) continue;
+                hit = true;
+                if (!merged.at(*rec.trackId)) ++cleared;
+            }
+            if (hit) ++affected;
+        }
+        if (affected)
+            message += tr("\n将按编号自动承接 %1 条股道，清空 %2 条无法匹配的股道绑定（涉及 %3 趟车）。")
+                .arg(result.matchedTrackCount).arg(cleared).arg(affected);
+        if (QMessageBox::question(this, tr("替换站场"), message, QMessageBox::Yes | QMessageBox::No,
+                                  QMessageBox::No) != QMessageBox::Yes) return false;
+    }
+    auto before = snapshot();
+    deletedTrackReassignments_ = std::move(merged);
+    if (isSupportEditionEnabled() && !result.platformAppearances.empty()) {
+        draftStation_.platformAppearances = std::move(result.platformAppearances);
+    } else if (isSupportEditionEnabled()) {
+        eraseWhere(draftStation_.platformAppearances, [&](auto& platform) {
+            auto& ids = platform.trackIds;
+            eraseWhere(ids, [&](auto& id) {
+                const auto it = result.reassignments.find(id);
+                if (it == result.reassignments.end() || !it->second) return true;
+                id = *it->second;
+                return false;
+            });
+            if (ids.empty()) return true;
+            platform.layerId = result.yard.findTrack(ids.front())->layerId;
+            return false;
+        });
+    }
+    draftStation_.yard = std::move(result.yard);
+    layer_ = draftStation_.yard.layers.front().id;
+    track_.clear();
+    if (defaultTemplateBanner_) defaultTemplateBanner_->hide();
+    return finish(std::move(before));
+}
+
 bool StationTrackEditorDialog::applyStandardDoubleTrack4Preset() {
     if (!tracks().empty()) return false;
     auto before = snapshot();
@@ -502,9 +659,22 @@ void StationTrackEditorDialog::buildUi() {
         ->setObjectName("btnFlipLayer");
     auto* presets = new QHBoxLayout;
     root->insertLayout(1, presets);
-    standard_ = button(presets, draftStation_.isDepot() ? tr("列车所 4 股道（存车 + 折返）")
-                                                     : tr("标准双线 4 股道（2 正线 + 2 到发）"),
-                       &StationTrackEditorDialog::applyStandardDoubleTrack4Preset);
+    standard_ = button(presets, tr("套用模板…"), &StationTrackEditorDialog::openApplyTemplateDialog);
+    standard_->setObjectName("btnApplyYardTemplate");
+    saveTemplateBtn_ = button(presets, tr("存为自定义模板…"), [this] {
+        if (auto* extension = activeSupportExtension())
+            extension->openSaveCustomYardTemplateDialog(draftStation_, this);
+    });
+    saveTemplateBtn_->setObjectName("btnSaveCustomYardTemplate");
+    saveTemplateBtn_->setVisible(isSupportEditionEnabled());
+    manageTemplatesBtn_ = button(presets, tr("管理自定义模板…"), [this] {
+        if (auto* extension = activeSupportExtension()) {
+            extension->openManageCustomYardTemplatesDialog(this);
+            refreshDefaultTemplate();
+        }
+    });
+    manageTemplatesBtn_->setObjectName("btnManageCustomYardTemplates");
+    manageTemplatesBtn_->setVisible(isSupportEditionEnabled());
     button(presets, tr("当前层全连通"), &StationTrackEditorDialog::applyConnectAllInLayerPreset);
     button(presets, tr("按序直连"), &StationTrackEditorDialog::applyStraightPreset);
     button(presets, tr("清空本层连线"), &StationTrackEditorDialog::clearLayerLinks);
@@ -526,6 +696,24 @@ void StationTrackEditorDialog::buildUi() {
         style->setText(dark ? tr("切至暗色信号盘") : tr("切至浅色图纸"));
     });
     left->addWidget(new QLabel(tr("点击或拖动同侧外线与股道端切换连线 · 右键外线分配 · 滚轮缩放 · 中键或空白拖动平移")));
+    refreshDefaultTemplate();
+    if (defaultTemplate_) {
+        defaultTemplateBanner_ = new QWidget(this);
+        defaultTemplateBanner_->setObjectName("bannerDefaultYardTemplate");
+        auto* row = new QHBoxLayout(defaultTemplateBanner_);
+        row->setContentsMargins(6, 2, 6, 2);
+        defaultTemplateLabel_ = new QLabel(tr("当前 %1 级车站已配置默认模板「%2」")
+            .arg(draftStation_.level).arg(yardTemplateLabel(*defaultTemplate_)));
+        defaultTemplateLabel_->setTextFormat(Qt::PlainText);
+        defaultTemplateLabel_->setWordWrap(true);
+        row->addWidget(defaultTemplateLabel_, 1);
+        applyDefaultTemplateBtn_ = button(row, tr("一键套用"), [this] {
+            if (defaultTemplate_) applyTemplate(*defaultTemplate_, true);
+        });
+        applyDefaultTemplateBtn_->setObjectName("btnApplyDefaultYardTemplate");
+        button(row, tr("忽略"), [this] { defaultTemplateBanner_->hide(); });
+        left->addWidget(defaultTemplateBanner_);
+    }
     left->addWidget(canvas_, 1);
     auto* tabs = new QTabWidget;
     tabs->setObjectName("yardSideTabs");
@@ -721,7 +909,7 @@ void StationTrackEditorDialog::refresh() {
     to_->clear();
     trackList_->clear();
     const auto rows = tracks();
-    standard_->setEnabled(rows.empty());
+    if (defaultTemplateBanner_ && !yard.tracks.empty()) defaultTemplateBanner_->hide();
     int current = 0;
     for (auto* t : rows) {
         const auto id = QString::fromStdString(t->id);

@@ -1,4 +1,6 @@
 #include "core/Data.h"
+#include "core/Validation.h"
+#include "support/logic/SupportStationYardTemplates.h"
 #include "support/logic/AssistScheduler.h"
 #include "logic/ConflictChecker.h"
 #include "support/logic/MeetingAnalyzer.h"
@@ -800,9 +802,126 @@ void testDepotExcludedFromMeetingAndAssistHold() {
     }
 }
 
+void testSupportYardTemplates() {
+    using railweave::validation::ProjectValidator;
+    using Role = StationYardTemplateWiringRole;
+    const auto& templates = builtInSupportStationYardTemplates();
+    assert(templates.size() == 5);
+    std::unordered_set<std::string> ids;
+    for (const auto& tpl : templates) {
+        assert(tpl.isBuiltIn && tpl.isSupportOnly && ids.insert(tpl.id).second);
+        const bool depot = tpl.id == "support_depot_10_dual";
+        const bool terminal = tpl.id == "support_terminal_6_hub";
+        const bool cross = tpl.id == "support_two_level_cross";
+        const bool express = tpl.id == "support_quad_6_express";
+        assert(depot || terminal || cross || express || tpl.id == "support_double_6_hub");
+        ProjectDocument doc;
+        auto& net = doc.railwayNetwork;
+        auto hub = makeStation("H", "枢纽", 5);
+        if (depot) hub.kind = StationKind::Depot;
+        assert(net.addStation(hub).success);
+        assert(net.addStation(makeStation("A", "甲", 1)).success);
+        assert(net.addSection(makeSection("AH", RailwayNetwork::kDefaultNetId, "A", "H",
+                                          SectionDirection::Bidirectional)).success);
+        if (!terminal && !depot) {
+            assert(net.addStation(makeStation("B", "乙", 1)).success);
+            assert(net.addSection(makeSection("HB", RailwayNetwork::kDefaultNetId, "H", "B",
+                                              SectionDirection::Bidirectional)).success);
+        }
+        const auto result = applyStationYardTemplate(doc, {}, hub, tpl);
+        hub.yard = result.yard;
+        hub.platformAppearances = result.platformAppearances;
+        assert(hub.yard.layers.size() == (depot || cross ? 2u : 1u));
+        assert(hub.yard.tracks.size() == (depot ? 10u : cross ? 4u : 6u));
+        assert(!hub.yard.links.empty());
+        assert(hub.platformAppearances.size() == (depot ? 0u : terminal ? 3u : 2u));
+        if (depot) {
+            assert(hub.yard.tracks.back().code == "P1" && hub.yard.tracks.back().capabilities.canPassThrough);
+            assert(tpl.layers[0].tracks[5].wiringRole == Role::DeadEndStorage);
+            assert(tpl.layers[1].tracks[0].wiringRole == Role::BidirectionalThrough);
+        } else if (terminal) {
+            for (const auto& track : hub.yard.tracks)
+                assert(track.endKind == StationTrackEndKind::DeadEndRight && track.capabilities.canStoreTrain);
+        } else if (!cross) {
+            const auto& tracks = tpl.layers.front().tracks;
+            assert(tracks[1].wiringRole == (express ? Role::MainForward : Role::LoopForward));
+            assert(tracks[1].capabilities.canPassThrough == express);
+            assert(tracks[2].wiringRole == Role::BypassForward && tracks[3].wiringRole == Role::BypassBackward);
+        }
+        for (const auto& group : hub.platformAppearances) {
+            assert(hub.yard.findLayer(group.layerId) && group.trackIds.size() == 2);
+            assert(group.kind == (terminal ? StationPlatformKind::Bay : StationPlatformKind::Island));
+            for (const auto& id : group.trackIds) {
+                const auto* track = hub.yard.findTrack(id);
+                assert(track && track->layerId == group.layerId && track->capabilities.canStopPassenger);
+            }
+        }
+        assert(net.updateStation(hub).success);
+        assert(!ProjectValidator::hasBlockingErrors(ProjectValidator::validateAll(doc, false)));
+    }
+}
+
+void testCustomYardTemplateRoundTrip() {
+    using Target = StationYardTemplateTargetKind;
+    using Role = StationYardTemplateWiringRole;
+    using End = StationTrackEndKind;
+    using Dir = StationTrackDirection;
+    auto station = makeStation("S", "来源", 3);
+    station.yard.layers = {{"up", "高架", 3, ""}, {"g", "地面", 0, ""}};
+    station.yard.tracks = {
+        {"b", "up", "2", "通过", 3, {false, true, false, false}, Dir::RightToLeft, End::Through},
+        {"a", "up", "1", "正线", 1, {true, true, true, false}, Dir::LeftToRight, End::Through},
+        {"c", "g", "1", "尽头", 0, {true, false, true, true}, Dir::Bidirectional, End::DeadEndLeft}};
+    station.platformAppearances = {{"i", "高架侧站台", "up", StationPlatformKind::Side, {"a"}, 1},
+                                   {"p", "港湾", "g", StationPlatformKind::Bay, {"c"}, 0}};
+    auto tpl = extractStationYardTemplateFromStation(station, "u", "多层", "换乘", "备注\n说明", Target::Both);
+    assert(!tpl.isBuiltIn && tpl.isSupportOnly && tpl.layers.size() == 2);
+    assert(tpl.layers[0].tracks[0].wiringRole == Role::DeadEndTerminal);
+    assert(tpl.layers[1].tracks[0].wiringRole == Role::MainForward);
+    assert(tpl.layers[1].tracks[1].wiringRole == Role::BypassBackward);
+    assert(tpl.platformAppearances[1].layerId == "1" && tpl.platformAppearances[1].trackIds[0] == "L1:0");
+    const auto json = serializeCustomYardTemplatesJson({tpl});
+    const auto read = parseCustomYardTemplatesJson(json);
+    assert(read.success && read.value.size() == 1 && serializeCustomYardTemplatesJson(read.value) == json);
+    const auto& loaded = read.value.front();
+    assert(!loaded.isBuiltIn && loaded.isSupportOnly && loaded.targetKind == Target::Both);
+    const auto result = applyStationYardTemplate({}, {}, makeStation("T", "目标", 1), loaded);
+    assert(result.yard.layers.size() == 2 && result.yard.tracks.size() == 3);
+    assert(result.yard.layers[0].name == "地面" && result.yard.layers[1].name == "高架");
+    for (const auto& track : result.yard.tracks) {
+        const auto* old = station.yard.findTrack(track.name == "尽头" ? "c" : track.name == "正线" ? "a" : "b");
+        assert(old && track.code == old->code && track.name == old->name && track.direction == old->direction);
+        assert(track.capabilities == old->capabilities && track.endKind == old->endKind);
+    }
+    assert(result.platformAppearances.size() == 2);
+    assert(result.platformAppearances[0].trackIds.front() == result.yard.tracks[0].id);
+    assert(result.platformAppearances[1].trackIds.front() == result.yard.tracks[1].id);
+    tpl.platformAppearances[0].layerId = "地面";
+    tpl.platformAppearances[1].layerId = "tpl_layer_1";
+    tpl.platformAppearances[1].trackIds = {"1", "L1:0", "L0:0", "无效"};
+    tpl.platformAppearances.push_back({"bad", "", "1", StationPlatformKind::Side, {"L1:99"}, 2});
+    const auto mixed = applyStationYardTemplate({}, {}, station, tpl);
+    assert(mixed.platformAppearances == result.platformAppearances);
+    tpl.id.clear();
+    const auto missing = serializeCustomYardTemplatesJson({tpl, tpl});
+    const auto generated = parseCustomYardTemplatesJson(missing);
+    assert(generated.success && generated.value.size() == 2 && !generated.value[0].id.empty());
+    assert(generated.value[0].id != generated.value[1].id);
+    assert(generated.value[1].id == parseCustomYardTemplatesJson(missing).value[1].id);
+    for (const auto* invalid : {"{", "{}", R"({"version":2,"templates":[]})",
+             R"({"version":1,"templates":[{"name":"不完整"}]})", R"({"version":1,"templates":false})"}) {
+        const auto error = parseCustomYardTemplatesJson(invalid);
+        assert(!error.success && !error.errorCode.empty() && !error.errorMessage.empty() && error.value.empty());
+    }
+    tpl.layers[0].tracks[0].direction = Dir(9);
+    assert(!parseCustomYardTemplatesJson(serializeCustomYardTemplatesJson({tpl})).success);
+}
+
 }  // namespace
 
 int main() {
+    testSupportYardTemplates();
+    testCustomYardTemplateRoundTrip();
     testDepotExcludedFromMeetingAndAssistHold();
     testRunTimeCalibrator();
     testConflictCheckerAllFourAndIncremental();

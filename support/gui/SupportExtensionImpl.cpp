@@ -1,5 +1,7 @@
 #include "support/gui/SupportExtensionImpl.h"
 #include "support/gui/CustomTagMappingDialog.h"
+#include "support/gui/CustomYardTemplateDialog.h"
+#include "support/logic/SupportStationYardTemplates.h"
 #include "support/gui/StationPlatformAppearanceDialog.h"
 
 #include "app/Commands.h"
@@ -25,6 +27,22 @@
 #include <QMessageBox>
 
 namespace railweave::gui {
+
+std::vector<logic::StationYardTemplate> SupportExtensionImpl::extraStationYardTemplates() const {
+    auto templates = logic::builtInSupportStationYardTemplates();
+    for (auto& tpl : loadCustomStationYardTemplates()) templates.push_back(std::move(tpl));
+    return templates;
+}
+
+bool SupportExtensionImpl::openSaveCustomYardTemplateDialog(const core::Station& station, QWidget* parent) {
+    SaveCustomYardTemplateDialog dialog(station, parent);
+    return dialog.exec() == QDialog::Accepted;
+}
+
+bool SupportExtensionImpl::openManageCustomYardTemplatesDialog(QWidget* parent) {
+    ManageCustomYardTemplatesDialog dialog(parent);
+    return dialog.exec() == QDialog::Accepted;
+}
 
 import::NimbyStationImportOptions::StationTagEvaluator
 SupportExtensionImpl::createCustomStationTagEvaluator() const {

@@ -29,6 +29,13 @@ std::size_t findZstdFrameOffset(const std::vector<uint8_t>& fileBytes);
 /// 精确校验前 12 字节是否为已验证的 NIMBY Rails 1.19.10 文件头（4e 4d 42 59 02 00 01 00 13 00 0a 00）。
 bool isVerified11910Header(const std::vector<uint8_t>& fileBytes);
 
+/// 精确校验前 12 字节是否为已验证的 NIMBY Rails 1.20.5 文件头（4e 4d 42 59 02 00 01 00 14 00 05 00）。
+bool isVerified1205Header(const std::vector<uint8_t>& fileBytes);
+
+/// 精确校验前 12 字节是否命中写回白名单（1.19.10 或 1.20.5），命中时可输出规范版本号。
+bool isVerifiedSupportedSaveHeader(const std::vector<uint8_t>& fileBytes,
+                                   std::string* outRelease = nullptr);
+
 /// 计算 .nimbyrails5 存档文件的轻量稳定指纹（文件大小 + 最后修改时间戳 + 文件头与 Zstd 帧头 FNV-1a 64-bit 摘要）。
 bool computeSaveFileFingerprint(const std::string& utf8Path,
                                 std::string& outFingerprint,

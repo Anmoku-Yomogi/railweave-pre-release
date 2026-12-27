@@ -72,7 +72,7 @@ void NimbySaveExportDialog::buildUi() {
     sourceRow->setSpacing(8);
     auto* lblSource = new QLabel(QStringLiteral("源存档 (.nimbyrails5)："), this);
     sourcePathEdit_ = new QLineEdit(this);
-    sourcePathEdit_->setPlaceholderText(QStringLiteral("请选择已绑定的 NIMBY Rails 1.19.10 源存档..."));
+    sourcePathEdit_->setPlaceholderText(QStringLiteral("请选择已绑定的 NIMBY Rails 1.19.10 / 1.20.5 源存档..."));
     btnBrowseSource_ = new QPushButton(QStringLiteral("浏览源存档..."), this);
     connect(btnBrowseSource_, &QPushButton::clicked, this, &NimbySaveExportDialog::onBrowseSourceSave);
     connect(sourcePathEdit_, &QLineEdit::textChanged, this,

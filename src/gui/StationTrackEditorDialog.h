@@ -32,6 +32,11 @@ public:
     bool batchConnectRange(const std::vector<core::SectionID>& sections, core::StationThroatSide side,
                            std::size_t startTrackIdx, std::size_t endTrackIdx, bool connected);
     bool applyStandardDoubleTrack4Preset();
+    bool applyTemplate(const logic::StationYardTemplate& tpl, bool skipConfirm = false);
+    QWidget* defaultTemplateBanner() const { return defaultTemplateBanner_; }
+    QPushButton* applyDefaultTemplateButton() const { return applyDefaultTemplateBtn_; }
+    QPushButton* saveCustomTemplateButton() const { return saveTemplateBtn_; }
+    QPushButton* manageCustomTemplatesButton() const { return manageTemplatesBtn_; }
     bool applyConnectAllInLayerPreset();
     bool applyStraightPreset();
     bool clearLayerLinks();
@@ -58,6 +63,14 @@ private:
     bool finish(Snapshot before);
     bool restore(std::vector<Snapshot>& source, std::vector<Snapshot>& destination);
     void buildUi();
+    void openApplyTemplateDialog();
+    QWidget* defaultTemplateBanner_ = nullptr;
+    QPushButton* applyDefaultTemplateBtn_ = nullptr;
+    QPushButton* saveTemplateBtn_ = nullptr;
+    QPushButton* manageTemplatesBtn_ = nullptr;
+    void refreshDefaultTemplate();
+    QLabel* defaultTemplateLabel_ = nullptr;
+    std::optional<logic::StationYardTemplate> defaultTemplate_;
     void refresh();
     void refreshProperties();
     void editTrack();

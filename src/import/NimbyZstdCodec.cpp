@@ -32,6 +32,8 @@ namespace fs = std::filesystem;
 constexpr std::array<uint8_t, 4> kZstdMagic = {0x28, 0xB5, 0x2F, 0xFD};
 constexpr std::array<uint8_t, 12> kVerified11910Header = {
     0x4E, 0x4D, 0x42, 0x59, 0x02, 0x00, 0x01, 0x00, 0x13, 0x00, 0x0A, 0x00};
+constexpr std::array<uint8_t, 12> kVerified1205Header = {
+    0x4E, 0x4D, 0x42, 0x59, 0x02, 0x00, 0x01, 0x00, 0x14, 0x00, 0x05, 0x00};
 
 using binary::pathFromUtf8;
 
@@ -378,6 +380,27 @@ bool isVerified11910Header(const std::vector<uint8_t>& fileBytes) {
         return false;
     }
     return std::equal(kVerified11910Header.begin(), kVerified11910Header.end(), fileBytes.begin());
+}
+
+bool isVerified1205Header(const std::vector<uint8_t>& fileBytes) {
+    return fileBytes.size() >= kVerified1205Header.size() &&
+           std::equal(kVerified1205Header.begin(), kVerified1205Header.end(), fileBytes.begin());
+}
+
+bool isVerifiedSupportedSaveHeader(const std::vector<uint8_t>& fileBytes,
+                                   std::string* outRelease) {
+    const char* release = nullptr;
+    if (isVerified11910Header(fileBytes)) {
+        release = "1.19.10";
+    } else if (isVerified1205Header(fileBytes)) {
+        release = "1.20.5";
+    } else {
+        return false;
+    }
+    if (outRelease) {
+        *outRelease = release;
+    }
+    return true;
 }
 
 bool computeSaveFileFingerprint(const std::string& utf8Path,

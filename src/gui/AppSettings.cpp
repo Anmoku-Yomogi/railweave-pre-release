@@ -254,8 +254,18 @@ void AppSettings::setWorkbenchLayout(const WorkbenchLayout& layout) {
     qs.setValue(QStringLiteral("workbench/bottomPage"), layout.bottomPage);
 }
 
+QString AppSettings::defaultYardTemplateIdForLevel(int level) const {
+    return level >= 0 && level <= 10 ? defaultYardTemplateIdsByLevel_[level] : QString{};
+}
+
+void AppSettings::setDefaultYardTemplateIdForLevel(int level, const QString& templateId) {
+    if (level >= 0 && level <= 10) defaultYardTemplateIdsByLevel_[level] = templateId;
+}
+
 void AppSettings::load() {
     QSettings qs = makeAppQSettings();
+    for (int level = 0; level <= 10; ++level)
+        setDefaultYardTemplateIdForLevel(level, qs.value(QStringLiteral("stationYard/defaultTemplateLevel_%1").arg(level)).toString());
     workbench_.editorWidth = std::max(0, qs.value(QStringLiteral("workbench/editorWidth"), 0).toInt());
     int editorPage = qs.value(QStringLiteral("workbench/editorPage"), 0).toInt();
     const int layoutVersion = qs.value(QStringLiteral("workbench/layoutVersion"), 0).toInt();
@@ -424,6 +434,8 @@ void AppSettings::setLinePreferences(const LinePreferences& prefs) {
 void AppSettings::save() {
     setWorkbenchLayout(workbench_);
     QSettings qs = makeAppQSettings();
+    for (int level = 0; level <= 10; ++level)
+        qs.setValue(QStringLiteral("stationYard/defaultTemplateLevel_%1").arg(level), defaultYardTemplateIdForLevel(level));
     saveLinePreferences(qs, line_);
     qs.setValue("conflict/level", conflictLevel_);
     qs.setValue("conflict/safetyHeadwaySeconds", safetyHeadway_);
@@ -469,6 +481,7 @@ void AppSettings::save() {
 }
 
 void AppSettings::resetToDefaults() {
+    defaultYardTemplateIdsByLevel_ = {};
     line_ = {};
     workbench_ = {};
     defaultDwellSeconds_ = 60;

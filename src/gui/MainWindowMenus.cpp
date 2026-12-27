@@ -390,6 +390,40 @@ void MainWindow::setupActionsMenusAndBars() {
                                                    choices.keys(), 0, false, &ok);
         if (ok) openSignalBoxEditor(choices.value(choice));
     });
+    auto* initYards = manageMenu->addAction(tr("按等级批量初始化空白站场…"), this, [this] {
+        const auto title = tr("按等级批量初始化空白站场");
+        const auto& ids = AppSettings::instance().defaultYardTemplateIdsByLevel();
+        const auto templates = availableStationYardTemplates();
+        std::unordered_map<int, const logic::StationYardTemplate*> byLevel;
+        for (const auto& tpl : templates) {
+            if (!logic::isTemplateApplicableToStation(tpl, core::StationKind::Station)) continue;
+            const auto id = QString::fromStdString(tpl.id);
+            for (int level = 0; level <= 10; ++level)
+                if (ids[level] == id) byLevel.emplace(level, &tpl);
+        }
+        if (byLevel.empty()) {
+            QMessageBox::information(this, title, tr("尚未配置任何等级的默认站场模板，请先在『设置 → 站场模板』中配置。"));
+            return;
+        }
+        app::BatchApplyYardTemplatesSummary summary;
+        auto cmd = app::buildBatchApplyStationYardTemplatesCommand(
+            bridge_->document(), bridge_->activeLayoutId(), byLevel, &summary, isSupportEditionEnabled());
+        if (!summary.updatedStationCount) {
+            QMessageBox::information(this, title, tr("没有需要初始化的空白普通车站。已跳过 %1 座已有站场的车站和 %2 座未配置模板的车站。")
+                .arg(summary.skippedExistingYardCount).arg(summary.skippedUnconfiguredLevelCount));
+            return;
+        }
+        const auto message = tr("将为 %1 座空白普通车站套用默认站场模板（已跳过 %2 座已有站场的车站，不覆盖任何已有配置；执行后支持一步撤销）。继续吗？")
+            .arg(summary.updatedStationCount).arg(summary.skippedExistingYardCount);
+        if (QMessageBox::question(this, title, message, QMessageBox::Yes | QMessageBox::No,
+                                  QMessageBox::No) != QMessageBox::Yes) return;
+        const auto result = bridge_->execute(std::move(cmd));
+        if (result.success)
+            statusBar()->showMessage(tr("已初始化 %1 座车站的站场").arg(summary.updatedStationCount), 5000);
+        else
+            QMessageBox::warning(this, title, QString::fromStdString(result.errorMessage));
+    });
+    initYards->setObjectName("actBatchInitBlankYards");
     manageMenu->addAction(IconFactory::make(IconId::DrawerSections), QStringLiteral("区间管理"),
                           this, [this]() { openSecondaryDrawer(DrawerPage::Sections); });
     manageMenu->addAction(IconFactory::make(IconId::DrawerLines), QStringLiteral("逻辑线路管理"),

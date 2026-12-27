@@ -524,12 +524,13 @@ std::string formatSubLineChecklist(const NimbySubLineGuidance& g) {
 }
 
 std::string formatSummaryTxt(const NimbyWriteBackPlan& plan,
-                             const NimbyWriteBackResult& result) {
+                             const NimbyWriteBackResult& result,
+                             const std::string& detectedRelease) {
     std::ostringstream oss;
     oss << "=== TopoDia -> NIMBY Rails 二进制写回摘要 ===\n";
     oss << "源存档: " << plan.sourceSavePath << "\n";
     oss << "目标新存档: " << result.targetSavePath << "\n";
-    oss << "存档版本: " << (plan.saveRelease.empty() ? "1.19.10" : plan.saveRelease) << "\n";
+    oss << "存档版本: " << detectedRelease << "\n";
     oss << "源存档指纹: " << plan.sourceFingerprint << "\n\n";
 
     oss << "[写回统计]\n";
@@ -706,20 +707,21 @@ NimbyWriteBackPlan NimbySaveTimetableWriter::buildWriteBackPlan(
         return plan;
     }
 
-    // 护栏 1：严格 1.19.10 版本白名单
-    if (!isVerified11910Header(fileBytes)) {
+    // 护栏 1：严格匹配 NIMBY Rails 1.19.10 / 1.20.5 文件头白名单
+    std::string detectedRelease;
+    if (!isVerifiedSupportedSaveHeader(fileBytes, &detectedRelease)) {
         plan.versionSupported = false;
         plan.saveRelease = "unsupported";
         plan.diagnostics.push_back(WriteBackDiagnostic{
             WriteBackDiagnosticSeverity::Error,
             "UNSUPPORTED_SAVE_VERSION",
-            "源存档文件头与已验证的 NIMBY Rails 1.19.10 白名单不匹配，已禁止写回以防止存档损坏。",
+            "源存档文件头与已验证的 NIMBY Rails 1.19.10 / 1.20.5 白名单不匹配，已禁止写回以防止存档损坏。",
             {},
             {}});
         return plan;
     }
     plan.versionSupported = true;
-    plan.saveRelease = "1.19.10";
+    plan.saveRelease = detectedRelease;
 
     const std::size_t frameOff = findZstdFrameOffset(fileBytes);
     if (frameOff == std::string::npos) {
@@ -1135,7 +1137,7 @@ NimbyWriteBackResult NimbySaveTimetableWriter::writeTimetableToNewSave(
         return failResult("NO_SELECTED_CHANGES", "当前没有勾选任何可写回的改动项。");
     }
 
-    // 第 1 步：校验源存档并发指纹、1.19.10 白名单，并解压 raw0
+    // 第 1 步：校验源存档并发指纹、NIMBY Rails 1.19.10 / 1.20.5 白名单，并解压 raw0
     std::string currentFingerprint;
     std::string err;
     if (!computeSaveFileFingerprint(plan.sourceSavePath, currentFingerprint, err)) {
@@ -1150,9 +1152,10 @@ NimbyWriteBackResult NimbySaveTimetableWriter::writeTimetableToNewSave(
     if (!readFileBytes(plan.sourceSavePath, fileBytes, err)) {
         return failResult("SOURCE_SAVE_READ_FAILED", err);
     }
-    if (!isVerified11910Header(fileBytes)) {
+    std::string detectedRelease;
+    if (!isVerifiedSupportedSaveHeader(fileBytes, &detectedRelease)) {
         return failResult("UNSUPPORTED_SAVE_VERSION",
-                          "源存档文件头与已验证的 NIMBY Rails 1.19.10 白名单不匹配。");
+                          "源存档文件头与已验证的 NIMBY Rails 1.19.10 / 1.20.5 白名单不匹配。");
     }
     const std::size_t frameOffset = findZstdFrameOffset(fileBytes);
     if (frameOffset == std::string::npos) {
@@ -1166,7 +1169,7 @@ NimbyWriteBackResult NimbySaveTimetableWriter::writeTimetableToNewSave(
     }
 
     const auto parsed0 = NimbySaveStationImporter::parseDecompressedPayload(
-        raw0.data(), raw0.size(), plan.saveRelease.empty() ? "1.19.10" : plan.saveRelease);
+        raw0.data(), raw0.size(), detectedRelease);
     if (!parsed0.success) {
         return failResult("PARSE_SOURCE_FAILED", "源存档全量解析失败: " + parsed0.errorMessage);
     }
@@ -1498,7 +1501,7 @@ NimbyWriteBackResult NimbySaveTimetableWriter::writeTimetableToNewSave(
     }
 
     const auto parsed2 = NimbySaveStationImporter::parseDecompressedPayload(
-        raw2.data(), raw2.size(), plan.saveRelease.empty() ? "1.19.10" : plan.saveRelease);
+        raw2.data(), raw2.size(), detectedRelease);
     if (!parsed2.success) {
         return failResult("VERIFY_PARSE_FAILED",
                           "新存档全量复读解析失败: " + parsed2.errorMessage);
@@ -1726,7 +1729,7 @@ NimbyWriteBackResult NimbySaveTimetableWriter::writeTimetableToNewSave(
         const fs::path summaryPath = parentDir.empty()
                                          ? fs::u8path(summaryName)
                                          : (parentDir / fs::u8path(summaryName));
-        const std::string summaryText = formatSummaryTxt(plan, result);
+        const std::string summaryText = formatSummaryTxt(plan, result, detectedRelease);
         std::ofstream sfs(summaryPath, std::ios::binary | std::ios::trunc);
         if (sfs.is_open()) {
             sfs.write(summaryText.data(), static_cast<std::streamsize>(summaryText.size()));

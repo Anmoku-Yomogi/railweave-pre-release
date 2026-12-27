@@ -199,7 +199,7 @@ void testRealKyushuSaveFiveTargetsWriteBack() {
     const auto origParsed = NimbySaveStationImporter::parseSaveFile(srcSave, getZstdHint());
     assert(origParsed.success);
     assert(origParsed.value.verifiedRegistry);
-    assert(origParsed.value.saveRelease == "1.19.10");
+    assert(origParsed.value.saveRelease == "1.19.10" || origParsed.value.saveRelease == "1.20.5");
 
     const auto origLinesRes = NimbySaveTimetableWriter::inspectLineTimingsFromSave(srcSave);
     assert(origLinesRes.success);
@@ -266,7 +266,7 @@ void testRealKyushuSaveFiveTargetsWriteBack() {
     plan.sourceSavePath = srcSave;
     std::string fpErr;
     assert(computeSaveFileFingerprint(srcSave, plan.sourceFingerprint, fpErr));
-    plan.saveRelease = "1.19.10";
+    plan.saveRelease = origParsed.value.saveRelease;
     plan.versionSupported = true;
 
     // 1) 0x6000000120001 (特急やば上り): 逐站 manual/inherit 切换与 varint 1B<->2B 伸缩
@@ -357,6 +357,7 @@ void testRealKyushuSaveFiveTargetsWriteBack() {
     const auto reparsed = NimbySaveStationImporter::parseSaveFile(outSave, getZstdHint());
     assert(reparsed.success);
     assert(reparsed.value.verifiedRegistry);
+    assert(reparsed.value.saveRelease == origParsed.value.saveRelease);
     assert(reparsed.value.stations.size() == origParsed.value.stations.size());
     assert(reparsed.value.timetables.lineTimetables.size() ==
            origParsed.value.timetables.lineTimetables.size());
@@ -419,7 +420,7 @@ void testRealKyushuSaveFiveTargetsWriteBack() {
         NimbyWriteBackPlan mode2Plan;
         mode2Plan.sourceSavePath = srcSave;
         mode2Plan.sourceFingerprint = plan.sourceFingerprint;
-        mode2Plan.saveRelease = "1.19.10";
+        mode2Plan.saveRelease = origParsed.value.saveRelease;
         mode2Plan.versionSupported = true;
         NimbyOperatingPatchItem p;
         p.operatingGroupId = "0x6000000010001";
@@ -470,9 +471,9 @@ void testGuardrailsEndToEnd() {
             std::fstream fsMod(fs::u8path(badHeaderPath),
                                std::ios::binary | std::ios::in | std::ios::out);
             assert(fsMod.is_open());
-            fsMod.seekp(10, std::ios::beg);
-            const char fakePatch = 0x0B;  // 1.19.11
-            fsMod.write(&fakePatch, 1);
+            fsMod.seekp(8, std::ios::beg);
+            const char fakeVersion[] = {0x13, 0x00, 0x0B, 0x00};  // 1.19.11
+            fsMod.write(fakeVersion, sizeof(fakeVersion));
             fsMod.flush();
         }
         ProjectDocument emptyDoc;

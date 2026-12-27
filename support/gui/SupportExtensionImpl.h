@@ -9,6 +9,9 @@ class AssistFixDialog;
 class SupportExtensionImpl final : public SupportExtension {
     QPointer<AssistFixDialog> assistDialog_;
 public:
+    std::vector<logic::StationYardTemplate> extraStationYardTemplates() const override;
+    bool openSaveCustomYardTemplateDialog(const core::Station& station, QWidget* parent) override;
+    bool openManageCustomYardTemplatesDialog(QWidget* parent) override;
     import::NimbyStationImportOptions::StationTagEvaluator
     createCustomStationTagEvaluator() const override;
     QWidget* createCustomTagRulesSettingsSection(

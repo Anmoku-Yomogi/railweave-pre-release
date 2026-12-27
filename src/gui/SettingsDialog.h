@@ -48,12 +48,18 @@ public:
     QWidget* customTagRulesSection() const { return customTagRulesSection_; }
     QTableWidget* shortcutTable() const { return shortcutTable_; }
 
+    QTableWidget* defaultYardTemplateTable() const { return yardTemplates_; }
+    QComboBox* defaultYardTemplateCombo(int level) const;
+
 private slots:
     void onSaveClicked();
     void onResetAllDefaults();
     void onResetShortcutsOnly();
 
 private:
+    QTableWidget* yardTemplates_ = nullptr;
+    void clearYardTemplates();
+    void refreshYardTemplates();
     void buildUi();
     void loadFromSettings();
 

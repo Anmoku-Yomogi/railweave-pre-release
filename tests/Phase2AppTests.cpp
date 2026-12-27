@@ -1523,7 +1523,121 @@ void testSixDirectionStationKindConversion() {
     assert(session.document().railwayNetwork.getStation("M")->isSignalBox());
 }
 
+static void testFreeYardTemplates() {
+    using namespace railweave::logic;
+    const auto& templates = builtInFreeStationYardTemplates();
+    assert(templates.size() == 9);
+    int passenger = 0, depots = 0;
+    for (const auto& tpl : templates) {
+        assert(findBuiltInFreeStationYardTemplate(tpl.id) == &tpl);
+        assert(tpl.isBuiltIn && !tpl.isSupportOnly && tpl.layers.size() == 1);
+        assert(!isTemplateApplicableToStation(tpl, StationKind::SignalBox));
+        ProjectSession session;
+        auto& doc = session.mutableDocumentUnchecked();
+        auto& net = doc.railwayNetwork;
+        Station hub{"H", "枢纽", "", 1, ""};
+        if (tpl.targetKind == StationYardTemplateTargetKind::Depot) {
+            hub.kind = StationKind::Depot;
+            ++depots;
+        } else {
+            assert(tpl.targetKind == StationYardTemplateTargetKind::Station);
+            ++passenger;
+        }
+        const auto layout = session.activeLayoutId();
+        assert(session.execute(std::make_unique<CreateStationCommand>(hub, layout, Point2D{0, 0})).success);
+        const bool terminal = tpl.id == "free_terminal_4" || tpl.id.find("deadend") != std::string::npos;
+        const bool paired = tpl.id.find("free_double_") == 0;
+        for (const std::string side : {"L", "R"}) {
+            if (terminal && side == "L") continue;
+            Station neighbor{side, side, "", 1, ""};
+            assert(session.execute(std::make_unique<CreateStationCommand>(
+                neighbor, layout, Point2D{side == "L" ? -100.0 : 100.0, 0})).success);
+            assert(net.addSection({side, side, side, "H", Duration(60),
+                paired ? SectionDirection::ForwardOnly : SectionDirection::Bidirectional,
+                RailwayNetwork::kDefaultNetId, std::nullopt}).success);
+            if (paired)
+                assert(net.addSection({side + "2", side + "2", "H", side, Duration(60),
+                    SectionDirection::ForwardOnly, RailwayNetwork::kDefaultNetId, std::nullopt}).success);
+        }
+        hub.yard = applyStationYardTemplate(doc, layout, hub, tpl).yard;
+        assert(hub.yard.tracks.size() == tpl.layers.front().tracks.size());
+        assert(hub.yard.attachments.size() == (terminal ? 1u : paired ? 4u : 2u));
+        for (const auto& track : hub.yard.tracks) {
+            assert(!track.code.empty() && !track.id.empty());
+            if (terminal) assert(track.endKind == StationTrackEndKind::DeadEndLeft);
+        }
+        for (const auto& port : hub.yard.attachments) {
+            assert(port.side == (port.sectionId.front() == 'L' ? StationThroatSide::Left : StationThroatSide::Right));
+            int links = 0;
+            for (const auto& link : hub.yard.links) {
+                if (link.sectionId != port.sectionId) continue;
+                const auto* track = hub.yard.findTrack(link.trackId);
+                assert(track && track->layerId == port.layerId && link.side == port.side && track->supportsSide(link.side));
+                if (track->direction != StationTrackDirection::Bidirectional) {
+                    const bool incoming = net.getSection(port.sectionId)->endStationId == hub.id;
+                    assert((track->direction == StationTrackDirection::LeftToRight) ==
+                           (incoming == (link.side == StationThroatSide::Left)));
+                }
+                ++links;
+            }
+            assert(links > 0);
+        }
+        assert(net.updateStation(hub).success);
+        assert(!ProjectValidator::hasBlockingErrors(ProjectValidator::validateAll(doc, false)));
+    }
+    assert(passenger == 6 && depots == 3);
+}
+
+static void testYardTemplateCommands() {
+    using namespace railweave::logic;
+    ProjectSession session;
+    auto& doc = session.mutableDocumentUnchecked();
+    auto& net = doc.railwayNetwork;
+    Station hub{"H", "枢纽", "", 1, ""};
+    hub.yard.layers = {{"L", "地面", 0, ""}};
+    hub.yard.tracks = {{"A", "L", "1", "旧", 0, {}}, {"B", "L", "9", "旧", 1, {}}};
+    assert(net.addStation(hub).success);
+    auto& train = doc.trains["K1"];
+    train.id = train.trainNumber = "K1";
+    train.schedule = {"K1", {{"a", "H", {}, {}, StopType::Stop, "原文", "A"},
+                             {"b", "H", {}, {}, StopType::Stop, "其他", "B"}}};
+    const auto* tpl = findBuiltInFreeStationYardTemplate("free_single_2_passing");
+    assert(tpl);
+    const auto result = applyStationYardTemplate(doc, session.activeLayoutId(), hub, *tpl);
+    assert(result.matchedTrackCount == 1 && result.clearedTrackCount == 1);
+    assert(result.affectedTrainCount == 1 && result.clearedRecordCount == 1);
+    Station updated = hub;
+    updated.yard = result.yard;
+    assert(session.execute(std::make_unique<UpdateStationYardCommand>(updated, result.reassignments)).success);
+    assert(train.schedule.records.front().trackId == updated.yard.tracks.front().id);
+    assert(!train.schedule.records.back().trackId);
+    assert(session.undo().success && net.getStation("H")->yard == hub.yard);
+    assert(train.schedule.records.front().trackId == "A" && train.schedule.records.front().platform == "原文");
+    assert(train.schedule.records.back().trackId == "B" && train.schedule.records.back().platform == "其他");
+
+    for (const std::string id : {"A", "B", "S", "D", "U"}) {
+        Station st{id, id, "", id == "U" ? 2 : 1, ""};
+        if (id == "S") st.kind = StationKind::SignalBox;
+        if (id == "D") st.kind = StationKind::Depot;
+        assert(net.addStation(st).success);
+    }
+    BatchApplyYardTemplatesSummary summary;
+    auto cmd = buildBatchApplyStationYardTemplatesCommand(doc, session.activeLayoutId(),
+        {{1, tpl}, {2, findBuiltInFreeStationYardTemplate("free_depot_4_through")}}, &summary);
+    assert(summary.updatedStationCount == 2 && summary.skippedExistingYardCount == 1 &&
+           summary.skippedUnconfiguredLevelCount == 1);
+    assert(session.execute(std::move(cmd)).success);
+    assert(net.getStation("H")->yard == hub.yard);
+    for (auto id : {"A", "B"}) assert(net.getStation(id)->yard.tracks.size() == 2);
+    for (auto id : {"S", "D", "U"}) assert(net.getStation(id)->yard == StationYardLayout{});
+    assert(session.undo().success);
+    for (auto id : {"A", "B"}) assert(net.getStation(id)->yard == StationYardLayout{});
+    assert(net.getStation("H")->yard == hub.yard);
+}
+
 int main() {
+    testFreeYardTemplates();
+    testYardTemplateCommands();
     testSixDirectionStationKindConversion();
     testStationYardSplitRemapping();
     testStationYardCommand();

@@ -1,4 +1,5 @@
 #include "gui/SettingsDialog.h"
+#include "logic/StationYardTemplates.h"
 #include "import/NimbyTopoDiaTagRules.h"
 #include "gui/SupportExtension.h"
 
@@ -351,6 +352,42 @@ void SettingsDialog::buildUi() {
     exampleLayout->addWidget(help);
     tagLayout->addWidget(examples);
     tabs->addTab(nimbyTagTab, QStringLiteral("NIMBY 标签规则"));
+
+    auto* yardTab = new QWidget(tabs);
+    auto* yardLayout = new QVBoxLayout(yardTab);
+    auto* yardHelp = new QLabel(tr("为各等级普通车站配置默认站场模板（出厂默认不指定）。首次打开该等级空白站内股道编辑器时将提示一键套用，也可在顶部『管理』菜单一键批量初始化所有空白站场。"));
+    yardHelp->setWordWrap(true);
+    yardLayout->addWidget(yardHelp);
+    yardTemplates_ = new QTableWidget(11, 2, yardTab);
+    yardTemplates_->setObjectName("tblDefaultYardTemplates");
+    yardTemplates_->setHorizontalHeaderLabels({tr("车站等级"), tr("默认站场模板")});
+    yardTemplates_->verticalHeader()->hide();
+    yardTemplates_->horizontalHeader()->setStretchLastSection(true);
+    yardTemplates_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    for (int level = 0; level <= 10; ++level) {
+        yardTemplates_->setItem(level, 0, new QTableWidgetItem(tr("%1 级").arg(level)));
+        auto* combo = new QComboBox(yardTemplates_);
+        yardTemplates_->setCellWidget(level, 1, combo);
+    }
+    refreshYardTemplates();
+    yardLayout->addWidget(yardTemplates_, 1);
+    auto* clear = new QPushButton(tr("全部清空"), yardTab);
+    connect(clear, &QPushButton::clicked, this, &SettingsDialog::clearYardTemplates);
+    auto* yardActions = new QHBoxLayout;
+    yardActions->addStretch();
+    auto* manage = new QPushButton(tr("管理自定义模板…"), yardTab);
+    manage->setObjectName("btnSettingsManageCustomYardTemplates");
+    manage->setVisible(isSupportEditionEnabled());
+    connect(manage, &QPushButton::clicked, this, [this] {
+        if (auto* extension = activeSupportExtension()) {
+            extension->openManageCustomYardTemplatesDialog(this);
+            refreshYardTemplates();
+        }
+    });
+    yardActions->addWidget(manage);
+    yardActions->addWidget(clear);
+    yardLayout->addLayout(yardActions);
+    tabs->addTab(yardTab, tr("站场模板"));
     root->addWidget(tabs, 1);
 
     // --- 底部按钮 ---
@@ -372,8 +409,35 @@ void SettingsDialog::buildUi() {
     root->addLayout(footer);
 }
 
+QComboBox* SettingsDialog::defaultYardTemplateCombo(int level) const {
+    if (level < 0 || level > 10) return nullptr;
+    return qobject_cast<QComboBox*>(yardTemplates_->cellWidget(level, 1));
+}
+
+void SettingsDialog::refreshYardTemplates() {
+    const auto templates = availableStationYardTemplates();
+    for (int level = 0; level <= 10; ++level) {
+        auto* combo = defaultYardTemplateCombo(level);
+        const auto id = combo->currentData();
+        combo->clear();
+        combo->addItem(tr("（不指定）"), QStringLiteral(""));
+        for (const auto& tpl : templates)
+            if (logic::isTemplateApplicableToStation(tpl, core::StationKind::Station))
+                combo->addItem(yardTemplateLabel(tpl), QString::fromStdString(tpl.id));
+        combo->setCurrentIndex(std::max(0, combo->findData(id)));
+    }
+}
+
+void SettingsDialog::clearYardTemplates() {
+    for (int level = 0; level <= 10; ++level) defaultYardTemplateCombo(level)->setCurrentIndex(0);
+}
+
 void SettingsDialog::loadFromSettings() {
     const AppSettings& s = AppSettings::instance();
+    for (int level = 0; level <= 10; ++level) {
+        auto* combo = defaultYardTemplateCombo(level);
+        combo->setCurrentIndex(std::max(0, combo->findData(s.defaultYardTemplateIdForLevel(level))));
+    }
     defaultDwellSpin_->setValue(s.defaultDwellSeconds());
     const int cmIdx = crossMidnightCombo_->findData(static_cast<int>(s.defaultCrossMidnightStyle()));
     if (cmIdx >= 0) {
@@ -462,6 +526,7 @@ void SettingsDialog::loadFromSettings() {
 }
 
 void SettingsDialog::onResetAllDefaults() {
+    clearYardTemplates();
     if (resetCustomTagRules_) resetCustomTagRules_();
     defaultDwellSpin_->setValue(60);
     crossMidnightCombo_->setCurrentIndex(0);
@@ -607,6 +672,8 @@ void SettingsDialog::onSaveClicked() {
             s.setShortcut(specs[static_cast<std::size_t>(i)].id, seqEdit->keySequence());
         }
     }
+    for (int level = 0; level <= 10; ++level)
+        s.setDefaultYardTemplateIdForLevel(level, defaultYardTemplateCombo(level)->currentData().toString());
     s.save();
     if (commitCustomTagRules_) commitCustomTagRules_();
     accept();

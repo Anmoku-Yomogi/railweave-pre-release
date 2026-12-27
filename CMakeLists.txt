@@ -42,6 +42,8 @@ railweave_apply_warnings(railweave_core)
 
 # 1b. Logic Layer（纯 C++17：PathFinder 寻路、RouteService、时间解析、TimetableService、DiagramService，零 Qt 依赖）
 add_library(railweave_logic STATIC
+    src/logic/StationYardTemplates.cpp
+    src/logic/StationYardTemplates.h
     src/logic/StationTrackQuery.cpp
     src/logic/StationTrackQuery.h
     src/logic/ConflictChecker.cpp

@@ -1,5 +1,7 @@
 # Support Edition 纯 C++17 高阶辅助逻辑库（零 Qt 依赖）
 add_library(topodia_support_logic STATIC
+    logic/SupportStationYardTemplates.cpp
+    logic/SupportStationYardTemplates.h
     logic/AssistScheduler.cpp
     logic/AssistScheduler.h
     logic/MeetingAnalyzer.cpp
@@ -30,6 +32,8 @@ railweave_apply_warnings(topodia_support_import)
 
 # Support Edition Qt 6 GUI 扩展库
 add_library(topodia_support_gui STATIC
+    gui/CustomYardTemplateDialog.cpp
+    gui/CustomYardTemplateDialog.h
     gui/CustomTagMappingDialog.cpp
     gui/CustomTagMappingDialog.h
     gui/AssistDialogUtils.h

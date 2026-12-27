@@ -731,6 +731,40 @@ std::vector<StationTrackUsageRef> collectStationTrackUsages(
     return result;
 }
 
+std::unique_ptr<MacroCommand> buildBatchApplyStationYardTemplatesCommand(
+    const ProjectDocument& doc, const LayoutID& layoutId,
+    const std::unordered_map<int, const logic::StationYardTemplate*>& templateByLevel,
+    BatchApplyYardTemplatesSummary* outSummary, bool applyPlatformAppearances) {
+    auto macro = std::make_unique<MacroCommand>("按等级批量初始化空白站场");
+    BatchApplyYardTemplatesSummary summary;
+    std::vector<const Station*> stations;
+    for (const auto& entry : doc.railwayNetwork.stations())
+        if (entry.second.isPassengerStation()) stations.push_back(&entry.second);
+    std::sort(stations.begin(), stations.end(), [](auto* a, auto* b) { return a->id < b->id; });
+    for (const auto* station : stations) {
+        if (station->hasStationYard()) {
+            ++summary.skippedExistingYardCount;
+            continue;
+        }
+        const auto it = templateByLevel.find(station->level);
+        if (it == templateByLevel.end() || !it->second ||
+            !logic::isTemplateApplicableToStation(*it->second, station->kind)) {
+            ++summary.skippedUnconfiguredLevelCount;
+            continue;
+        }
+        auto result = logic::applyStationYardTemplate(doc, layoutId, *station, *it->second);
+        Station updated = *station;
+        updated.yard = std::move(result.yard);
+        if (applyPlatformAppearances && !result.platformAppearances.empty())
+            updated.platformAppearances = std::move(result.platformAppearances);
+        macro->addCommand(std::make_unique<UpdateStationYardCommand>(
+            std::move(updated), std::move(result.reassignments)));
+        ++summary.updatedStationCount;
+    }
+    if (outSummary) *outSummary = summary;
+    return macro;
+}
+
 UpdateStationYardCommand::UpdateStationYardCommand(Station station, TrackReassignments mapping, bool sync)
     : updated_(std::move(station)), reassignments_(std::move(mapping)), syncText_(sync) {}
 

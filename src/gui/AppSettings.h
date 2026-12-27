@@ -161,6 +161,11 @@ public:
     void addIgnoredConflictKey(const QString& key);
     void clearIgnoredConflictKeys();
 
+    QString defaultYardTemplateIdForLevel(int level) const;
+    void setDefaultYardTemplateIdForLevel(int level, const QString& templateId);
+    const std::array<QString, 11>& defaultYardTemplateIdsByLevel() const { return defaultYardTemplateIdsByLevel_; }
+    void setDefaultYardTemplateIdsByLevel(const std::array<QString, 11>& ids) { defaultYardTemplateIdsByLevel_ = ids; }
+
     void load();
     void save();
     void resetToDefaults();
@@ -170,6 +175,7 @@ signals:
     void settingsChanged();
 
 private:
+    std::array<QString, 11> defaultYardTemplateIdsByLevel_{};
     explicit AppSettings(QObject* parent = nullptr);
 
     WorkbenchLayout workbench_;

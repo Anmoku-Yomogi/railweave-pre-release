@@ -1,6 +1,10 @@
 #include "app/Commands.h"
 #include "core/Persistence.h"
 #include "gui/StationTrackEditorDialog.h"
+#include "gui/SettingsDialog.h"
+#include "gui/SupportExtension.h"
+#include "support/gui/CustomYardTemplateDialog.h"
+#include "support/logic/SupportStationYardTemplates.h"
 #include "support/gui/StationPlatformAppearanceDialog.h"
 #include "app/TrainCommands.h"
 #include "core/Data.h"
@@ -18,6 +22,8 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialogButtonBox>
+#include <QTimer>
 #include <QLabel>
 #include <QListWidget>
 #include <QPointer>
@@ -79,14 +85,125 @@ static void testPlatformAppearanceEditor() {
     assert(bridge.redo().success && net.getStation("H")->platformAppearances == groups);
 }
 
+static void testCustomYardTemplates() {
+    auto* extension = activeSupportExtension();
+    assert(extension && isSupportEditionEnabled());
+    assert(saveCustomStationYardTemplates({}));
+    auto extras = extension->extraStationYardTemplates();
+    assert(extras.size() == 5);
+    const StationYardTemplate* cross = nullptr;
+    for (const auto& tpl : extras) {
+        assert(tpl.isBuiltIn && tpl.isSupportOnly);
+        if (tpl.id == "support_two_level_cross") cross = &tpl;
+    }
+    assert(cross);
+    QtSessionBridge bridge;
+    auto& net = bridge.session().mutableDocumentUnchecked().railwayNetwork;
+    assert(net.addStation({"Y", "枢纽", "", 5, ""}).success);
+    assert(net.addStation({"B", "批量", "", 5, ""}).success);
+    StationTrackEditorDialog editor(&bridge, "Y");
+    editor.show();
+    QApplication::processEvents();
+    assert(editor.saveCustomTemplateButton() == editor.findChild<QPushButton*>("btnSaveCustomYardTemplate"));
+    assert(editor.manageCustomTemplatesButton() == editor.findChild<QPushButton*>("btnManageCustomYardTemplates"));
+    assert(editor.saveCustomTemplateButton() && editor.saveCustomTemplateButton()->isVisible());
+    assert(editor.manageCustomTemplatesButton() && editor.manageCustomTemplatesButton()->isVisible());
+    assert(editor.applyTemplate(*cross, true));
+    const auto original = editor.draftStation();
+    assert(original.yard.layers.size() == 2 && original.platformAppearances.size() == 2);
+    assert(editor.localUndo() && editor.draftStation().platformAppearances.empty());
+    assert(editor.localRedo() && editor.draftStation().platformAppearances == original.platformAppearances);
+    QTimer::singleShot(0, [] {
+        auto* dialog = qobject_cast<SaveCustomYardTemplateDialog*>(QApplication::activeModalWidget());
+        assert(dialog && dialog->objectName() == "dlgSaveCustomYardTemplate");
+        auto* buttons = dialog->findChild<QDialogButtonBox*>();
+        assert(buttons && buttons->button(QDialogButtonBox::Save)->isEnabled());
+        buttons->button(QDialogButtonBox::Save)->click();
+    });
+    editor.saveCustomTemplateButton()->click();
+    auto saved = loadCustomStationYardTemplates();
+    assert(saved.size() == 1 && saved.front().name == "枢纽 站场模板");
+    auto custom = saved.front();
+    custom.platformAppearances[0].name = "自定义站台";
+    assert(upsertCustomStationYardTemplate(custom));
+    const auto merged = extension->extraStationYardTemplates();
+    assert(merged.size() == 6 && merged.back().id == custom.id && !merged.back().isBuiltIn);
+    assert(merged.back().platformAppearances == custom.platformAppearances);
+    assert(editor.applyTemplate(merged.back(), true));
+    const auto applied = editor.draftStation();
+    assert(applied.platformAppearances.size() == 2 && applied.platformAppearances[0].name == "自定义站台");
+    for (const auto& group : applied.platformAppearances) {
+        assert(group.trackIds.size() == 2);
+        for (const auto& id : group.trackIds) {
+            const auto* track = applied.yard.findTrack(id);
+            assert(track && track->layerId == group.layerId);
+        }
+    }
+    assert(editor.localUndo() && editor.draftStation().platformAppearances == original.platformAppearances);
+    assert(editor.localRedo() && editor.draftStation().platformAppearances == applied.platformAppearances);
+    assert(editor.commitChanges() && net.getStation("Y")->platformAppearances == applied.platformAppearances);
+    assert(bridge.undo().success && net.getStation("Y")->platformAppearances.empty());
+    assert(bridge.redo().success && net.getStation("Y")->platformAppearances == applied.platformAppearances);
+
+    const auto id = QString::fromStdString(custom.id);
+    SettingsDialog settings;
+    auto* tabs = settings.findChild<QTabWidget*>();
+    assert(tabs);
+    tabs->setCurrentWidget(settings.defaultYardTemplateTable()->parentWidget());
+    settings.show();
+    QApplication::processEvents();
+    auto* manage = settings.findChild<QPushButton*>("btnSettingsManageCustomYardTemplates");
+    assert(manage && manage->isVisible());
+    for (int level = 0; level <= 10; ++level) {
+        auto* combo = settings.defaultYardTemplateCombo(level);
+        assert(combo && combo->findData(id) > 0);
+        for (const auto& tpl : extras)
+            assert((combo->findData(QString::fromStdString(tpl.id)) > 0) ==
+                   (tpl.targetKind != StationYardTemplateTargetKind::Depot));
+        combo->setCurrentIndex(combo->findData(id));
+    }
+    custom.name = "重命名";
+    assert(upsertCustomStationYardTemplate(custom));
+    QTimer::singleShot(0, [] {
+        auto* dialog = qobject_cast<ManageCustomYardTemplatesDialog*>(QApplication::activeModalWidget());
+        assert(dialog && dialog->objectName() == "dlgManageCustomYardTemplates");
+        auto* table = dialog->findChild<QTableWidget*>();
+        assert(table && table->rowCount() == 4);
+        dialog->accept();
+    });
+    manage->click();
+    for (int level = 0; level <= 10; ++level) {
+        auto* combo = settings.defaultYardTemplateCombo(level);
+        assert(combo->currentData().toString() == id && combo->currentText().contains("重命名"));
+    }
+    auto& appSettings = AppSettings::instance();
+    const auto old = appSettings.defaultYardTemplateIdForLevel(5);
+    appSettings.setDefaultYardTemplateIdForLevel(5, id);
+    StationTrackEditorDialog blank(&bridge, "B");
+    assert(blank.applyDefaultTemplateButton());
+    blank.applyDefaultTemplateButton()->click();
+    const auto groups = blank.draftStation().platformAppearances;
+    assert(groups.size() == 2 && groups[0].name == "自定义站台");
+    appSettings.setDefaultYardTemplateIdForLevel(5, old);
+    BatchApplyYardTemplatesSummary summary;
+    auto batch = buildBatchApplyStationYardTemplatesCommand(bridge.document(), bridge.activeLayoutId(),
+                                                           {{5, &custom}}, &summary, true);
+    assert(summary.updatedStationCount == 1 && bridge.execute(std::move(batch), false).success);
+    assert(net.getStation("B")->platformAppearances == groups);
+    assert(bridge.undo().success && net.getStation("B")->platformAppearances.empty());
+    assert(bridge.redo().success && net.getStation("B")->platformAppearances == groups);
+    assert(saveCustomStationYardTemplates({}));
+}
+
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
-    testPlatformAppearanceEditor();
 
     QTemporaryDir settingsDir;
     assert(settingsDir.isValid());
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
+    testPlatformAppearanceEditor();
+    testCustomYardTemplates();
 
     // 1. 构建小型单线测试路网（A - B - C 单线双向）与区间基准时分标定验证
     MainWindow assistWin;
