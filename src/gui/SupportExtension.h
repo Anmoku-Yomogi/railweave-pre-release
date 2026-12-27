@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/Commands.h"
+#include "app/AiBridgeService.h"
 #include "core/Data.h"
 #include "import/NimbySaveStationImporter.h"
 #include "logic/ConflictChecker.h"
@@ -79,6 +80,7 @@ public:
 class SupportExtension {
 public:
     virtual ~SupportExtension() = default;
+    virtual app::AiExternalToolProvider createAiExternalToolProvider() const { return {}; }
 
     virtual std::vector<logic::StationYardTemplate> extraStationYardTemplates() const { return {}; }
     virtual bool openSaveCustomYardTemplateDialog(const core::Station&, QWidget*) { return false; }

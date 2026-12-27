@@ -1,4 +1,7 @@
 #include "core/Data.h"
+#include "core/Persistence.h"
+#include "app/ProjectSession.h"
+#include "support/logic/SupportAiTools.h"
 #include "core/Validation.h"
 #include "support/logic/SupportStationYardTemplates.h"
 #include "support/logic/AssistScheduler.h"
@@ -447,6 +450,180 @@ void testSlotIndex() {
     assert(types.count(GlobalConflictType::SingleTrackHeadOn));
 }
 
+void testSupportAiTools(ProjectDocument sample) {
+    using namespace railweave::app;
+    using namespace railweave::json;
+    using O = JsonObject;
+    using A = JsonArray;
+    std::cout << "[Test] Support AI tools and atomic proposal review...\n";
+    auto custom = builtInSupportStationYardTemplates().front();
+    custom.id = "user_yard";
+    custom.isBuiltIn = false;
+    custom.targetKind = StationYardTemplateTargetKind::Station;
+    TrainNumberRange range;
+    range.id = range.label = "numbers";
+    range.prefix = "X";
+    range.startNumber = 11;
+    range.endNumber = 20;
+    sample.trainNumberRanges[range.id] = range;
+    assert(sample.railwayNetwork.addStation(makeStation("X","东站",3)).success);
+    assert(sample.railwayNetwork.addStation(makeStation("Y","西站",3)).success);
+    ProjectSession session;
+    session.loadDocument(std::move(sample),false);
+    const auto& live = session.document();
+    const auto layout = session.activeLayoutId();
+    auto snapshot = [&] { return railweave::persistence::ProjectWriter::serializeToString(live,0).value; };
+    const auto original = snapshot();
+    AiBridgeService service;
+    AiBridgeAccessPolicy policy;
+    policy.conflictLevel = ConflictAnalysisLevel::Heavy;
+    service.setExternalToolProvider(createSupportAiToolProvider({
+        [custom] { return std::vector<StationYardTemplate>{custom,custom,builtInSupportStationYardTemplates().front()}; },
+        [] { return DoubleTrackHandedness::Right; }
+    }));
+    auto rpc = [&](const std::string& method, O params = {}) {
+        auto r = service.handleJsonRpcRequest(O{{"jsonrpc","2.0"},{"id",17},{"method",method},{"params",params}},
+                                               live,layout,policy,42);
+        assert(r.find("result") && r.find("id")->asInt() == 17);
+        return *r.find("result");
+    };
+    auto call = [&](const std::string& name, O args, bool error = false) {
+        auto r = rpc("tools/call",{{"name",name},{"arguments",args}});
+        if (r.find("isError")->asBool() != error) std::cerr << name << ": " << r.dump() << std::endl;
+        assert(r.find("isError")->asBool() == error);
+        JsonValue data;
+        std::string reason;
+        assert(JsonValue::parse(r.find("content")->asArray().at(0).find("text")->asString(),data,reason));
+        assert(data.isObject() && snapshot() == original);
+        return data;
+    };
+    auto list = rpc("tools/list");
+    assert(list.find("tools")->asArray().size() == 26);
+    for (const auto& entry : list.find("tools")->asArray())
+        assert(entry.find("inputSchema")->find("properties")->find("timetableId"));
+    auto analysis = call("analyze_conflicts_advanced",{{"sectionId","sec_BC"},{"limit",1}});
+    assert(analysis.find("total")->asInt() == 1);
+    const auto key = analysis.find("conflicts")->asArray().at(0).find("conflictKey")->asString();
+    assert(!key.empty());
+    auto slots = call("find_conflict_free_slots",{{"lineId","line_1"},{"lineDirection","backward"},
+                      {"startTime","10:00"},{"endTime",37200},{"stepSeconds",60}});
+    assert(!slots.find("slots")->asArray().empty());
+    auto events = call("analyze_single_track_meeting",{{"lineId","line_1"}});
+    assert(!events.find("events")->asArray().empty());
+    assert(!call("analyze_single_track_meeting",{{"stationIds",A{"st_A","st_B","st_C"}},
+        {"sectionIds",A{"sec_AB","sec_BC"}}}).find("events")->asArray().empty());
+    auto yards = call("list_support_yard_templates",{});
+    assert(yards.find("templates")->asArray().size() ==
+           builtInFreeStationYardTemplates().size() + builtInSupportStationYardTemplates().size() + 1);
+    call("find_conflict_free_slots",{{"lineId","line_1"},{"startTime",0},{"endTime",60},{"stepSeconds",29}},true);
+    call("analyze_single_track_meeting",{{"stationIds",A{"st_A","st_C"}},{"sectionIds",A{"sec_AB"}}},true);
+
+    std::unordered_set<std::string> covered;
+    auto exercise = [&](const std::string& name, O args, auto verify) {
+        covered.insert(name);
+        policy.allowWriteProposals = false;
+        assert(call(name,args,true).find("error")->asString().find("只读") != std::string::npos);
+        assert(service.pendingProposals().empty() && !session.canUndo());
+        policy.allowWriteProposals = true;
+        const auto data = call(name,args);
+        assert(service.pendingProposals().size() == 1 && !session.canUndo());
+        const auto p = service.pendingProposals().front();
+        assert(p.id == data.find("proposalId")->asString() && p.baseDocumentRevision == 42);
+        assert(p.kind == AiProposalKind::CustomMacro && p.sourceTool == name && p.customCommandBuilder);
+        assert(!p.diffRows.empty() && !p.title.empty() && !p.summary.empty());
+        if (p.hasBlockingErrors) std::cerr << name << ": " << data.dump() << std::endl;
+        assert(!p.hasBlockingErrors);
+        if (name == "propose_batch_generate_trains") {
+            assert(p.introducedConflictCount > 0 && !p.conflictSummaryLines.empty());
+            assert(data.find("introducedConflictCount")->asInt() == p.introducedConflictCount);
+        }
+        if (name == "propose_conflict_assist_fix") {
+            assert(p.resolvedConflictCount == 1 && !p.introducedConflictCount && !p.conflictSummaryLines.empty());
+            assert(data.find("candidateCount")->asInt() == int64_t(data.find("candidates")->asArray().size()));
+            assert(data.find("selectedCandidate")->find("netReduction")->asInt() == 1);
+        }
+        if (name == "propose_batch_modify_or_delete_trains") {
+            auto stale = live;
+            stale.trains.at("t_loc").trainNumber = "edited";
+            std::string staleError;
+            assert(!p.customCommandBuilder(stale,layout));
+            assert(!service.buildMergeProposalCommand(p.id,stale,layout,&staleError) && !staleError.empty());
+            auto missing = p;
+            missing.customCommandBuilder = {};
+            service.revalidateProposal(missing,live,policy);
+            assert(missing.hasBlockingErrors && !missing.validationIssues.empty());
+        }
+        std::string error;
+        auto cmd = service.buildMergeProposalCommand(p.id,live,layout,&error);
+        assert(cmd && error.empty() && snapshot() == original);
+        assert(session.execute(std::move(cmd)).success && service.removePendingProposal(p.id));
+        const auto changed = snapshot();
+        assert(changed != original);
+        verify();
+        assert(session.undo().success && snapshot() == original && !session.canUndo());
+        assert(session.redo().success && snapshot() == changed && !session.canRedo());
+        verify();
+        assert(session.undo().success && snapshot() == original);
+    };
+    exercise("propose_create_station",{{"name","新站"},{"templateId","support_double_6_hub"},{"level",3}},[&] {
+        assert(live.railwayNetwork.stations().size() == 7);
+        const auto& positions = live.networkLayouts.at(layout).stationLayouts;
+        assert(positions.size() == 1);
+        auto* station = live.railwayNetwork.getStation(positions.begin()->first);
+        assert(station && station->name == "新站" && station->yard.tracks.size() == 6);
+    });
+    exercise("propose_apply_yard_template",{{"stationIds",A{"X","Y"}},{"templateId",custom.id},
+             {"applyPlatformAppearances",false}},[&] {
+        for (auto id : {"X","Y"}) assert(live.railwayNetwork.getStation(id)->hasStationYard());
+    });
+    exercise("propose_create_section",{{"fromStationId","X"},{"toStationId","Y"},{"newNetName","平行线"},
+             {"newNetIsDoubleLine",true},{"minHeadwaySeconds",90}},[&] {
+        const auto sections = live.railwayNetwork.getSectionsBetween("X","Y");
+        assert(sections.size() == 2 && sections[0]->direction != sections[1]->direction);
+        for (auto* s : sections) assert(s->minHeadway == Duration{90} && s->baseRunTime == Duration{180});
+    });
+    exercise("propose_create_section",{{"fromStationId","X"},{"toStationId","Y"},{"mode","single"}},[&] {
+        assert(live.railwayNetwork.getSectionsBetween("X","Y").size() == 1);
+    });
+    exercise("propose_create_line",{{"name","支线"},{"originStationId","st_A"},{"destinationStationId","st_C"},
+             {"viaStationIds",A{"st_B"}},{"color","#12ABcd"}},[&] { assert(live.railwayNetwork.lines().size() == 2); });
+    exercise("propose_create_train_type_or_range",{{"entity","train_type"},{"name","快车"},{"runTimeFactor",0.9}},
+             [&] { assert(live.trainTypes.size() == 3); });
+    exercise("propose_create_train_type_or_range",{{"entity","number_range"},{"label","备用"},{"prefix","Q"},
+             {"startNumber",1},{"endNumber",4}},[&] { assert(live.trainNumberRanges.size() == 2); });
+    exercise("propose_batch_generate_trains",{{"baseTrainNumber","Z1"},{"startTime","08:00:00"},{"endTime","08:10"},
+             {"intervalSeconds",600},{"numberingMode","number_range"},{"numberRangeId","numbers"}},[&] {
+        assert(live.trains.size() == 4);
+        for (const auto& [id,t] : live.trains) assert(!t.baseTrainId && !t.isTemplateOnly);
+        assert(!ConflictChecker::checkAll(live).empty());
+    });
+    exercise("propose_batch_modify_or_delete_trains",{{"action","shift"},{"trainIds",A{"t_exp","t_loc"}},
+             {"shiftSeconds",60}},[&] {
+        assert(live.trains.at("t_exp").schedule.records.front().departureTime->seconds == 28860);
+        assert(live.trains.at("t_loc").schedule.records.front().departureTime->seconds == 29280);
+    });
+    exercise("propose_batch_modify_or_delete_trains",{{"action","delete"},{"trainIds",A{"t_exp","t_loc"}}},
+             [&] { assert(live.trains.empty()); });
+    exercise("propose_batch_renumber_trains",{{"numberRangeId","numbers"},{"parity","odd"}},[&] {
+        assert(live.trains.at("t_exp").trainNumber == "X11" && live.trains.at("t_loc").trainNumber == "X13");
+    });
+    exercise("propose_conflict_assist_fix",{{"conflictKey",key},{"lockedTrainIds",A{"t_exp"}}},
+             [&] { assert(ConflictChecker::checkAll(live).empty()); });
+    assert(covered.size() == 9);
+    call("propose_create_station",{{"name","错误"},{"level",11}},true);
+    call("propose_create_station",{{"name","错误"},{"x","0"}},true);
+    call("propose_create_train_type_or_range",{{"entity","train_type"},{"name","错误"},{"runTimeFactor",0}},true);
+    call("propose_batch_modify_or_delete_trains",{{"action","delete"},{"trainIds",A(201,"t_exp")}},true);
+    call("propose_batch_modify_or_delete_trains",{{"action","shift"},{"trainIds",A{"t_exp"}}},true);
+    call("propose_create_station",{{"name","错误"},{"kind","signalbox"},{"templateId",custom.id}},true);
+    call("propose_apply_yard_template",{{"stationIds",A{"X","X"}},{"templateId",custom.id}},true);
+    call("propose_create_section",{{"fromStationId","st_A"},{"toStationId","st_B"},{"netId","net_single"}},true);
+    call("propose_batch_generate_trains",{{"baseTrainId","t_exp"},{"startTime",0},{"endTime",12000},{"intervalSeconds",60}},true);
+    call("propose_batch_renumber_trains",{{"numberRangeId","numbers"},{"stepOverride",100}},true);
+    call("propose_conflict_assist_fix",{{"conflictKey",key},{"candidateIndex",999}},true);
+    assert(service.pendingProposals().empty() && !session.canUndo());
+}
+
 void testAssistSchedulerFixesAndSlots() {
     std::cout << "[Test] AssistScheduler...\n";
     ProjectDocument doc = buildSingleTrackCorridorDoc();
@@ -479,6 +656,8 @@ void testAssistSchedulerFixesAndSlots() {
     const auto initialConflicts = ConflictChecker::checkAll(doc, opts);
     assert(initialConflicts.size() == 1);
     assert(initialConflicts[0].type == GlobalConflictType::SingleTrackHeadOn);
+
+    testSupportAiTools(doc);
 
     // 1. Both unlocked -> lower-priority t_loc should be preferred to yield
     const auto fixes = AssistScheduler::generateConflictFixes(doc, initialConflicts[0], {}, opts);

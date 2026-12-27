@@ -168,6 +168,15 @@ public:
 
     void load();
     void save();
+    int aiServerPort() const;
+    void setAiServerPort(int port);
+    bool aiServerRequireAuth() const;
+    void setAiServerRequireAuth(bool require);
+    QString aiServerAuthToken() const;
+    void setAiServerAuthToken(const QString& token);
+    bool aiServerAllowWriteProposals() const;
+    void setAiServerAllowWriteProposals(bool allow);
+    static QString generateAiToken();
     void resetToDefaults();
     void resetShortcutsToDefaults();
 

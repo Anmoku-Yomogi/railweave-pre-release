@@ -37,6 +37,7 @@ struct NimbySaveParseResult;
 namespace railweave::gui {
 
 class MinimapWidget;
+class AiMcpServer;
 enum class EditorTool;
 class NetworkScene;
 class NetworkView;
@@ -79,6 +80,12 @@ public:
     QAction* shortcutAction(const QString& id) const { return shortcutActions_.value(id, nullptr); }
     QAction* settingsAction() const { return actSettings_; }
     QMenu* viewMenu() const { return viewMenu_; }
+    QMenu* aiMenu() const { return aiMenu_; }
+    AiMcpServer* aiMcpServer() const { return aiMcpServer_; }
+    QWidget* aiProposalBanner() const { return aiProposalBanner_; }
+    QPushButton* aiStatusPillButton() const { return btnAiStatusPill_; }
+    void openAiAssistantDialog();
+    void openAiProposalReviewDialog();
     QMenu* lineFilterMenu() const { return lineFilterMenu_; }
     QAction* showStationNamesAction() const { return actShowStationNames_; }
     QAction* showLabelLeaderLinesAction() const { return actShowLabelLeaderLines_; }
@@ -178,6 +185,14 @@ private:
     void syncNimbySaveWatcherFromDocument();
 
     QtSessionBridge* bridge_ = nullptr;
+    void refreshAiStatus();
+    AiMcpServer* aiMcpServer_ = nullptr;
+    QMenu* aiMenu_ = nullptr;
+    QAction* aiToggle_ = nullptr;
+    QAction* aiReview_ = nullptr;
+    QWidget* aiProposalBanner_ = nullptr;
+    QLabel* aiBannerLabel_ = nullptr;
+    QPushButton* btnAiStatusPill_ = nullptr;
     NetworkScene* scene_ = nullptr;
     NetworkView* view_ = nullptr;
     QFrame* nimbySyncBanner_ = nullptr;

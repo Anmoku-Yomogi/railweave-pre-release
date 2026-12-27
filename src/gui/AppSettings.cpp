@@ -2,6 +2,7 @@
 #include "gui/SupportExtension.h"
 
 #include <QSettings>
+#include <QRandomGenerator>
 
 #include <algorithm>
 
@@ -480,7 +481,54 @@ void AppSettings::save() {
     emit settingsChanged();
 }
 
+QString AppSettings::generateAiToken() {
+    QByteArray bytes;
+    for (int i = 0; i < 16; ++i)
+        bytes.append(char(QRandomGenerator::system()->bounded(256)));
+    return QString::fromLatin1(bytes.toHex());
+}
+
+int AppSettings::aiServerPort() const {
+    int port = makeAppQSettings().value("ai/port", 17890).toInt();
+    return port == 0 || (port >= 1024 && port <= 65535) ? port : 17890;
+}
+
+void AppSettings::setAiServerPort(int port) {
+    if (port == 0 || (port >= 1024 && port <= 65535)) makeAppQSettings().setValue("ai/port", port);
+}
+
+bool AppSettings::aiServerRequireAuth() const {
+    return makeAppQSettings().value("ai/requireAuth", true).toBool();
+}
+
+void AppSettings::setAiServerRequireAuth(bool require) {
+    makeAppQSettings().setValue("ai/requireAuth", require);
+}
+
+QString AppSettings::aiServerAuthToken() const {
+    auto settings = makeAppQSettings();
+    auto token = settings.value("ai/authToken").toString();
+    if (token.isEmpty()) {
+        token = generateAiToken();
+        settings.setValue("ai/authToken", token);
+    }
+    return token;
+}
+
+void AppSettings::setAiServerAuthToken(const QString& token) {
+    makeAppQSettings().setValue("ai/authToken", token);
+}
+
+bool AppSettings::aiServerAllowWriteProposals() const {
+    return makeAppQSettings().value("ai/allowWriteProposals", false).toBool();
+}
+
+void AppSettings::setAiServerAllowWriteProposals(bool allow) {
+    makeAppQSettings().setValue("ai/allowWriteProposals", allow);
+}
+
 void AppSettings::resetToDefaults() {
+    makeAppQSettings().remove("ai");
     defaultYardTemplateIdsByLevel_ = {};
     line_ = {};
     workbench_ = {};

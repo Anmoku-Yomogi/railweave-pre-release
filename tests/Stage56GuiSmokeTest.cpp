@@ -9,6 +9,11 @@
 #include "app/TrainCommands.h"
 #include "core/Data.h"
 #include "gui/AppSettings.h"
+#include "gui/AiMcpServer.h"
+#include "gui/AiProposalReviewDialog.h"
+#include <QEventLoop>
+#include <QHostAddress>
+#include <QTcpSocket>
 #include "support/gui/AssistDialogs.h"
 #include "gui/DiagramCanvasWidget.h"
 #include "gui/LineTimetableWidget.h"
@@ -195,6 +200,74 @@ static void testCustomYardTemplates() {
     assert(saveCustomStationYardTemplates({}));
 }
 
+static void testSupportAiHttp() {
+    MainWindow window;
+    window.show();
+    QApplication::processEvents();
+    auto* server = window.aiMcpServer();
+    auto* bridge = window.bridge();
+    AiServerConfig cfg{0,true,QStringLiteral("test-local-secret"),true};
+    assert(isSupportEditionEnabled() && server && server->start(cfg));
+    const auto prompt = server->buildAutoInstallPrompt();
+    const auto url = QString("http://127.0.0.1:%1/mcp").arg(server->serverPort());
+    assert(prompt.contains(url) && prompt.contains("get_project_summary") && prompt.contains("Support"));
+    assert(prompt.contains("Authorization: Bearer " + cfg.authToken) && prompt.contains("/health"));
+    for (auto brand : {"DSH","DeepSeek","Claude","Cursor","Antigravity","Codex","Windsurf"})
+        assert(!prompt.contains(brand,Qt::CaseInsensitive));
+    const auto yaml = server->buildClientConfigSnippet("Streamable HTTP (YAML)");
+    assert(yaml.contains("serverName: topodia") && yaml.contains("transport: streamable-http"));
+    assert(yaml.contains("url: " + url) && yaml.contains("headers:\n  Authorization:") && yaml.contains("Bearer " + cfg.authToken));
+    auto noAuth = cfg;
+    noAuth.port = server->serverPort();
+    noAuth.requireAuth = false;
+    assert(!AiMcpServer::clientConfigSnippet("YAML",noAuth).contains("headers"));
+    assert(!AiMcpServer::autoInstallPrompt(noAuth,true).contains(cfg.authToken));
+    auto post = [&](const QByteArray& body) {
+        QTcpSocket client;
+        QEventLoop loop;
+        QObject::connect(&client,&QTcpSocket::disconnected,&loop,&QEventLoop::quit);
+        QTimer::singleShot(5000,&loop,&QEventLoop::quit);
+        client.connectToHost(QHostAddress::LocalHost,server->serverPort());
+        client.write("POST / HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(server->serverPort()) +
+            "\r\nX-TopoDia-Token: " + cfg.authToken.toUtf8() + "\r\nContent-Type: application/json\r\nContent-Length: " +
+            QByteArray::number(body.size()) + "\r\n\r\n" + body);
+        loop.exec();
+        return client.readAll();
+    };
+    auto notice = post(R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
+    assert(notice.startsWith("HTTP/1.1 202 Accepted\r\n") && notice.endsWith("Content-Length: 0\r\n\r\n"));
+    assert(notice.contains("Connection: close") && notice.contains("Cache-Control: no-store"));
+    assert(server->logs().last().status == 202);
+    const auto tools = post(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    assert(tools.startsWith("HTTP/1.1 200") && tools.contains("list_support_yard_templates") &&
+           tools.contains("propose_create_station") && tools.contains("propose_conflict_assist_fix"));
+    auto snapshot = [&] { return railweave::persistence::ProjectWriter::serializeToString(bridge->document(),0).value; };
+    const auto before = snapshot();
+    const QByteArray params = R"("method":"tools/call","params":{"name":"propose_create_station","arguments":{"name":"AI-Hub","templateId":"support_double_6_hub"}}})";
+    assert(post("{\"jsonrpc\":\"2.0\"," + params).startsWith("HTTP/1.1 202 Accepted"));
+    assert(server->service().pendingProposals().empty());
+    const auto reply = post("{\"jsonrpc\":\"2.0\",\"id\":2," + params);
+    assert(reply.contains("pending_review") && snapshot() == before);
+    const auto& pending = server->service().pendingProposals();
+    assert(pending.size() == 1 && pending.front().kind == AiProposalKind::CustomMacro);
+    QTimer::singleShot(0,&window,[&] {
+        auto* dialog = window.findChild<AiProposalReviewDialog*>("dlgAiProposalReview");
+        assert(dialog);
+        auto* table = dialog->findChild<QTableWidget*>();
+        assert(table && table->columnCount() == 3 && table->rowCount() == int(pending.front().diffRows.size()));
+        assert(table->rowCount() >= 2 && table->item(0,2)->text().contains("AI-Hub"));
+        dialog->findChild<QPushButton*>("btnMergeAiProposal")->click();
+        dialog->accept();
+    });
+    window.openAiProposalReviewDialog();
+    assert(pending.empty() && snapshot() != before);
+    bool found = false;
+    for (const auto& [id,s] : bridge->document().railwayNetwork.stations())
+        if (s.name == "AI-Hub" && s.yard.tracks.size() == 6) found = true;
+    assert(found && bridge->undo().success && snapshot() == before);
+    server->stop();
+}
+
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
 
@@ -204,6 +277,7 @@ int main(int argc, char* argv[]) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
     testPlatformAppearanceEditor();
     testCustomYardTemplates();
+    testSupportAiHttp();
 
     // 1. 构建小型单线测试路网（A - B - C 单线双向）与区间基准时分标定验证
     MainWindow assistWin;

@@ -2,6 +2,8 @@
 #include "support/gui/CustomTagMappingDialog.h"
 #include "support/gui/CustomYardTemplateDialog.h"
 #include "support/logic/SupportStationYardTemplates.h"
+#include "support/logic/SupportAiTools.h"
+#include "gui/AppSettings.h"
 #include "support/gui/StationPlatformAppearanceDialog.h"
 
 #include "app/Commands.h"
@@ -27,6 +29,13 @@
 #include <QMessageBox>
 
 namespace railweave::gui {
+
+app::AiExternalToolProvider SupportExtensionImpl::createAiExternalToolProvider() const {
+    return logic::createSupportAiToolProvider({
+        [this] { return extraStationYardTemplates(); },
+        [] { return AppSettings::instance().defaultDoubleTrackHandedness(); }
+    });
+}
 
 std::vector<logic::StationYardTemplate> SupportExtensionImpl::extraStationYardTemplates() const {
     auto templates = logic::builtInSupportStationYardTemplates();

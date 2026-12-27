@@ -67,6 +67,8 @@ railweave_apply_warnings(railweave_logic)
 
 # 2. Application Layer（纯 C++17：命令系统、布局排版工具、会话管理，零 Qt 依赖）
 add_library(railweave_app STATIC
+    src/app/AiBridgeService.cpp
+    src/app/AiBridgeService.h
     src/app/Commands.cpp
     src/app/Commands.h
     src/app/LayoutFormatter.cpp
@@ -113,9 +115,15 @@ endif()
 railweave_apply_warnings(railweave_import)
 
 # 3. Qt 6 纯 Free GUI 库（零 support/ 依赖，Free 与 Support 双模式共用）
-find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
 
 add_library(railweave_gui STATIC
+    src/gui/AiMcpServer.cpp
+    src/gui/AiMcpServer.h
+    src/gui/AiAssistantDialog.cpp
+    src/gui/AiAssistantDialog.h
+    src/gui/AiProposalReviewDialog.cpp
+    src/gui/AiProposalReviewDialog.h
     src/gui/AppSettings.cpp
     src/gui/AppSettings.h
     src/gui/BatchGenerateTrainsDialog.cpp
@@ -221,6 +229,7 @@ target_link_libraries(railweave_gui PUBLIC
     railweave_app
     railweave_import
     Qt6::Widgets
+    Qt6::Network
 )
 railweave_apply_warnings(railweave_gui)
 

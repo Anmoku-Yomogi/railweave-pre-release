@@ -1,5 +1,8 @@
 #include <QScreen>
 #include "gui/MainWindow.h"
+#include "gui/AiMcpServer.h"
+#include "gui/AiAssistantDialog.h"
+#include "gui/AiProposalReviewDialog.h"
 
 #include "app/Commands.h"
 #include "gui/AppSettings.h"
@@ -128,6 +131,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         "QFrame#ViewCapsule QToolButton:checked { background: rgba(230, 0, 51, 24); color: #E60033; font-weight: 600; }"));
 
     bridge_ = new QtSessionBridge(this);
+    aiMcpServer_ = new AiMcpServer(bridge_,this);
     AppSettings::instance().initializeProjectDefaults(bridge_->session().mutableDocumentUnchecked());
     scene_ = new NetworkScene(bridge_, this);
     view_ = new NetworkView(scene_, bridge_, this);
@@ -135,6 +139,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     setupCentralWorkspace();
     setupActionsMenusAndBars();
     setupStatusBar();
+    connect(aiMcpServer_,&AiMcpServer::proposalsChanged,this,&MainWindow::refreshAiStatus);
+    connect(aiMcpServer_,&AiMcpServer::listeningChanged,this,&MainWindow::refreshAiStatus);
+    refreshAiStatus();
 
     if (auto* ext = activeSupportExtension()) {
         SupportNimbySyncHost host;
@@ -330,6 +337,28 @@ void MainWindow::setupCentralWorkspace() {
     bannerLayout->addWidget(btnNimbySyncDismiss_);
     nimbySyncBanner_->hide();
     centralLayout->addWidget(nimbySyncBanner_);
+
+    aiProposalBanner_ = new QWidget(centralContainer);
+    aiProposalBanner_->setObjectName("AiProposalBanner");
+    auto* aiLayout = new QHBoxLayout(aiProposalBanner_);
+    aiLayout->setContentsMargins(12,5,12,5);
+    aiBannerLabel_ = new QLabel;
+    aiBannerLabel_->setTextFormat(Qt::PlainText);
+    aiBannerLabel_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    auto* review = new QPushButton(tr("查看与合并"));
+    review->setObjectName("BtnAiProposalReview");
+    auto* dismiss = new QPushButton(tr("全部丢弃"));
+    dismiss->setObjectName("BtnAiProposalDismiss");
+    aiLayout->addWidget(aiBannerLabel_,1);
+    aiLayout->addWidget(review);
+    aiLayout->addWidget(dismiss);
+    aiProposalBanner_->hide();
+    centralLayout->addWidget(aiProposalBanner_);
+    connect(review,&QPushButton::clicked,this,&MainWindow::openAiProposalReviewDialog);
+    connect(dismiss,&QPushButton::clicked,this,[this] {
+        aiMcpServer_->service().clearPendingProposals();
+        emit aiMcpServer_->proposalsChanged();
+    });
 
     workspaceStack_ = new QStackedWidget(centralContainer);
 
@@ -1173,6 +1202,29 @@ void MainWindow::runGlobalValidation() {
     openSecondaryDrawer(DrawerPage::Validation);
 }
 
+void MainWindow::openAiAssistantDialog() {
+    AiAssistantDialog(aiMcpServer_,this).exec();
+}
+
+void MainWindow::openAiProposalReviewDialog() {
+    AiProposalReviewDialog(aiMcpServer_,bridge_,this).exec();
+}
+
+void MainWindow::refreshAiStatus() {
+    const auto& proposals = aiMcpServer_->service().pendingProposals();
+    const int count = int(proposals.size());
+    const bool listening = aiMcpServer_->isListening();
+    aiToggle_->setChecked(listening);
+    aiReview_->setText(tr("查看待审 AI 修改总览 (%1)…").arg(count));
+    aiProposalBanner_->setVisible(count > 0);
+    if (count) aiBannerLabel_->setText(tr("收到 %1 项 AI 修改建议（最新：「%2」）")
+        .arg(count).arg(QString::fromStdString(proposals.back().title).left(80)));
+    btnAiStatusPill_->setVisible(listening);
+    const auto port = aiMcpServer_->serverPort();
+    btnAiStatusPill_->setText(aiMcpServer_->config().allowWriteProposals ?
+        tr("AI: 可提案 (%1 · 待审 %2)").arg(port).arg(count) : tr("AI: 只读 (%1)").arg(port));
+}
+
 void MainWindow::setupStatusBar() {
     lblCoords_ = new QLabel(QStringLiteral("X: 0, Y: 0"), this);
     lblZoom_ = new QLabel(QStringLiteral("100%"), this);
@@ -1185,6 +1237,14 @@ void MainWindow::setupStatusBar() {
     statusBar()->addWidget(lblLayout_, 0);
     statusBar()->addWidget(lblToolHint_, 1);
     statusBar()->addPermanentWidget(lblMessage_, 0);
+    btnAiStatusPill_ = new QPushButton(statusBar());
+    btnAiStatusPill_->setObjectName("BtnAiStatusPill");
+    btnAiStatusPill_->setFlat(true);
+    statusBar()->addPermanentWidget(btnAiStatusPill_);
+    connect(btnAiStatusPill_,&QPushButton::clicked,this,[this] {
+        if (aiMcpServer_->service().pendingProposals().empty()) openAiAssistantDialog();
+        else openAiProposalReviewDialog();
+    });
 }
 
 void MainWindow::updateWindowTitleAndActions() {

@@ -1,5 +1,7 @@
 # Support Edition 纯 C++17 高阶辅助逻辑库（零 Qt 依赖）
 add_library(topodia_support_logic STATIC
+    logic/SupportAiTools.cpp
+    logic/SupportAiTools.h
     logic/SupportStationYardTemplates.cpp
     logic/SupportStationYardTemplates.h
     logic/AssistScheduler.cpp
@@ -11,7 +13,7 @@ add_library(topodia_support_logic STATIC
 target_include_directories(topodia_support_logic PUBLIC
     ${CMAKE_SOURCE_DIR}
 )
-target_link_libraries(topodia_support_logic PUBLIC railweave_logic)
+target_link_libraries(topodia_support_logic PUBLIC railweave_logic railweave_app)
 railweave_apply_warnings(topodia_support_logic)
 
 # Support Edition 纯 C++17 NIMBY 增量同步与写回库（零 Qt 依赖）

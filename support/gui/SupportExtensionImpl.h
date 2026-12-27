@@ -9,6 +9,7 @@ class AssistFixDialog;
 class SupportExtensionImpl final : public SupportExtension {
     QPointer<AssistFixDialog> assistDialog_;
 public:
+    app::AiExternalToolProvider createAiExternalToolProvider() const override;
     std::vector<logic::StationYardTemplate> extraStationYardTemplates() const override;
     bool openSaveCustomYardTemplateDialog(const core::Station& station, QWidget* parent) override;
     bool openManageCustomYardTemplatesDialog(QWidget* parent) override;

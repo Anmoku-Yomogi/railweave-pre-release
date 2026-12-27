@@ -1,4 +1,10 @@
 #include "app/Commands.h"
+#include "gui/AiMcpServer.h"
+#include "gui/AiAssistantDialog.h"
+#include "gui/AiProposalReviewDialog.h"
+#include <QClipboard>
+#include <QHostAddress>
+#include <QTcpSocket>
 #include "gui/StationTrackEditorDialog.h"
 #include "logic/StationYardTemplates.h"
 #include "gui/StationTrackCanvasWidget.h"
@@ -2218,12 +2224,157 @@ static void testDefaultYardTemplates() {
     settings.save();
 }
 
+static void testAiAssistantWorkflow() {
+    MainWindow window;
+    window.show();
+    QApplication::processEvents();
+    auto* menu = window.aiMenu();
+    assert(menu && menu->objectName() == "menuAiAssistant");
+    assert(window.menuBar()->actions().contains(menu->menuAction()));
+    for (auto* name : {"actAiSettings","actAiToggleServer","actAiReviewProposals","actAiCopyContext"})
+        assert(menu->actions().contains(menu->findChild<QAction*>(name)));
+    auto* shortcut = menu->findChild<QAction*>("actAiCopyAutoPrompt");
+    assert(shortcut && menu->actions().contains(shortcut));
+    auto* server = window.aiMcpServer();
+    auto* bridge = window.bridge();
+    assert(server && !server->isListening() && !window.aiStatusPillButton()->isVisible());
+    assert(!window.aiProposalBanner()->isVisible());
+    auto config = AiServerConfig::fromSettings();
+    assert(config.port == 17890 && config.requireAuth && !config.allowWriteProposals);
+    assert(config.authToken.size() == 32 && config.authToken == AppSettings::instance().aiServerAuthToken());
+    for (auto id : {"ai_a","ai_b"}) {
+        Station station;
+        station.id = station.name = id;
+        assert(bridge->execute(std::make_unique<CreateStationCommand>(
+            station,bridge->activeLayoutId(),Point2D{station.id == "ai_a" ? 0.0 : 200.0,0.0})).success);
+    }
+    Section section;
+    section.id = section.name = "ai_ab";
+    section.startStationId = "ai_a";
+    section.endStationId = "ai_b";
+    section.sectionNetId = RailwayNetwork::kDefaultNetId;
+    section.baseRunTime = Duration{180};
+    assert(bridge->execute(std::make_unique<CreateSectionCommand>(section,bridge->activeLayoutId())).success);
+    config.port = 0;
+    config.allowWriteProposals = true;
+    assert(server->start(config) && server->isListening() && server->serverPort() != 0);
+    assert(server->serverAddress() == "127.0.0.1" && window.aiStatusPillButton()->isVisible());
+    auto post = [&](QByteArray body, bool auth = true, int status = 200) {
+        QTcpSocket client;
+        QEventLoop loop;
+        QObject::connect(&client,&QTcpSocket::disconnected,&loop,&QEventLoop::quit);
+        QTimer::singleShot(5000,&loop,&QEventLoop::quit);
+        client.connectToHost(QHostAddress::LocalHost,server->serverPort());
+        QByteArray header = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(server->serverPort()) +
+            "\r\nContent-Type: application/json\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n";
+        if (auth) header += "Authorization: Bearer " + config.authToken.toUtf8() + "\r\n";
+        client.write(header + "\r\n" + body.left(3));
+        QTimer::singleShot(10,&client,[&] { client.write(body.mid(3)); });
+        loop.exec();
+        auto response = client.readAll();
+        assert(response.startsWith("HTTP/1.1 " + QByteArray::number(status) + " "));
+        return response.mid(response.indexOf("\r\n\r\n")+4);
+    };
+    const auto prompt = server->buildAutoInstallPrompt();
+    assert(prompt.contains("topodia") && prompt.contains("Streamable HTTP") && prompt.contains("get_project_summary"));
+    assert(prompt.contains(QString("http://127.0.0.1:%1/mcp").arg(server->serverPort())));
+    assert(prompt.contains("Authorization: Bearer " + config.authToken));
+    for (auto brand : {"DSH","DeepSeek","Claude","Cursor","Antigravity","Codex","Windsurf"})
+        assert(!prompt.contains(brand,Qt::CaseInsensitive));
+    shortcut->trigger();
+    assert(QApplication::clipboard()->text() == prompt);
+    const QByteArray init = R"({"jsonrpc":"2.0","id":1,"method":"initialize"})";
+    post(init,false,401);
+    assert(post(init).contains("2025-03-26"));
+    const QByteArray notification = R"({"jsonrpc":"2.0","method":"notifications/initialized"})";
+    post(notification,false,401);
+    assert(post(notification,true,202).isEmpty());
+    assert(server->logs().last().status == 202);
+    assert(post(R"({"jsonrpc":"2.0","id":9,"method":"notifications/cancelled"})",true,202).isEmpty());
+    assert(post(R"({"jsonrpc":"2.0","method":"ping"})",true,202).isEmpty());
+    assert(post(R"({"method":"ping"})").contains("-32600"));
+#ifndef TOPODIA_SUPPORT_ENABLED
+    assert(prompt.contains("Free") && !prompt.contains("Support"));
+    const auto catalog = post(R"({"jsonrpc":"2.0","id":7,"method":"tools/list"})");
+    for (auto name : {"analyze_conflicts_advanced","find_conflict_free_slots","analyze_single_track_meeting",
+                      "list_support_yard_templates","propose_create_station","propose_apply_yard_template",
+                      "propose_create_section","propose_create_line","propose_create_train_type_or_range",
+                      "propose_batch_generate_trains","propose_batch_modify_or_delete_trains",
+                      "propose_batch_renumber_trains","propose_conflict_assist_fix"})
+        assert(!catalog.contains(name));
+    assert(post(R"({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"propose_create_station",
+        "arguments":{"name":"unavailable"}}})").contains("\"isError\":true"));
+    assert(server->service().pendingProposals().empty());
+#endif
+    assert(post(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})").contains("propose_create_train"));
+    const QByteArray create = R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"propose_create_train",
+        "arguments":{"trainNumber":"AI1","originStationId":"ai_a","destinationStationId":"ai_b","departureTime":"08:00"}}})";
+    auto propose = [&] {
+        assert(post(create).contains("pending_review"));
+        assert(window.aiProposalBanner()->isVisible() && bridge->document().trains.empty());
+        assert(server->service().pendingProposals().size() == 1);
+    };
+    propose();
+    QTimer::singleShot(0,&window,[&] {
+        auto* dialog = window.findChild<AiProposalReviewDialog*>("dlgAiProposalReview");
+        assert(dialog);
+        dialog->findChild<QLineEdit*>("aiTrainNumber")->setText("AI2");
+        dialog->findChild<QPushButton*>("btnMergeAiProposal")->click();
+        dialog->accept();
+    });
+    window.openAiProposalReviewDialog();
+    assert(bridge->document().trains.size() == 1 && bridge->document().trains.begin()->second.trainNumber == "AI2");
+    assert(bridge->undo().success && bridge->document().trains.empty());
+    propose();
+    QTimer::singleShot(0,&window,[&] {
+        auto* dialog = window.findChild<AiProposalReviewDialog*>();
+        assert(dialog);
+        dialog->findChild<QPushButton*>("btnDiscardAiProposal")->click();
+        dialog->accept();
+    });
+    window.openAiProposalReviewDialog();
+    assert(server->service().pendingProposals().empty() && !window.aiProposalBanner()->isVisible());
+    assert(bridge->document().trains.empty() && bridge->session().canRedo());
+    propose();
+    bridge->newProject();
+    assert(server->service().pendingProposals().empty() && !window.aiProposalBanner()->isVisible());
+    QTimer::singleShot(0,&window,[&] {
+        auto* dialog = window.findChild<AiAssistantDialog*>("dlgAiAssistant");
+        assert(dialog);
+        auto* tabs = dialog->findChild<QTabWidget*>("aiConnectTabs");
+        auto* autoCopy = dialog->findChild<QPushButton*>("btnCopyAiAutoPrompt");
+        auto* preview = dialog->findChild<QPlainTextEdit*>("aiAutoInstallPrompt");
+        assert(tabs && tabs->count() == 2 && tabs->currentIndex() == 0);
+        assert(autoCopy && autoCopy->isEnabled() && preview && preview->isReadOnly());
+        assert(preview->toPlainText() == prompt);
+        autoCopy->click();
+        assert(QApplication::clipboard()->text() == prompt);
+        tabs->setCurrentIndex(1);
+        assert(dialog->findChild<QPlainTextEdit*>("aiClientConfig")->isReadOnly());
+        dialog->findChild<QPushButton*>("btnCopyAiConfig")->click();
+        auto copied = QApplication::clipboard()->text();
+        assert(copied.contains("Bearer " + config.authToken));
+        assert(copied.contains(QString("http://127.0.0.1:%1/mcp").arg(server->serverPort())));
+        dialog->findChild<QCheckBox*>("chkAiNoAuth")->click();
+        assert(!server->config().requireAuth && !AppSettings::instance().aiServerRequireAuth());
+        assert(post(init,false).contains("2025-03-26"));
+        assert(!preview->toPlainText().contains(config.authToken) && preview->toPlainText().contains("无需认证"));
+        dialog->findChild<QPushButton*>("btnAiToggleServer")->click();
+        assert(!autoCopy->isEnabled() && !server->isListening() && server->buildAutoInstallPrompt().isEmpty());
+        dialog->accept();
+    });
+    window.openAiAssistantDialog();
+    assert(!server->isListening() && !window.aiStatusPillButton()->isVisible());
+    AiServerConfig{}.save();
+}
+
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     QTemporaryDir settingsDir;
     assert(settingsDir.isValid());
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
+    testAiAssistantWorkflow();
     testStationTrackGeometryAndThroats();
     testStationTrackEditor();
     testDefaultYardTemplates();

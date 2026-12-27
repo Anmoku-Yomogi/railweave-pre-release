@@ -1,4 +1,5 @@
 #include "app/Commands.h"
+#include "app/AiBridgeService.h"
 #include "app/ProjectSession.h"
 #include "app/TrainCommands.h"
 #include "core/Data.h"
@@ -767,9 +768,110 @@ void testDepotTrainCommandsAndAnchorMaintenance() {
     assert(errs.empty());
 }
 
+void testAiBridgeProposals() {
+    using namespace railweave::json;
+    ProjectSession session;
+    buildSampleNetwork(session);
+    const auto& doc = session.document();
+    AiBridgeService service;
+    AiBridgeAccessPolicy policy;
+    auto rpc = [&](const std::string& method, JsonObject params = {}) {
+        auto response = service.handleJsonRpcRequest(
+            JsonObject{{"jsonrpc","2.0"},{"id",17},{"method",method},{"params",params}},
+            doc,kLayoutId,policy,42);
+        assert(response.find("result") && response.find("id")->asInt() == 17);
+        return *response.find("result");
+    };
+    auto call = [&](const std::string& name, JsonObject args = {}, bool expectError = false) {
+        auto result = rpc("tools/call",{{"name",name},{"arguments",args}});
+        assert(result.find("isError")->asBool() == expectError);
+        auto text = result.find("content")->asArray().at(0).find("text")->asString();
+        JsonValue data;
+        std::string error;
+        assert(JsonValue::parse(text,data,error) && data.isObject());
+        return data;
+    };
+    assert(rpc("initialize").find("protocolVersion")->asString() == "2025-03-26");
+    assert(rpc("ping").asObject().empty());
+    auto definitions = rpc("tools/list");
+    assert(definitions.find("tools")->asArray().size() == 13);
+    for (const auto& tool : definitions.find("tools")->asArray()) {
+        assert(tool.find("inputSchema")->find("properties")->find("timetableId"));
+        assert(!tool.find("description")->asString().empty());
+    }
+    assert(call("get_project_summary").find("stations")->asInt() == 4);
+    assert(call("list_stations",{{"kind","station"},{"query","B站"},{"minLevel",1}})
+        .find("stations")->asArray().size() == 1);
+    assert(call("get_station_yard",{{"stationId","st_B"}}).find("tracks")->isArray());
+    assert(call("list_sections_and_nets").find("sections")->asArray().size() == 3);
+    assert(call("list_lines").find("lines")->asArray().at(0).find("segments")->asArray().size() == 3);
+    assert(!call("list_train_types_and_ranges").find("trainTypes")->asArray().empty());
+    assert(call("find_route_and_tracks",{{"originStationId","st_A"},{"destinationStationId","st_D"},
+        {"viaStationIds",JsonArray{"st_B"}},{"queryStationId","st_B"}}).find("routes")
+        ->asArray().at(0).find("yards")->asArray().size() == 1);
+    assert(call("list_conflicts").find("conflicts")->asArray().empty());
+
+    JsonObject create{{"trainNumber","AI101"},{"lineId","line_1"},{"departureTime","08:00"},
+                      {"trainTypeId","tt_local"},{"defaultDwellSeconds",60}};
+    call("propose_create_train",create,true);
+    call("propose_update_train_schedule",{{"trainId","missing"}},true);
+    assert(service.pendingProposals().empty());
+    policy.allowWriteProposals = true;
+    auto forbidden = create;
+    forbidden["isTemplateOnly"] = true;
+    call("propose_create_train",forbidden,true);
+    auto result = call("propose_create_train",create);
+    assert(result.find("status")->asString() == "pending_review");
+    assert(doc.trains.empty() && service.pendingProposals().size() == 1);
+    auto proposal = service.pendingProposals().front();
+    assert(!proposal.hasBlockingErrors && proposal.baseDocumentRevision == 42);
+    auto& train = *proposal.candidateTrain;
+    assert(!train.isTemplateOnly && !train.baseTrainId && !train.syncWithBase);
+    assert(train.schedule.records.size() == 4 && train.schedule.records[1].arrivalTime == ServiceTime{28920});
+    const auto id = train.id;
+    train.trainNumber = "AI103";
+    train.schedule.records[1].departureTime = ServiceTime{28990};
+    assert(service.updatePendingProposal(proposal,doc,policy));
+    auto cmd = service.buildMergeProposalCommand(proposal.id,doc,kLayoutId);
+    assert(cmd && session.execute(std::move(cmd)).success);
+    assert(service.removePendingProposal(proposal.id));
+    assert(doc.trains.at(id).trainNumber == "AI103" && session.undo().success && doc.trains.empty());
+    assert(session.redo().success && doc.trains.at(id).schedule.records[1].departureTime == ServiceTime{28990});
+    const auto compact = service.exportCompactAiContextText(doc);
+    for (auto* term : {"A站","1号线","AI103"}) assert(compact.find(term) != std::string::npos);
+    for (auto* noise : {"waypoints","stationLayouts","labelOffset","scrollX","100.0"})
+        assert(compact.find(noise) == std::string::npos);
+    assert(call("list_trains",{{"lineId","line_1"},{"limit",1}}).find("total")->asInt() == 1);
+    assert(call("get_train_timetable",{{"trainNumber","AI103"}}).find("stops")->asArray().size() == 4);
+    JsonObject update{{"trainId",id},{"shiftSeconds",120},
+        {"updates",JsonArray{JsonObject{{"stationId","st_B"},{"stopType","pass"}}}}};
+    auto undo = session.undoText();
+    policy.allowWriteProposals = false;
+    call("propose_update_train_schedule",update,true);
+    policy.allowWriteProposals = true;
+    auto change = call("propose_update_train_schedule",update);
+    const auto changeId = change.find("proposalId")->asString();
+    auto p = service.pendingProposals().front();
+    assert(p.originalTrain->schedule.records[1].stopType == StopType::Stop);
+    assert(p.candidateTrain->schedule.records[1].stopType == StopType::Pass);
+    assert(p.candidateTrain->schedule.records[0].departureTime == ServiceTime{28920});
+    policy.allowWriteProposals = false;
+    assert(call("list_pending_proposals").find("proposals")->asArray().size() == 1);
+    auto stale = doc;
+    stale.trains.at(id).trainName = "手工更新";
+    assert(!service.buildMergeProposalCommand(changeId,stale,kLayoutId));
+    stale.trains.clear();
+    assert(!service.buildMergeProposalCommand(changeId,stale,kLayoutId));
+    assert(service.buildMergeProposalCommand(changeId,doc,kLayoutId));
+    assert(service.removePendingProposal(changeId) && service.pendingProposals().empty());
+    assert(session.undoText() == undo && doc.trains.at(id).schedule.records[0].departureTime == ServiceTime{28800});
+    assert(session.undo().success && doc.trains.empty());
+}
+
 }  // namespace
 
 int main() {
+    testAiBridgeProposals();
     testDepotTrainCommandsAndAnchorMaintenance();
     testTrainTypePresetsInheritanceAndDelete();
     testRouteScheduleValidationAndRoundTrip();

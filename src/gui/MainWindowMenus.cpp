@@ -1,4 +1,7 @@
 #include "gui/MainWindow.h"
+#include "gui/AiMcpServer.h"
+#include <QApplication>
+#include <QClipboard>
 #include "gui/TrainNumberRangeDialog.h"
 
 #include "app/Commands.h"
@@ -792,6 +795,39 @@ void MainWindow::setupActionsMenusAndBars() {
             std::make_unique<app::ModifyLayoutCommand>(nl.id, nl.name, nl.newEntityPolicy, cfg),
             false);
     });
+
+    aiMenu_ = menuBar()->addMenu(tr("AI 助手(&A)"));
+    aiMenu_->setObjectName("menuAiAssistant");
+    auto* aiSettings = aiMenu_->addAction(tr("AI 服务设置与连接指南…"),this,&MainWindow::openAiAssistantDialog);
+    aiSettings->setObjectName("actAiSettings");
+    aiMenu_->addAction(tr("一键复制给 AI 自动接入"),this,[this] {
+        const auto prompt = aiMcpServer_->buildAutoInstallPrompt();
+        if (prompt.isEmpty()) {
+            statusBar()->showMessage(tr("请先开启本地 AI 服务以分配端口。"),4000);
+            return;
+        }
+        QApplication::clipboard()->setText(prompt);
+        statusBar()->showMessage(tr("已复制自动接入提示词。内容可能包含访问令牌，请勿公开分享。"),5000);
+    })->setObjectName("actAiCopyAutoPrompt");
+    aiToggle_ = aiMenu_->addAction(tr("开启本地 AI 服务"));
+    aiToggle_->setObjectName("actAiToggleServer");
+    aiToggle_->setCheckable(true);
+    connect(aiToggle_,&QAction::triggered,this,[this](bool on) {
+        if (!on) return aiMcpServer_->stop();
+        QString error;
+        if (!aiMcpServer_->start(AiServerConfig::fromSettings(),&error)) {
+            refreshAiStatus();
+            QMessageBox::warning(this,tr("无法启动 AI 服务"),error);
+        }
+    });
+    aiReview_ = aiMenu_->addAction(tr("查看待审 AI 修改总览 (0)…"),this,&MainWindow::openAiProposalReviewDialog);
+    aiReview_->setObjectName("actAiReviewProposals");
+    aiMenu_->addSeparator();
+    aiMenu_->addAction(tr("一键复制精简 AI 上下文"),this,[this] {
+        const auto context = aiMcpServer_->compactContext();
+        QApplication::clipboard()->setText(context);
+        statusBar()->showMessage(tr("已复制精简 AI 上下文，共 %1 字").arg(context.size()),4000);
+    })->setObjectName("actAiCopyContext");
 
     // 独立一级菜单入口：点击直接弹出设置对话框（快捷键 Ctrl+,）
     actSettings_ = new QAction(QStringLiteral("设置(&S)"), this);
