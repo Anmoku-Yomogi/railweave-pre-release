@@ -9,10 +9,12 @@
 #include "logic/RouteService.h"
 #include "logic/TimetableService.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -768,6 +770,176 @@ void testDepotTrainCommandsAndAnchorMaintenance() {
     assert(errs.empty());
 }
 
+void testAiQueryCache(ProjectDocument sample, const TrainID& firstId) {
+    using namespace topodia::json;
+    using O = JsonObject;
+    AiBridgeService service;
+    AiBridgeAccessPolicy policy;
+    auto* target = &sample;
+    LayoutID layout = kLayoutId;
+    uint64_t revision = 1;
+    int readers = 0;
+    AiExternalToolProvider provider;
+    provider.createReader = [&] { ++readers; return AiReadTools{}; };
+    service.setExternalToolProvider(provider);
+    auto verify = [](bool ok) {
+        assert(ok);
+        if (!ok) throw std::runtime_error("AI query cache verification failed");
+    };
+    auto call = [&](const std::string& name, O args = {}) {
+        const auto response = service.handleJsonRpcRequest(O{{"jsonrpc","2.0"},{"id",1},{"method","tools/call"},
+            {"params",O{{"name",name},{"arguments",args}}}},*target,layout,policy,revision);
+        const auto& r = response.asObject().at("result");
+        verify(!r.asObject().at("isError").asBool());
+        JsonValue data;
+        std::string error;
+        const bool parsed = JsonValue::parse(r.asObject().at("content").asArray().at(0).asObject().at("text").asString(),data,error);
+        verify(parsed && data.isObject());
+        return data;
+    };
+    const auto lite = call("get_project_summary",{{"includeConflicts",false}});
+    assert(!lite.find("conflicts") && !lite.find("healthOverview") && lite.find("trains")->asInt() == 2);
+    const auto first = call("list_trains",{{"limit",1}});
+    const auto next = call("list_trains",{{"offset",1},{"limit",1}});
+    assert(first.find("hasMore")->asBool() && !next.find("hasMore")->asBool());
+    assert(first.find("trains")->asArray().at(0).find("trainId")->asString() <
+           next.find("trains")->asArray().at(0).find("trainId")->asString());
+    verify(call("list_trains",{{"offset",2}}).find("trains")->asArray().empty() && readers == 1);
+    layout = "other_layout";
+    verify(call("list_trains").find("total")->asInt() == 2 && readers == 2);
+    service.setExternalToolProvider(provider);
+    verify(call("list_trains").find("total")->asInt() == 2 && readers == 3);
+    auto other = sample;
+    other.trains.clear();
+    target = &other;
+    verify(call("list_trains").find("total")->asInt() == 0 && readers == 4);
+    target = &sample;
+    for (auto level : {ConflictAnalysisLevel::Light,ConflictAnalysisLevel::Medium,ConflictAnalysisLevel::Heavy}) {
+        policy.conflictLevel = level;
+        for (int gap : {0,180}) {
+            policy.safetyHeadwaySeconds = gap;
+            const auto full = ConflictChecker::checkAll(sample,ConflictChecker::optionsForLevel(level,gap));
+            for (const O& filter : {O{{"stationId","st_B"}},O{{"sectionId","sec_AB"}},O{{"trainId",firstId}},
+                                    O{{"trainId","second"},{"sectionId","sec_BC"}},O{{"stationId","absent"}},
+                                    O{{"trainId","absent"}},O{{"stationId","st_B"},{"sectionId","sec_AB"}},O{}}) {
+                const auto local = call("list_conflicts",filter);
+                const auto& rows = local.find("conflicts")->asArray();
+                size_t count = 0;
+                for (const auto& c : full) {
+                    if (filter.count("stationId") && filter.at("stationId").asString() != c.stationId) continue;
+                    if (filter.count("sectionId") && filter.at("sectionId").asString() != c.sectionId) continue;
+                    if (filter.count("trainId") && filter.at("trainId").asString() != c.trainA &&
+                        filter.at("trainId").asString() != c.trainB) continue;
+                    const auto& row = rows.at(count++);
+                    assert(row.find("conflictKey")->asString() == c.conflictKey);
+                    assert(row.find("description")->asString() == c.description);
+                    assert(row.find("start")->asInt() == c.startSeconds && row.find("end")->asInt() == c.endSeconds);
+                }
+                assert(count == rows.size() && int64_t(count) == local.find("total")->asInt());
+                auto pageArgs = filter;
+                pageArgs["offset"] = 1;
+                pageArgs["limit"] = 1;
+                const auto page = call("list_conflicts",pageArgs);
+                assert(page.find("total")->asInt() == int64_t(count) && page.find("hasMore")->asBool() == (count>2));
+                if (count>1) assert(page.find("conflicts")->asArray().at(0).dump() == rows[1].dump());
+                else assert(page.find("conflicts")->asArray().empty());
+            }
+            verify(call("get_project_summary").find("conflicts")->asInt() == int64_t(full.size()));
+        }
+    }
+    const auto healthy = call("get_diagnostics_and_recent_errors",{{"includeWarnings",false}});
+    assert(healthy.find("blockingErrorCount")->asInt() == 0);
+    ++revision;
+    verify(sample.railwayNetwork.addStation(makeStation("isolated","isolated")).success);
+    sample.trains.at(firstId).route.directions.front() = TraversalDirection::EndToStart;
+    sample.trains.erase("second");
+    verify(call("list_trains").find("total")->asInt() == 1);
+    const auto report = call("get_diagnostics_and_recent_errors");
+    const auto summary = call("get_project_summary",{{"includeHealthOverview",true}});
+    const auto& health = *summary.find("healthOverview");
+    assert(summary.find("conflicts")->asInt() == 0);
+    assert(health.find("blockingCountsByErrorCode")->find("ROUTE_INVALID_SECTION_TRAVERSAL")->asInt() == 1);
+    assert(health.find("warningCountsByCode")->find("ISOLATED_STATION")->asInt() == 1);
+    for (auto key : {"blockingCountsByErrorCode","blockingErrorCount","warningCount"})
+        assert(health.find(key)->dump() == report.find(key)->dump());
+    const auto without = call("get_project_summary",{{"includeConflicts",false},{"includeHealthOverview",true}});
+    assert(!without.find("conflicts") && !without.find("healthOverview")->find("conflictCountsByType"));
+    const auto train = call("get_train_timetable",{{"trainId",firstId}});
+    const auto& details = train.find("validationDetails")->asArray();
+    assert(train.find("validationIssues")->isArray() && std::any_of(details.begin(),details.end(),[](const auto& row) {
+        return row.find("errorCode")->asString() == "ROUTE_INVALID_SECTION_TRAVERSAL" &&
+            row.find("severity")->asString() == "structural" && row.find("isBlocking")->asBool() &&
+            !row.find("message")->asString().empty();
+    }));
+    for (uint64_t unavailable : {uint64_t(0),uint64_t(UINT64_MAX)}) {
+        revision = unavailable;
+        other = sample;
+        target = &other;
+        verify(call("list_trains").find("total")->asInt() == 1);
+        other.trains.clear();
+        verify(call("list_trains").find("total")->asInt() == 0);
+    }
+}
+
+void testAiMetadataDrafts(ProjectDocument base, const TrainID& id) {
+    using namespace topodia::json;
+    auto check = [](bool ok) { if (!ok) throw std::runtime_error("AI draft replay mismatch"); };
+    AiBridgeService service;
+    AiBridgeAccessPolicy policy;
+    policy.allowWriteProposals = true;
+    const auto original = base.trains.at(id).trainName;
+    auto append = [&](const std::string& name, uint64_t revision) {
+        const auto response = service.handleJsonRpcRequest(JsonObject{
+            {"jsonrpc","2.0"},{"id",9},{"method","tools/call"},
+            {"params",JsonObject{{"name","propose_update_train_schedule"},
+                                 {"arguments",JsonObject{{"trainId",id},{"trainName",name}}}}}},
+            base,kLayoutId,policy,revision);
+        check(!response.find("result")->find("isError")->asBool());
+    };
+    const auto& pending = service.pendingProposals();
+    append("first",1);
+    const auto first = service.effectiveDocumentSnapshot(base,kLayoutId,1);
+    append("second",1);
+    const auto second = service.effectiveDocumentSnapshot(base,kLayoutId,1);
+    append("third",1);
+    const auto third = service.effectiveDocumentSnapshot(base,kLayoutId,1);
+    check(service.hasOnlyMetadataProposals() && pending.size() == 3 &&
+          !pending[0].dependsOnEarlierPending && pending[1].dependsOnEarlierPending &&
+          pending[2].dependsOnEarlierPending && !pending[2].hasBlockingErrors);
+    check(first->trains.at(id).trainName == "first" && second->trains.at(id).trainName == "second" &&
+          third->trains.at(id).trainName == "third" && base.trains.at(id).trainName == original);
+    auto middle = pending[1];
+    middle.candidateTrain->trainName = "edited";
+    check(service.updatePendingProposal(middle,base,policy,kLayoutId,1));
+    check(!pending.front().hasBlockingErrors && !pending[1].hasBlockingErrors && pending.back().hasBlockingErrors);
+    check(service.effectiveDocumentSnapshot(base,kLayoutId,1)->trains.at(id).trainName == "edited");
+    check(!service.buildMergeAllProposalsCommand(base,kLayoutId) && pending.size() == 3);
+    check(service.removePendingProposal(middle.id));
+    service.revalidateAllProposals(base,kLayoutId,policy,1);
+    check(pending.back().hasBlockingErrors && pending.size() == 2);
+    const auto tail = pending.back().id;
+    check(service.removePendingProposal(tail));
+    service.revalidateAllProposals(base,kLayoutId,policy,1);
+    check(service.effectiveDocumentSnapshot(base,kLayoutId,1)->trains.at(id).trainName == "first");
+    check(third->trains.at(id).trainName == "third" && second->trains.at(id).trainName == "second");
+    // An unrelated blocking issue added after review still prevents a merge.
+    base.networkLayouts.at(kLayoutId).id.clear();
+    check(!service.buildMergeAllProposalsCommand(base,kLayoutId) && pending.size() == 1);
+    service.revalidateAllProposals(base,kLayoutId,policy,2);
+    check(pending.front().hasBlockingErrors);
+    base.networkLayouts.at(kLayoutId).id = kLayoutId;
+    service.revalidateAllProposals(base,kLayoutId,policy,3);
+    check(!pending.front().hasBlockingErrors);
+    base.trains.at(id).trainName = "live edit";
+    check(!service.buildMergeAllProposalsCommand(base,kLayoutId) && pending.size() == 1);
+    service.clearPendingProposals();
+    append("no revision",0);
+    check(!pending.front().hasBlockingErrors);
+    base.networkLayouts.at(kLayoutId).id.clear();
+    service.revalidateAllProposals(base,kLayoutId,policy,0);
+    check(pending.front().hasBlockingErrors && base.trains.at(id).trainName == "live edit");
+}
+
 void testAiBridgeProposals() {
     using namespace topodia::json;
     ProjectSession session;
@@ -857,6 +1029,12 @@ void testAiBridgeProposals() {
     assert(doc.trains.empty() && service.pendingProposals().size() == 1);
     auto proposal = service.pendingProposals().front();
     assert(!proposal.hasBlockingErrors && proposal.baseDocumentRevision == 42);
+    assert(proposal.category == AiProposalCategory::TrainsAndTimetables && !proposal.reviewed);
+    assert(result.find("category")->asString() == "TrainsAndTimetables" && !result.find("reviewed")->asBool());
+    const auto trainTarget = service.resolveProposalJumpTarget(proposal.id,doc,kLayoutId);
+    assert(trainTarget && trainTarget->preferSchedulingWorkbench && trainTarget->lineId == "line_1");
+    assert(trainTarget->trainId == proposal.candidateTrain->id && trainTarget->focusTime == ServiceTime{28800});
+    assert(trainTarget->trainTypeId == "tt_local" && doc.trains.empty());
     auto& train = *proposal.candidateTrain;
     assert(!train.isTemplateOnly && !train.baseTrainId && !train.syncWithBase);
     assert(train.schedule.records.size() == 4 && train.schedule.records[1].arrivalTime == ServiceTime{28920});
@@ -869,6 +1047,7 @@ void testAiBridgeProposals() {
     assert(service.removePendingProposal(proposal.id));
     assert(doc.trains.at(id).trainNumber == "AI103" && session.undo().success && doc.trains.empty());
     assert(session.redo().success && doc.trains.at(id).schedule.records[1].departureTime == ServiceTime{28990});
+    testAiMetadataDrafts(doc,id);
     const auto compact = service.exportCompactAiContextText(doc);
     for (auto* term : {"A站","1号线","AI103"}) assert(compact.find(term) != std::string::npos);
     for (auto* noise : {"waypoints","stationLayouts","labelOffset","scrollX","100.0"})
@@ -917,10 +1096,27 @@ void testAiBridgeProposals() {
         assert(call("find_route_and_tracks",routeArgs).find("queriedStationYard")->find("tracks")
             ->asArray().at(0).find("totalOccupancies")->asInt() == 0);
         policy.conflictLevel = ConflictAnalysisLevel::Heavy;
+        testAiQueryCache(sample,id);
         auto clashes = call("list_conflicts",{{"limit",1},{"stationId","st_B"}});
         assert(clashes.find("level")->asString() == "heavy" && clashes.find("total")->asInt() >= 1);
         const auto& clash = clashes.find("conflicts")->asArray().at(0);
         assert(clash.find("type")->asString() == "platform_overlap" && !clash.find("conflictKey")->asString().empty());
+        {
+            const auto opts = ConflictChecker::optionsForLevel(ConflictAnalysisLevel::Heavy);
+            auto shifted = sample;
+            auto& t = shifted.trains.at(id);
+            auto later = TimetableService::shiftSchedule(t.schedule,600,0,t.schedule.records.size()-1);
+            assert(later.success);
+            t.schedule = later.value;
+            const auto count = int(ConflictChecker::checkAll(sample,opts).size());
+            assert(count > 0 && ConflictChecker::checkAll(shifted,opts).empty());
+            AiChangeProposal diff;
+            diff.candidateTrain = t;
+            AiBridgeService::compareConflicts(diff,sample,shifted,opts);
+            assert(diff.resolvedConflictCount == count && !diff.introducedConflictCount);
+            AiBridgeService::compareConflicts(diff,shifted,sample,opts);
+            assert(!diff.resolvedConflictCount && diff.introducedConflictCount == count);
+        }
         auto hits = call("list_trains",{{"hasConflict",true},{"stationId","st_B"},{"sectionId","sec_AB"},{"limit",1}});
         assert(hits.find("total")->asInt() == 2 && hits.find("hasMore")->asBool());
         assert(call("list_trains",{{"limit",999}}).find("appliedLimit")->asInt() == 200);
@@ -983,7 +1179,20 @@ void testAiBridgeProposals() {
     policy.allowWriteProposals = false;
     assert(call("list_pending_proposals").find("proposals")->asArray().size() == 1);
     auto stale = doc;
+    const auto cached = service.buildDraftVisualOverlay(doc,kLayoutId,{},42);
+    assert(cached.effectiveDoc && cached.trains.size() == 1);
+    assert(service.buildDraftVisualOverlay(doc,kLayoutId,changeId,42).effectiveDoc == cached.effectiveDoc);
+    assert(service.markProposalReviewed(changeId));
+    auto green = service.buildDraftVisualOverlay(doc,kLayoutId,changeId,42);
+    assert(green.trains.front().reviewed && green.trains.front().isFocused);
     stale.trains.at(id).trainName = "手工更新";
+    service.revalidateAllProposals(stale,kLayoutId,policy,43);
+    assert(service.pendingProposals().front().hasBlockingErrors);
+    const auto refreshed = service.buildDraftVisualOverlay(stale,kLayoutId,{},43);
+    assert(refreshed.effectiveDoc != cached.effectiveDoc && refreshed.trains.empty());
+    assert(refreshed.effectiveDoc->trains.at(id).trainName == "手工更新");
+    service.revalidateAllProposals(doc,kLayoutId,policy,44);
+    assert(!service.pendingProposals().front().hasBlockingErrors);
     assert(!service.buildMergeProposalCommand(changeId,stale,kLayoutId));
     stale.trains.clear();
     assert(!service.buildMergeProposalCommand(changeId,stale,kLayoutId));
@@ -1046,6 +1255,101 @@ void testAiBridgeProposals() {
     assert(service.diagnostics().empty());
     assert(call("discard_pending_proposal",{{"clearAll",true}}).find("removedCount")->asInt() == 1);
     assert(service.pendingProposals().empty() && doc.trains.empty());
+
+    using Category = AiProposalCategory;
+    using State = AiReviewDotState;
+    AiExternalToolProvider drafts;
+    int replayCount = 0;
+    drafts.callExtraTool = [&replayCount](const std::string& name,const auto&,const auto&,const auto&,const auto&,auto stage) {
+        AiChangeProposal p;
+        p.sourceTool = name;
+        p.kind = AiProposalKind::CustomMacro;
+        p.createdEntities = {{"createdStationId",name}};
+        if (name == "propose_create_section") p.createdEntities = {{"createdSectionIds",JsonArray{"sec_AB"}}};
+        if (name == "propose_create_line") p.createdEntities = {{"createdLineId","line_1"}};
+        p.customCommandBuilder = [name,&replayCount](const auto& baseDoc,const LayoutID& layout) {
+            ++replayCount;
+            auto command = std::make_unique<MacroCommand>("test draft");
+            if (name == "propose_batch_update_stations") {
+                Station dep = *baseDoc.railwayNetwork.getStation("st_A");
+                dep.kind = StationKind::Depot;
+                command->addCommand(std::make_unique<ModifyStationCommand>(std::move(dep)));
+            } else {
+                command->addCommand(std::make_unique<CreateStationCommand>(makeStation(name,name),layout,Point2D{451,-72}));
+            }
+            return command;
+        };
+        if (name == "propose_batch_update_stations") p.createdEntities = {{"stationIds",JsonArray{"st_A"}}};
+        return JsonValue(JsonObject{{"proposalId",stage(std::move(p))}});
+    };
+    service.setExternalToolProvider(std::move(drafts));
+    auto stageCategory = [&](const char* tool, Category category) {
+        auto response = call(tool);
+        assert(service.pendingProposals().back().category == category);
+        return response.find("proposalId")->asString();
+    };
+    const auto station = stageCategory("propose_create_station",Category::NetworkStations);
+    const auto batchStation = stageCategory("propose_batch_update_stations",Category::NetworkStations);
+    const auto yard = stageCategory("propose_apply_yard_template",Category::StationYards);
+    const auto section = stageCategory("propose_create_section",Category::SectionsAndNets);
+    const auto line = stageCategory("propose_create_line",Category::Lines);
+    stageCategory("propose_create_train_type_or_range",Category::TypesAndRanges);
+    const auto batchType = stageCategory("propose_batch_update_train_types_or_ranges",Category::TypesAndRanges);
+    stageCategory("propose_conflict_assist_fix",Category::ConflictFixes);
+    const int staged = replayCount;
+    service.revalidateAllProposals(doc,kLayoutId,policy,42);
+    const auto draftOverlay = service.buildDraftVisualOverlay(doc,kLayoutId,{},42);
+    assert(draftOverlay.effectiveDoc);
+    bool foundDepotOverlay = false;
+    for (const auto& ovSt : draftOverlay.stations) {
+        if (ovSt.stationId == "st_A" && ovSt.kind == StationKind::Depot && !ovSt.isNew)
+            foundDepotOverlay = true;
+    }
+    assert(foundDepotOverlay);
+    assert(service.resolveProposalJumpTarget(station,doc,kLayoutId,42) && replayCount == staged);
+    ++policy.safetyHeadwaySeconds;
+    service.revalidateAllProposals(doc,kLayoutId,policy,42);
+    assert(replayCount > staged);
+    const int validated = replayCount;
+    service.revalidateAllProposals(doc,kLayoutId,policy,42);
+    assert(replayCount == validated);
+    --policy.safetyHeadwaySeconds;
+    auto stationTarget = service.resolveProposalJumpTarget(station,doc,kLayoutId);
+    assert(stationTarget && !stationTarget->preferSchedulingWorkbench && stationTarget->focusPoint);
+    assert(stationTarget->stationId == "propose_create_station" && !doc.railwayNetwork.getStation(stationTarget->stationId));
+    assert(stationTarget->focusPoint->x == 451 && stationTarget->focusPoint->y == -72);
+    auto sectionTarget = service.resolveProposalJumpTarget(section,doc,kLayoutId);
+    auto lineTarget = service.resolveProposalJumpTarget(line,doc,kLayoutId);
+    assert(sectionTarget && sectionTarget->sectionId == "sec_AB" && sectionTarget->focusPoint && sectionTarget->focusPoint->x == 50);
+    assert(lineTarget && lineTarget->lineId == "line_1" && lineTarget->focusPoint && lineTarget->focusPoint->x == 150);
+    auto badges = service.computeDraftBadges();
+    assert(badges.totalCount == 8 && badges.unreadCount == 8 && badges.overall == State::UnreadRed);
+    assert(badges.networkWorkbench == State::UnreadRed && badges.schedulingWorkbench == State::UnreadRed);
+    assert(badges.stationsEntry == State::UnreadRed && badges.sectionsEntry == State::UnreadRed &&
+           badges.linesEntry == State::UnreadRed && badges.typesEntry == State::UnreadRed);
+    assert(badges.conflictsEntry == State::UnreadRed && badges.trainsEntry == State::UnreadRed &&
+           badges.timetableEntry == State::UnreadRed);
+    assert(service.markProposalReviewed(yard) && service.computeDraftBadges().stationsEntry == State::UnreadRed);
+    assert(service.markProposalReviewed(station) && service.computeDraftBadges().stationsEntry == State::UnreadRed);
+    assert(service.markProposalReviewed(batchStation) && service.pendingProposals().size() == 8);
+    badges = service.computeDraftBadges();
+    assert(badges.stationsEntry == State::ReviewedGreen && badges.networkWorkbench == State::UnreadRed);
+    assert(badges.unreadCount == 5 && service.markAllProposalsReviewed() == 5);
+    badges = service.computeDraftBadges();
+    assert(badges.totalCount == 8 && badges.unreadCount == 0 && badges.overall == State::ReviewedGreen);
+    (void)batchType;
+    for (auto state : {badges.networkWorkbench,badges.schedulingWorkbench,badges.stationsEntry,
+                       badges.sectionsEntry,badges.linesEntry,badges.typesEntry,badges.conflictsEntry,
+                       badges.trainsEntry,badges.timetableEntry}) assert(state == State::ReviewedGreen);
+    auto reviewed = call("list_pending_proposals");
+    assert(reviewed.find("proposals")->asArray().front().find("reviewed")->asBool());
+    assert(service.markProposalReviewed(line,false) && service.computeDraftBadges().linesEntry == State::UnreadRed);
+    assert(service.removePendingProposal(line) && service.computeDraftBadges().linesEntry == State::None);
+    assert(!service.resolveProposalJumpTarget(line,doc,kLayoutId));
+    service.clearPendingProposals();
+    badges = service.computeDraftBadges();
+    assert(!badges.totalCount && !badges.unreadCount && badges.overall == State::None);
+    assert(badges.networkWorkbench == State::None && badges.schedulingWorkbench == State::None);
 }
 
 }  // namespace

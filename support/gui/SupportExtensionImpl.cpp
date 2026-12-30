@@ -92,6 +92,24 @@ public:
     SupportNimbySyncControllerImpl(const SupportNimbySyncHost& host, QObject* parent)
         : SupportNimbySyncController(parent), host_(host) {
         watcher_ = new NimbySaveWatcher(this);
+        if (host_.bridge) {
+            const auto invalidate = [this] {
+                if (!diffRunner_.running() && !pendingParsedSave_) return;
+                diffRunner_.cancel();
+                pendingParsedSave_.reset();
+                pendingSavePath_.clear();
+                pendingFingerprint_.clear();
+                if (host_.syncBanner) host_.syncBanner->hide();
+                if (watcher_->isWatching()) watcher_->triggerCheckNow();
+            };
+            connect(host_.bridge, &QtSessionBridge::dataChanged, this, invalidate);
+            connect(host_.bridge, &QtSessionBridge::activeLayoutChanged, this, invalidate);
+            connect(host_.bridge, &QtSessionBridge::projectReplaced, this, invalidate);
+            connect(host_.bridge, &QObject::destroyed, this, [this] {
+                host_.bridge = nullptr;
+                stopWatching();
+            });
+        }
         connect(watcher_, &NimbySaveWatcher::saveChangedOnDisk, this,
                 [this](const QString& savePath,
                        const QString& fingerprint,
@@ -109,6 +127,8 @@ public:
         const auto& binding = host_.bridge->document().nimbySyncBinding;
         const QString boundPath = QtSessionBridge::toQString(binding.boundSavePath);
         const QString knownFp = QtSessionBridge::toQString(binding.lastSyncFingerprint);
+        if (!binding.autoWatchSave || watcher_->watchedSavePath() != boundPath)
+            resetPendingState();
         watcher_->setTarget(boundPath, knownFp, binding.autoWatchSave);
 
         if (!binding.autoWatchSave || boundPath.isEmpty() ||
@@ -121,6 +141,7 @@ public:
     }
 
     void resetPendingState() override {
+        stopWatching();
         pendingParsedSave_.reset();
         pendingSavePath_.clear();
         pendingFingerprint_.clear();
@@ -129,6 +150,7 @@ public:
     }
 
     void stopWatching() override {
+        diffRunner_.cancel();
         if (watcher_) {
             watcher_->stopWatching();
         }
@@ -215,7 +237,13 @@ private:
         const QString& savePath,
         const QString& fingerprint,
         std::shared_ptr<import::NimbySaveParseResult> parsed) {
-        if (!host_.bridge || !parsed) return;
+        if (!host_.bridge || !parsed || !watcher_->isWatching() ||
+            watcher_->watchedSavePath() != savePath) return;
+        diffRunner_.cancel();
+        pendingParsedSave_.reset();
+        pendingSavePath_.clear();
+        pendingFingerprint_.clear();
+        if (host_.syncBanner) host_.syncBanner->hide();
         if (!dismissedFingerprint_.isEmpty() && fingerprint == dismissedFingerprint_) {
             return;
         }
@@ -229,38 +257,45 @@ private:
                                         : app::DoubleTrackHandedness::Left;
         import::NimbyTimetableImportOptions ttOpts;
 
-        const auto plan = import::NimbySaveSyncDiff::buildSyncDiffPlan(
-            host_.bridge->document(), host_.bridge->activeLayoutId(), *parsed, stOpts, ttOpts,
-            QtSessionBridge::fromQString(savePath));
-        if (plan.totalChangesCount() == 0) {
-            if (host_.syncBanner) host_.syncBanner->hide();
-            pendingParsedSave_.reset();
-            pendingSavePath_.clear();
-            pendingFingerprint_.clear();
-            return;
-        }
-
-        pendingParsedSave_ = std::move(parsed);
-        pendingSavePath_ = savePath;
-        pendingFingerprint_ = fingerprint;
-
-        const std::size_t addedSt = plan.addedStationCount;
-        const std::size_t addedSec = plan.addedSectionPairCount + plan.splitProposalCount;
-        const std::size_t addedLines = plan.addedLineCount;
-        const std::size_t changedCnt = plan.modifiedStationCount + plan.modifiedLineCount +
-                                       plan.removedStationCount + plan.removedLineCount;
-
-        if (host_.syncBannerLabel) {
-            host_.syncBannerLabel->setText(
-                QStringLiteral("检测到 NIMBY 存档已更新（+%1 站 / +%2 区间 / +%3 新运行线 / %4 条变更）")
-                    .arg(addedSt)
-                    .arg(addedSec)
-                    .arg(addedLines)
-                    .arg(changedCnt));
-        }
-        if (host_.syncBanner) {
-            host_.syncBanner->show();
-        }
+        const auto layout = host_.bridge->activeLayoutId();
+        auto doc = nimbySnapshot(host_.bridge->document(), layout, true);
+        const auto path = QtSessionBridge::fromQString(savePath);
+        const auto fp = QtSessionBridge::fromQString(fingerprint);
+        struct Summary {
+            std::size_t stations = 0, sections = 0, lines = 0, changed = 0;
+            bool stale = false;
+        };
+        auto summary = std::make_shared<Summary>();
+        diffRunner_.start([doc, layout, parsed, stOpts, ttOpts, path, fp, summary] {
+            const auto plan = import::NimbySaveSyncDiff::buildSyncDiffPlan(
+                *doc, layout, *parsed, stOpts, ttOpts, path);
+            summary->stale = plan.saveFingerprint != fp || nimbyFingerprint(path) != fp;
+            summary->stations = plan.addedStationCount;
+            summary->sections = plan.addedSectionPairCount + plan.splitProposalCount;
+            summary->lines = plan.addedLineCount;
+            summary->changed = plan.modifiedStationCount + plan.modifiedLineCount +
+                               plan.removedStationCount + plan.removedLineCount;
+        }, [this, layout, parsed, savePath, fingerprint, summary](const std::string& error) {
+            if (!host_.bridge || !watcher_->isWatching() || watcher_->watchedSavePath() != savePath ||
+                layout != host_.bridge->activeLayoutId() || !error.empty()) return;
+            const auto& binding = host_.bridge->document().nimbySyncBinding;
+            if (!binding.autoWatchSave || QtSessionBridge::toQString(binding.boundSavePath) != savePath ||
+                QtSessionBridge::toQString(binding.lastSyncFingerprint) == fingerprint) return;
+            if (summary->stale) {
+                watcher_->triggerCheckNow();
+                return;
+            }
+            if (!summary->stations && !summary->sections && !summary->lines && !summary->changed) return;
+            pendingParsedSave_ = parsed;
+            pendingSavePath_ = savePath;
+            pendingFingerprint_ = fingerprint;
+            if (host_.syncBannerLabel) {
+                host_.syncBannerLabel->setText(
+                    QStringLiteral("检测到 NIMBY 存档已更新（+%1 站 / +%2 区间 / +%3 新运行线 / %4 条变更）")
+                        .arg(summary->stations).arg(summary->sections).arg(summary->lines).arg(summary->changed));
+            }
+            if (host_.syncBanner) host_.syncBanner->show();
+        });
     }
 
     void openSyncDiffDialog(
@@ -275,26 +310,25 @@ private:
                                         : app::DoubleTrackHandedness::Left;
 
         NimbySaveSyncDialog dlg(host_.bridge, defaultLevel, center, host_.parentWindow, handedness);
-        QString err;
-        if (!dlg.openInSyncDiffMode(savePath, std::move(preParsed), &err)) {
-            QMessageBox::warning(
-                host_.parentWindow, QStringLiteral("检查 NIMBY 存档差异失败"),
-                err.isEmpty() ? QStringLiteral("无法读取指定的 .nimbyrails5 存档文件。") : err);
-            return;
-        }
-        if (dlg.exec() == QDialog::Accepted || dlg.hasCommittedImport()) {
+        const QString fingerprint = preParsed ? pendingFingerprint_ : QString{};
+        QTimer::singleShot(0, &dlg, [&dlg, savePath, preParsed, fingerprint] {
+            dlg.openInSyncDiffModeAsync(savePath, preParsed, fingerprint);
+        });
+        dlg.exec();
+        if (dlg.hasCommittedImport() && host_.bridge) {
             if (wasEmpty && host_.fitViewIfEmptyBeforeSync) {
                 host_.fitViewIfEmptyBeforeSync();
             }
-            if (host_.syncBanner) host_.syncBanner->hide();
-            pendingParsedSave_.reset();
-            pendingSavePath_.clear();
-            pendingFingerprint_.clear();
-            dismissedFingerprint_.clear();
-            if (watcher_) {
-                watcher_->updateKnownFingerprint(QtSessionBridge::toQString(
-                    host_.bridge->document().nimbySyncBinding.lastSyncFingerprint));
+            const auto committed = QtSessionBridge::toQString(
+                host_.bridge->document().nimbySyncBinding.lastSyncFingerprint);
+            if (pendingFingerprint_ == committed) {
+                if (host_.syncBanner) host_.syncBanner->hide();
+                pendingParsedSave_.reset();
+                pendingSavePath_.clear();
+                pendingFingerprint_.clear();
             }
+            if (dismissedFingerprint_ == committed) dismissedFingerprint_.clear();
+            if (watcher_) watcher_->updateKnownFingerprint(committed);
             QStringList parts;
             if (dlg.importedStationCount() > 0) {
                 parts << QStringLiteral("%1 座车站").arg(dlg.importedStationCount());
@@ -319,6 +353,7 @@ private:
         }
     }
 
+    NimbyTaskRunner diffRunner_;
     SupportNimbySyncHost host_;
     NimbySaveWatcher* watcher_ = nullptr;
     std::shared_ptr<import::NimbySaveParseResult> pendingParsedSave_;

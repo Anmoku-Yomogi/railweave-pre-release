@@ -862,9 +862,15 @@ void MainWindow::setupActionsMenusAndBars() {
     aiToggle_->setObjectName("actAiToggleServer");
     aiToggle_->setCheckable(true);
     connect(aiToggle_,&QAction::triggered,this,[this](bool on) {
-        if (!on) return aiMcpServer_->stop();
+        if (!on) {
+            AppSettings::instance().setAiServerEnabled(false);
+            return aiMcpServer_->stop();
+        }
         QString error;
-        if (!aiMcpServer_->start(AiServerConfig::fromSettings(),&error)) {
+        auto cfg = AiServerConfig::fromSettings();
+        cfg.enabled = true;
+        if (aiMcpServer_->start(cfg,&error)) AppSettings::instance().setAiServerEnabled(true);
+        else {
             refreshAiStatus();
             QMessageBox::warning(this,tr("无法启动 AI 服务"),error);
         }
@@ -1071,6 +1077,9 @@ void MainWindow::setupActionsMenusAndBars() {
     btnOverviewTrains_ = makeOverviewBtn(
         IconId::DrawerTrains, QStringLiteral("车次"),
         QStringLiteral("车次总览抽屉 — 浏览列车并在线路图上高亮查看运行路径"), DrawerPage::Trains);
+    btnOverviewStations_->setObjectName("btnOverviewStations");
+    btnOverviewSections_->setObjectName("btnOverviewSections");
+    btnOverviewLines_->setObjectName("btnOverviewLines");
     btnOverviewTrains_->setObjectName(QStringLiteral("btnOverviewTrains"));
     btnOverviewValidation_ = makeOverviewBtn(
         IconId::DrawerValidation, QStringLiteral("校验"),
@@ -1126,9 +1135,12 @@ void MainWindow::setupActionsMenusAndBars() {
             "QToolButton:hover { background: #F1F5F9; }"
             "QToolButton:checked { background: #E60033; color: #FFFFFF; }"));
         topBar->addWidget(btn);
+        return btn;
     };
-    makeModeBtn(actModeNetwork_, QStringLiteral("切换到线路图拓扑与布局编辑工作台 (Ctrl+1)"));
-    makeModeBtn(actModeScheduling_, QStringLiteral("切换到独立列车排图与运行图工作台 (Ctrl+2)"));
+    btnModeNetwork_ = makeModeBtn(actModeNetwork_, QStringLiteral("切换到线路图拓扑与布局编辑工作台 (Ctrl+1)"));
+    btnModeScheduling_ = makeModeBtn(actModeScheduling_, QStringLiteral("切换到独立列车排图与运行图工作台 (Ctrl+2)"));
+    btnModeNetwork_->setObjectName("btnModeNetwork");
+    btnModeScheduling_->setObjectName("btnModeScheduling");
     topBar->addSeparator();
 
     topBar->addAction(actNew);

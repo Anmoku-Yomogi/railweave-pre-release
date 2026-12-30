@@ -1,5 +1,6 @@
 #include "gui/LineTimetableWidget.h"
 #include "gui/SchedulingWorkbench.h"
+#include "gui/AiProposalReviewDialog.h"
 #include "gui/BatchGenerateTrainsDialog.h"
 
 #include "gui/AppSettings.h"
@@ -75,7 +76,7 @@ SchedulingWorkbench::SchedulingWorkbench(QtSessionBridge* bridge, QWidget* paren
     : QWidget(parent), bridge_(bridge) {
     buildUi();
     connectSignals();
-    refreshAll();
+    refreshWorkspace();
 }
 
 void SchedulingWorkbench::buildUi() {
@@ -463,13 +464,13 @@ void SchedulingWorkbench::buildUi() {
     connect(lineTable_, &LineTimetableWidget::clearPinnedRequested,
             this, &SchedulingWorkbench::clearCompareTrains);
 
-    trainsPage_ = new TrainsPage(bridge_, leftTabs_);
+    trainsPage_ = new TrainsPage(bridge_, leftTabs_, PanelMode::Managed);
     trainsTabWidget_ = addEditor(trainsPage_, QStringLiteral("车次"));
-    trainTypesPage_ = new TrainTypesPage(bridge_, leftTabs_);
+    trainTypesPage_ = new TrainTypesPage(bridge_, leftTabs_, PanelMode::Managed);
     trainTypesTabWidget_ = addEditor(trainTypesPage_, QStringLiteral("种别"));
-    globalConflictPanel_ = new GlobalConflictPanel(bridge_, leftTabs_);
+    globalConflictPanel_ = new GlobalConflictPanel(bridge_, leftTabs_, PanelMode::Managed);
     conflictTabWidget_ = addEditor(globalConflictPanel_, QStringLiteral("冲突"));
-    stationTimetablePage_ = new StationTimetablePage(bridge_, leftTabs_);
+    stationTimetablePage_ = new StationTimetablePage(bridge_, leftTabs_, PanelMode::Managed);
     stationTabWidget_ = addEditor(stationTimetablePage_, QStringLiteral("单站"));
 
     auto* schedTab = new QWidget(leftTabs_);
@@ -790,7 +791,7 @@ void SchedulingWorkbench::buildUi() {
     applyRow->addWidget(cancelPlanBtn_);
     footerLayout->addLayout(applyRow);
 
-    batchPanel_ = new BatchGeneratePanel(bridge_, {}, true, leftTabs_);
+    batchPanel_ = new BatchGeneratePanel(bridge_, {}, true, leftTabs_, PanelMode::Managed);
     batchRenumberBtn_ = batchPanel_->renumberButton();
     // 嵌入左栏时上下排列配置与预览，独立弹窗仍沿用双栏。
     if (auto* columns = qobject_cast<QBoxLayout*>(batchPanel_->layout())) {
@@ -798,7 +799,6 @@ void SchedulingWorkbench::buildUi() {
         if (auto* config = batchPanel_->findChild<QScrollArea*>(Qt::FindDirectChildrenOnly))
             config->setMinimumHeight(config->widget()->minimumSizeHint().height());
     }
-    batchPanel_->previewTable()->setMinimumHeight(160);
     batchTabWidget_ = addEditor(batchPanel_, QStringLiteral("批量排图"));
     connect(batchPanel_, &BatchGeneratePanel::baseTrainSelected, this, [this](const core::TrainID& id) {
         if (!switchEditingTrain(id)) batchPanel_->setBaseTrainId(currentTrainId_);
@@ -820,7 +820,7 @@ void SchedulingWorkbench::buildUi() {
     routeTabLayout->setContentsMargins(4, 4, 4, 4);
     routeTabLayout->setSpacing(4);
     pickRouteOnNetworkBtn_ = new QPushButton(QStringLiteral("在线路图画布交互选点"), routePage);
-    routePanel_ = new RoutePanel(bridge_, nullptr, routePage);
+    routePanel_ = new RoutePanel(bridge_, nullptr, routePage, PanelMode::Managed);
     routeTabLayout->addWidget(pickRouteOnNetworkBtn_);
     routeTabLayout->addWidget(routePanel_, 1);
     routeTabWidget_ = addEditor(routePage, QStringLiteral("路径"));
@@ -917,6 +917,7 @@ void SchedulingWorkbench::updateStationAlignmentAvailability() {
 }
 
 void SchedulingWorkbench::enterStationFullscreen(const core::StationID& stationId) {
+    ensureCurrent();
     if (stationFullscreen_) {
         if (!stationId.empty()) stationTimetablePage_->selectStation(stationId);
         return;
@@ -1038,7 +1039,27 @@ void SchedulingWorkbench::showRouteConfigPage() {
     showEditorPage(leftTabs_->indexOf(routeTabWidget_));
 }
 
+void SchedulingWorkbench::setAiDraftBadges(const app::AiDraftBadgeSummary& badges) {
+    setAiDraftDot(editorButtons_[0],badges.timetableEntry);
+    setAiDraftDot(editorButtons_[1],badges.trainsEntry);
+    setAiDraftDot(editorButtons_[2],badges.typesEntry);
+    setAiDraftDot(editorButtons_[3],badges.conflictsEntry);
+}
+
+void SchedulingWorkbench::focusAiDeparture(core::ServiceTime departure) {
+    const core::ServiceTime start{std::max<int64_t>(0,departure.seconds-600)};
+    const core::ServiceTime end{departure.seconds+1800};
+    QSignalBlocker blocker(timeRangeCombo_);
+    if (timeRangeCombo_->findData(3) < 0)
+        timeRangeCombo_->addItem(QStringLiteral("车次时段"),3);
+    timeRangeCombo_->setCurrentIndex(timeRangeCombo_->findData(3));
+    diagramCanvas_->setTimeRange(core::ServiceTime{0},core::ServiceTime{
+        std::max<int64_t>({86400,diagramCanvas_->timeEnd().seconds,displayData_.maxDataTimeSeconds,end.seconds})});
+    diagramCanvas_->fitTimeWindow(start,end);
+}
+
 void SchedulingWorkbench::showTrainInTimetable(const core::TrainID& trainId) {
+    ensureCurrent();
     if (!bridge_ || trainId.empty() || bridge_->document().trains.count(trainId) == 0) {
         return;
     }
@@ -1061,9 +1082,19 @@ void SchedulingWorkbench::showTrainTypesPage() {
 }
 
 void SchedulingWorkbench::showEditorPage(int index) {
+    ensureCurrent();
     if (index < 0 || index >= leftTabs_->count()) return;
     if (isStationFullscreenActive()) leaveStationFullscreen();
     leftTabs_->setCurrentIndex(index);
+    // 宿主窗口尚未显示时，程序跳转同样需要可读的页面。
+    if (!isVisible()) {
+        auto* page = leftTabs_->currentWidget();
+        if (page == trainsTabWidget_) trainsPage_->ensureCurrent();
+        else if (page == trainTypesTabWidget_) trainTypesPage_->ensureCurrent();
+        else if (page == stationTabWidget_) stationTimetablePage_->ensureCurrent();
+        else if (page == batchTabWidget_) batchPanel_->ensureCurrent();
+        else if (page == routeTabWidget_) routePanel_->ensureCurrent();
+    }
     if (editorPane_->isHidden()) {
         editorPane_->show();
         setEditorMaximized(false);
@@ -1364,7 +1395,8 @@ void SchedulingWorkbench::connectSignals() {
             seconds == current.conflictSafetyHeadwaySeconds()) return;
         level = current.effectiveConflictLevel();
         seconds = current.conflictSafetyHeadwaySeconds();
-        rebuildDisplayData(false);
+        if (workspaceActive_) rebuildDisplayData(false);
+        else pending_.display = true;
     });
     connect(lineTable_, &LineTimetableWidget::trainSelectedInTable, this,
             [this](const core::TrainID& tid) {
@@ -1472,20 +1504,22 @@ void SchedulingWorkbench::syncConflictAnalysis() {
     const bool active = !editorPane_->isHidden() && leftTabs_->currentWidget() == conflictTabWidget_;
     if (conflictAnalysisActive_ == active) return;
     conflictAnalysisActive_ = active;
-    if (active) globalConflictPanel_->refreshAll();
+    globalConflictPanel_->setCanvasActive(active && workspaceActive_);
+    if (active) refreshConflictCanvas();
     else diagramCanvas_->setConflictAnalysis(false, {});
     emit statusHintChanged(QString(), false);
     emit diagramToolHintChanged(diagramToolHint());
 }
 
 void SchedulingWorkbench::syncConflictVisibility() {
-    if (!conflictAnalysisActive_) return;
+    if (!conflictAnalysisActive_ || (!workspaceActive_ && !syncingConflictCanvas_)) return;
     globalConflictPanel_->setCanvasVisibility(diagramCanvas_->axisVisibleConflictKeys(),
                                               diagramCanvas_->viewportVisibleConflictKeys());
 }
 
 void SchedulingWorkbench::refreshConflictCanvas() {
-    if (!conflictAnalysisActive_) return;
+    if (!conflictAnalysisActive_ || syncingConflictCanvas_) return;
+    ScopedBoolGuard guard(syncingConflictCanvas_);
     // setConflictAnalysis 同步发出 conflictViewportChanged，先更新可见集合再取选中行。
     diagramCanvas_->setConflictAnalysis(true, globalConflictPanel_->canvasConflicts());
     const auto c = globalConflictPanel_->selectedConflict();
@@ -1614,6 +1648,7 @@ void SchedulingWorkbench::showGlobalConflictTab() {
 void SchedulingWorkbench::jumpToConflict(const QString& trainId,
                                          const QString& sectionId,
                                          const QString& occurrenceId) {
+    ensureCurrent();
     if (!bridge_ || trainId.isEmpty()) {
         return;
     }
@@ -1907,7 +1942,25 @@ void SchedulingWorkbench::fitTrainTimeWindow() {
     diagramCanvas_->fitAllStations();
 }
 
+void SchedulingWorkbench::setWorkspaceActive(bool active) {
+    if (workspaceActive_ == active) return;
+    workspaceActive_ = active;
+    globalConflictPanel_->setCanvasActive(active && conflictAnalysisActive_);
+    if (active) {
+        ensureCurrent();
+        if (conflictAnalysisActive_) globalConflictPanel_->ensureCurrent();
+    }
+}
+
 void SchedulingWorkbench::refreshAll() {
+    refreshWorkspace();
+    trainsPage_->refresh();
+    routePanel_->refresh();
+    stationTimetablePage_->refresh();
+}
+
+void SchedulingWorkbench::refreshWorkspace() {
+    pending_ = {};
     const auto previousTrain = currentTrainId_;
     repopulateAxisSelectors();
     repopulateDiagramConfigCombo();
@@ -1916,16 +1969,6 @@ void SchedulingWorkbench::refreshAll() {
     loadPlanForTrain(currentTrainId_);
     if (focusSnapshot_ && previousTrain != currentTrainId_) leaveTrainFocus(true);
     else if (!initialized) rebuildAxisAndDisplay(false);
-
-    if (trainsPage_) {
-        trainsPage_->refresh();
-    }
-    if (routePanel_) {
-        routePanel_->refresh();
-    }
-    if (stationTimetablePage_) {
-        stationTimetablePage_->refresh();
-    }
 }
 
 void SchedulingWorkbench::refreshCompare() {
@@ -2013,7 +2056,9 @@ void SchedulingWorkbench::onDocumentReset() {
         QSignalBlocker blocker(invertAxisBtn_);
         invertAxisBtn_->setChecked(false);
     }
-    refreshAll();
+    pending_ = {};
+    pending_.full = true;
+    if (workspaceActive_) ensureCurrent();
 }
 
 void SchedulingWorkbench::onDataChanged(const std::vector<core::DataChangedEvent>& events) {
@@ -2026,7 +2071,7 @@ void SchedulingWorkbench::onDataChanged(const std::vector<core::DataChangedEvent
     bool needDisplayRefresh = false;
     bool currentTrainRouteOrDeleted = false;
     bool needPlanTimesRefresh = false;
-    bool needPlanTableRefresh = false;
+    bool needNetworkRefresh = false;
 
     for (const auto& ev : events) {
         switch (ev.entity) {
@@ -2036,7 +2081,7 @@ void SchedulingWorkbench::onDataChanged(const std::vector<core::DataChangedEvent
             case core::DataChangedEvent::EntityType::SectionNet:
                 needAxisRefresh = true;
                 needDisplayRefresh = true;
-                needPlanTableRefresh = true;
+                needNetworkRefresh = true;
                 break;
             case core::DataChangedEvent::EntityType::Train:
                 needTrainListRefresh = true;
@@ -2069,7 +2114,8 @@ void SchedulingWorkbench::onDataChanged(const std::vector<core::DataChangedEvent
                 needDisplayRefresh = true;
                 break;
             case core::DataChangedEvent::EntityType::StationLevelConfig:
-                needPlanTableRefresh = true;
+                needAxisRefresh = true;
+                needNetworkRefresh = true;
                 break;
             case core::DataChangedEvent::EntityType::DiagramConfig:
                 needDiagramConfigRefresh = true;
@@ -2087,7 +2133,7 @@ void SchedulingWorkbench::onDataChanged(const std::vector<core::DataChangedEvent
     }
 
     if (!applyingPlan_ && previewSource_ != PreviewSource::None) {
-        bool affected = needPlanTableRefresh;
+        bool affected = needNetworkRefresh;
         for (const auto& ev : events) {
             using Entity = core::DataChangedEvent::EntityType;
             if (ev.entity == Entity::TrainType) affected = true;
@@ -2106,8 +2152,28 @@ void SchedulingWorkbench::onDataChanged(const std::vector<core::DataChangedEvent
             clearSchedulePreview();
         }
     }
-    if (needAxisRefresh || needTrainListRefresh) {
+    pending_.axis |= needAxisRefresh;
+    pending_.configs |= needDiagramConfigRefresh;
+    pending_.trains |= needTrainListRefresh;
+    pending_.display |= needDisplayRefresh;
+    pending_.currentTrain |= currentTrainRouteOrDeleted;
+    pending_.times |= needPlanTimesRefresh;
+    pending_.network |= needNetworkRefresh;
+    if (workspaceActive_) ensureCurrent();
+}
+
+void SchedulingWorkbench::ensureCurrent() {
+    const auto [full, needAxisRefresh, needDiagramConfigRefresh, needTrainListRefresh,
+                needDisplayRefresh, currentTrainRouteOrDeleted, needPlanTimesRefresh,
+                needNetworkRefresh] = std::exchange(pending_, {});
+    if (full) {
+        refreshWorkspace();
+        return;
+    }
+    if (needNetworkRefresh) {
         repopulateAxisSelectors();
+    } else if (needTrainListRefresh) {
+        refreshAxisTrainPicker();
     }
     if (needDiagramConfigRefresh) {
         repopulateDiagramConfigCombo();
@@ -2119,7 +2185,7 @@ void SchedulingWorkbench::onDataChanged(const std::vector<core::DataChangedEvent
     const bool initialized = (needAxisRefresh || needTrainListRefresh) && initializeDiagramAxis();
     if (currentTrainRouteOrDeleted || previousTrain != currentTrainId_) {
         loadPlanForTrain(currentTrainId_);
-    } else if (needPlanTableRefresh) {
+    } else if (needNetworkRefresh) {
         populatePlanTable();
     } else if (needPlanTimesRefresh) {
         refreshPlanTableTimesOnly();
@@ -2141,6 +2207,7 @@ void SchedulingWorkbench::onDataChanged(const std::vector<core::DataChangedEvent
 }
 
 void SchedulingWorkbench::setAxisMode(logic::DiagramAxisMode mode) {
+    ensureCurrent();
     clearActiveDiagramConfigSelection();
     const int idx = axisModeCombo_->findData(static_cast<int>(mode));
     if (idx >= 0) {
@@ -2153,6 +2220,7 @@ void SchedulingWorkbench::setAxisMode(logic::DiagramAxisMode mode) {
 }
 
 void SchedulingWorkbench::selectLineAxis(const core::LineID& lineId) {
+    ensureCurrent();
     clearActiveDiagramConfigSelection();
     axisInverted_ = false;
     {
@@ -2177,6 +2245,7 @@ void SchedulingWorkbench::selectLineAxis(const core::LineID& lineId) {
 }
 
 void SchedulingWorkbench::selectTrainAxis(const core::TrainID& trainId) {
+    ensureCurrent();
     leaveTrainFocus(false);
     setTrainAxisControls(trainId);
 }
@@ -2205,6 +2274,7 @@ void SchedulingWorkbench::setTrainAxisControls(const core::TrainID& trainId) {
 
 void SchedulingWorkbench::setCustomEndpoints(const core::StationID& origin,
                                              const core::StationID& dest) {
+    ensureCurrent();
     clearActiveDiagramConfigSelection();
     axisInverted_ = false;
     {
@@ -2523,6 +2593,19 @@ void SchedulingWorkbench::onConflictToggled(bool checked) {
     diagramCanvas_->setShowConflicts(checked);
 }
 
+void SchedulingWorkbench::refreshAxisTrainPicker() {
+    if (!axisTrainPicker_ || !bridge_) return;
+    axisTrainPicker_->refresh();
+    if (!axisTrainPicker_->currentTrainId().empty()) return;
+    const core::Train* first = nullptr;
+    for (const auto& [id, train] : bridge_->document().trains) {
+        if (train.route.occurrences.size() < 2) continue;
+        if (!first || std::tie(train.trainNumber, train.id) < std::tie(first->trainNumber, first->id))
+            first = &train;
+    }
+    if (first) axisTrainPicker_->setCurrentTrainId(first->id, false);
+}
+
 void SchedulingWorkbench::repopulateAxisSelectors() {
     if (!bridge_) {
         return;
@@ -2556,28 +2639,8 @@ void SchedulingWorkbench::repopulateAxisSelectors() {
         }
     }
 
-    // 2. 按车次纵轴选择器（分级折叠 + 漏斗筛选）
-    if (axisTrainPicker_) {
-        axisTrainPicker_->refresh();
-        if (axisTrainPicker_->currentTrainId().empty()) {
-            std::vector<const core::Train*> validTrains;
-            for (const auto& [tid, tr] : doc.trains) {
-                (void)tid;
-                if (tr.route.occurrences.size() >= 2) {
-                    validTrains.push_back(&tr);
-                }
-            }
-            if (!validTrains.empty()) {
-                auto firstIt = std::min_element(
-                    validTrains.begin(), validTrains.end(),
-                    [](const core::Train* a, const core::Train* b) {
-                        if (a->trainNumber != b->trainNumber) return a->trainNumber < b->trainNumber;
-                        return a->id < b->id;
-                    });
-                axisTrainPicker_->setCurrentTrainId((*firstIt)->id, false);
-            }
-        }
-    }
+    // 2. 按车次纵轴选择器
+    refreshAxisTrainPicker();
 
     // 3. 保留偏好线网；已删除的线网回退到自动。
     {
@@ -2623,13 +2686,8 @@ void SchedulingWorkbench::repopulateAxisSelectors() {
         customViaCombo_->clear();
         customViaCombo_->addItem(QStringLiteral("<无>"), QString());
 
-        for (const core::Station* st : stations) {
-            const QString nameQ = formatStationSearchLabel(*st, &net.stationLevelConfig());
-            const QString idQ = QtSessionBridge::toQString(st->id);
-            customOriginCombo_->addItem(nameQ, idQ);
-            customDestCombo_->addItem(nameQ, idQ);
-            customViaCombo_->addItem(nameQ, idQ);
-        }
+        for (auto* combo : {customOriginCombo_, customDestCombo_, customViaCombo_})
+            appendStationRows(combo, stations, net.stationLevelConfig());
 
         if (const int idx = customOriginCombo_->findData(prevOrigin); idx >= 0) {
             customOriginCombo_->setCurrentIndex(idx);
@@ -2706,6 +2764,47 @@ void SchedulingWorkbench::applySchedulePreview(
     if (!label.isEmpty()) emit statusHintChanged(label, false);
 }
 
+void SchedulingWorkbench::setAiDraftOverlay(const app::AiDraftVisualOverlay& overlay) {
+    aiDraftOverlay_ = overlay;
+    syncAiDraftRunsToCanvas();
+}
+
+void SchedulingWorkbench::clearAiDraftOverlay() {
+    aiDraftOverlay_ = {};
+    diagramCanvas_->clearAiDraftRuns();
+}
+
+void SchedulingWorkbench::syncAiDraftRunsToCanvas() {
+    if (!hasValidAxis_ || !aiDraftOverlay_.hasAny || aiDraftOverlay_.trains.empty()) {
+        diagramCanvas_->clearAiDraftRuns();
+        return;
+    }
+    const auto& doc = aiDraftOverlay_.effectiveDoc;
+    std::unordered_map<core::TrainID, const app::AiDraftTrainDiffEntry*> changes;
+    std::vector<logic::SchedulePreviewOverride> schedules;
+    for (const auto& change : aiDraftOverlay_.trains) {
+        changes.emplace(change.trainId, &change);
+        if (!doc || change.isDeleted) continue;
+        auto it = doc->trains.find(change.trainId);
+        if (it != doc->trains.end()) schedules.push_back({change.trainId, it->second.schedule});
+    }
+    std::vector<AiDraftDiagramRun> runs;
+    auto collect = [&](const auto& projected, bool deleted) {
+        for (const auto& run : projected) {
+            auto it = changes.find(run.trainId);
+            if (it == changes.end() || it->second->isDeleted != deleted) continue;
+            const auto& diff = *it->second;
+            runs.push_back({run, diff.isNew, diff.isModified, deleted, diff.isFocused,
+                            diff.isHighRisk, diff.proposalId});
+        }
+    };
+    // Project only changed trains against the draft network, keeping the live axis.
+    if (!schedules.empty())
+        collect(logic::DiagramService::buildPreviewTrainRuns(*doc, currentAxis_, schedules, buildRenderOptions()), false);
+    if (schedules.size() < changes.size()) collect(diagramCanvas_->displayData().trainRuns, true);
+    diagramCanvas_->setAiDraftRuns(runs);
+}
+
 void SchedulingWorkbench::projectSchedulePreview() {
     if (!bridge_ || !hasValidAxis_ || previewOverrides_.empty()) {
         diagramCanvas_->clearSchedulePreviewRuns();
@@ -2769,6 +2868,7 @@ void SchedulingWorkbench::rebuildDisplayData(bool fitTimeRangeIfAuto) {
     const bool showExt = !showExternalLabelsCheck_ || showExternalLabelsCheck_->isChecked();
     refreshCompare();
     diagramCanvas_->setDisplayData(displayData_);
+    syncAiDraftRunsToCanvas();
     if (focusSnapshot_) syncFocusRelatedTrains();
     diagramCanvas_->setShowMinuteLabels(minuteLabelsCheck_->isChecked());
     diagramCanvas_->setShowConflicts(conflictCheck_->isChecked());

@@ -60,9 +60,14 @@ int NimbySaveImportDialog::currentStepIndex() const {
 }
 
 void NimbySaveImportDialog::goToStep(int stepIndex) {
-    if (!stepsStack_) return;
+    if (!stepsStack_ || (busy_ && !committing_)) return;
     const int clamped = std::clamp(stepIndex, static_cast<int>(StepSource),
                                    static_cast<int>(StepResult));
+    if (asyncMode_ && previewConsumed_ && hasLoadedSave_ &&
+        (clamped == StepSelect || clamped == StepConfirm)) {
+        rebuildPlan();
+        return;
+    }
     if (clamped == StepConfirm && hasLoadedSave_) {
         refreshConfirmDiffPage();
     } else if (clamped == StepResult) {
@@ -94,7 +99,8 @@ void NimbySaveImportDialog::onNextStepClicked() {
 }
 
 void NimbySaveImportDialog::onExecuteImportClicked() {
-    acceptImportNow();
+    if (asyncMode_) acceptImportAsync();
+    else acceptImportNow();
 }
 
 void NimbySaveImportDialog::onReturnToSettingsFromResult() {
@@ -116,6 +122,7 @@ void NimbySaveImportDialog::onReturnToSettingsFromResult() {
 }
 
 void NimbySaveImportDialog::onBindWatchToggled(bool checked) {
+    if (busy_ && !committing_) return cancelImportTask();
     if (!lblBindWatchDesc_) return;
     if (checked) {
         lblBindWatchDesc_->setText(QStringLiteral(
@@ -278,7 +285,7 @@ void NimbySaveImportDialog::updateStepHeaderAndFooter() {
         if (i == StepSource) clickable = true;
         else if (i == StepSelect || i == StepConfirm) clickable = hasLoadedSave_;
         else if (i == StepResult) clickable = hasCommittedImport_ || !lastCommitError_.isEmpty();
-        btn->setEnabled(clickable);
+        btn->setEnabled(clickable && !busy_);
 
         if (i == cur) {
             btn->setStyleSheet(QStringLiteral(
@@ -297,11 +304,11 @@ void NimbySaveImportDialog::updateStepHeaderAndFooter() {
 
     if (btnPrevStep_) {
         btnPrevStep_->setVisible(cur == StepSelect || cur == StepConfirm);
-        btnPrevStep_->setEnabled(true);
+        btnPrevStep_->setEnabled(!busy_);
     }
     if (btnNextStep_) {
         btnNextStep_->setVisible(cur == StepSource || cur == StepSelect);
-        btnNextStep_->setEnabled(hasLoadedSave_);
+        btnNextStep_->setEnabled(hasLoadedSave_ && !busy_);
         btnNextStep_->setText(cur == StepSource ? QStringLiteral("下一步：选择内容")
                                                 : QStringLiteral("下一步：确认差异"));
     }
@@ -309,14 +316,19 @@ void NimbySaveImportDialog::updateStepHeaderAndFooter() {
         btnImport_->setVisible(cur == StepConfirm);
         btnImport_->setText(syncMode ? QStringLiteral("开始同步")
                                      : QStringLiteral("开始导入"));
-        const bool canExec = hasLoadedSave_ && hasExecutableWork() && !confirmHasBlockers_;
+        const bool canExec = !busy_ && hasLoadedSave_ && hasExecutableWork() && !confirmHasBlockers_;
         btnImport_->setEnabled(canExec);
     }
     if (btnFinish_) {
         btnFinish_->setVisible(cur == StepResult && lastCommitSuccess_);
     }
     if (btnCancel_) {
-        btnCancel_->setVisible(!(cur == StepResult && lastCommitSuccess_));
+        btnCancel_->setVisible(busy_ || !(cur == StepResult && lastCommitSuccess_));
+        if (busy_) {
+            btnCancel_->setText(QStringLiteral("取消任务"));
+            btnFinish_->hide();
+            return;
+        }
         btnCancel_->setText(cur == StepResult ? QStringLiteral("关闭") : QStringLiteral("取消"));
     }
 }

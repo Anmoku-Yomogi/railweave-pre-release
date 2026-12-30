@@ -15,6 +15,7 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QHash>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
@@ -24,6 +25,7 @@
 #include <QRadioButton>
 #include <QRegularExpression>
 #include <QSpinBox>
+#include <QStandardItemModel>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
@@ -57,36 +59,45 @@ std::optional<core::ServiceTime> findTrainDepartureAnchor(const core::Train& tr)
 }  // namespace
 
 BatchGeneratePanel::BatchGeneratePanel(QtSessionBridge* bridge, const core::TrainID& initialBaseTrainId,
-                                       bool embeddedMode, QWidget* parent)
-    : QWidget(parent), bridge_(bridge) {
+                                       bool embeddedMode, QWidget* parent, PanelMode mode)
+    : QWidget(parent), refreshState_(this, mode, [this] { refreshFromDocument(); }), bridge_(bridge) {
     buildUi(embeddedMode);
-    populateBaseTrains(initialBaseTrainId);
-    populateNumberRanges();
-    onBaseTrainChanged();
+    preferredBaseId_ = initialBaseTrainId;
+    refreshState_.request();
     if (bridge_) {
-        connect(bridge_, &QtSessionBridge::dataChanged, this, &BatchGeneratePanel::refreshFromDocument);
+        connect(bridge_, &QtSessionBridge::dataChanged, this, [this] { refreshState_.request(); });
         connect(bridge_, &QtSessionBridge::documentReset, this, [this] {
             timeManuallyEdited_ = false;
-            refreshFromDocument();
-            onBaseTrainChanged();
+            preferredBaseId_.clear();
+            resetBase_ = true;
+            refreshState_.request();
         });
     }
 }
 
 core::TrainID BatchGeneratePanel::currentBaseTrainId() const {
+    refreshState_.ensure();
     return QtSessionBridge::fromQString(baseTrainCombo_->currentData().toString());
 }
 
+void BatchGeneratePanel::syncBaseTrain(const core::TrainID& id) {
+    if (refreshState_.pending()) preferredBaseId_ = id;
+    else setBaseTrainId(id);
+}
+
 void BatchGeneratePanel::setBaseTrainId(const core::TrainID& id) {
+    refreshState_.ensure();
     const int index = baseTrainCombo_->findData(QtSessionBridge::toQString(id));
     if (index >= 0) baseTrainCombo_->setCurrentIndex(index);
 }
 
 void BatchGeneratePanel::refreshFromDocument() {
+    refreshState_.markClean();
     const auto id = currentBaseTrainId();
-    populateBaseTrains(id);
+    populateBaseTrains(preferredBaseId_.empty() ? id : preferredBaseId_);
+    preferredBaseId_.clear();
     populateNumberRanges();
-    if (currentBaseTrainId() != id) onBaseTrainChanged();
+    if (std::exchange(resetBase_, false) || currentBaseTrainId() != id) onBaseTrainChanged();
     else updatePreview();
 }
 
@@ -108,6 +119,7 @@ void BatchGeneratePanel::buildUi(bool embeddedMode) {
     baseForm->setSpacing(6);
 
     baseTrainCombo_ = new QComboBox(this);
+    baseTrainCombo_->setObjectName("batchBaseTrainCombo");
     startTimeEdit_ = new QLineEdit(QStringLiteral("08:00"), this);
     startTimeEdit_->setPlaceholderText(QStringLiteral("例如 08:00 或 08:00:00"));
     suggestSlotBtn_ = new QPushButton(QStringLiteral("查找空闲..."), this);
@@ -260,6 +272,7 @@ void BatchGeneratePanel::buildUi(bool embeddedMode) {
         previewLayout->addWidget(label);
     }
     previewTable_ = new QTableWidget(0, 4, previewGroup);
+    if (embeddedMode) previewTable_->setMinimumHeight(160);
     previewTable_->setObjectName("batchPreviewTable");
     previewTable_->setHorizontalHeaderLabels({QStringLiteral("序"), QStringLiteral("车次号"),
                                               QStringLiteral("发车时刻"), QStringLiteral("状态")});
@@ -340,8 +353,14 @@ void BatchGeneratePanel::populateBaseTrains(const core::TrainID& preferredId) {
               });
 
     baseTrainCombo_->clear();
+    QList<QStandardItem*> rows;
+    rows.reserve(trains.size());
+    QHash<QString, QIcon> swatches;
     for (const core::Train* tr : trains) {
-        const QColor c(QtSessionBridge::toQString(doc.getEffectiveTrainTypeColor(tr->trainTypeId)));
+        const auto color = QtSessionBridge::toQString(doc.getEffectiveTrainTypeColor(tr->trainTypeId));
+        auto icon = swatches.constFind(color);
+        if (icon == swatches.cend())
+            icon = swatches.insert(color, makeColorSwatchIcon(QColor(color)));
         QString label = QtSessionBridge::toQString(tr->trainNumber);
         if (!tr->trainName.empty()) {
             label += QStringLiteral(" (%1)").arg(QtSessionBridge::toQString(tr->trainName));
@@ -349,8 +368,13 @@ void BatchGeneratePanel::populateBaseTrains(const core::TrainID& preferredId) {
         if (tr->isTemplateOnly) {
             label += QStringLiteral(" [模板]");
         }
-        baseTrainCombo_->addItem(makeColorSwatchIcon(c), label, QtSessionBridge::toQString(tr->id));
+        auto* item = new QStandardItem(icon.value(), label);
+        item->setData(QtSessionBridge::toQString(tr->id), Qt::UserRole);
+        rows.append(item);
     }
+    // 一次通知下拉列表，避免每插入一趟车都重新计算布局。
+    auto* model = qobject_cast<QStandardItemModel*>(baseTrainCombo_->model());
+    model->invisibleRootItem()->appendRows(rows);
 
     if (!preferredId.empty()) {
         const int idx = baseTrainCombo_->findData(QtSessionBridge::toQString(preferredId));
@@ -646,6 +670,7 @@ void BatchGeneratePanel::updatePreview() {
 }
 
 bool BatchGeneratePanel::executeGeneration() {
+    refreshState_.ensure();
     updatePreview();
     if (!generateBtn_->isEnabled()) return false;
     const auto baseId = currentBaseTrainId();

@@ -168,6 +168,8 @@ public:
 
     void load();
     void save();
+    bool aiServerEnabled() const;
+    void setAiServerEnabled(bool enabled);
     int aiServerPort() const;
     void setAiServerPort(int port);
     bool aiServerRequireAuth() const;

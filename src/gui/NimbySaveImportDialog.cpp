@@ -1,4 +1,5 @@
 #include "gui/NimbySaveImportDialog.h"
+#include "app/ImportCommitProbe.h"
 
 #include "gui/GuiUtils.h"
 #include "gui/QtSessionBridge.h"
@@ -67,6 +68,24 @@ NimbySaveImportDialog::NimbySaveImportDialog(QtSessionBridge* bridge,
     setAcceptDrops(true);
     resize(1120, 760);
     buildUi();
+    if (bridge_) {
+        const auto invalidate = [this] {
+            if (asyncMode_ && !committing_ && (busy_ || hasLoadedSave_))
+                invalidatePreview(QStringLiteral("工程或布局已改变，请重新读取存档。"));
+        };
+        connect(bridge_, &QtSessionBridge::dataChanged, this, invalidate);
+        connect(bridge_, &QtSessionBridge::documentReset, this, invalidate);
+        connect(bridge_, &QtSessionBridge::projectReplaced, this, invalidate);
+        connect(bridge_, &QtSessionBridge::activeLayoutChanged, this, invalidate);
+        connect(bridge_, &QObject::destroyed, this, [this] {
+            bridge_ = nullptr;
+            reject();
+        });
+    }
+    connect(&progressTimer_, &QTimer::timeout, this, [this] {
+        const auto s = runner_.status();
+        if (!s.stage.empty()) updateTaskProgress(QtSessionBridge::toQString(s.stage), s.completed, s.total);
+    });
     goToStep(StepSource);
 }
 
@@ -126,6 +145,8 @@ void NimbySaveImportDialog::dropEvent(QDropEvent* event) {
         return;
     }
     if (!localPath.endsWith(QStringLiteral(".nimbyrails5"), Qt::CaseInsensitive)) {
+        stopTask();
+        hasLoadedSave_ = false;
         showLoadError(
             localPath,
             QStringLiteral("不支持的文件格式：请拖入 .nimbyrails5 存档文件（当前文件：%1）。")
@@ -134,11 +155,18 @@ void NimbySaveImportDialog::dropEvent(QDropEvent* event) {
         return;
     }
     event->acceptProposedAction();
-    QString err;
-    loadSaveFile(localPath, &err);
+    loadSaveFileAsync(localPath);
 }
 
 void NimbySaveImportDialog::closeEvent(QCloseEvent* event) {
+    if (committing_) {
+        event->ignore();
+        return;
+    }
+    if (busy_) {
+        hasLoadedSave_ = false;
+        stopTask();
+    }
     if (hasCommittedImport_) {
         accept();
         if (event) event->accept();
@@ -237,7 +265,10 @@ void NimbySaveImportDialog::buildUi() {
         "QPushButton { background: #059669; color: #FFFFFF; border-radius: 6px; padding: 6px 18px; font-weight: 600; }"
         "QPushButton:hover { background: #047857; }"));
 
-    connect(btnCancel_, &QPushButton::clicked, this, &QDialog::reject);
+    connect(btnCancel_, &QPushButton::clicked, this, [this] {
+        if (busy_) cancelImportTask();
+        else reject();
+    });
     connect(btnPrevStep_, &QPushButton::clicked, this, &NimbySaveImportDialog::onPrevStepClicked);
     connect(btnNextStep_, &QPushButton::clicked, this, &NimbySaveImportDialog::onNextStepClicked);
     connect(btnImport_, &QPushButton::clicked, this, &NimbySaveImportDialog::onExecuteImportClicked);
@@ -417,7 +448,7 @@ QWidget* NimbySaveImportDialog::buildStep2SelectPage() {
             auto* extension = activeSupportExtension();
             if (extension && extension->openCustomTagMappingDialog(this, parseResult_.tags)) {
                 rebuildPlan();
-                if (hasLoadedSave_ && currentStepIndex() != StepConfirm) refreshConfirmDiffPage();
+                if (!busy_ && hasLoadedSave_ && currentStepIndex() != StepConfirm) refreshConfirmDiffPage();
             }
         });
     }
@@ -741,7 +772,7 @@ QWidget* NimbySaveImportDialog::buildStep2SelectPage() {
         cmbOperatingDay_->setEnabled(enabled && chkExpandDispatches_->isChecked());
         chkAllowDirFallback_->setEnabled(enabled);
         updateDisabledReasonHints();
-        if (!isSyncDiffMode() && enabled && hasLoadedSave_ && !hasEffectiveNetwork_) {
+        if (!asyncMode_ && !isSyncDiffMode() && enabled && hasLoadedSave_ && !hasEffectiveNetwork_) {
             refreshEffectiveNetworkAndTimetables();
         } else {
             onTimetableOptionsChanged();
@@ -860,6 +891,7 @@ QWidget* NimbySaveImportDialog::buildStep2SelectPage() {
         if (!cell || cell->column() != 0) return;
         const auto key = QtSessionBridge::fromQString(cell->data(Qt::UserRole).toString());
         numberingConfig_.ruleByLegKey[key].excludeFromImport = cell->checkState() != Qt::Checked;
+        if (asyncMode_) return startTask(TaskKind::Numbering, loadedSavePath_);
         refreshNumbering();
         updateSummaryLabels();
     });
@@ -1051,11 +1083,13 @@ void NimbySaveImportDialog::onBrowseSaveClicked() {
         GuiFileFilters::kNimbySave());
     if (path.isEmpty()) return;
 
-    QString err;
-    loadSaveFile(path, &err);
+    loadSaveFileAsync(path);
 }
 
 bool NimbySaveImportDialog::loadSaveFile(const QString& filePath, QString* outError) {
+    stopTask();
+    asyncMode_ = false;
+    hasLoadedSave_ = false;
     clearLoadError();
     if (editPath_) editPath_->setText(filePath);
     if (loadProgressBar_) loadProgressBar_->setValue(15);
@@ -1076,6 +1110,17 @@ bool NimbySaveImportDialog::loadSaveFile(const QString& filePath, QString* outEr
     if (lblLoadStatus_) lblLoadStatus_->setText(QStringLiteral("正在分析车站、轨道与时刻表..."));
 
     parseResult_ = std::move(res.value);
+    resetLoadedSave(filePath);
+    rebuildPlan();
+    if (loadProgressBar_) loadProgressBar_->setValue(100);
+    if (lblLoadStatus_) lblLoadStatus_->setText(QStringLiteral("存档读取完成"));
+    updateDisabledReasonHints();
+    refreshSourceSummaryCard();
+    goToStep(StepSelect);
+    return true;
+}
+
+void NimbySaveImportDialog::resetLoadedSave(const QString& filePath) {
     loadedSavePath_ = filePath;
     hasLoadedSave_ = true;
     hasEffectiveNetwork_ = false;
@@ -1100,20 +1145,14 @@ bool NimbySaveImportDialog::loadSaveFile(const QString& filePath, QString* outEr
         chkAllowDirFallback_->setEnabled(hasTt);
     }
     rebuildStationTagFilterMenu();
-    rebuildPlan();
-    if (loadProgressBar_) loadProgressBar_->setValue(100);
-    if (lblLoadStatus_) lblLoadStatus_->setText(QStringLiteral("存档读取完成"));
-    updateDisabledReasonHints();
-    refreshSourceSummaryCard();
-    goToStep(StepSelect);
-    return true;
 }
 
 void NimbySaveImportDialog::onTimetableOptionsChanged() {
+    if (busy_ && !committing_) return cancelImportTask();
     onTimetableOptionsResetCustomState();
     if (!hasLoadedSave_) return;
-    if (isSyncDiffMode()) {
-        rebuildPlan();
+    if (asyncMode_ || isSyncDiffMode()) {
+        rebuildTimetablesOnly();
         return;
     }
     if (!hasEffectiveNetwork_ && chkImportTimetables_ && chkImportTimetables_->isChecked()) {
@@ -1141,11 +1180,13 @@ import::NimbyTimetableImportOptions NimbySaveImportDialog::currentTimetableOptio
 }
 
 void NimbySaveImportDialog::onOptionsChanged() {
+    if (busy_ && !committing_) return cancelImportTask();
     if (!hasLoadedSave_) return;
     rebuildPlan();
 }
 
 void NimbySaveImportDialog::onTrackOptionsChanged() {
+    if (busy_ && !committing_) return cancelImportTask();
     if (!hasLoadedSave_) return;
     rebuildSectionsOnly();
 }
@@ -1181,6 +1222,7 @@ import::NimbyStationImportOptions NimbySaveImportDialog::currentOptions() const 
 
 void NimbySaveImportDialog::rebuildSectionsOnly() {
     if (!bridge_ || !hasLoadedSave_) return;
+    if (asyncMode_) return startTask(TaskKind::Sections, loadedSavePath_);
     ScopedWaitCursor waitCursor;
     import::NimbySaveStationImporter::rebuildPlannedSections(
         bridge_->document(), bridge_->activeLayoutId(), parseResult_.trackNodes, currentOptions(),
@@ -1197,6 +1239,7 @@ void NimbySaveImportDialog::rebuildSectionsOnly() {
 
 void NimbySaveImportDialog::rebuildPlan() {
     if (!bridge_ || !hasLoadedSave_) return;
+    if (asyncMode_) return startTask(TaskKind::Rebuild, loadedSavePath_);
     ScopedWaitCursor waitCursor;
 
     const auto opts = currentOptions();
@@ -1244,6 +1287,7 @@ void NimbySaveImportDialog::refreshEffectiveNetworkAndTimetables() {
 
 void NimbySaveImportDialog::rebuildTimetablesOnly() {
     if (!bridge_ || !hasLoadedSave_) return;
+    if (asyncMode_) return startTask(TaskKind::Timetables, loadedSavePath_);
     const auto ttOpts = currentTimetableOptions();
     if (!ttOpts.importTimetables || parseResult_.timetables.lineTimetables.empty()) {
         ttPlan_ = import::NimbyTimetableImportPlan{};
@@ -1295,6 +1339,8 @@ bool NimbySaveImportDialog::failCommit(
 }
 
 bool NimbySaveImportDialog::acceptImportNow() {
+    app::ImportCommitProbe phase("main.preflight");
+    if ((busy_ && !committing_) || (asyncMode_ && previewConsumed_)) return false;
     const auto opts = currentOptions();
     const auto ttOpts = currentTimetableOptions();
 
@@ -1327,6 +1373,7 @@ bool NimbySaveImportDialog::acceptImportNow() {
     }
 
     if (hasTtWork) {
+        phase.next("main.recheck_numbering");
         const auto check = import::validateNumberingPlanBeforeCommit(
             bridge_->document(), currentNumberingPlan_);
         if (!check.ok) {
@@ -1360,8 +1407,10 @@ bool NimbySaveImportDialog::acceptImportNow() {
         }
     }
 
+    phase.next("main.finalize_command");
     ScopedWaitCursor waitCursor;
-    auto cmd = import::NimbySaveStationImporter::buildImportCommand(
+    auto cmd = prepared_ ? std::move(prepared_->command)
+                         : import::NimbySaveStationImporter::buildImportCommand(
         bridge_->document(), bridge_->activeLayoutId(), plan_, opts);
     if (!cmd) {
         cmd = std::make_unique<app::MacroCommand>("导入NimbyRails存档");
@@ -1370,7 +1419,11 @@ bool NimbySaveImportDialog::acceptImportNow() {
     int createdTypes = 0;
     int createdTemplates = 0;
     int createdDispatched = 0;
-    if (hasTtWork) {
+    if (prepared_) {
+        createdTypes = prepared_->createdTypes;
+        createdTemplates = prepared_->createdTemplates;
+        createdDispatched = prepared_->createdRuns;
+    } else if (hasTtWork) {
         import::NimbySaveTimetableImporter::appendImportCommands(
             bridge_->document(), ttPlan_, ttOpts, *cmd, &createdTypes, &createdTemplates,
             &createdDispatched, &currentNumberingPlan_);
@@ -1383,7 +1436,8 @@ bool NimbySaveImportDialog::acceptImportNow() {
         const std::string utf8Path = QtSessionBridge::fromQString(loadedSavePath_);
         std::string fp;
         std::string fpErr;
-        import::computeSaveFileFingerprint(utf8Path, fp, fpErr);
+        if (prepared_) fp = prepared_->fingerprint;
+        else import::computeSaveFileFingerprint(utf8Path, fp, fpErr);
         core::NimbySyncBinding binding = bridge_->document().nimbySyncBinding;
         binding.boundSavePath = utf8Path;
         binding.autoWatchSave = true;
@@ -1401,7 +1455,9 @@ bool NimbySaveImportDialog::acceptImportNow() {
     const std::size_t secCount =
         opts.importTrackSections ? plan_.plannedNewSectionEntityCount : 0;
 
+    phase.next("main.bridge");
     const auto res = bridge_->execute(std::move(cmd), false);
+    phase.next("main.result_page");
     if (!res.success) {
         return failCommit(QtSessionBridge::toQString(res.errorMessage), 0);
     }

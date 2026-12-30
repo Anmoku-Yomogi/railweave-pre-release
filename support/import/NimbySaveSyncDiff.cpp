@@ -729,6 +729,7 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
     std::unordered_map<StationID, std::string> newlyAddedStationNames;
 
     for (std::size_t idx = 0; idx < plan.stationPlan.items.size(); ++idx) {
+        NimbyImportProgress::checkpoint("比对车站", idx, plan.stationPlan.items.size());
         const auto& stItem = plan.stationPlan.items[idx];
         if (!stItem.alreadyExists && !stItem.selectedForImport && stItem.topoDiaTagSummary.empty()) {
             continue;
@@ -839,7 +840,9 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
     std::sort(existingSectionIds.begin(), existingSectionIds.end());
 
     std::unordered_set<std::string> splitCoveredEdgeKeys;
+    NimbyImportProgress::checkpoint("比对区间");
     for (const auto& secId : existingSectionIds) {
+        NimbyImportProgress::checkpoint();
         const Section* sec = doc.railwayNetwork.getSection(secId);
         if (!sec || sec->startStationId == sec->endStationId) continue;
         const StationID& stA = sec->startStationId;
@@ -979,6 +982,7 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
     std::unordered_set<std::string> matchedExistingSchedIds;
 
     for (std::size_t idx = 0; idx < plan.timetablePlan.items.size(); ++idx) {
+        NimbyImportProgress::checkpoint("比对运行线", idx, plan.timetablePlan.items.size());
         const auto& item = plan.timetablePlan.items[idx];
         if (!item.routeValid) continue;
         if (ignoredSchedIds.count(item.scheduleId) > 0) continue;
@@ -1245,6 +1249,7 @@ NimbySyncDiffPlan NimbySaveSyncDiff::buildSyncDiffPlan(
     }
 
     plan.numberingOptions = numbering;
+    NimbyImportProgress::checkpoint("匹配既有车次与号段");
     refreshDispatchPlan(doc, plan, timetableOpts);
     return plan;
 }
@@ -1640,6 +1645,7 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
     };
 
     for (const auto& tItem : items) {
+        NimbyImportProgress::checkpoint();
         if (!tItem.selected) continue;
         if (tItem.category == SyncDiffCategory::Added || tItem.category == SyncDiffCategory::Modified) {
             const auto& line = diffPlan.timetablePlan.items.at(tItem.timetablePlanIndex);

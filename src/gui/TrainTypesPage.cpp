@@ -168,18 +168,18 @@ public:
 // TrainTypesPage
 // ============================================================================
 
-TrainTypesPage::TrainTypesPage(QtSessionBridge* bridge, QWidget* parent)
-    : QWidget(parent), bridge_(bridge) {
+TrainTypesPage::TrainTypesPage(QtSessionBridge* bridge, QWidget* parent, PanelMode mode)
+    : QWidget(parent), refreshState_(this, mode, [this] { refresh(); }), bridge_(bridge) {
     buildUi();
 
     if (bridge_) {
         connect(bridge_, &QtSessionBridge::dataChanged,
                 this, &TrainTypesPage::onDataChanged);
         connect(bridge_, &QtSessionBridge::documentReset,
-                this, &TrainTypesPage::refresh);
+                this, [this] { refreshState_.request(); });
     }
 
-    refresh();
+    refreshState_.request();
 }
 
 void TrainTypesPage::buildUi() {
@@ -293,7 +293,7 @@ void TrainTypesPage::onDataChanged(const std::vector<core::DataChangedEvent>& ev
         }
     }
     if (needFullRefresh) {
-        refresh();
+        refreshState_.request();
     } else if (needInfoOnly) {
         updateInfoBar();
     }
@@ -438,6 +438,7 @@ void TrainTypesPage::onManageNumberRanges() {
 }
 
 void TrainTypesPage::refresh() {
+    refreshState_.markClean();
     if (!bridge_ || !tree_) {
         return;
     }

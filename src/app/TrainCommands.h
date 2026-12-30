@@ -95,6 +95,21 @@ private:
     core::Train train_;
 };
 
+/// 普通导入专用。按原始顺序校验与通知，完整车次只归命令或工程一方所有。
+class ImportTrainsCommand final : public EditorCommand {
+public:
+    void addTrain(core::Train&& train);
+    std::string description() const override { return "导入列车及其时刻表"; }
+    core::OperationResult<void> execute(core::ProjectDocument& doc) override;
+    core::OperationResult<void> undo(core::ProjectDocument& doc) override;
+
+private:
+    std::unordered_map<core::TrainID, core::Train> pending_;
+    std::vector<core::TrainID> ids_;
+    std::optional<core::Train> firstDuplicate_;
+    bool applied_ = false;
+};
+
 class ModifyTrainCommand : public EditorCommand {
 public:
     ModifyTrainCommand(core::TrainID trainId,

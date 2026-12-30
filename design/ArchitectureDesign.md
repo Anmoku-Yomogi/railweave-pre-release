@@ -1,6 +1,8 @@
 # TopoDia 核心架构与数据模型设计文档
 
-本文记录 `beta-1.1.0-pre9+`（`develop`，2026-12-26，已全面更名 **TopoDia** 并完成阶段 5 及公测前基础体验收口）的双版本物理隔离分层、核心数据模型（含多层次站内股道与独立股道引用）、无底栏排图工作台与紧凑线路时刻表、四类冲突可视化与共用虚线预览、运行图绘制与持久化边界。公开测试版基线见 `release/`。版本差异见[开发记录](../version/version.md)，Free 与 Support 逐功能位置说明见[双版本差异说明](VersionDifferenceExplanation.md)，公测前最新收口规划见[StagePlan.md](StagePlan.md)。
+本文对应 `beta-1.1.0-pre14` 的双版本工作区实现。功能与版本变更见 [更新记录](../version/version.md)。
+
+**当前边界**　导入准备已在后台运行，活动工程提交及 MCP 请求处理仍在主线程。命令可作为一条历史记录撤销，失败时能否完整恢复取决于具体路径。下文标注 S1、S2 的风险尚未修复，P2-3 后台请求和阶段 7 通用未知字段设计尚未实施。
 
 ---
 
@@ -10,14 +12,14 @@
 
 ```text
 +-----------------------------------------------------------------------------+
-|  Free GUI Layer (topodia_gui)          |  Support GUI (topodia_support_gui)|
+|  Free GUI Layer (topodia_gui)            |  Support GUI (topodia_support_gui)|
 |  Qt6 Widgets · 双工作台 · 站内股道平面图  |  单向注册 SupportExtension 插槽   |
 |  股道选择器 · 信号场编辑器 · 四步导入向导  |  站台外观 · 交会/消解/改号/同步写回|
 +-----------------------------------------------------------------------------+
       |  触发 EditorCommand / MacroCommand                |
       v                                                   v
 +-----------------------------------------+   +-------------------------------+
-|   Application Layer (topodia_app)     |   | Support Import (零 Qt)        |
+|   Application Layer (topodia_app)       |   | Support Import (零 Qt)        |
 |  纯 C++17（零 Qt）：                     |   | NimbySaveSyncDiff             |
 |  ProjectSession · Commands              |   | NimbySaveTimetableWriter      |
 |  TrainCommands · LayoutFormatter        |   +-------------------------------+
@@ -25,7 +27,7 @@
       |                       |                           |
       |                       v                           v
       |         +---------------------------------------------+
-      |         |    Free Import Layer (topodia_import)     |
+      |         |    Free Import Layer (topodia_import)       |
       |         |  纯 C++17（零 Qt，动态加载 libzstd.dll）：    |
       |         |  NimbyZstdCodec · NimbyTopoDiaTagRules      |
       |         |  NimbySaveStationImporter (含真实站场构建)   |
@@ -33,7 +35,7 @@
       |         +---------------------------------------------+
       v                       |
 +-----------------------------------------------------------------------------+
-|  Free Logic (topodia_logic, 零 Qt)     |  Support Logic (零 Qt)           |
+|  Free Logic (topodia_logic, 零 Qt)       |  Support Logic (零 Qt)           |
 |  PathFinder · RouteService · TimeUtils   |  MeetingAnalyzer                 |
 |  TimetableService · StationTrackQuery    |  AssistScheduler                 |
 |  DiagramService · RunTimeCalibrator      |                                  |
@@ -42,17 +44,17 @@
                                        |
                                        v
 +-----------------------------------------------------------------------------+
-|                  Core Data / Validation / Persistence (topodia_core)      |
+|                  Core Data / Validation / Persistence (topodia_core)        |
 |  纯 C++17（零 Qt，无外部三方库）：                                           |
 |  Data (RailwayNetwork, Station::yard, platformAppearances, Train, ...)      |
-|  Validation (ProjectValidator 四级校验) · Json (topodia::json::JsonValue)  |
-|  Persistence (ProjectParser, ProjectWriter, 原子保存与双版本无损透传)        |
+|  Validation (ProjectValidator 四级校验) · Json (topodia::json::JsonValue)    |
+|  Persistence (ProjectParser, ProjectWriter, 工程保存与双版本无损透传)        |
 +-----------------------------------------------------------------------------+
 ```
 
 ### 核心架构边界约束
 1. **双线物理隔离与零 Qt 红线**：整个 `src/` 严禁 `#include "support/..."`，且 `src/{core,logic,app,import}` 与 `support/{logic,import}` 严禁 `#include <Q...>`；`topodia_core` 不依赖任何外部库，使用自研轻量 [Json.h](../src/core/Json.h)（`topodia::json::JsonValue`，区分 `int64_t` 与 `double`），使纯核心与导入测试脱离 Qt 独立运行。
-2. **双版本无损互通**：Free 版与 Support 版共享 `.tdproj` 格式，Support 扩展字段（如 `Station::platformAppearances`）由 `src/core/Persistence.cpp` 在 Free 版中无损透传写回；双模式构建支持 `TopoDia.exe` 与 `TopoDiaFree.exe` 并行产出。
+2. **双版本无损互通与视觉区分**：Free 版与 Support 版共享 `.tdproj` 格式，Support 扩展字段（如 `Station::platformAppearances`）由 `src/core/Persistence.cpp` 在 Free 版中无损透传写回；双模式构建支持 `TopoDia.exe`（Support，白底彩标 `assets/topodia.ico`）与 `TopoDiaFree.exe`（Free，黑底白图 `assets/topodia-free.ico`）并行产出，运行时 `IconFactory::makeAppIcon(AppIconVariant::Auto)` 按 `isSupportEditionEnabled()` 自动切换变体。
 3. **NIMBY 存档直读运行时隔离**：`topodia_import` 通过 `LoadLibraryW` / `dlopen` 按需动态加载 `libzstd.dll` 解压 `.nimbyrails5`，不引入构建期三方二进制库链接；`support/import/` 同步与写回模块复用此零 Qt 边界。
 4. **拓扑与布局严格分离**：坐标、路径锚点（`waypoints`）、颜色、标签偏移与锁定状态等视觉信息保存在独立的多套 `NetworkLayout` 中，不写入 `Station` 或 `Section`。
 5. **单一权威来源**：
@@ -253,7 +255,7 @@
 | `directionLabel` | `std::string` | `""` | 可选上下行展示标签（仅用于界面筛选或分组展示，不参与拓扑判断）。 |
 | `isTemplateOnly` | `bool` | `false` | `true` 时仅作排图基底模板，不在运行图与车站时刻表中绘制，且不参与重复车次号或区间占用冲突告警。 |
 | `baseTrainId` | `std::optional<TrainID>` | `nullopt` | 可选父/基底列车 ID，用于记录批量生成衍生关系并在车次树中折叠归组。 |
-| `syncWithBase` | `bool` | `false` | `true` 时随基底列车修改停站或时刻表，通过命令系统自动按 `baseTimeOffsetSeconds` 同步更新时刻表（支持原子 Undo/Redo）。 |
+| `syncWithBase` | `bool` | `false` | `true` 时随基底列车修改停站或时刻表，通过命令系统自动按 `baseTimeOffsetSeconds` 同步更新时刻表（支持单步 Undo/Redo）。 |
 | `baseTimeOffsetSeconds` | `int64_t` | `0` | 相对基底列车首站发车时刻的时间偏移（秒）。 |
 | `nimbySource` | `std::optional<NimbyTrainSourceMeta>` | `nullopt` | 可选 NIMBY Rails 存档溯源与写回基线元数据（Stage 8 M1 已实现；历史存档缺省安全回退 `nullopt`）。 |
 
@@ -320,6 +322,9 @@
 
 #### 排图工作台的视图与编辑状态
 
+- 主窗口切换工作区时通过 `setWorkspaceActive` 通知排图工作台。工作台隐藏期间合并待更新的轴、车次、时刻和画布标记，激活或主动读取时再更新。工程重置和草稿失效仍即时处理。
+- 线网抽屉和排图工作台用 [PanelRefresh.h](../src/gui/PanelRefresh.h) 托管子页。托管页隐藏时记录更新请求，首次显示或主动读取相关数据时刷新。独立控件沿用即时刷新。冲突画布启用时与冲突表同步。车次选择器首次弹出或显式访问树时才填充车次。
+
 - `SchedulingWorkbench` 首次按有效线路建立纵轴。没有有效线路时，优先使用当前有路径的非模板车次，再按车次号寻找可用车次。用户手动选轴或加载已存视图后，普通刷新保留其选择。顶栏主动选车同步编辑对象，程序调用 `selectTrainAxis` 仍可单独设置纵轴。
 - 「聚焦车次」按当前列车路径建轴，使用运行图投影的首末时刻并在两端各留至少 10 分钟，按运营日秒数支持跨午夜。画布单击选车时保留侧栏显隐及当前页面，双击打开单车时刻表。侧栏与底栏的显隐、面板宽高和聚焦状态属于窗口临时状态。
 - 运行图区、顶部时间轴和站名列的普通滚轮均上下滚动，到达边界时保持原位。Ctrl + 滚轮以指针为中心缩放时间，Alt + 滚轮调整站距，Shift + 滚轮水平移动。底栏高度、纵向滚动范围及冲突模式不改变这些操作。
@@ -373,9 +378,10 @@ ProjectDocument (src/core/Data.h)
   - 区间与逻辑线：`CreateSectionCommand`、`RebalanceParallelSectionsCommand`、`DeleteSectionRawCommand`、`ModifySectionCommand`、`ChangeSectionNetCommand`、`FlipSectionDirectionCommand`、`ModifySectionLayoutCommand`、`CreateSectionNetCommand`、`ModifySectionNetCommand`、`DeleteSectionNetCommand`、`CreateLineCommand`、`EditLineCommand`、`DeleteLineCommand`、`ModifyLineLayoutCommand`
   - 级联与拓扑宏命令构造器：`buildCascadeDeleteStationCommand`、`buildCascadeDeleteSectionCommand`、`buildCreateDoubleTrackCommand`、`buildSplitSectionWithStationCommand`、`buildSplitSectionsWithSignalBoxCommand`（支持勾选部分或全部平行区间插入信号场及无损迁移路径/时刻）、`buildPasteSelectionCommand`；上述删改区间命令与 `FlipSectionDirectionCommand` 同步自动清理/重映射节点 `forbiddenTransitions`。
   - 运行图配置与车次/种别/号段：`CreateDiagramConfigCommand`、`ModifyDiagramConfigCommand`、`DeleteDiagramConfigCommand`、`CreateTrainTypeCommand`、`ModifyTrainTypeCommand`、`DeleteTrainTypeCommand`、`ResetDefaultTrainTypesCommand`、`CreateTrainCommand`、`ModifyTrainCommand`、`ReplaceTrainCommand`、`DeleteTrainCommand`、`SetTrainTemplateOptionsCommand`、`SetTrainRouteCommand`、`ClearTrainRouteCommand`、`CreateTrainNumberRangeCommand`、`ModifyTrainNumberRangeCommand`、`DeleteTrainNumberRangeCommand`
-  - 时刻表与批量派生：`ModifyScheduleCommand`、`InitializeScheduleCommand`、`ShiftScheduleCommand`、`FillInterpolationCommand`、`buildBatchGenerateByTimeRangeCommand`、`buildBatchDuplicateTrainsCommand`、`buildReverseDuplicateTrainCommand`（其中修改基底列车时刻/停站时，上述时刻命令会按 `baseTimeOffsetSeconds` 自动级联同步所有 `syncWithBase == true` 的子车次，并在单步 `Undo` 中原子还原）
+  - 时刻表与批量派生：`ModifyScheduleCommand`、`InitializeScheduleCommand`、`ShiftScheduleCommand`、`FillInterpolationCommand`、`buildBatchGenerateByTimeRangeCommand`、`buildBatchDuplicateTrainsCommand`、`buildReverseDuplicateTrainCommand`（其中修改基底列车时刻/停站时，上述时刻命令会按 `baseTimeOffsetSeconds` 自动级联同步所有 `syncWithBase == true` 的子车次，并在单步 `Undo` 中还原）
 - **命令合并（`mergeWith`）**：`ProjectSession::execute(cmd, allowMerge)` 在栈顶同 `commandId()` 命令兼容时调用 `EditorCommand::mergeWith()`（如 `MoveStationCommand`、`ModifySectionLayoutCommand`、`ModifyStationCommand`、`ModifySectionCommand`、`ModifyScheduleCommand` 等），将连续拖拽或属性微调合并为单步撤销。
-- **`MacroCommand`（复合命令）**：包含一组有序子命令，作为**单个原子操作**入栈。`execute()` 正序执行所有子命令并在任一步失败时自动回滚；`undo()` 逆序撤回。用于封装级联删除、拆站、批量移动、多车次生成以及 NIMBY Rails 存档全量/增量导入。
+  - **S1 保存点风险**　[ProjectSession.cpp](../src/app/ProjectSession.cpp) 保存成功后记录 `savedCursor_ = cursor_` 并清除强制脏标记。若下一次操作合并到栈顶，游标不前进，`isDirty()` 可能仍为假。关闭提示和自动恢复都依赖这一判断。计划禁止跨保存点合并，保留同侧微调合并。
+- **复合命令与失败路径**　[MacroCommand](../src/app/Commands.cpp) 将级联删除、拆站、批量编辑、导入和 AI 合并等操作按单条历史记录管理。执行失败时会尝试逆序撤销已执行的子命令，但未检查补偿结果。逆序撤销中途失败会直接返回，已撤销部分没有恢复，会话游标也未移动。S1 需覆盖执行、撤销、重做及补偿失败。
 - **`BatchUpdateGuard`（RAII 嵌套批量更新守卫）**：在作用域内通过 `beginBatchUpdate()` / `endBatchUpdate()` 暂存所有 `DataChangedEvent`，最外层守卫析构时去重合并为单次批量通知，避免多步命令引发视图反复重绘。
 
 ### 2. 数据变更通知机制（`DataChangedEvent`）与 `QtSessionBridge`
@@ -410,7 +416,7 @@ struct DataChangedEvent {
 - **`DiagramService` & `DiagramDisplayData`**：构建 `DiagramAxis`、运行线分段（自动完成未填时刻 `Pass` 站线性插值）、纵轴对齐时刻矩阵 `AxisTimetableColumn` 与区间冲突高亮，并自动过滤 `Train::isTemplateOnly == true` 的基底模板车次；提供 `buildPreviewTrainRuns` 与 `expandPreviewWithSyncedChildren` 免深拷贝全工程直接投影单车/多车（含模板同步派生班次）候选虚线运行线；配合 `TrainSchedulePlan` 与 `StationStopRule` 支持单站定制排图推算。视图层 `DiagramCanvasWidget` 支持在普通与冲突分析视图下叠加多车虚线预览（不写入 PNG 导出、不干扰真实线命中与拖拽）、可选「站序对齐」纵坐标投影（直接映射 `LineTimetableWidget` 各站实际行中心 Y 并对隐藏站插值，不篡改原始 `yNormalized` 或区间运行时分；导出图像始终保持完整比例纵轴与完整站名栏）、路线外驶入（实线横）/驶出（虚线横）T 型端帽，并通过运行线时间/站序包围盒裁剪、同视口几何命中复用、小幅平移标签槽位复用及被避让车次顶层临时悬停标牌（零干扰正在编辑的车次）保证密集运行图交互流畅稳定。
 - **`StationTimetableService`**：按车站查询停靠/通过列车列表，自动过滤 `isTemplateOnly` 车次，并沿列车径路解析各次经停的入站/出站相邻站（`prevStationId`/`nextStationId`，自动跳过中间独立信号场），支撑单站时刻表按实际相邻进路多选筛选与「不显示终着」过滤。
 - **`StationTrackQuery` & 独立股道 `ConflictChecker`**：`StationTrackQuery`（纯 C++17，零 Qt）基于列车进出站区间求可达股道交集，返回方向限制、能力兼容状态及同时段占用车次与释放时刻，供独立时刻表、底部排图推算表与左侧线路时刻表共用；`ConflictChecker` 按独立股道 ID 判定占用重叠（忽略 `platformAppearances` 站台分组以避免岛式站台误报），无 `trackId` 时对旧文本 `platform` 走兼容分支并标明依据；`TimetableService::validateTrainTimetable` 校验股道办客/正线能力与进出站可达性。
-- **`ConflictChecker` / `MeetingAnalyzer` / `AssistScheduler` / `RunTimeCalibrator`**：提供全网/增量冲突扫描（`SingleTrackHeadOn`、`HeadwayViolation`、`IllegalOvertake`、`PlatformOverlap`）及 `compareSchedulePreview` 局部增量前后对比（输出 `ScheduleConflictDiff` 的 `resolved` / `introduced` / `persisting`，免修改原 `ProjectDocument`）、单线会车与避让站推荐、沙箱冲突消解建议（`FixProposal` / `TimeWindowCandidate`，支持「NIMBY 写回兼容模式」按基底模板联动停站、按 `OperatingEntry` 分组联动平移并自动过滤不可写回的新增停站策略；`findConflictFreeSlots` 采用单次预索引目标路径区间穿越与股道/站台占用 + `prefixMaxLeave` 二分窗口剪枝，消除深拷贝全工程与逐槽全网重扫，毫秒级返回与 `ConflictChecker::checkAll` 严格等价的候选槽位）及区间基准运行时间标定。
+- **`ConflictChecker` / `MeetingAnalyzer` / `AssistScheduler` / `RunTimeCalibrator`**：提供全网/增量冲突扫描（`SingleTrackHeadOn`、`HeadwayViolation`、`IllegalOvertake`、`PlatformOverlap`）及 `compareSchedulePreview` 局部增量前后对比（输出 `ScheduleConflictDiff` 的 `resolved` / `introduced` / `persisting`，免修改原 `ProjectDocument`）、单线会车与避让站推荐、**零拷贝增量冲突智能消解**（`AssistScheduler::generateConflictFixes` 彻底移除候选循环内的全工程拷贝与 `checkAll`，改用 `compareSchedulePreview` 配合 `AssistFixBudgetOptions` 的回溯停站数/候选数/耗时三道预算护栏，支持「NIMBY 写回兼容模式」按基底模板联动停站、按 `OperatingEntry` 分组联动平移并自动过滤不可写回的新增停站策略；`findConflictFreeSlots` 采用单次预索引目标路径区间穿越与股道/站台占用 + `prefixMaxLeave` 二分窗口剪枝，毫秒级返回与 `ConflictChecker::checkAll` 严格等价的候选槽位）及区间基准运行时间标定。
 - **按需/局部刷新**：`NetworkScene`、`SchedulingWorkbench`、`MainWindow` 监听 `QtSessionBridge::dataChanged` 与 `documentReset`，按事件类型与 `entityId` 局部更新图元或按需重建运行图投影，避免无关重算。
 
 ### 4. 统一错误传播机制（`OperationResult`）
@@ -451,17 +457,33 @@ struct OperationResult {
 
 1. **纯 C++17 JSON 序列化与规范**：使用基于自研 `topodia::json::JsonValue` 的 `ProjectParser` 与 `ProjectWriter` 处理 `ProjectDocument`（统一 `.tdproj` / `.json` 格式），包含 `schemaVersion` 字段（当前 `kCurrentSchemaVersion = 1`）与版本护栏 `ProjectParser::migrateJsonIfNeeded`。针对可选扩展字段（如 `Station.{kind, forbiddenTransitions}`、`StationLayout.locked`、`SectionLayout.waypoints`、`LineLayout.useParentColor`、`TrainRoute.anchorOccurrenceIds`、`Train.{isTemplateOnly, baseTrainId, syncWithBase, baseTimeOffsetSeconds, nimbySource}`、`trainNumberRanges`、`editorDefaults` 及 `nimbySyncBinding`）在全空/`nullopt` 时省略写出，缺省读取安全回退默认值。
 2. **Windows UTF-8 路径支持**：`ProjectParser` 与 `ProjectWriter` 统一使用 `std::filesystem::u8path`（`pathFromUtf8`）构造文件系统路径（`loadFromFile` 在打开失败时保留 `fs::path` 回退），原生兼容 Windows 中文及多语种目录与文件名。
-3. **原子保存与二进制流 `.bak` 覆盖写入**：`writeAtomicFile` 写入时先创建父目录并写 `<目标>.tmp` 临时文件且 `flush` 校验完整；若启用备份且目标文件已存在，通过二进制流覆盖工具 **`copyFileOverwrite`**（先移除旧 `.bak` 再以 `std::ios::binary | std::ios::trunc` 拷贝）生成 `<目标>.bak`，随后以 `fs::rename` 原子替换目标文件（跨文件系统或占用场景下移除旧目标后重试 `rename`）。
+3. **临时文件与备份**　`writeAtomicFile` 先写 `<目标>.tmp` 并检查流状态。启用备份且目标存在时，`copyFileOverwrite` 删除旧 `.bak` 后再写备份。首次 `fs::rename` 失败时可能删除旧目标后重试。备份和工程各有失败窗口，恢复快照也使用同一写入函数。S1 将分别验证占用、中断、写入及替换失败时的可恢复性。
 4. **加载时平行区间重叠兼容修复**：`ProjectParser::parseFromString` 反序列化完成后自动调用 `rebalanceOverlappingParallelSectionsOnLoad`，对各 `NetworkLayout` 中可见平行区间的 `parallelOffset` 做重叠检测并自动均匀重排，防止历史工程打开后多线视觉重合。
-5. **NIMBY 存档的单步 `MacroCommand` 事务导入**：
+5. **NIMBY 存档的单步 `MacroCommand` 导入**
    - NIMBY Rails 存档全量导入（`NimbySaveStationImporter::buildImportCommand` 在 `splitMultiTrackCorridors` 默认开启下，通过走廊级 2-Port 顶点不相交最大流、信号场成对平行长渡线首汇入道岔补收与场内越界末点裁剪、统一屏幕坐标系 `(sx = mercatorX, sy = -mercatorY)` 与画布法向 `(-ty, tx)` 对齐的横截面分束排序 `orderByCrossSection`、规范几何朝向居中对称排布、跨站物理连通束对齐与紧密四线共享中心折线，生成车站、信号场、可复用平行 `SectionNet` 如 `nimby_net_2`、复线区间/路径点、按束分网的独立信号场及多向分岔普通车站（`≥3` 邻接方向）物理 `forbiddenTransitions` 进路约束及记录平行线网提示的 `NimbyTrackCorridorIndex`；`NimbySaveTimetableImporter::appendImportCommands` 与 `NimbySaveSyncDiff` 结合物理轨道追踪逐跳提示与 `0x6` 主站台/显式途经 `TrackID` 执行精准走廊线网重映射与增量同步线网/人工进路保留，Support 模式按模板+派生同步链导入，Free 模式由 `createTemplateTrains = false` 直接生成独立完整车次）先在只读预览与重映射阶段生成候选数据，经用户确认后再打包为单个 **`app::MacroCommand`** 一次性事务写入 `ProjectDocument`，严禁解析过程中途篡改现有工程，并确保单步 `Undo/Redo` 完整回退。
    - **NIMBY `0x8` 轨道信号解析与真实单向/信号场联锁推导**：`NimbySaveRawParser` 从解压字节流直接解码 41 字节 `0x8` 轨道信号记录（`NimbyRawTrackSignal`，含 `BlockSignal=0` 单向闭塞信号、`PathSignal=6` 进路信号机、`BlockBalise=8` 闭塞应答器），方向字节直接相对轨道节点 `connA -> connB`（与轨道节点头 `tdir` 无关）；经九州与 JR 四国双真档实证核验，仅 `BlockSignal (kind=0)` 强制禁止逆向，`PathSignal (kind=6)` 与 `BlockBalise (kind=8)` 允许背面通行。`NimbyTrackVoronoiBuilder` 据此沿单线干线及末端“单线入口侧唯一连通”道岔主干段推导单线区间真实 `inferredDirection`（免疫车站会让线信号，并在首次导入与 Support 增量同步中生效），同时对独立信号场执行信号感知 2-Port 进路推导（过滤已单向禁入/禁出腿的冗余禁行）、对站内无站台物理通过线叠加正向信号判向，而普通客运站站场咽喉与站内进路保持纯物理道岔连通以保障同侧折返与全股道调度。
+   - **6.7-P1a 轨道记录和区间方向**　读取非零速度字段和带名站台时额外检查连接互指。导入临时结构 `NimbyRawTrackNode::branchT` 保留道岔在父轨上的接入位置，未知值为负。对普通车站间推断为单向的单跨界区间，在正向可达的前提下，分别核对同一跨界边与连续平行主链的反向路径。按入口、出口之间实际经过的闭塞信号判向，禁止借其他车站支路绕行。工程格式不变。
+   - **当前方向阻断**　全日本気仙沼線 BRT 小金沢至本吉仍有一处方向规则待核实。工程导入成功不代表通过 AI 合并校验。默认预览与手动全选的导入范围不同，错误数应分开核对。
+   - **S2 输入边界**　[NimbyZstdCodec.cpp](../src/import/NimbyZstdCodec.cpp) 的未知长度流可能在输入耗尽但帧未完成时返回成功。是否会被后续解析拦下需分层测试。[NimbySaveRawParser.cpp](../src/import/NimbySaveRawParser.cpp) 在槽位确认前按候选数量预分配容器，异常输入的实际成本待测。
    - **相邻停站间的路径还原**。导入时，`NimbyTrackCorridorIndex` 按有序站对、两端站台轨道 ID 和有序路径点建立临时索引。`segmentCorridorNets` 保存逐区间的平行线网提示，`segmentStationPaths` 保存物理轨道经过的车站、信号场序列（含两端）。仅采纳端点吻合、归属完整且合并连续重复后没有回环的多区间序列。两个索引均不写入工程文件。
    - `NimbyRouteRemapper` 优先沿该站序逐段检查区间方向、进站区间与站内进路，以上一段实际到达的区间约束下一段出站。没有可靠站序或无法合法通行时，沿用原有直连、搜索及可选方向回退规则。路径缓存区分站台和路径点顺序，避免相同站对的不同经由相互覆盖。
 6. **自动恢复（Auto-Recovery）**：`QtSessionBridge` 启动 3 分钟周期定时器，在工程已绑定文件路径且 `isDirty()` 时调用 `ProjectWriter::saveRecoverySnapshot` 写出 `<项目名>.tdrecovery`（底层同样走 `writeAtomicFile`）；正常退出或手动保存后由 `removeRecoverySnapshot` 清理；启动打开文件发现残留恢复文件时提示用户恢复或丢弃。
 7. **存档同步与扩展边界**
+   - **普通导入的车次所有权**　`NimbySaveTimetableImporter::appendImportCommands` 按原先的运行线、模板和班次顺序准备一条 [ImportTrainsCommand](../src/app/TrainCommands.h)。写入前逐项校验，空车次表与命令交换容器，非空表仅转移本批节点。撤销先检查本批全部 ID，再把车次交回命令，重做再次校验。命令和工程只保留一份完整车次，创建通知按原序，删除通知按逆序。上层沿用 `MacroCommand` 的失败回滚与单步撤销。手动创建及 Support 增量同步仍按原路径处理。
+   - **有效路网预演**　`buildEffectiveNetworkPreview` 从输入工程读取当前布局中的站点坐标并构造命令。临时工程只复制路网，不复制车次、时刻表及各布局。真实提交仍按原规则布置标签与平行区间。
+   - **后台导入与同步**　[任务运行器](../src/gui/NimbyImportTask.h) 让工作线程持有独立的输入、进度状态和结果。普通导入复制当前布局、路网、种别、号段、车次标识及占号信息。增量同步还保留车次来源、路径、编组、方向和模板派生匹配信息。工作线程不读取活动工程或控件，阶段与数量由主线程定时获取。原有同步编程接口保留。
+   - [导入向导](../src/gui/NimbySaveImportDialogTasks.cpp) 在主线程分批填表，任务完成前禁用冲突操作。关闭、取消、变更工程或布局使旧任务失效，按任务代次丢弃旧结果。后台准备命令后，主线程按原规则校验并执行一个可撤销操作。取消不会提交部分变更，单次解压及最终提交无法中断。
+   - **全选与重算**　同一选择不重复预演。普通导入仅改变运行线时复用既有路径与班次，重新统计和分号。车站集合变化则重建路网及下游预览。隐藏行和手动选择须按可见范围验证，Support 差异同步仍走自身匹配与保号逻辑。
+   - Support 监听器在后台核对文件指纹并预解析。计算前后指纹不同会丢弃过期结果，监听器重新检查，导入向导提示重新读取。差异横幅与同步向导都在后台计算差异。
    - **Free / Support 扩展挂钩与无损互通**：`SupportExtension`（`src/gui/SupportExtension.h`）统一承载 Support GUI 扩展入口（含单线交会避让站详情摘要 `summarizeConflictMeetingHint` 与兼容交会分析入口、冲突智能消解模态入口与非模态虚线预览入口 `openNonModalConflictAssistFix` / `SupportAssistFixHost`、无冲突时间窗搜索、批量改号、NIMBY 同步/写回、自定义 NIMBY 标签映射评估器与设置页/导入向导管理入口 `createCustomStationTagEvaluator` / `createCustomTagRulesSettingsSection` / `openCustomTagMappingDialog`、Support 进阶/自定义站场模板扩展入口 `extraStationYardTemplates` / `openSaveCustomYardTemplateDialog` / `openManageCustomYardTemplatesDialog`、**Support AI 扩展工具提供器 `createAiExternalToolProvider`**，以及普通车站「站台外观设定」`openStationPlatformAppearanceDialog`）；`Station::platformAppearances` 与 `Station::yard`、`Station::depotDataJson`、`ScheduleRecord::trackId` 均在 `src/core/Persistence.cpp` 保持向后兼容与 Free/Support 无损透传；站内股道删除改派通过 `UpdateStationYardCommand`、按等级批量初始化空白站场通过 `buildBatchApplyStationYardTemplatesCommand`、区间拆分/合并迁移通过 `RemapStationSectionRefsCommand` 纳入工程撤销栈。
-   - **本地 MCP AI 辅助接口与连续叠加草稿/诊断/高危门禁架构**：纯 C++17 零 Qt 协议与提案引擎 `src/app/AiBridgeService.*` 实现 JSON-RPC 2.0 / MCP `2025-03-26` 工具路由（全部工具 schema 自动预留 `timetableId` 槽位以平滑衔接阶段 7 多独立时刻表）、大档分页过滤与顶层站场占用去重、工程健康概览、Token 友好精简上下文导出、**连续叠加待审草稿沙箱**（`buildEffectiveDocument` 与 `revalidateAllProposals` 使 AI 在用户审阅前可连续执行建站→套用站场模板→连区间→建线路→批量排车全链条，自动返回新分配实体 ID 并支持只读查询默认叠加草稿 `includePendingDraft=true` 及 AI 自主调用 `discard_pending_proposal` 撤回/清空草稿）、统一诊断读取工具 `get_diagnostics_and_recent_errors`（聚合工程校验按错误码全量计数、近期 GUI 弹窗/命令失败环形记录与阻塞提案合并报错，关闭警告时经 `ProjectValidator::validateAll(..., false)` 短路提速）以及同步子车次防覆盖保护；GUI 层 `src/gui/AiMcpServer.*` 基于 `Qt6::Network` 实现默认关闭、严格绑定 `127.0.0.1`、带 `Host`/`Origin` 防重绑定与默认随机 Bearer 令牌的 Streamable HTTP 服务（对 JSON-RPC Notification 返回标准 `HTTP 202 Accepted` 空响应体），并通过应用级事件过滤器与 `QtSessionBridge::statusMessage` 自动采集全软件 Warning/Critical 弹窗与操作失败记录，提供顶部一级菜单「AI 助手 → 权限设置」子菜单、通用无特定客户端绑定的「一键让 AI 自动接入」提示词主入口与手动 JSON/YAML 配置次入口。所有 AI 写入严禁直写实时 `ProjectDocument`，统一汇入「AI 修改总览（`AiProposalReviewDialog`）」，支持单条审阅微调或点击「合并全部」经 `buildMergeAllProposalsCommand` 作为单个原子可撤销 `MacroCommand` 一次性落地（`Ctrl+Z` 整批回滚）或零污染丢弃；涉及高危操作（如 Support 解绑模板子车次、批量删车/删模板、冲突消解自动取消同步）需显式开启 `allowDangerousOperations` 权限并在合并时触发默认焦点在「取消」的二次警告确认框。Free 版提供全量只读与诊断 + 单车次独立排图提案且零暴露任何模板入口；Support 版经 `support/logic/SupportAiTools.*`（零 Qt）与 `SupportExtension::createAiExternalToolProvider`（含只读 `decorateTrainJson`）扩展 6 项高级只读分析（含冲突热点 Top 10 聚合及模板车次列表/详情）与 11 项详细写入提案（含模板级联修改与子车次模板关联管理）。
+   - **本地 MCP AI 辅助接口、大档增量性能优化、高危门禁与全局可视化草稿审阅架构**：纯 C++17 零 Qt 协议与提案引擎 `src/app/AiBridgeService.*` 实现 JSON-RPC 2.0 / MCP `2025-03-26` 工具路由（全部工具 schema 自动预留 `timetableId` 槽位以平滑衔接阶段 7 多独立时刻表）、大档分页过滤与顶层站场占用去重、工程健康概览、Token 友好精简上下文导出、**增量冲突对比（`AiBridgeService::compareConflicts`）与基于 `(documentRevision, pendingVersion, layout)` 的 `effectiveDocumentSnapshot` / `revalidateAllProposals` 版本号缓存**、**连续叠加待审草稿沙箱**（`buildEffectiveDocument` 与 `revalidateAllProposals` 使 AI 可连续执行全链条草稿，支持 `includePendingDraft=true` 与 `discard_pending_proposal`）、**提案分类与已读/未读状态机**（`AiProposalCategory`、`AiDraftBadgeSummary`、`resolveProposalJumpTarget`、`buildDraftVisualOverlay` 覆盖站点名称/简称/类型/等级及站场变更）、统一诊断读取工具 `get_diagnostics_and_recent_errors`（聚合按错误码全量计数、近期 GUI 弹窗/命令失败环形记录与阻塞提案合并报错，关闭警告时经 `ProjectValidator::validateAll(..., false)` 短路提速）以及同步子车次防覆盖保护；GUI 层 `src/gui/AiMcpServer.*` 基于 `Qt6::Network` 实现首次默认关闭、开启后自动持久化记忆状态（`ai/enabled` 启动自动恢复，端口冲突非阻塞提示）、严格绑定 `127.0.0.1`、带 `Host`/`Origin` 防重绑定与默认随机 Bearer 令牌的 Streamable HTTP 服务（通知请求返回 `HTTP 202 Accepted` 空包体，暴露 `documentRevision()` 协同缓存），经 `QtSessionBridge::projectReplaced()` 精准区分布局切换与工程替换（切多布局保留待审提案），自动采集全软件 Warning/Critical 弹窗与操作失败记录，提供顶部一级菜单「AI 助手 → 权限设置」子菜单、完全通用的「一键让 AI 自动接入」主入口与手动 JSON/YAML 配置次入口。所有 AI 写入严禁直写实时 `ProjectDocument`，统一汇入高优先级可折叠非模态悬浮 **「AI 草稿审阅卡片（`AiProposalReviewDialog`）」**（层级功能分类树、单车就地微调、快捷定位跳转、高危二次确认、「合并全部」后单步撤销或零污染丢弃），联动全界面入口 **未读红点 → 已读绿点** 提示，并在 **线路图画布（`NetworkScene` 紫罗兰虚线草稿层）** 与 **排图运行图（`DiagramCanvasWidget` 独立 `aiDraftRuns_` 紫罗兰长虚线与待删叠加层）** 提供全局可视化草稿预览（双画布 PNG 导出严格隔离零污染）。Free 版提供 15 项只读、诊断、全局预览与单车次独立排图提案且零暴露任何模板入口；Support 版经 `support/logic/SupportAiTools.*`（零 Qt，采用 O(affected) 64 位 FNV-1a 防覆盖指纹替代全工程大 JSON 序列化，并支持局部 `checkSections` 冲突定位）与 `SupportExtension::createAiExternalToolProvider`（含只读 `decorateTrainJson`）扩展 **19 项工具（6 项高级只读分析 + 13 项详细写入提案，含 `propose_batch_update_stations` 批量改站与 `propose_batch_update_train_types_or_ranges` 批量改种别/号段）**，总计 **34 个 MCP 工具**。
+   - **6.7-P2-1 只读 AI 查询**　每个 `AiBridgeService` 最多保留一个当前查询上下文。工程对象、文档修订、布局、草稿版本、是否读取草稿、冲突级别和安全间隔共同决定能否复用。修订为 0 或 `UINT64_MAX` 时只在单次请求内使用。文档变更、待审内容变化或替换扩展会清空旧结果。列表按非模板车次 ID 排序，无筛选时直接读取请求页。
+   - **查询范围和内存**　按车站、区间或车次查询时优先复用相同设置的全量结果，否则用 `ConflictChecker::checkSections` 扫描相关区间和股道。按条件再次筛选并保留完整匹配数。局部结果不能当作全量结果。只保留最近一组冲突和一组校验结果，按向量容量与字符串估算的留存预算分别为 1 GiB 和 128 MiB。超预算仍返回完整结果。这两个数不限制计算中的峰值或整个进程。
+   - **扩展和诊断**　`AiExternalToolProvider::createReader` 按当前上下文创建 `AiReadTools`。Support 独立维护模板和派生车次 ID 索引，使用请求内的 `AiConflictLookup` 查询高级冲突。`callExtraTool` 继续处理提案。健康概览和单车结构化诊断使用 `ProjectValidator` 的统一阻断分类，单车只检查能在该车次上判定的问题。
+   - **6.7-P2-2 草稿复用**　`AiBridgeService` 按工程对象与可信修订缓存不含业务警告的基线校验，保留已验证的队列前缀。独立车次仅变动描述字段以及具体的 `AiCreateTypeBuilder` 命令可在干净基线上复用工程级结果。命令依赖、单车时刻及种别约束照常检查。无可信修订、基线阻断或无法证明等价时执行完整校验。已发布的工程快照不得原地改写。需要扩展草稿时，独占快照可以复用，有外部持有者时先复制。
+   - **合并与界面**　批量合并对当前正式工程重新校验并构造独立可撤销命令。经 `AiMcpServer::executeProposalMerge` 执行时正常发送工程事件，成功清理相应草稿后统一发布一次队列变化，失败保留草稿。高危确认后复核工程修订、布局、队列版本及权限和检测设置。普通 Support 提案通过应用层统一预演，批量生成或修改时仍检查必要的中间结果。
+   - **P2-3 待实施**　[AiMcpServer.cpp](../src/gui/AiMcpServer.cpp) 在套接字读取回调内同步调用服务。首条基线检查、复杂提案和首次全网查询可能阻塞界面。后台串行执行、过期结果丢弃与审阅输入合并属于后续计划。
    - **NIMBY 真实站内股道导入、`topodia` 内置标签与 Support 自定义标签映射**：`NimbyTrackVoronoiBuilder` 与 `NimbySaveStationImporter` 在单向导入时依据站台高程、连通分量、物理朝向与 2-Port 轨道/道岔图自动构建普通车站与列车所的 `Station::yard`（覆盖 2 邻站多平行复线物理隔离、跨高程层真实站台保留合层、列车所站台轨自动赋予存车+折返能力且仅保留真实物理旁路通过线、复线旁路按 2 条单向通过线还原、单线旁路还原 1 条双向通过线与尽头车挡识别），`NimbyRouteRemapper` 依据停站主站台轨道 ID 自动绑定 `ScheduleRecord::trackId`；`NimbyTopoDiaTagRules` 仅扫描不区分大小写的 `topodia` 根标签子树执行内置固定规则（`station/signalbox`、`station/depot` 正式导入列车所、`station/level/0..10`、`station/ignore`），并在 `SettingsDialog` 的「NIMBY 标签规则」标签页以 3 列可展开树状结构图清晰呈现；**Support 版**通过 `support/import/NimbyCustomTagRules.*`（零 Qt）与 `support/gui/CustomTagMappingDialog.*` 提供不限于 `topodia` 子树的自定义标签映射规则（完整路径/末级标签名匹配、顺序优先且覆盖内置规则、本地持久化与 JSON 导入导出），经 `NimbyStationImportOptions::customStationTagEvaluator` 回调无耦合接入首次导入与 `NimbySaveSyncDiff` 增量差异同步。
    - **NIMBY 同步与受限写回**　`NimbySaveWatcher` 监听存档目录，`NimbySaveSyncDiff` 负责差异预览与同步。写回由 `NimbySaveTimetableWriter` 输出新副本，经 `isVerifiedSupportedSaveHeader` 精确白名单校验限已验证的 **`1.19.10` 与 `1.20.5`** 格式（两版本容器格式均为 `2`，对象与字节 Span 结构实测完全兼容；其余未验证版本仍严格拦截）。停站时长仅支持模板级调整，单趟偏离时提供副线路引导，区间行驶时分由游戏重新计算。自动化测试已覆盖写回和复读，游戏内实机联测仍待确认。
-   - **大工程分片存储预留**：当前使用单一 JSON 文件存储整个 `ProjectDocument`；未来如工程规模扩展至数百车站、上千列车，可在 `migrateJsonIfNeeded` 迁移框架下扩展主文件引用相对路径子文件。
+   - **S1 写回边界**　[写回器](../support/import/NimbySaveTimetableWriter.cpp) 保护源档，但覆盖已有目标副本时会先删除目标再将临时文件改名。回读校验无法消除目标替换失败的窗口。单独验证源档哈希、旧副本可读性与新副本完整性。
+   - **存储演进**　当前仍使用单一 JSON 工程文件。S2 核对已支持的 Support 字段在 Free 往返后的保留情况。P4-1 先测实际读写峰值与阻塞，阶段 7 再评估通用未知字段结构。若需分片存储，应单独设计迁移与恢复策略。

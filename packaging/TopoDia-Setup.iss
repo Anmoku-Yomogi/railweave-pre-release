@@ -30,6 +30,7 @@
   #define MyUninstallDisplayName "TopoDia Support " + AppVersion
   #define MyShortcutName "TopoDia Support"
   #define MyUninstallShortcutName "卸载 TopoDia Support"
+  #define MySetupIconFile RepoRoot + "\assets\topodia.ico"
 #else
   #define MyAppId "{{7A4E9D21-3C8B-4F6E-9A15-6E2D8C4B10A1}"
   #define MyAppName "TopoDia"
@@ -39,6 +40,7 @@
   #define MyUninstallDisplayName "TopoDia " + AppVersion + " (Free)"
   #define MyShortcutName "TopoDia"
   #define MyUninstallShortcutName "卸载 TopoDia"
+  #define MySetupIconFile RepoRoot + "\assets\topodia-free.ico"
 #endif
 
 [Setup]
@@ -52,7 +54,7 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir={#OutputDir}
 OutputBaseFilename={#MyOutputBaseFilename}
-SetupIconFile={#RepoRoot}\assets\topodia.ico
+SetupIconFile={#MySetupIconFile}
 UninstallDisplayIcon={app}\TopoDia.exe
 UninstallDisplayName={#MyUninstallDisplayName}
 Compression=lzma2/ultra64

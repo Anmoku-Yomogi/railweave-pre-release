@@ -25,6 +25,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSignalBlocker>
+#include <QStandardItemModel>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
@@ -113,12 +114,12 @@ void ensureOccurrenceIds(core::TrainRoute& route) {
 
 RoutePanel::RoutePanel(QtSessionBridge* bridge,
                        NetworkScene* scene,
-                       QWidget* parent)
-    : QWidget(parent), bridge_(bridge), scene_(scene) {
+                       QWidget* parent, PanelMode mode)
+    : QWidget(parent), refreshState_(this, mode, [this] { refresh(); }), bridge_(bridge), scene_(scene) {
     (void)scene_;
     buildUi();
     connectSignals();
-    refresh();
+    refreshState_.request();
 }
 
 void RoutePanel::buildUi() {
@@ -134,6 +135,7 @@ void RoutePanel::buildUi() {
 
     auto* trainRow = new QHBoxLayout();
     targetTrainCombo_ = new QComboBox(trainGroup);
+    targetTrainCombo_->setObjectName("routeTargetTrainCombo");
     targetTrainCombo_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     loadTrainRouteBtn_ = new QPushButton(QStringLiteral("载入"), trainGroup);
     loadTrainRouteBtn_->setToolTip(QStringLiteral("将所选列车的现有路径载入草稿区"));
@@ -414,7 +416,9 @@ void RoutePanel::connectSignals() {
     if (bridge_) {
         connect(bridge_, &QtSessionBridge::dataChanged,
                 this, [this](const std::vector<core::DataChangedEvent>&) {
-                    refresh();
+                    // 即使面板隐藏，画布仍可能显示草稿。删除引用时立即清除叠加层。
+                    if (refreshState_.deferred()) validateDraft();
+                    refreshState_.request();
                 });
         connect(bridge_, &QtSessionBridge::documentReset,
                 this, [this]() {
@@ -422,7 +426,7 @@ void RoutePanel::connectSignals() {
                     lineSpans_.clear();
                     vias_.clear();
                     candidates_.clear();
-                    refresh();
+                    refreshState_.request();
                 });
         connect(bridge_, &QtSessionBridge::activeLayoutChanged,
                 this, [this](const QString&) {
@@ -553,6 +557,7 @@ void RoutePanel::connectSignals() {
 }
 
 void RoutePanel::refresh() {
+    refreshState_.markClean();
     if (!bridge_) {
         return;
     }
@@ -562,6 +567,12 @@ void RoutePanel::refresh() {
     refreshLineTab();
     refreshWaypointTab();
 
+    validateDraft();
+    if (hasDraft_) refreshHopTable();
+    refreshSummaryAndBanner();
+}
+
+void RoutePanel::validateDraft() {
     // 若草稿中引用的车站或区间已被删除，则自动清理草稿
     if (hasDraft_) {
         const auto& net = bridge_->document().railwayNetwork;
@@ -582,19 +593,22 @@ void RoutePanel::refresh() {
         }
         if (!validRefs) {
             onClearDraft();
-        } else {
-            refreshHopTable();
         }
     }
-
-    refreshSummaryAndBanner();
 }
 
 void RoutePanel::loadTrainForEditing(const core::TrainID& trainId) {
+    refreshState_.ensure();
     if (!bridge_) {
         return;
     }
-    refreshTrainCombo(trainId);
+    const int index = targetTrainCombo_->findData(QtSessionBridge::toQString(trainId));
+    if (index >= 0) {
+        const QSignalBlocker blocker(targetTrainCombo_);
+        targetTrainCombo_->setCurrentIndex(index);
+    } else {
+        refreshTrainCombo(trainId);
+    }
 
     const auto& doc = bridge_->document();
     const auto it = doc.trains.find(trainId);
@@ -666,6 +680,7 @@ void RoutePanel::setPickModeActive(bool active) {
 }
 
 std::optional<core::StationID> RoutePanel::currentPickAnchorStation() const {
+    refreshState_.ensure();
     if (!vias_.empty()) {
         return vias_.back().stationId;
     }
@@ -848,6 +863,8 @@ void RoutePanel::refreshTrainCombo(const core::TrainID& preferredTrainId) {
         return a->id < b->id;
     });
 
+    QList<QStandardItem*> rows;
+    rows.reserve(trains.size());
     for (const core::Train* tr : trains) {
         QString label = QtSessionBridge::toQString(tr->trainNumber);
         if (!tr->trainName.empty()) {
@@ -856,8 +873,12 @@ void RoutePanel::refreshTrainCombo(const core::TrainID& preferredTrainId) {
         if (tr->route.occurrences.size() >= 2) {
             label += QStringLiteral(" (%1站)").arg(tr->route.occurrences.size());
         }
-        targetTrainCombo_->addItem(label, QtSessionBridge::toQString(tr->id));
+        auto* item = new QStandardItem(label);
+        item->setData(QtSessionBridge::toQString(tr->id), Qt::UserRole);
+        rows.append(item);
     }
+    auto* model = qobject_cast<QStandardItemModel*>(targetTrainCombo_->model());
+    model->invisibleRootItem()->appendRows(rows);
 
     if (!targetId.empty()) {
         const int idx = targetTrainCombo_->findData(QtSessionBridge::toQString(targetId));
@@ -1042,13 +1063,18 @@ void RoutePanel::refreshWaypointTab() {
         const QString prev = combo->currentData().toString();
         combo->clear();
         combo->addItem(placeholder, QString());
+        QList<QStandardItem*> rows;
+        rows.reserve(stations.size());
         for (const core::Station* st : stations) {
             if (!includeSignalBoxes && st->isSignalBox()) {
                 continue;
             }
-            combo->addItem(formatStationSearchLabel(*st, &net.stationLevelConfig()),
-                           QtSessionBridge::toQString(st->id));
+            auto* item = new QStandardItem(formatStationSearchLabel(*st, &net.stationLevelConfig()));
+            item->setData(QtSessionBridge::toQString(st->id), Qt::UserRole);
+            rows.append(item);
         }
+        auto* model = qobject_cast<QStandardItemModel*>(combo->model());
+        model->invisibleRootItem()->appendRows(rows);
         const int idx = combo->findData(prev);
         if (idx >= 0) {
             combo->setCurrentIndex(idx);
@@ -1067,10 +1093,16 @@ void RoutePanel::refreshWaypointTab() {
             prevAvoid.insert(QtSessionBridge::fromQString(item->data(Qt::UserRole).toString()));
         }
     }
+    avoidStationsList_->setUpdatesEnabled(false);
     avoidStationsList_->clear();
-    for (const core::Station* st : stations) {
-        auto* item = new QListWidgetItem(
-            formatStationSearchLabel(*st, &net.stationLevelConfig()), avoidStationsList_);
+    QStringList labels;
+    labels.reserve(stations.size());
+    for (const auto* st : stations)
+        labels.append(formatStationSearchLabel(*st, &net.stationLevelConfig()));
+    avoidStationsList_->addItems(labels);
+    for (int i = 0; i < avoidStationsList_->count(); ++i) {
+        const auto* st = stations[i];
+        auto* item = avoidStationsList_->item(i);
         item->setData(Qt::UserRole, QtSessionBridge::toQString(st->id));
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
         item->setCheckState(prevAvoid.count(st->id) > 0 ? Qt::Checked : Qt::Unchecked);

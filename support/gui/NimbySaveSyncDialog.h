@@ -29,6 +29,9 @@ public:
         const QString& savePath,
         std::shared_ptr<import::NimbySaveParseResult> preParsed = nullptr,
         QString* outError = nullptr);
+    void openInSyncDiffModeAsync(
+        const QString& savePath, std::shared_ptr<const import::NimbySaveParseResult> cached = {},
+        const QString& fingerprint = {});
 
     bool isSyncDiffMode() const override { return syncDiffMode_; }
     bool acceptImportNow() override;
@@ -37,6 +40,8 @@ public:
     QCheckBox* onlyDiffCheckBox() const { return chkOnlyDiff_; }
 
 protected:
+    std::shared_ptr<NimbyImportTask> createTask(TaskKind kind) override;
+    void installTask(NimbyImportTask& task) override;
     void onSaveLoadedResetCustomState() override;
     void onTimetableOptionsResetCustomState() override;
     void rebuildPlan() override;
@@ -67,7 +72,10 @@ private slots:
     void onSplitProposalItemChanged(QListWidgetItem* item);
 
 private:
+    void configureSyncMode();
     void rebuildSyncDiffPlan();
+    void setVisibleDiffStations(bool selected);
+    void setVisibleDiffTimetables(bool selected);
     void refreshSplitProposalsUi();
     void refreshAmbiguities();
 

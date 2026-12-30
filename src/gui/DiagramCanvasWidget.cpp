@@ -1356,6 +1356,7 @@ struct DiagramCanvasWidget::State {
     bool showConflicts = true;
     bool conflictAnalysis = false;
     std::vector<logic::DiagramTrainRun> schedulePreview;
+    std::vector<AiDraftDiagramRun> aiDraftRuns;
     std::vector<logic::GlobalConflict> globalConflicts;
     using Type = logic::GlobalConflictType;
     struct Traversal {
@@ -2384,6 +2385,76 @@ struct DiagramCanvasWidget::State {
             p.setBrush(QColor(255, 255, 255, 235));
             p.drawRoundedRect(box, 3, 3);
             p.setPen(QColor("#1E293B"));
+            p.drawText(box, Qt::AlignCenter, text);
+        }
+        p.restore();
+    }
+
+    void drawAiDraftRuns(QPainter& p, const Geometry& view) const {
+        p.save();
+        const QRectF plot(view.plot);
+        p.setClipRect(plot, Qt::IntersectClip);
+        p.setRenderHint(QPainter::Antialiasing);
+        auto font = p.font();
+        font.setPointSizeF(8);
+        font.setBold(true);
+        p.setFont(font);
+        const QColor violet("#7C3AED"), red("#DC2626");
+        for (const auto& draft : aiDraftRuns) {
+            const auto& run = draft.run;
+            std::optional<QPointF> anchor;
+            for (const auto& segment : run.segments) {
+                if (segment.points.size() < 2) continue;
+                QPolygonF points;
+                for (const auto& pt : segment.points) {
+                    if (pt.stationIndex >= data.stationRows.size()) break;
+                    points.append(QPointF(timeToX(pt.timeSeconds, view.plot, view.zx, view.x),
+                                          stationY(pt.stationIndex, view.plot, view.zy, view.y)));
+                }
+                if (size_t(points.size()) != segment.points.size() ||
+                    !points.boundingRect().adjusted(-5, -5, 5, 5).intersects(plot)) continue;
+                // The first visible hop may cross the viewport without either endpoint inside.
+                for (qsizetype i = 1; !anchor && i < points.size(); ++i) {
+                    const QLineF hop(points[i - 1], points[i]);
+                    if (plot.contains(hop.p1())) {
+                        anchor = hop.p1();
+                        break;
+                    }
+                    QPointF hit;
+                    for (const auto& edge : {QLineF(plot.topLeft(), plot.bottomLeft()),
+                                             QLineF(plot.topLeft(), plot.topRight()),
+                                             QLineF(plot.topRight(), plot.bottomRight()),
+                                             QLineF(plot.bottomLeft(), plot.bottomRight())}) {
+                        if (hop.intersects(edge, &hit) == QLineF::BoundedIntersection &&
+                            (!anchor || QLineF(hop.p1(), hit).length() < QLineF(hop.p1(), *anchor).length()))
+                            anchor = hit;
+                    }
+                }
+                if (draft.isFocused) {
+                    p.setPen(QPen(QColor(168, 85, 247, 70), 6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                    p.drawPolyline(points);
+                }
+                if (draft.isDeleted) {
+                    p.setPen(QPen(violet, 4, Qt::DotLine, Qt::RoundCap));
+                    p.drawPolyline(points);
+                    p.setPen(QPen(red, 2.6, Qt::DashDotLine, Qt::RoundCap));
+                } else {
+                    p.setPen(QPen(violet, draft.isFocused ? 3.2 : 2.3, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin));
+                }
+                p.drawPolyline(points);
+            }
+            if (!anchor) continue;
+            const auto text = (draft.isDeleted ? QStringLiteral("[AI待删] ") : QStringLiteral("[AI草稿] ")) +
+                              QtSessionBridge::toQString(run.trainNumber);
+            auto box = QFontMetricsF(font).boundingRect(text).adjusted(-6, -3, 6, 3);
+            box.moveTopLeft(*anchor + QPointF(6, -box.height() - 5));
+            if (box.top() < plot.top()) box.moveTop(anchor->y() + 5);
+            if (box.right() > plot.right()) box.moveRight(plot.right() - 1);
+            if (box.bottom() > plot.bottom()) box.moveBottom(plot.bottom() - 1);
+            p.setPen(Qt::NoPen);
+            p.setBrush(draft.isDeleted ? red : violet);
+            p.drawRoundedRect(box, 6, 6);
+            p.setPen(Qt::white);
             p.drawText(box, Qt::AlignCenter, text);
         }
         p.restore();
@@ -3438,6 +3509,7 @@ struct DiagramCanvasWidget::State {
         }
 
         if (!forExport && !schedulePreview.empty()) drawSchedulePreview(p, view);
+        if (!forExport && !aiDraftRuns.empty()) drawAiDraftRuns(p, view);
         if (!forExport && !conflictAnalysis && !highlightedOccTrainId.empty() && !highlightedOccId.empty()) {
             p.save();
             p.setRenderHint(QPainter::Antialiasing);
@@ -4155,6 +4227,23 @@ void DiagramCanvasWidget::showCandidatePopup(QPoint pos, std::vector<TrainHitCan
     list->setCurrentRow(0);
     popup->show();
     list->setFocus(Qt::PopupFocusReason);
+}
+
+void DiagramCanvasWidget::setAiDraftRuns(const std::vector<AiDraftDiagramRun>& runs) {
+    state_->aiDraftRuns = runs;
+    update();
+}
+
+void DiagramCanvasWidget::clearAiDraftRuns() {
+    if (hasAiDraftRuns()) setAiDraftRuns({});
+}
+
+bool DiagramCanvasWidget::hasAiDraftRuns() const {
+    return !state_->aiDraftRuns.empty();
+}
+
+const std::vector<AiDraftDiagramRun>& DiagramCanvasWidget::aiDraftRuns() const {
+    return state_->aiDraftRuns;
 }
 
 void DiagramCanvasWidget::setSchedulePreviewRuns(const std::vector<logic::DiagramTrainRun>& runs) {

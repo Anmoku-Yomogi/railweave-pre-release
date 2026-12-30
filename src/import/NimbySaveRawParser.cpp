@@ -1,6 +1,7 @@
 #include "import/NimbySaveRawParser.h"
 
 #include "import/NimbyBinaryUtils.h"
+#include "import/NimbyImportCommon.h"
 #include "import/NimbySaveTimetableImporter.h"
 #include "import/NimbyStationLayoutPlanner.h"
 #include "import/NimbyZstdCodec.h"
@@ -242,7 +243,8 @@ void parseTrackSignalsFromPayload(const uint8_t* raw, std::size_t size,
     constexpr std::size_t recordSize = 41;
     std::unordered_set<uint64_t> seen;
     out.clear();
-    for (std::size_t i = 0; size - i >= recordSize;) {
+    for (std::size_t i = 0, scans = 0; size - i >= recordSize;) {
+        if ((scans++ & 4095) == 0) NimbyImportProgress::checkpoint("扫描信号字节", i, size);
         const auto* anchor = static_cast<const uint8_t*>(
             std::memchr(raw + i + 7, 0x08, size - (i + 7)));
         if (!anchor) break;
@@ -284,9 +286,12 @@ void parseTrackNodesFromPayload(const uint8_t* raw,
     plannedCountOut = 0;
     if (!raw || size < 48) return;
 
-    std::unordered_set<uint64_t> seenIds;
+    std::unordered_map<uint64_t, std::size_t> trackIndex;
+    std::vector<std::size_t> requireLink;
     std::size_t i = 0;
+    std::size_t scans = 0;
     while (i + 12 < size) {
+        if ((scans++ & 4095) == 0) NimbyImportProgress::checkpoint("扫描轨道字节", i, size);
         const void* foundPtr = std::memchr(raw + i + 7, 0x01, size - (i + 7));
         if (!foundPtr) break;
         const std::size_t marker = static_cast<const uint8_t*>(foundPtr) - raw;
@@ -350,14 +355,13 @@ void parseTrackNodesFromPayload(const uint8_t* raw,
             ++i;
             continue;
         }
-        bool fiveZeros = true;
-        for (int zi = 0; zi < 5; ++zi) {
-            if (raw[p + zi] != 0x00) {
-                fiveZeros = false;
-                break;
-            }
-        }
-        if (!fiveZeros) {
+        // 连接后为保留字节和 f32 限速。非零实测值为整 km/h 转为 m/s，
+        // 不能仅凭浮点值可读就把扫描命中的片段当作轨道。
+        const float speed = readF32LE(raw + p + 1);
+        const double kmh = speed * 3.6;
+        if (raw[p] != 0 || !std::isfinite(speed) || std::signbit(speed) ||
+            (speed != 0 && (kmh < 0.9999 || kmh > 1000.0001 ||
+                            std::abs(kmh - std::round(kmh)) > 0.0001))) {
             ++i;
             continue;
         }
@@ -382,6 +386,8 @@ void parseTrackNodesFromPayload(const uint8_t* raw,
         uint64_t platIdx = 0;
         uint64_t branchParentId = 0;
         uint8_t branchSide = 0;
+        double branchT = -1.0;
+        bool hasPlatformName = false;
         std::vector<uint64_t> childBranches;
         bool tailOk = true;
         if (p >= size) {
@@ -399,7 +405,19 @@ void parseTrackNodesFromPayload(const uint8_t* raw,
             if (!tryReadUvarint(raw, size, p, platIdx, pNext, 4) || pNext + 5 > size) {
                 tailOk = false;
             } else {
-                p = pNext + 5;
+                // 站台编号后是长度前缀的站台名和 4 字节固定字段。
+                p = pNext;
+                hasPlatformName = raw[p] != 0;
+                if (hasPlatformName) {
+                    std::string name;
+                    if (stationId == 0 || !tryReadUtf8Name(raw, size, p, 1, 512, name, p) ||
+                        hasDisallowedTagControlChar(name) || size - p < 4) {
+                        tailOk = false;
+                    }
+                } else {
+                    ++p;
+                }
+                p += 4;
             }
         }
         if (tailOk) {
@@ -458,7 +476,11 @@ void parseTrackNodesFromPayload(const uint8_t* raw,
                     tailOk = false;
                 } else {
                     if (branchParentId != 0) {
+                        branchT = readF64LE(raw + p);
                         branchSide = raw[p + 8];
+                        if (!std::isfinite(branchT) || branchT < 0 || branchT > 1 ||
+                            branchSide > 2) tailOk = false;
+                        if (branchSide == 0) branchT = -1.0;  // 旧档按几何推导端口
                     }
                     p += 9;  // f64 t + 1B side
                 }
@@ -488,7 +510,8 @@ void parseTrackNodesFromPayload(const uint8_t* raw,
             continue;
         }
 
-        if (seenIds.insert(ident).second) {
+        if (trackIndex.emplace(ident, outNodes.size()).second) {
+            if (speed != 0 || hasPlatformName) requireLink.push_back(outNodes.size());
             NimbyRawTrackNode node;
             node.trackId = ident;
             node.stateCode = stateCode;
@@ -502,6 +525,7 @@ void parseTrackNodesFromPayload(const uint8_t* raw,
             node.stationId = stationId;
             node.branchParentId = branchParentId;
             node.branchSide = branchSide;
+            node.branchT = branchT;
             node.childBranchIds = std::move(childBranches);
             node.variant = static_cast<uint32_t>(variant);
             node.levelCode = static_cast<uint16_t>(levelCode);
@@ -515,6 +539,26 @@ void parseTrackNodesFromPayload(const uint8_t* raw,
             outNodes.push_back(std::move(node));
         }
         i = e;
+    }
+
+    // 新识别的变长或非零记录还必须得到另一条完整记录的反向连接确认。
+    // 先在原索引上完成全部核验，再压缩向量，以保留扫描顺序。
+    for (const auto index : requireLink) {
+        auto& node = outNodes[index];
+        auto reciprocal = [&](uint64_t id) {
+            const auto it = trackIndex.find(id);
+            if (it == trackIndex.end() || it->second == index) return false;
+            const auto& neighbor = outNodes[it->second];
+            return neighbor.connA == node.trackId || neighbor.connB == node.trackId;
+        };
+        if (reciprocal(node.connA) || reciprocal(node.connB)) continue;
+        --(node.stateCode == 0 ? builtCountOut : plannedCountOut);
+        node.trackId = 0;
+    }
+    if (!requireLink.empty()) {
+        outNodes.erase(std::remove_if(outNodes.begin(), outNodes.end(),
+                                      [](const auto& n) { return n.trackId == 0; }),
+                       outNodes.end());
     }
 }
 
@@ -598,6 +642,7 @@ bool tryFindStationTableAfterTracks(const uint8_t* raw,
 
     std::vector<std::size_t> candidates;
     for (std::size_t i = 0; i + 12 < size; ++i) {
+        if ((i & 0xffff) == 0) NimbyImportProgress::checkpoint();
         const bool maybeActiveSlot0 = (raw[i + 7] == 0x02);
         const bool maybeDeletedSlot0 = ((raw[i] & 1U) != 0 && raw[i + 6] >= 0x7E);
         if (!maybeActiveSlot0 && !maybeDeletedSlot0) {
@@ -765,6 +810,7 @@ std::vector<NimbyRawStation> parseHeuristicStations(const uint8_t* raw, std::siz
 
     std::unordered_map<uint64_t, NimbyRawStation> outMap;
     for (std::size_t i = 0; i + 34 < size; ++i) {
+        if ((i & 0xffff) == 0) NimbyImportProgress::checkpoint();
         if (!isHighMercatorByte(raw[i + 7]) || !isHighMercatorByte(raw[i + 15])) {
             continue;
         }
@@ -843,6 +889,7 @@ OperationResult<NimbySaveParseResult> NimbySaveRawParser::parseDecompressedPaylo
     res.saveRelease = saveRelease;
     res.decompressedSizeBytes = size;
 
+    NimbyImportProgress::checkpoint("解析车站");
     if (parseVerifiedRegistryStations(raw, size, res.stations)) {
         res.verifiedRegistry = true;
     } else {
@@ -859,13 +906,16 @@ OperationResult<NimbySaveParseResult> NimbySaveRawParser::parseDecompressedPaylo
               });
 
     parseTagsFromPayload(raw, size, res.tags);
+    NimbyImportProgress::checkpoint("解析轨道");
     parseTrackNodesFromPayload(raw, size, res.trackNodes, res.builtTrackNodeCount,
                                res.plannedTrackNodeCount);
+    NimbyImportProgress::checkpoint("解析信号");
     parseTrackSignalsFromPayload(raw, size, res.signals);
     if (res.stations.empty() && res.signals.empty()) {
         return OperationResult<NimbySaveParseResult>::fail(
             "NO_STATIONS_FOUND", "未能从该存档中解析出任何有效车站。");
     }
+    NimbyImportProgress::checkpoint("解析时刻表");
     NimbySaveTimetableImporter::parseTimetablePayload(raw, size, res.timetables);
     return OperationResult<NimbySaveParseResult>::ok(std::move(res));
 }
@@ -902,6 +952,7 @@ OperationResult<NimbySaveParseResult> NimbySaveRawParser::parseSaveBytes(
     }
     std::vector<uint8_t> decompBytes;
     std::string errMsg;
+    NimbyImportProgress::checkpoint("解压存档");
     if (!decompressZstdFrame(magicPos, size - headerLen, decompBytes, errMsg)) {
         return OperationResult<NimbySaveParseResult>::fail("ZSTD_DECOMPRESS_FAILED", errMsg);
     }

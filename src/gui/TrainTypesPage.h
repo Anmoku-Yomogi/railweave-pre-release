@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gui/PanelRefresh.h"
+
 #include "core/Data.h"
 
 #include <QWidget>
@@ -19,9 +21,11 @@ class TrainTypesPage : public QWidget {
     Q_OBJECT
 
 public:
-    explicit TrainTypesPage(QtSessionBridge* bridge, QWidget* parent = nullptr);
+    explicit TrainTypesPage(QtSessionBridge* bridge, QWidget* parent = nullptr,
+        PanelMode mode = PanelMode::Standalone);
+    void ensureCurrent() const { refreshState_.ensure(); }
 
-    QTreeWidget* tree() const { return tree_; }
+    QTreeWidget* tree() const { refreshState_.ensure(); return tree_; }
     bool bindTrainTypeToNumberRange(const core::TrainTypeID& typeId,
                                     const std::optional<core::NumberRangeID>& rangeId);
 
@@ -43,6 +47,7 @@ private:
     void selectTypeInTree(const core::TrainTypeID& typeId);
     core::TrainTypeID selectedTypeId() const;
 
+    PanelRefresh refreshState_;
     QtSessionBridge* bridge_ = nullptr;
     bool populating_ = false;
     QTreeWidget* tree_ = nullptr;

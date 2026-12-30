@@ -44,6 +44,7 @@ public:
 signals:
     void dataChanged(const std::vector<topodia::core::DataChangedEvent>& events);
     void documentReset();
+    void projectReplaced();
     void activeLayoutChanged(const QString& layoutId);
     void sessionStateChanged();
     void statusMessage(const QString& message, bool isError);
@@ -53,6 +54,7 @@ private slots:
 
 private:
     app::ProjectSession session_;
+    bool switchingActiveLayout_ = false;
     QTimer recoveryTimer_;
 };
 

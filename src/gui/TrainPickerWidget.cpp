@@ -64,6 +64,11 @@ bool trainHasDerivedCycle(const core::ProjectDocument& doc, const core::Train& t
 TrainPickerWidget::TrainPickerWidget(QtSessionBridge* bridge, QWidget* parent)
     : QWidget(parent), bridge_(bridge), emptyPlaceholder_(QStringLiteral("选择车次...")) {
     buildUi();
+    if (bridge_) {
+        // 独立使用时没有宿主代调 refresh，下一次打开仍应读取最新工程。
+        connect(bridge_, &QtSessionBridge::documentReset, this, [this] { treeDirty_ = true; });
+        connect(bridge_, &QtSessionBridge::dataChanged, this, [this] { treeDirty_ = true; });
+    }
     refresh();
 }
 
@@ -136,7 +141,7 @@ void TrainPickerWidget::buildUi() {
     searchEdit_ = new QLineEdit(popup_);
     searchEdit_->setPlaceholderText(QStringLiteral("搜索车次号、名称或起终点站..."));
     searchEdit_->setClearButtonEnabled(true);
-    connect(searchEdit_, &QLineEdit::textChanged, this, &TrainPickerWidget::repopulateTree);
+    connect(searchEdit_, &QLineEdit::textChanged, this, &TrainPickerWidget::invalidateTree);
     popLayout->addWidget(searchEdit_);
 
     auto* ctrlRow = new QHBoxLayout();
@@ -165,7 +170,7 @@ void TrainPickerWidget::buildUi() {
             &TrainPickerWidget::collapseSubTypesOnly);
     connect(collapseAllBtn_, &QPushButton::clicked, this, &TrainPickerWidget::collapseAllGroups);
     connect(foldDerivedCheck_, &QCheckBox::toggled, this,
-            [this](bool) { repopulateTree(); });
+            [this](bool) { invalidateTree(); });
 
     ctrlRow->addWidget(expandAllBtn_);
     ctrlRow->addWidget(collapseSubBtn_);
@@ -259,7 +264,7 @@ void TrainPickerWidget::setFilterCriteria(const TrainFilterCriteria& criteria) {
         filterBtn_->setToolTip(QStringLiteral("筛选车次（按线路 / 种别等级 / 号段）"));
         filterBadgeBar_->hide();
     }
-    repopulateTree();
+    invalidateTree();
 }
 
 void TrainPickerWidget::setFoldDerivedTrains(bool fold) {
@@ -323,12 +328,24 @@ void TrainPickerWidget::refresh() {
             filterBadgeBar_->hide();
         }
     }
-    repopulateTree();
+    invalidateTree();
 }
 
-void TrainPickerWidget::repopulateTree() {
+void TrainPickerWidget::invalidateTree() {
+    treeDirty_ = true;
+    if (treeExposed_ || popup_->isVisible()) repopulateTree();
+}
+
+QTreeWidget* TrainPickerWidget::popupTree() const {
+    // 调用方可保留树指针，显式取树后仍需与后续筛选及数据变更同步。
+    treeExposed_ = true;
+    if (treeDirty_) repopulateTree();
+    return tree_;
+}
+
+void TrainPickerWidget::repopulateTree() const {
     if (!bridge_ || !tree_) return;
-    ScopedBoolGuard guard(populating_);
+    treeDirty_ = false;
     tree_->setUpdatesEnabled(false);
     tree_->clear();
 
@@ -592,7 +609,7 @@ void TrainPickerWidget::repopulateTree() {
     if (!keyword.isEmpty() || criteria_.isActive()) {
         tree_->expandAll();
     } else {
-        collapseAllGroups();
+        tree_->collapseAll();
         focusCurrentInTree();
     }
     tree_->setUpdatesEnabled(true);
@@ -625,7 +642,7 @@ void TrainPickerWidget::collapseAllGroups() {
     if (tree_) tree_->collapseAll();
 }
 
-void TrainPickerWidget::focusCurrentInTree() {
+void TrainPickerWidget::focusCurrentInTree() const {
     if (!tree_ || currentTrainId_.empty()) return;
     const QString target = QtSessionBridge::toQString(currentTrainId_);
     QTreeWidgetItem* found = nullptr;
@@ -654,7 +671,8 @@ void TrainPickerWidget::focusCurrentInTree() {
 
 void TrainPickerWidget::showPopup() {
     if (!popup_) return;
-    repopulateTree();
+    if (treeDirty_) repopulateTree();
+    else if (!criteria_.isActive() && searchEdit_->text().trimmed().isEmpty()) focusCurrentInTree();
     const QPoint desired = pickerBtn_->mapToGlobal(QPoint(0, pickerBtn_->height() + 3));
     const int w = std::max(380, pickerBtn_->width());
     const int h = 400;

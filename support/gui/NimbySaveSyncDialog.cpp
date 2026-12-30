@@ -43,7 +43,119 @@ public:
     ScopedSyncWaitCursor& operator=(const ScopedSyncWaitCursor&) = delete;
 };
 
+struct SyncTask final : NimbyImportTask {
+    import::NimbySyncDiffPlan diff;
+    import::NimbySyncNumberingOptions choices;
+    std::unordered_map<std::string, bool> splits;
+
+    void calculate() override {
+        if (kind == Kind::Numbering) {
+            import::NimbyImportProgress::checkpoint("匹配既有车次与号段");
+            diff.numberingOptions.numberingConfig = config;
+            import::NimbySaveSyncDiff::refreshDispatchPlan(*document, diff, timetableOptions);
+            numbering = diff.numberingPlan;
+            timetable = diff.timetablePlan;
+            return;
+        }
+        choices.numberingConfig = config;
+        diff = import::NimbySaveSyncDiff::buildSyncDiffPlan(
+            *document, layout, parsed, options, timetableOptions, path, choices, stations);
+        if (diff.saveFingerprint != fingerprint)
+            throw std::runtime_error("存档已改变，请重新读取。");
+        for (auto& item : diff.stationItems) {
+            if (item.category == import::SyncDiffCategory::Unchanged) item.selected = false;
+            else if (auto it = stations.find(item.stationId); it != stations.end())
+                item.selected = it->second;
+        }
+        for (auto& item : diff.splitProposals) {
+            auto it = splits.find(item.existingSectionId + "|" + item.insertedStationId);
+            if (it != splits.end()) item.selected = it->second;
+        }
+        for (auto& item : diff.timetableItems) {
+            if (auto it = types.find(item.scheduleId);
+                it != types.end() && item.timetablePlanIndex < diff.timetablePlan.items.size())
+                diff.timetablePlan.items[item.timetablePlanIndex].targetTrainTypeName = it->second;
+            if (item.category == import::SyncDiffCategory::Unchanged) item.selected = false;
+            else if (auto it = lines.find(item.scheduleId); it != lines.end())
+                item.selected = it->second;
+        }
+        if (!lines.empty() || !types.empty())
+            import::NimbySaveSyncDiff::refreshDispatchPlan(*document, diff, timetableOptions);
+        plan = diff.stationPlan;
+        timetable = diff.timetablePlan;
+        numbering = diff.numberingPlan;
+    }
+
+    void prepareCommand() override {
+        command = import::NimbySaveSyncDiff::buildIncrementalSyncCommand(
+            *document, layout, diff, options, timetableOptions, path, true, watch, {}, &issues);
+    }
+};
+
 }  // namespace
+
+std::shared_ptr<NimbyImportTask> NimbySaveSyncDialog::createTask(TaskKind kind) {
+    if (!syncDiffMode_) return NimbySaveImportDialog::createTask(kind);
+    auto task = std::make_shared<SyncTask>();
+    if (kind == TaskKind::Commit || kind == TaskKind::Numbering) task->diff = std::move(diffPlan_);
+    else if (kind != TaskKind::Load) {
+        task->choices = diffPlan_.numberingOptions;
+        const auto copy = [](const auto& src, auto& dst) {
+            for (auto it = src.cbegin(); it != src.cend(); ++it)
+                dst.emplace(QtSessionBridge::fromQString(it.key()), it.value());
+        };
+        copy(diffStationOverrides_, task->stations);
+        copy(diffSplitOverrides_, task->splits);
+        copy(diffTimetableOverrides_, task->lines);
+    }
+    return task;
+}
+
+void NimbySaveSyncDialog::installTask(NimbyImportTask& task) {
+    if (!syncDiffMode_) return;
+    diffPlan_ = std::move(static_cast<SyncTask&>(task).diff);
+    if (task.kind != TaskKind::Commit) refreshSplitProposalsUi();
+}
+
+void NimbySaveSyncDialog::configureSyncMode() {
+    syncDiffMode_ = true;
+    diffPlan_.numberingOptions.ambiguousResolutions.clear();
+    if (numberingPanel_) {
+        numberingPanel_->show();
+        numberingPanel_->setTitle(QStringLiteral("同步保号与新增班次分号"));
+    }
+    if (ttNumberingTable_) {
+        ttNumberingTable_->setColumnHidden(0, true);
+        ttNumberingTable_->setColumnWidth(4, 200);
+        if (auto* hdr4 = ttNumberingTable_->horizontalHeaderItem(4)) {
+            hdr4->setText(QStringLiteral("保留 / 待分新号 / 待确认"));
+        }
+    }
+    if (chkOnlyDiff_) {
+        const QSignalBlocker b(chkOnlyDiff_);
+        chkOnlyDiff_->setVisible(true);
+        chkOnlyDiff_->setChecked(true);
+    }
+    if (chkOnlyIncremental_) {
+        chkOnlyIncremental_->setVisible(false);
+    }
+    if (chkBindAndWatch_) {
+        chkBindAndWatch_->setVisible(true);
+        const bool inheritedWatch =
+            bridge_ ? bridge_->document().nimbySyncBinding.autoWatchSave : false;
+        chkBindAndWatch_->setChecked(inheritedWatch);
+    }
+    if (lblBindWatchDesc_) {
+        lblBindWatchDesc_->setVisible(true);
+    }
+}
+
+void NimbySaveSyncDialog::openInSyncDiffModeAsync(
+    const QString& path, std::shared_ptr<const import::NimbySaveParseResult> cached,
+    const QString& fingerprint) {
+    configureSyncMode();
+    startTask(TaskKind::Load, path, std::move(cached), fingerprint);
+}
 
 NimbySaveSyncDialog::NimbySaveSyncDialog(
     QtSessionBridge* bridge,
@@ -110,6 +222,9 @@ bool NimbySaveSyncDialog::openInSyncDiffMode(
     const QString& savePath,
     std::shared_ptr<import::NimbySaveParseResult> preParsed,
     QString* outError) {
+    if (busy_) cancelImportTask();
+    asyncMode_ = false;
+    hasLoadedSave_ = false;
     clearLoadError();
     if (editPath_) editPath_->setText(savePath);
     if (loadProgressBar_) loadProgressBar_->setValue(20);
@@ -134,19 +249,7 @@ bool NimbySaveSyncDialog::openInSyncDiffMode(
     if (loadProgressBar_) loadProgressBar_->setValue(65);
     if (lblLoadStatus_) lblLoadStatus_->setText(QStringLiteral("正在比对车站、区间与时刻表差异..."));
 
-    syncDiffMode_ = true;
-    diffPlan_.numberingOptions.ambiguousResolutions.clear();
-    if (numberingPanel_) {
-        numberingPanel_->show();
-        numberingPanel_->setTitle(QStringLiteral("同步保号与新增班次分号"));
-    }
-    if (ttNumberingTable_) {
-        ttNumberingTable_->setColumnHidden(0, true);
-        ttNumberingTable_->setColumnWidth(4, 200);
-        if (auto* hdr4 = ttNumberingTable_->horizontalHeaderItem(4)) {
-            hdr4->setText(QStringLiteral("保留 / 待分新号 / 待确认"));
-        }
-    }
+    configureSyncMode();
     loadedSavePath_ = savePath;
     hasLoadedSave_ = true;
     hasEffectiveNetwork_ = false;
@@ -163,23 +266,6 @@ bool NimbySaveSyncDialog::openInSyncDiffMode(
     filterUntaggedStations_ = false;
 
     if (editPath_) editPath_->setText(savePath);
-    if (chkOnlyDiff_) {
-        const QSignalBlocker b(chkOnlyDiff_);
-        chkOnlyDiff_->setVisible(true);
-        chkOnlyDiff_->setChecked(true);
-    }
-    if (chkOnlyIncremental_) {
-        chkOnlyIncremental_->setVisible(false);
-    }
-    if (chkBindAndWatch_) {
-        chkBindAndWatch_->setVisible(true);
-        const bool inheritedWatch =
-            bridge_ ? bridge_->document().nimbySyncBinding.autoWatchSave : false;
-        chkBindAndWatch_->setChecked(inheritedWatch);
-    }
-    if (lblBindWatchDesc_) {
-        lblBindWatchDesc_->setVisible(true);
-    }
     if (chkImportTimetables_) {
         const QSignalBlocker blocker(chkImportTimetables_);
         const bool hasTt = !parseResult_.timetables.lineTimetables.empty();
@@ -244,6 +330,7 @@ void NimbySaveSyncDialog::rebuildTimetablesOnly() {
 
 void NimbySaveSyncDialog::rebuildSyncDiffPlan() {
     if (!bridge_ || !hasLoadedSave_) return;
+    if (asyncMode_) return startTask(TaskKind::Rebuild, loadedSavePath_);
     ScopedSyncWaitCursor waitCursor;
 
     const auto opts = currentOptions();
@@ -376,11 +463,8 @@ void NimbySaveSyncDialog::refreshTable() {
         }
     }
 
-    const QSignalBlocker blocker(table_);
-    table_->setUpdatesEnabled(false);
-    table_->setRowCount(static_cast<int>(visibleIndices.size()));
-
-    for (int row = 0; row < static_cast<int>(visibleIndices.size()); ++row) {
+    const int count = static_cast<int>(visibleIndices.size());
+    populateRows(table_, count, [this, visibleIndices = std::move(visibleIndices)](int row) {
         const std::size_t idx = visibleIndices[static_cast<std::size_t>(row)];
         const auto& sItem = diffPlan_.stationItems[idx];
         const import::NimbyPlannedStation* ps =
@@ -498,9 +582,7 @@ void NimbySaveSyncDialog::refreshTable() {
         table_->setItem(row, 4, levelItem);
         table_->setItem(row, 5, coordItem);
         table_->setItem(row, 6, rawItem);
-    }
-
-    table_->setUpdatesEnabled(true);
+    });
 }
 
 void NimbySaveSyncDialog::refreshAmbiguities() {
@@ -535,6 +617,7 @@ void NimbySaveSyncDialog::refreshAmbiguities() {
                         auto& choices = diffPlan_.numberingOptions.ambiguousResolutions;
                         if (!index) choices.erase(key);
                         else choices[key] = QtSessionBridge::fromQString(box->currentData().toString());
+                        if (asyncMode_) return startTask(TaskKind::Numbering, loadedSavePath_);
                         refreshNumbering();
                     });
             ambiguities_->setCellWidget(row, 2, box);
@@ -557,9 +640,11 @@ void NimbySaveSyncDialog::refreshNumbering() {
     struct Counts { int preserved = 0, fresh = 0, ambiguous = 0; };
     std::unordered_map<std::string, Counts> counts;
     Counts total;
-    diffPlan_.numberingOptions.numberingConfig = numberingConfig_;
-    import::NimbySaveSyncDiff::refreshDispatchPlan(doc, diffPlan_, currentTimetableOptions());
-    currentNumberingPlan_ = diffPlan_.numberingPlan;
+    if (!installing_) {
+        diffPlan_.numberingOptions.numberingConfig = numberingConfig_;
+        import::NimbySaveSyncDiff::refreshDispatchPlan(doc, diffPlan_, currentTimetableOptions());
+        currentNumberingPlan_ = diffPlan_.numberingPlan;
+    }
     for (const auto& item : diffPlan_.timetableItems) {
         total.preserved += int(item.preservedCount);
         total.fresh += int(item.newDispatchCount);
@@ -575,17 +660,23 @@ void NimbySaveSyncDialog::refreshNumbering() {
 
     const auto& plan = currentNumberingPlan_;
     auto* table = ttNumberingTable_;
-    QSignalBlocker block(table);
-    table->setUpdatesEnabled(false);
-    table->setRowCount(int(plan.legs.size()));
-    int row = 0;
-    for (const auto& line : ttPlan_.items) {
+    std::vector<std::pair<std::size_t, std::size_t>> indices;
+    for (std::size_t l = 0; l < ttPlan_.items.size(); ++l) {
+        const auto& line = ttPlan_.items[l];
         if (!line.routeValid) continue;
-        for (std::size_t i = 0; i < line.legs.size(); ++i) {
+        for (std::size_t i = 0; i < line.legs.size(); ++i)
+            if (plan.legs.count(import::numberingKey(line, line.legs[i])))
+                indices.emplace_back(l, i);
+    }
+    populateRows(table, int(plan.legs.size()),
+        [this, table, q, counts = std::move(counts), indices = std::move(indices)](int row) mutable {
+            if (std::size_t(row) >= indices.size()) return;
+            const auto [l, i] = indices[row];
+            const auto& line = ttPlan_.items[l];
             const auto& leg = line.legs[i];
+            const auto& doc = bridge_->document();
             const auto key = import::numberingKey(line, leg);
-            if (!plan.legs.count(key)) continue;
-            const auto& p = plan.legs.at(key);
+            const auto& p = currentNumberingPlan_.legs.at(key);
             const bool inferred = diffPlan_.inferredRules.count(key) > 0;
             const auto& rule = inferred ? diffPlan_.inferredRules.at(key)
                                         : numberingConfig_.ruleByLegKey[key];
@@ -645,10 +736,7 @@ void NimbySaveSyncDialog::refreshNumbering() {
                 capacity->setToolTip(q(p.issue));
                 preview->setToolTip(q(p.issue));
             }
-            ++row;
-        }
-    }
-    table->setUpdatesEnabled(true);
+        });
     auto status = QStringLiteral("保留车次 %1 · 待分新号 %2 · 待确认多义 %3 · 缺号 %4")
         .arg(total.preserved).arg(total.fresh).arg(total.ambiguous).arg(plan.totalShortageCount);
     if (!plan.issues.empty()) status += "  " + q(plan.issues.front());
@@ -682,7 +770,7 @@ void NimbySaveSyncDialog::refreshTimetableTable() {
         NimbySaveImportDialog::refreshTimetableTable();
         return;
     }
-    refreshNumbering();
+    if (!asyncMode_ || installing_) refreshNumbering();
     if (!ttTable_) return;
     const QString keyword = editTtSearch_ ? editTtSearch_->text().trimmed() : QString();
     const bool onlyDiff = chkOnlyDiff_ && chkOnlyDiff_->isChecked();
@@ -712,11 +800,8 @@ void NimbySaveSyncDialog::refreshTimetableTable() {
         visibleIndices.push_back(i);
     }
 
-    const QSignalBlocker blocker(ttTable_);
-    ttTable_->setUpdatesEnabled(false);
-    ttTable_->setRowCount(static_cast<int>(visibleIndices.size()));
-
-    for (int row = 0; row < static_cast<int>(visibleIndices.size()); ++row) {
+    const int count = static_cast<int>(visibleIndices.size());
+    populateRows(ttTable_, count, [this, visibleIndices = std::move(visibleIndices)](int row) {
         const std::size_t idx = visibleIndices[static_cast<std::size_t>(row)];
         const auto& tItem = diffPlan_.timetableItems[idx];
         const import::NimbyPlannedTimetableLine* pl =
@@ -857,9 +942,7 @@ void NimbySaveSyncDialog::refreshTimetableTable() {
         ttTable_->setItem(row, 5, stopItem);
         ttTable_->setItem(row, 6, countItem);
         ttTable_->setItem(row, 7, statusItem);
-    }
-
-    ttTable_->setUpdatesEnabled(true);
+    });
 }
 
 void NimbySaveSyncDialog::onTableItemChangedImpl(QTableWidgetItem* item) {
@@ -898,6 +981,7 @@ void NimbySaveSyncDialog::onTtTableItemChangedImpl(QTableWidgetItem* item) {
         const bool checked = (item->checkState() == Qt::Checked);
         tItem.selected = checked;
         diffTimetableOverrides_.insert(key, checked);
+        if (asyncMode_) return startTask(TaskKind::Numbering, loadedSavePath_);
         refreshNumbering();
         updateSummaryLabels();
     } else if (item->column() == 3) {
@@ -910,6 +994,7 @@ void NimbySaveSyncDialog::onTtTableItemChangedImpl(QTableWidgetItem* item) {
             ttTrainTypeOverrides_.insert(key, newTypeName);
             diffPlan_.timetablePlan.items[tItem.timetablePlanIndex].targetTrainTypeName =
                 QtSessionBridge::fromQString(newTypeName);
+            if (asyncMode_) return startTask(TaskKind::Numbering, loadedSavePath_);
             ttPlan_ = diffPlan_.timetablePlan;
             refreshNumbering();
             updateSummaryLabels();
@@ -918,42 +1003,31 @@ void NimbySaveSyncDialog::onTtTableItemChangedImpl(QTableWidgetItem* item) {
 }
 
 void NimbySaveSyncDialog::onSelectAllVisibleNewImpl() {
-    if (!syncDiffMode_) {
-        NimbySaveImportDialog::onSelectAllVisibleNewImpl();
-        return;
-    }
+    if (!syncDiffMode_) return NimbySaveImportDialog::onSelectAllVisibleNewImpl();
+    setVisibleDiffStations(true);
+}
+
+void NimbySaveSyncDialog::onUnselectAllVisibleNewImpl() {
+    if (!syncDiffMode_) return NimbySaveImportDialog::onUnselectAllVisibleNewImpl();
+    setVisibleDiffStations(false);
+}
+
+void NimbySaveSyncDialog::setVisibleDiffStations(bool selected) {
+    if (busy_ || !table_) return;
+    bool changed = false;
     for (int row = 0; row < table_->rowCount(); ++row) {
         auto* chk = table_->item(row, 0);
-        if (!chk) continue;
+        if (!chk || table_->isRowHidden(row)) continue;
         const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
         if (idx >= diffPlan_.stationItems.size()) continue;
         auto& sItem = diffPlan_.stationItems[idx];
         if (sItem.category == import::SyncDiffCategory::Unchanged ||
-            sItem.category == import::SyncDiffCategory::RemovedInSave) {
-            continue;
-        }
-        sItem.selected = true;
-        diffStationOverrides_.insert(QtSessionBridge::toQString(sItem.stationId), true);
+            (selected && sItem.category == import::SyncDiffCategory::RemovedInSave)) continue;
+        changed |= sItem.selected != selected;
+        sItem.selected = selected;
+        diffStationOverrides_.insert(QtSessionBridge::toQString(sItem.stationId), selected);
     }
-    rebuildSyncDiffPlan();
-}
-
-void NimbySaveSyncDialog::onUnselectAllVisibleNewImpl() {
-    if (!syncDiffMode_) {
-        NimbySaveImportDialog::onUnselectAllVisibleNewImpl();
-        return;
-    }
-    for (int row = 0; row < table_->rowCount(); ++row) {
-        auto* chk = table_->item(row, 0);
-        if (!chk) continue;
-        const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
-        if (idx >= diffPlan_.stationItems.size()) continue;
-        auto& sItem = diffPlan_.stationItems[idx];
-        if (sItem.category == import::SyncDiffCategory::Unchanged) continue;
-        sItem.selected = false;
-        diffStationOverrides_.insert(QtSessionBridge::toQString(sItem.stationId), false);
-    }
-    rebuildSyncDiffPlan();
+    if (changed) rebuildSyncDiffPlan();
 }
 
 void NimbySaveSyncDialog::onUnselectDepotsImpl() {
@@ -974,47 +1048,37 @@ void NimbySaveSyncDialog::onUnselectDepotsImpl() {
 }
 
 void NimbySaveSyncDialog::onTtSelectAllVisibleImpl() {
-    if (!syncDiffMode_) {
-        NimbySaveImportDialog::onTtSelectAllVisibleImpl();
-        return;
-    }
-    if (!ttTable_) return;
-    for (int row = 0; row < ttTable_->rowCount(); ++row) {
-        auto* chk = ttTable_->item(row, 0);
-        if (!chk) continue;
-        const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
-        if (idx >= diffPlan_.timetableItems.size()) continue;
-        auto& tItem = diffPlan_.timetableItems[idx];
-        if (tItem.category == import::SyncDiffCategory::Unchanged ||
-            tItem.category == import::SyncDiffCategory::RemovedInSave) {
-            continue;
-        }
-        if (tItem.timetablePlanIndex >= diffPlan_.timetablePlan.items.size()) continue;
-        const auto& pl = diffPlan_.timetablePlan.items[tItem.timetablePlanIndex];
-        if (!pl.routeValid || !pl.hasSimulatedTimings) continue;
-        tItem.selected = true;
-        diffTimetableOverrides_.insert(QtSessionBridge::toQString(tItem.scheduleId), true);
-    }
-    refreshTimetableTable();
-    updateSummaryLabels();
+    if (!syncDiffMode_) return NimbySaveImportDialog::onTtSelectAllVisibleImpl();
+    setVisibleDiffTimetables(true);
 }
 
 void NimbySaveSyncDialog::onTtUnselectAllVisibleImpl() {
-    if (!syncDiffMode_) {
-        NimbySaveImportDialog::onTtUnselectAllVisibleImpl();
-        return;
-    }
-    if (!ttTable_) return;
+    if (!syncDiffMode_) return NimbySaveImportDialog::onTtUnselectAllVisibleImpl();
+    setVisibleDiffTimetables(false);
+}
+
+void NimbySaveSyncDialog::setVisibleDiffTimetables(bool selected) {
+    if (busy_ || !ttTable_) return;
+    bool changed = false;
     for (int row = 0; row < ttTable_->rowCount(); ++row) {
         auto* chk = ttTable_->item(row, 0);
-        if (!chk) continue;
+        if (!chk || ttTable_->isRowHidden(row)) continue;
         const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
         if (idx >= diffPlan_.timetableItems.size()) continue;
         auto& tItem = diffPlan_.timetableItems[idx];
         if (tItem.category == import::SyncDiffCategory::Unchanged) continue;
-        tItem.selected = false;
-        diffTimetableOverrides_.insert(QtSessionBridge::toQString(tItem.scheduleId), false);
+        if (selected) {
+            if (tItem.category == import::SyncDiffCategory::RemovedInSave ||
+                tItem.timetablePlanIndex >= diffPlan_.timetablePlan.items.size()) continue;
+            const auto& pl = diffPlan_.timetablePlan.items[tItem.timetablePlanIndex];
+            if (!pl.routeValid || !pl.hasSimulatedTimings) continue;
+        }
+        changed |= tItem.selected != selected;
+        tItem.selected = selected;
+        diffTimetableOverrides_.insert(QtSessionBridge::toQString(tItem.scheduleId), selected);
     }
+    if (!changed) return;
+    if (asyncMode_) return startTask(TaskKind::Numbering, loadedSavePath_);
     refreshTimetableTable();
     updateSummaryLabels();
 }
@@ -1658,6 +1722,7 @@ void NimbySaveSyncDialog::collectPlannedSkipNotices(
 }
 
 bool NimbySaveSyncDialog::acceptImportNow() {
+    if ((busy_ && !committing_) || (asyncMode_ && previewConsumed_)) return false;
     if (!syncDiffMode_) {
         return NimbySaveImportDialog::acceptImportNow();
     }
@@ -1689,7 +1754,9 @@ bool NimbySaveSyncDialog::acceptImportNow() {
     ScopedSyncWaitCursor waitCursor;
     const bool autoWatch = chkBindAndWatch_ && chkBindAndWatch_->isChecked();
     std::vector<std::string> issues;
-    auto cmd = import::NimbySaveSyncDiff::buildIncrementalSyncCommand(
+    if (prepared_) issues = prepared_->issues;
+    auto cmd = prepared_ ? std::move(prepared_->command)
+                         : import::NimbySaveSyncDiff::buildIncrementalSyncCommand(
         bridge_->document(), bridge_->activeLayoutId(), diffPlan_, opts, ttOpts,
         QtSessionBridge::fromQString(loadedSavePath_), /*updateBinding=*/true, autoWatch, {},
         &issues);

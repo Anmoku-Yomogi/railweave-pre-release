@@ -2100,6 +2100,123 @@ int main(int argc, char* argv[]) {
                      {TraversalDirection::EndToStart, TraversalDirection::StartToEnd},
                      8 * 3600 + 60);
 
+    // 车次列表整批更新时保留目标车、路径草稿和筛选，预览仍需跳过新占用的车号。
+    {
+        QtSessionBridge bridge;
+        bridge.session().loadDocument(win.bridge()->document(), false);
+        BatchGeneratePanel batch(&bridge, "tr_rev");
+        RoutePanel route(&bridge, nullptr);
+        GlobalConflictPanel conflicts(&bridge);
+        route.loadTrainForEditing("tr_rev");
+        auto* base = batch.findChild<QComboBox*>("batchBaseTrainCombo");
+        auto* target = route.findChild<QComboBox*>("routeTargetTrainCombo");
+        auto* filter = conflicts.trainFilterCombo();
+        auto* hops = route.findChild<QTableWidget*>();
+        assert(base && target && filter && hops && hops->rowCount() == 3);
+        const auto origin = hops->item(0, 1)->text();
+        filter->setCurrentIndex(filter->findData(QStringLiteral("tr_rev")));
+        int bulkInserts = 0, perItemUpdates = 0;
+        for (auto* combo : {base, target, filter}) {
+            QObject::connect(combo->model(), &QAbstractItemModel::rowsInserted, combo,
+                             [&](const QModelIndex&, int first, int last) {
+                                 if (last > first) ++bulkInserts;
+                             });
+            QObject::connect(combo->model(), &QAbstractItemModel::dataChanged, combo,
+                             [&] { ++perItemUpdates; });
+        }
+        auto verify = [&](const QString& nextNumber) {
+            for (auto* combo : {base, target, filter}) {
+                assert(combo->currentData().toString() == QStringLiteral("tr_rev"));
+                assert(combo->findData(QStringLiteral("tr_fwd")) < combo->currentIndex());
+            }
+            assert(!base->itemIcon(base->currentIndex()).isNull());
+            assert(hops->rowCount() == 3 && hops->item(0, 1)->text() == origin);
+            assert(batch.previewTable()->rowCount() > 0);
+            assert(batch.previewTable()->item(0, 1)->text() == nextNumber);
+        };
+        verify(QStringLiteral("K103"));
+        Train extra;
+        extra.id = "tr_extra";
+        extra.trainNumber = "K103";
+        extra.trainTypeId = "tt_express";
+        assert(bridge.execute(std::make_unique<CreateTrainCommand>(extra), false).success);
+        assert(bulkInserts == 3 && perItemUpdates == 0);
+        for (auto* combo : {base, target, filter})
+            assert(combo->findData(QStringLiteral("tr_extra")) > combo->currentIndex());
+        verify(QStringLiteral("K104"));
+        assert(bridge.undo().success);
+        verify(QStringLiteral("K103"));
+        assert(bridge.redo().success);
+        verify(QStringLiteral("K104"));
+    }
+
+    // 大表只建立视口附近的单元格，完整冲突仍可按键定位、滚动和筛选。
+    {
+        auto doc = win.bridge()->document();
+        const auto forward = doc.trains.at("tr_fwd");
+        const auto reverse = doc.trains.at("tr_rev");
+        doc.trains.clear();
+        constexpr int count = 20;
+        for (int i = 0; i < count; ++i) {
+            for (auto train : {forward, reverse}) {
+                const bool back = train.id == reverse.id;
+                train.id += "_" + std::to_string(i);
+                train.trainNumber = train.id;
+                train.schedule.id = "sched_" + train.id;
+                for (std::size_t j = 0; j < train.schedule.records.size(); ++j) {
+                    auto& record = train.schedule.records[j];
+                    train.route.occurrences[j].occurrenceId = record.occurrenceId =
+                        train.id + "_occ_" + std::to_string(j);
+                    if (back && record.arrivalTime) record.arrivalTime->seconds += 120;
+                    if (back && record.departureTime) record.departureTime->seconds += 120;
+                }
+                doc.trains.emplace(train.id, std::move(train));
+            }
+        }
+        QtSessionBridge bridge;
+        bridge.session().loadDocument(std::move(doc), false);
+        GlobalConflictPanel panel(&bridge);
+        panel.resize(900, 600);
+        panel.show();
+        auto* table = panel.table();
+        auto* types = panel.typeFilterCombo();
+        types->setCurrentIndex(types->findData(int(GlobalConflictType::SingleTrackHeadOn)));
+        QApplication::processEvents();
+        assert(panel.conflictCount() == count * count);
+        assert(panel.filteredConflicts().size() == count * count);
+        const int last = panel.conflictCount() - 1;
+        const auto firstKey = panel.filteredConflicts().front().conflictKey;
+        const auto lastKey = panel.filteredConflicts().back().conflictKey;
+        auto verifyRow = [&](int row, const std::string& key) {
+            for (int col = 0; col < table->columnCount(); ++col)
+                assert(table->item(row, col) && !table->item(row, col)->text().isEmpty());
+            assert(table->item(row, 0)->data(Qt::UserRole).toString() == QString::fromStdString(key));
+            assert(!table->item(row, 3)->toolTip().isEmpty());
+        };
+        verifyRow(0, firstKey);
+        assert(!table->item(last, 0));
+        table->scrollToBottom();
+        QApplication::processEvents();
+        verifyRow(last, lastKey);
+        assert(!table->item(0, 0));
+        table->selectRow(last);
+        assert(panel.selectedConflict() && panel.selectedConflict()->conflictKey == lastKey);
+        assert(panel.selectConflictByKey(QString::fromStdString(firstKey)));
+        QApplication::processEvents();
+        verifyRow(0, firstKey);
+        assert(panel.selectedConflict() && panel.selectedConflict()->conflictKey == firstKey);
+        auto* only = panel.findChild<QCheckBox*>("conflictViewportOnlyCheck");
+        panel.setCanvasVisibility({firstKey, lastKey}, {lastKey});
+        only->setChecked(true);
+        assert(panel.conflictCount() == 1 && panel.canvasConflicts().size() == count * count);
+        verifyRow(0, lastKey);
+        only->setChecked(false);
+        assert(panel.conflictCount() == count * count);
+        assert(panel.selectConflictByKey(QString::fromStdString(lastKey)));
+        QApplication::processEvents();
+        verifyRow(last, lastKey);
+    }
+
     // 5.3：同一区间内同时存在已消除、新增及保留的冲突。
     {
         auto doc = win.bridge()->document();
@@ -6446,6 +6563,23 @@ int main(int argc, char* argv[]) {
         };
         addTrain("rc_tr_1", "K101", "rc_st_A", "rc_st_B", "rc_sec_AB");
         addTrain("rc_tr_2", "K202", "rc_st_C", "rc_st_D", "rc_sec_CD");
+        auto* hiddenWorkbench = routeWin.schedulingWorkbench();
+        auto* picker = hiddenWorkbench->schedTrainPicker();
+        auto* rawPickerTree = picker->findChild<QTreeWidget*>();
+        auto* networkTrains = routeWin.secondaryDrawer()->trainsPage();
+        auto* editorTrains = hiddenWorkbench->findChild<TrainsPage*>();
+        assert(editorTrains && editorTrains != networkTrains);
+        auto* networkTree = networkTrains->findChild<QTreeWidget*>();
+        auto* editorTree = editorTrains->findChild<QTreeWidget*>();
+        auto* conflicts = hiddenWorkbench->globalConflictPanel();
+        int scans = 0, networkResets = 0, editorResets = 0;
+        QObject observer;
+        QObject::connect(conflicts, &GlobalConflictPanel::filteredConflictsChanged, &observer,
+                         [&] { ++scans; });
+        QObject::connect(networkTree->model(), &QAbstractItemModel::modelReset, &observer,
+                         [&] { ++networkResets; });
+        QObject::connect(editorTree->model(), &QAbstractItemModel::modelReset, &observer,
+                         [&] { ++editorResets; });
         rb->session().loadDocument(std::move(doc), false);
         QApplication::processEvents();
 
@@ -6497,6 +6631,51 @@ int main(int argc, char* argv[]) {
                QStringLiteral("rc_tr_2"));
         assert(wb->diagramCanvas()->selectedTrainId() == "rc_tr_2");
         checkTrainAxis("rc_tr_2");
+
+        // 只显示时刻表及路径页，不建两个隐藏车次树、选择器树或全网冲突表。
+        assert(!networkResets && !editorResets && !scans);
+        assert(rawPickerTree && !rawPickerTree->topLevelItemCount());
+        auto* axisModel = wb->customOriginCombo()->model();
+        int axisInserts = 0;
+        QObject::connect(axisModel, &QAbstractItemModel::rowsInserted, &observer,
+                         [&] { ++axisInserts; });
+        routeWin.setWorkspaceMode(WorkspaceMode::Network);
+        routeWin.setWorkspaceMode(WorkspaceMode::Scheduling);
+        assert(!axisInserts && wb->diagramCanvas()->selectedTrainId() == "rc_tr_2");
+        assert(wb->customOriginCombo()->count() == 4 && wb->customDestCombo()->count() == 4);
+        routeWin.setWorkspaceMode(WorkspaceMode::Network);
+        assert(rb->execute(std::make_unique<ModifyTrainCommand>(
+            "rc_tr_2", "K203", "changed", "", "", ""), false).success);
+        assert(rb->undo().success && rb->redo().success);
+        assert(!networkResets && !editorResets && !scans && !axisInserts);
+        assert(!rawPickerTree->topLevelItemCount());
+        routeWin.openSecondaryDrawer(DrawerPage::Trains);
+        assert(networkResets && !editorResets && networkTrains->selectedTrainId() == "rc_tr_2");
+        assert(networkTree->currentItem()->text(1).contains("K203"));
+        const int afterOpen = networkResets;
+        routeWin.setWorkspaceMode(WorkspaceMode::Scheduling);
+        assert(!editorResets && !axisInserts && !rawPickerTree->topLevelItemCount());
+        assert(picker->pickerButton()->text().contains("K203"));
+        assert(picker->popupTree() == rawPickerTree && rawPickerTree->topLevelItemCount());
+        wb->showEditorPage(1);
+        assert(editorResets && editorTrains->selectedTrainId() == "rc_tr_2");
+        assert(networkResets == afterOpen && !scans);
+        const auto afterEditor = editorResets;
+        wb->showEditorPage(0);
+        wb->showEditorPage(1);
+        assert(editorResets == afterEditor);
+        assert(conflicts->conflictCount() == 0 && scans == 1);
+        assert(conflicts->trainFilterCombo()->count() == 3 && scans == 1);
+        routeWin.setWorkspaceMode(WorkspaceMode::Network);
+        routeWin.closeSecondaryDrawer();
+        QtSessionBridge blank;
+        rb->session().loadDocument(ProjectDocument(blank.document()), false);
+        assert(scans == 1);
+        assert(wb->schedTrainPicker()->currentTrainId().empty());
+        assert(!rawPickerTree->topLevelItemCount());
+        assert(!wb->customOriginCombo()->count() && !wb->hasUnsavedPlanChanges());
+        assert(networkTrains->selectedTrainId().empty() && editorTrains->selectedTrainId().empty());
+        assert(conflicts->trainFilterCombo()->count() == 1 && scans == 2);
     }
 
     std::cout << "Phase5WorkbenchSmokeTest: ALL PASSED\n";

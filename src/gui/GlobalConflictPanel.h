@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gui/PanelRefresh.h"
+
 #include "core/Data.h"
 #include "logic/ConflictChecker.h"
 
@@ -25,20 +27,26 @@ class GlobalConflictPanel : public QWidget {
     Q_OBJECT
 
 public:
-    explicit GlobalConflictPanel(QtSessionBridge* bridge, QWidget* parent = nullptr);
+    explicit GlobalConflictPanel(QtSessionBridge* bridge, QWidget* parent = nullptr,
+        PanelMode mode = PanelMode::Standalone);
+    void ensureCurrent() const { refreshState_.ensure(); }
 
     int conflictCount() const;
     void refreshAll();
-    QTableWidget* table() const { return table_; }
+    void setCanvasActive(bool active);
+    QTableWidget* table() const { refreshState_.ensure(); return table_; }
     QComboBox* levelCombo() const { return levelCombo_; }
     QSpinBox* headwaySpin() const { return headwaySpin_; }
     QComboBox* typeFilterCombo() const { return typeFilterCombo_; }
-    QComboBox* lineFilterCombo() const { return lineFilterCombo_; }
-    QComboBox* trainFilterCombo() const { return trainFilterCombo_; }
+    QComboBox* lineFilterCombo() const { refreshState_.ensure(); return lineFilterCombo_; }
+    QComboBox* trainFilterCombo() const { refreshState_.ensure(); return trainFilterCombo_; }
     QCheckBox* platformOverlapCheck() const { return platformOverlapCheck_; }
     QCheckBox* showIgnoredCheck() const { return showIgnoredCheck_; }
     std::optional<logic::GlobalConflict> selectedConflict() const;
-    const std::vector<logic::GlobalConflict>& canvasConflicts() const { return scopedConflicts_; }
+    const std::vector<logic::GlobalConflict>& canvasConflicts() const {
+        refreshState_.ensure();
+        return scopedConflicts_ ? *scopedConflicts_ : allConflicts_;
+    }
     void setCanvasVisibility(const std::unordered_set<std::string>& axis,
                              const std::unordered_set<std::string>& viewport);
     void selectPreviousConflict();
@@ -46,7 +54,10 @@ public:
     void setCanReturnOrigin(bool enabled, const QString& label = {});
     void setCompareActive(bool active);
     const core::Line* targetLine(const logic::GlobalConflict& c) const;
-    const std::vector<logic::GlobalConflict>& filteredConflicts() const { return filteredConflicts_; }
+    const std::vector<logic::GlobalConflict>& filteredConflicts() const {
+        refreshState_.ensure();
+        return viewportConflicts_ ? *viewportConflicts_ : canvasConflicts();
+    }
     bool selectConflictByKey(const QString& conflictKey);
     bool toggleIgnoreSelected();
     bool openAssistFixForSelected();
@@ -81,8 +92,13 @@ private slots:
 private:
     void buildUi();
     void populateRows();
+    void updateVisibleRows();
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void updateSummary();
-    std::vector<logic::GlobalConflict> scopedConflicts_;
+    // 未启用筛选时直接使用上一级结果，避免重复持有全网冲突及其描述。
+    std::optional<std::vector<logic::GlobalConflict>> scopedConflicts_, viewportConflicts_;
+    int cachedBegin_ = 0, cachedEnd_ = 0;
+    bool updatingRows_ = false;
     std::unordered_set<std::string> axisVisibleKeys_, viewportVisibleKeys_, ignoredKeys_;
     int ignoredTotal_ = 0;
     QString lastSelectedKey_;
@@ -100,11 +116,12 @@ private:
     QString formatLocationLabel(const logic::GlobalConflict& c) const;
     QString formatTrainName(const core::TrainID& trainId) const;
 
+    PanelRefresh refreshState_;
     QtSessionBridge* bridge_ = nullptr;
+    bool canvasActive_ = false;
     bool hasScanned_ = false;
     bool populatingFilters_ = false;
     std::vector<logic::GlobalConflict> allConflicts_;
-    std::vector<logic::GlobalConflict> filteredConflicts_;
 
     QComboBox* levelCombo_ = nullptr;
     QSpinBox* headwaySpin_ = nullptr;

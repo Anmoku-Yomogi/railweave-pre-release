@@ -73,6 +73,7 @@ std::optional<core::TraversalDirection> trainHopDirection(const core::RailwayNet
 }  // namespace
 
 void SchedulingWorkbench::selectTrainForScheduling(const core::TrainID& trainId) {
+    ensureCurrent();
     if (currentTrainId_ == trainId && !trainId.empty()) {
         if (schedTrainPicker_ && schedTrainPicker_->currentTrainId() != trainId) {
             schedTrainPicker_->setCurrentTrainId(trainId, false);
@@ -96,7 +97,7 @@ void SchedulingWorkbench::selectTrainForScheduling(const core::TrainID& trainId)
     diagramCanvas_->setSelectedTrainId(trainId);
     if (trainsPage_ && !trainId.empty()) {
         ScopedBoolGuard guard(populating_);
-        trainsPage_->selectTrain(trainId);
+        trainsPage_->syncTrainSelection(trainId);
     }
     if (focusSnapshot_) focusCurrentTrain(true);
 }
@@ -510,7 +511,7 @@ void SchedulingWorkbench::saveTrainProperties() {
 }
 
 void SchedulingWorkbench::refreshTrainDetails() {
-    batchPanel_->setBaseTrainId(currentTrainId_);
+    batchPanel_->syncBaseTrain(currentTrainId_);
     typeEdit_->clear();
     const bool valid = bridge_ && bridge_->document().trains.count(currentTrainId_);
     savePropertiesBtn_->setEnabled(valid);

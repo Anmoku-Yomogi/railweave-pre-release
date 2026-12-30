@@ -322,6 +322,7 @@ NimbyImportPlan NimbySaveStationImporter::buildImportPlan(
     const std::vector<NimbyRawStation>& rawStations,
     const NimbyStationImportOptions& options,
     const std::vector<NimbyRawTag>& tags) {
+    NimbyImportProgress::checkpoint("规划车站");
     NimbyImportPlan plan = NimbyStationLayoutPlanner::buildStationImportPlan(
         doc, activeLayoutId, rawStations, options);
     for (auto& item : plan.items) {
@@ -549,6 +550,7 @@ std::unique_ptr<MacroCommand> NimbySaveStationImporter::buildImportCommand(
 
     std::vector<std::vector<SectionID>> sectionIds(plan.plannedSections.size());
     for (std::size_t i = 0; i < plan.plannedSections.size(); ++i) {
+        if ((i & 255) == 0) NimbyImportProgress::checkpoint("准备区间", i, plan.plannedSections.size());
         const auto& edge = plan.plannedSections[i];
         if (edge.alreadyConnected || edge.physicalTrackCount <= 0) continue;
         auto record = [&](const Section& sec) {
@@ -650,12 +652,16 @@ RailwayNetwork NimbySaveStationImporter::buildEffectiveNetworkPreview(
     const LayoutID& activeLayoutId,
     const NimbyImportPlan& plan,
     const NimbyStationImportOptions& options) {
-    ProjectDocument tmpDoc = doc;
-    auto cmd = buildImportCommand(tmpDoc, activeLayoutId, plan, options);
+    NimbyImportProgress::checkpoint("预演有效路网");
+    // 构造命令仍从原布局读取既有站坐标。预演只返回路网，无需复制列车、
+    // 时刻表或任一布局，也无需为即将丢弃的布局计算标签与平行线偏移。
+    auto cmd = buildImportCommand(doc, activeLayoutId, plan, options);
+    ProjectDocument tmpDoc;
+    tmpDoc.railwayNetwork = doc.railwayNetwork;
     if (cmd && cmd->size() > 0) {
         (void)cmd->execute(tmpDoc);
     }
-    return tmpDoc.railwayNetwork;
+    return std::move(tmpDoc.railwayNetwork);
 }
 
 }  // namespace topodia::import

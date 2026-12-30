@@ -1,4 +1,5 @@
 #include "app/AiBridgeService.h"
+#include "app/AiProposalProbe.h"
 
 #include "app/TrainCommands.h"
 #include "core/Persistence.h"
@@ -13,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <sstream>
 #include <stdexcept>
@@ -101,8 +103,8 @@ O tool(const std::string& name, const std::string& description, const std::strin
         static const std::unordered_set<std::string> ints{
             "minLevel","limit","offset","shiftSeconds","defaultDwellSeconds","index"};
         O property{{"type", ints.count(key) ? "integer" : "string"}};
-        if (key == "includeWarnings" || key == "clearAll")
-            property = {{"type","boolean"},{"default",key == "includeWarnings"}};
+        if (key == "includeWarnings" || key == "includeConflicts" || key == "clearAll")
+            property = {{"type","boolean"},{"default",key != "clearAll"}};
         if (key == "hasYard" || key == "hasConflict") property = {{"type","boolean"}};
         if (key == "summaryOnly" || key == "includeHealthOverview" || key == "includePassStops" || key == "includeRoute")
             property = {{"type","boolean"},{"default",key == "includePassStops" || key == "includeRoute"}};
@@ -139,14 +141,14 @@ bool isReadTool(const std::string& name) {
 
 A tools(const Policy& policy, const AiExternalToolProvider& provider) {
     A list{
-        tool("get_project_summary","工程计数与权限","includeHealthOverview"),
+        tool("get_project_summary","工程计数与权限。includeConflicts=false 跳过冲突扫描并省略冲突统计，轻量查询请同时关闭健康概览","includeHealthOverview includeConflicts"),
         tool("list_stations","查询车站、信号场、列车所","kind minLevel query limit offset hasYard minConnectedSections"),
         tool("get_station_yard","查看站场层、股道与咽喉（返回顶层 layers、tracks、attachments、links）","stationId",{"stationId"}),
         tool("list_sections_and_nets","平行线网与区间运行秒数","netId stationId query summaryOnly limit offset"),
         tool("list_lines","线路站序与正反向区间",""),
         tool("list_train_types_and_ranges","列车种别与号段",""),
         tool("list_trains","查询车次，默认 50 条，最多 200 条","lineId trainTypeId query limit offset stationId sectionId hasConflict"),
-        tool("get_train_timetable","按 ID 或车次号查看路径与时刻，validationIssues 仅含单车结构校验，跨车冲突请查 list_conflicts","trainId trainNumber includePassStops includeRoute"),
+        tool("get_train_timetable","按 ID 或车次号查看路径与时刻，validationDetails 提供单车路径和时刻错误码，跨车冲突请查 list_conflicts","trainId trainNumber includePassStops includeRoute"),
         tool("find_route_and_tracks","查询前三条路径，可指定站和相邻区间查看股道占用",
              "originStationId destinationStationId viaStationIds queryStationId inSectionId outSectionId occupancyStartTime occupancyEndTime maxOccupanciesPerTrack",
              {"originStationId","destinationStationId"}),
@@ -250,10 +252,39 @@ O pathInfo(const Doc& doc, const TrainRoute& route) {
     return {{"stations",stations},{"sectionIds",arrayOf(route.sectionIds)},{"directions",directions}};
 }
 
+const char* severityName(ValidationSeverity level) {
+    return level == ValidationSeverity::Basic ? "basic" :
+           level == ValidationSeverity::Structural ? "structural" :
+           level == ValidationSeverity::Global ? "global" : "warning";
+}
+}  // namespace
+
+void AiBridgeService::appendTrainValidation(const Doc& doc, const Train& t, O& result) {
+    A messages, details;
+    auto append = [&](const ValidationResult& issue) {
+        details.emplace_back(O{{"errorCode",issue.errorCode},{"severity",severityName(issue.severity)},
+                               {"isBlocking",Validator::isBlockingError(issue)},{"message",issue.message},
+                               {"relatedEntityIds",arrayOf(issue.relatedEntityIds)}});
+    };
+    // Preserve the original timetable messages and add the project's own
+    // single-train rules (including the direction of each route hop).
+    const auto projectIssues = Validator::validateTrain(doc,t);
+    for (const auto& issue : projectIssues) append(issue);
+    for (const auto& issue : TimetableService::validateTrainTimetable(doc,t)) {
+        messages.emplace_back(issue.message);
+        if (std::none_of(projectIssues.begin(),projectIssues.end(),[&](const auto& other) {
+                return other.errorCode == issue.errorCode && other.relatedEntityIds == issue.relatedEntityIds;
+            })) append(issue);
+    }
+    result["validationIssues"] = std::move(messages);
+    result["validationDetails"] = std::move(details);
+}
+
+namespace {
 O timetable(const Doc& doc, const Train& t, const O& args) {
     auto result = trainSummary(doc,t);
     if (field(args,"includeRoute").asBool(true)) result["route"] = pathInfo(doc,t.route);
-    A stops, issues;
+    A stops;
     for (auto& r : t.schedule.records) {
         if (r.stopType == StopType::Pass && !field(args,"includePassStops").asBool(true)) continue;
         stops.emplace_back(O{{"stationId",r.stationId},{"stationName",stationName(doc,r.stationId)},
@@ -261,9 +292,8 @@ O timetable(const Doc& doc, const Train& t, const O& args) {
             {"arrival",timeText(r.arrivalTime)},{"departure",timeText(r.departureTime)},
             {"trackId",optionalValue(r.trackId)},{"platform",r.platform}});
     }
-    for (auto& issue : TimetableService::validateTrainTimetable(doc,t)) issues.emplace_back(issue.message);
-    result["stops"] = stops;
-    result["validationIssues"] = issues;
+    result["stops"] = std::move(stops);
+    AiBridgeService::appendTrainValidation(doc,t,result);
     return result;
 }
 
@@ -372,8 +402,25 @@ O yardInfo(const Station& station) {
             {"attachments",attachments},{"links",links}};
 }
 
+AiProposalCategory proposalCategory(const std::string& toolName) {
+    using Category = AiProposalCategory;
+    if (toolName == "propose_create_station" || toolName == "propose_batch_update_stations")
+        return Category::NetworkStations;
+    if (toolName == "propose_apply_yard_template") return Category::StationYards;
+    if (toolName == "propose_create_section") return Category::SectionsAndNets;
+    if (toolName == "propose_create_line") return Category::Lines;
+    if (toolName == "propose_create_train_type_or_range" ||
+        toolName == "propose_batch_update_train_types_or_ranges")
+        return Category::TypesAndRanges;
+    if (toolName == "propose_conflict_assist_fix") return Category::ConflictFixes;
+    return Category::TrainsAndTimetables;
+}
+
 O proposalInfo(const AiChangeProposal& p) {
+    static constexpr const char* categories[]{"NetworkStations","StationYards","SectionsAndNets",
+        "Lines","TrainsAndTimetables","TypesAndRanges","ConflictFixes"};
     return {{"proposalId",p.id},{"title",p.title},{"kind",int(p.kind)},{"status","pending_review"},
+            {"reviewed",p.reviewed},{"category",categories[int(p.category)]},
             {"isHighRisk",p.isHighRisk},{"highRiskReason",p.highRiskReason},
             {"sourceTool",p.sourceTool},{"createdEntities",p.createdEntities},
             {"dependsOnEarlierPending",p.dependsOnEarlierPending},{"lastMergeError",p.lastMergeError},
@@ -432,7 +479,146 @@ struct SectionCounts {
     }
 };
 
-O healthOverview(const Doc& doc, const std::vector<GlobalConflict>& conflicts) {
+struct ValidationReport {
+    std::vector<ValidationResult> issues;
+    O counts, blockingCounts, warningCounts;
+    int64_t blockingCount = 0;
+    bool withWarnings = false;
+};
+
+// Count owned capacity, including nested allocations, before retaining a result.
+// The project itself and the temporary lists needed by a cold scan are not cached.
+size_t stringBytes(const std::string& s) {
+    return s.capacity() <= std::string{}.capacity() ? 0 : s.capacity()+1;
+}
+
+size_t extraBytes(const GlobalConflict& c) {
+    return stringBytes(c.conflictKey) + stringBytes(c.sectionId) + stringBytes(c.stationId) +
+           stringBytes(c.trainA) + stringBytes(c.trainB) + stringBytes(c.occA) + stringBytes(c.occB) +
+           stringBytes(c.description) + stringBytes(c.trackLabel);
+}
+
+size_t extraBytes(const ValidationResult& issue) {
+    auto bytes = stringBytes(issue.errorCode) + stringBytes(issue.message) +
+                 issue.relatedEntityIds.capacity()*sizeof(std::string);
+    for (const auto& id : issue.relatedEntityIds) bytes += stringBytes(id);
+    return bytes;
+}
+
+template<class T>
+bool fitsBudget(std::vector<T>& rows, size_t budget) {
+    static_assert(std::is_nothrow_move_constructible_v<T>);
+    if (rows.size() > budget/sizeof(T)) return false;
+    for (const auto& row : rows) {
+        const auto bytes = extraBytes(row);
+        if (bytes > budget) return false;
+        budget -= bytes;
+    }
+    if (rows.size() > budget/sizeof(T)) return false;
+    if (rows.capacity() > budget/sizeof(T)) rows.shrink_to_fit();
+    return rows.capacity() <= budget/sizeof(T);
+}
+
+struct ConflictFilter {
+    TrainID train;
+    StationID station;
+    SectionID section;
+    bool empty() const { return train.empty() && station.empty() && section.empty(); }
+    bool operator==(const ConflictFilter& rhs) const {
+        return train == rhs.train && station == rhs.station && section == rhs.section;
+    }
+};
+
+std::vector<GlobalConflict> scanConflicts(const Doc& doc, const ConflictCheckOptions& opts,
+                                          const ConflictFilter& filter) {
+    if (filter.empty()) return ConflictChecker::checkAll(doc,opts);
+    // Section and dwell scans are independent. The caller still applies every
+    // predicate to the sorted result, just as it does on a full-cache hit.
+    if (!filter.section.empty()) return ConflictChecker::checkSections(doc,{filter.section},{},opts);
+    if (!filter.station.empty()) return ConflictChecker::checkSections(doc,{},{filter.station},opts);
+    std::unordered_set<SectionID> sections;
+    std::unordered_set<StationID> stations;
+    for (const auto& [id,t] : doc.trains) {
+        // ConflictChecker emits Train::id, even for a malformed map key.
+        if (t.id != filter.train || t.isTemplateOnly) continue;
+        sections.insert(t.route.sectionIds.begin(),t.route.sectionIds.end());
+        if (opts.checkPlatformOverlap)
+            for (const auto& record : t.schedule.records) stations.insert(record.stationId);
+    }
+    return ConflictChecker::checkSections(doc,sections,stations,opts);
+}
+}  // namespace
+
+struct AiQueryCache {
+    const Doc* base;
+    uint64_t revision, pending;
+    LayoutID layout;
+    bool draft;
+    ConflictAnalysisLevel level;
+    int64_t headway;
+    AiReadTools reader;
+    std::optional<std::vector<TrainID>> trainIds;
+    std::shared_ptr<ValidationReport> report;
+    std::optional<O> health;
+    std::optional<std::unordered_set<TrainID>> involvedTrains;
+    std::shared_ptr<const std::vector<GlobalConflict>> conflicts;
+    ConflictCheckOptions settings;
+    ConflictFilter scope;
+
+    const std::vector<TrainID>& sortedTrains(const Doc& doc) {
+        if (!trainIds) {
+            std::vector<TrainID> ids;
+            ids.reserve(doc.trains.size());
+            for (const auto& [id,t] : doc.trains) if (!t.isTemplateOnly) ids.push_back(id);
+            std::sort(ids.begin(),ids.end());
+            trainIds.emplace(std::move(ids));
+        }
+        return *trainIds;
+    }
+
+    std::shared_ptr<const ValidationReport> validation(const Doc& doc, bool warnings) {
+        if (report && (!warnings || report->withWarnings)) return report;
+        auto data = std::make_shared<ValidationReport>();
+        data->withWarnings = warnings;
+        if (report) {
+            // validateAll appends business warnings after the first three levels.
+            auto business = Validator::validateBusinessWarnings(doc);
+            data->issues = std::move(report->issues);
+            report.reset();
+            data->issues.insert(data->issues.end(),std::make_move_iterator(business.begin()),
+                                std::make_move_iterator(business.end()));
+        } else data->issues = Validator::validateAll(doc,warnings);
+        for (const auto& issue : data->issues) {
+            increment(data->counts,issue.errorCode);
+            if (Validator::isBlockingError(issue)) {
+                increment(data->blockingCounts,issue.errorCode);
+                ++data->blockingCount;
+            } else increment(data->warningCounts,issue.errorCode);
+        }
+        if (fitsBudget(data->issues,128u*1024*1024)) report = data;
+        return data;
+    }
+
+    std::shared_ptr<const std::vector<GlobalConflict>> lookup(
+            const Doc& doc, const ConflictCheckOptions& opts, const O& args = {}) {
+        ConflictFilter filter{str(args,"trainId"),str(args,"stationId"),str(args,"sectionId")};
+        if (conflicts && (scope.empty() || scope == filter) &&
+            opts.checkPlatformOverlap == settings.checkPlatformOverlap && opts.checkHeadway == settings.checkHeadway &&
+            opts.defaultMinHeadwaySeconds == settings.defaultMinHeadwaySeconds &&
+            opts.ignoredConflictKeys == settings.ignoredConflictKeys) return conflicts;
+        conflicts.reset();
+        auto rows = std::make_shared<std::vector<GlobalConflict>>(scanConflicts(doc,opts,filter));
+        if (fitsBudget(*rows,1024u*1024*1024)) {
+            scope = std::move(filter);
+            settings = opts;
+            conflicts = rows;
+        }
+        return rows;
+    }
+};
+
+namespace {
+O healthOverview(const Doc& doc, const std::vector<GlobalConflict>* conflicts, const ValidationReport& report) {
     const auto& net = doc.railwayNetwork;
     std::unordered_map<std::string,std::vector<std::string>> edges;
     std::unordered_map<std::string,int> names;
@@ -468,18 +654,21 @@ O healthOverview(const Doc& doc, const std::vector<GlobalConflict>& conflicts) {
     const auto count = int64_t(sizes.size());
     std::sort(sizes.begin(),sizes.end(),std::greater<>());
     if (sizes.size()>10) sizes.resize(10);
-    O types{{"single_track_head_on",0},{"headway_violation",0},{"illegal_overtake",0},{"platform_overlap",0}}, warnings;
-    for (const auto& c : conflicts) increment(types,conflictType(c.type));
-    for (const auto& issue : Validator::validateBusinessWarnings(doc)) increment(warnings,issue.errorCode);
     O result{{"connectedComponents",O{{"count",count},{"topComponentSizes",arrayOf(sizes)}}},
         {"isolatedStationCount",isolated},{"duplicateStationNameCount",duplicates},{"asymmetricSectionCount",asymmetric},
-        {"conflictCountsByType",types},{"warningCountsByCode",warnings}};
+        {"blockingErrorCount",report.blockingCount},{"blockingCountsByErrorCode",report.blockingCounts},
+        {"warningCount",int64_t(report.issues.size())-report.blockingCount},{"warningCountsByCode",report.warningCounts}};
+    if (conflicts) {
+        O types{{"single_track_head_on",0},{"headway_violation",0},{"illegal_overtake",0},{"platform_overlap",0}};
+        for (const auto& c : *conflicts) increment(types,conflictType(c.type));
+        result["conflictCountsByType"] = std::move(types);
+    }
     missing.append(result);
     return result;
 }
 
 O queryTool(const std::string& name, const O& args, const Doc& doc, const Policy& policy,
-            const std::vector<AiChangeProposal>& pending, const AiExternalToolProvider& provider) {
+            const std::vector<AiChangeProposal>& pending, AiQueryCache& cache) {
     const auto& net = doc.railwayNetwork;
     A rows, other;
     const auto query = str(args,"query");
@@ -491,16 +680,24 @@ O queryTool(const std::string& name, const O& args, const Doc& doc, const Policy
             boxes += s.isSignalBox();
             depots += s.isDepot();
         }
-        for (auto& [id,t] : doc.trains) trains += !t.isTemplateOnly;
-        const auto conflicts = ConflictChecker::checkAll(doc,options(policy));
+        if (cache.trainIds) trains = int(cache.trainIds->size());
+        else for (const auto& [id,t] : doc.trains) trains += !t.isTemplateOnly;
         O result{{"stations",stations},{"signalBoxes",boxes},{"depots",depots},{"trains",trains},
                 {"sections",int64_t(net.sections().size())},{"nets",int64_t(net.sectionNets().size())},
                 {"lines",int64_t(net.lines().size())},{"trainTypes",int64_t(doc.trainTypes.size())},
                 {"numberRanges",int64_t(doc.trainNumberRanges.size())},
-                {"conflicts",int64_t(conflicts.size())},
                 {"allowDangerousOperations",policy.allowWriteProposals && policy.allowDangerousOperations},
                 {"mode",policy.allowWriteProposals ? "propose_write" : "read_only"}};
-        if (field(args,"includeHealthOverview").asBool()) result["healthOverview"] = healthOverview(doc,conflicts);
+        const bool includeConflicts = field(args,"includeConflicts").asBool(true);
+        const auto conflicts = includeConflicts ? cache.lookup(doc,options(policy)) : nullptr;
+        if (conflicts) result["conflicts"] = int64_t(conflicts->size());
+        if (field(args,"includeHealthOverview").asBool()) {
+            if (!cache.health || (includeConflicts && !cache.health->count("conflictCountsByType")))
+                cache.health = healthOverview(doc,conflicts.get(),*cache.validation(doc,true));
+            auto overview = *cache.health;
+            if (!includeConflicts) overview.erase("conflictCountsByType");
+            result["healthOverview"] = std::move(overview);
+        }
         return result;
     }
     if (name == "list_stations") {
@@ -596,19 +793,35 @@ O queryTool(const std::string& name, const O& args, const Doc& doc, const Policy
     }
     if (name == "list_trains") {
         const auto station = str(args,"stationId"), section = str(args,"sectionId");
-        std::unordered_set<std::string> involved;
-        if (args.count("hasConflict")) {
-            for (const auto& c : ConflictChecker::checkAll(doc,options(policy))) {
+        if (args.count("hasConflict") && !cache.involvedTrains) {
+            std::unordered_set<TrainID> involved;
+            const auto conflicts = cache.lookup(doc,options(policy));
+            involved.reserve(doc.trains.size());
+            for (const auto& c : *conflicts) {
                 involved.insert(c.trainA);
                 involved.insert(c.trainB);
             }
+            cache.involvedTrains.emplace(std::move(involved));
         }
         const auto line = str(args,"lineId"), type = str(args,"trainTypeId");
-        for (auto& id : sortedIds(doc.trains)) {
+        const auto& sorted = cache.sortedTrains(doc);
+        auto append = [&](const Train& t) {
+            auto item = trainSummary(doc,t);
+            if (cache.reader.decorateTrainJson) cache.reader.decorateTrainJson(doc,t,item);
+            rows.emplace_back(std::move(item));
+        };
+        if (line.empty() && type.empty() && query.empty() && station.empty() && section.empty() &&
+            !args.count("hasConflict")) {
+            page.total = int64_t(sorted.size());
+            for (auto i = page.offset; i < page.total && i-page.offset < page.limit; ++i)
+                append(doc.trains.at(sorted[size_t(i)]));
+            return page.finish({{"trains",std::move(rows)}});
+        }
+        for (const auto& id : sorted) {
             const auto& t = doc.trains.at(id);
             if (t.isTemplateOnly || (!type.empty() && t.trainTypeId != type) ||
                 (t.trainNumber.find(query) == std::string::npos && t.trainName.find(query) == std::string::npos)) continue;
-            if (args.count("hasConflict") && bool(involved.count(id)) != field(args,"hasConflict").asBool()) continue;
+            if (args.count("hasConflict") && bool(cache.involvedTrains->count(id)) != field(args,"hasConflict").asBool()) continue;
             if (!station.empty() && std::none_of(t.route.occurrences.begin(),t.route.occurrences.end(),
                     [&](const auto& occ) { return occ.stationId == station; })) continue;
             if (!section.empty() && std::find(t.route.sectionIds.begin(),t.route.sectionIds.end(),section)
@@ -617,29 +830,30 @@ O queryTool(const std::string& name, const O& args, const Doc& doc, const Policy
                 auto ids = RouteService::describeRoute(net,t.route).coveredLineIds;
                 if (std::find(ids.begin(),ids.end(),line) == ids.end()) continue;
             }
-            if (!page.take()) continue;
-            auto item = trainSummary(doc,t);
-            if (provider.decorateTrainJson) provider.decorateTrainJson(doc,t,item);
-            rows.emplace_back(std::move(item));
+            if (page.take()) append(t);
         }
         return page.finish({{"trains",rows}});
     }
     if (name == "get_train_timetable") {
         const auto& t = lookupTrain(doc,args);
         auto item = timetable(doc,t,args);
-        if (provider.decorateTrainJson) provider.decorateTrainJson(doc,t,item);
+        if (cache.reader.decorateTrainJson) cache.reader.decorateTrainJson(doc,t,item);
         return item;
     }
     if (name == "find_route_and_tracks") return routeQuery(doc,args);
     if (name == "list_conflicts") {
         const auto train = str(args,"trainId"), station = str(args,"stationId"), section = str(args,"sectionId");
-        for (auto& c : ConflictChecker::checkAll(doc,options(policy))) {
+        const auto conflicts = cache.lookup(doc,options(policy),args);
+        const bool fullPage = train.empty() && station.empty() && section.empty();
+        for (const auto& c : *conflicts) {
+            if (fullPage && int64_t(rows.size()) == page.limit) break;
             if ((!train.empty() && train != c.trainA && train != c.trainB) ||
                 (!station.empty() && station != c.stationId) || (!section.empty() && section != c.sectionId)) continue;
             if (!page.take()) continue;
             rows.emplace_back(O{{"type",conflictType(c.type)},{"conflictKey",c.conflictKey},{"trainA",c.trainA},{"trainB",c.trainB},{"stationId",c.stationId},
                 {"sectionId",c.sectionId},{"start",c.startSeconds},{"end",c.endSeconds},{"description",c.description}});
         }
+        if (fullPage) page.total = int64_t(conflicts->size());
         const auto level = policy.conflictLevel;
         O result{{"conflicts",rows},{"safetyHeadwaySeconds",policy.safetyHeadwaySeconds},
             {"level",level == ConflictAnalysisLevel::Light ? "light" : level == ConflictAnalysisLevel::Medium ? "medium" : "heavy"}};
@@ -777,6 +991,7 @@ AiChangeProposal makeProposal(const std::string& name, const O& args, const Doc&
     p.title = (create ? "新建车次 " : "调整车次 ") + train.trainNumber;
     p.summary = str(args,"summary",p.title);
     if (create) p.createdEntities = {{"createdTrainId",train.id},{"trainNumber",train.trainNumber}};
+    if (create && args.count("lineId")) p.createdEntities["lineId"] = str(args,"lineId");
     p.candidateTrain = std::move(train);
     return p;
 }
@@ -838,6 +1053,13 @@ std::string AiBridgeService::exportCompactAiContextText(const Doc& doc, Conflict
     return out.str();
 }
 
+std::unique_ptr<MacroCommand> AiCreateTypeBuilder::operator()(const Doc& doc, const LayoutID&) const {
+    if (!matches || !matches(doc)) return {};
+    auto command = std::make_unique<MacroCommand>("合并 AI 提案: 新建种别 " + type.name);
+    command->addCommand(std::make_unique<CreateTrainTypeCommand>(type));
+    return command;
+}
+
 namespace {
 using Macro = std::unique_ptr<MacroCommand>;
 
@@ -868,17 +1090,79 @@ Macro proposalCommand(const AiChangeProposal& p, const Doc& doc, const LayoutID&
 
 // A failed step, including a throwing extension, must leave its input untouched.
 Doc replayStep(const AiChangeProposal& p, const Doc& before, const LayoutID& layout) {
+    AiProposalProbe probe("replay_build");
     auto cmd = proposalCommand(p,before,layout);
+    probe.next("replay_copy");
     Doc after = before;
+    probe.next("replay_execute");
     auto result = cmd->execute(after);
     require(result.success,result.errorMessage.empty() ? "提案命令执行失败" : result.errorMessage);
     return after;
 }
 
-void compareConflicts(AiChangeProposal& p, const Doc& doc, const Doc& sandbox, const Policy& policy) {
-    const auto opts = p.conflictOptions.value_or(options(policy));
-    const auto before = ConflictChecker::checkAll(doc,opts);
-    const auto after = ConflictChecker::checkAll(sandbox,opts);
+bool trainRunChanged(const Train& a, const Train& b);
+
+bool metadataOnly(const AiChangeProposal& p) {
+    if (p.kind == AiProposalKind::CustomMacro)
+        return !p.candidateTrain && p.customCommandBuilder.target<AiCreateTypeBuilder>();
+    if (p.kind != AiProposalKind::UpdateTrain || !p.originalTrain || !p.candidateTrain) return false;
+    const auto& a = *p.originalTrain;
+    const auto& b = *p.candidateTrain;
+    // Only trainName, formation and directionLabel can differ. Linked trains,
+    // changes of number/type, timetable edits and generated batches use full replay.
+    return a.id == b.id && !a.isTemplateOnly && !b.isTemplateOnly &&
+           !a.syncWithBase && !b.syncWithBase && !a.baseTrainId && !b.baseTrainId &&
+           a.baseTimeOffsetSeconds == b.baseTimeOffsetSeconds && a.nimbySource == b.nimbySource &&
+           !a.schedule.id.empty() && a.schedule.id == b.schedule.id && !trainRunChanged(a,b);
+}
+
+void applyMetadata(const AiChangeProposal& p, Doc& doc, const LayoutID& layout) {
+    auto result = proposalCommand(p,doc,layout)->execute(doc);
+    require(result.success,result.errorMessage);
+}
+}  // namespace
+
+void AiBridgeService::compareConflicts(AiChangeProposal& p, const Doc& doc, const Doc& sandbox,
+                                       const ConflictCheckOptions& opts) {
+    p.resolvedConflictCount = p.introducedConflictCount = 0;
+    p.conflictSummaryLines.clear();
+    std::unordered_set<SectionID> sections;
+    std::unordered_set<StationID> stations;
+    auto collect = [&](const Train& t) {
+        if (t.isTemplateOnly) return;
+        sections.insert(t.route.sectionIds.begin(), t.route.sectionIds.end());
+        if (opts.checkPlatformOverlap)
+            for (const auto& r : t.schedule.records) stations.insert(r.stationId);
+    };
+    auto changed = [&](const TrainID& id) {
+        auto a = doc.trains.find(id), b = sandbox.trains.find(id);
+        if (a != doc.trains.end() && b != sandbox.trains.end() &&
+            a->second.isTemplateOnly == b->second.isTemplateOnly && !trainRunChanged(a->second,b->second)) return;
+        if (a != doc.trains.end()) collect(a->second);
+        if (b != sandbox.trains.end()) collect(b->second);
+    };
+    auto yardChanged = [&](const StationID& id) {
+        if (!opts.checkPlatformOverlap) return;
+        const auto* a = doc.railwayNetwork.getStation(id);
+        const auto* b = sandbox.railwayNetwork.getStation(id);
+        if (a && (!b || a->yard != b->yard)) stations.insert(id);
+    };
+    if (p.conflictScope) {
+        for (const auto& id : p.conflictScope->trains) changed(id);
+        for (const auto& id : p.conflictScope->yards) yardChanged(id);
+    } else if (p.candidateTrain) {
+        changed(p.candidateTrain->id);
+        for (const auto& [id,t] : doc.trains)
+            if (t.syncWithBase && t.baseTrainId == p.candidateTrain->id) changed(id);
+    } else {
+        // Extensions without an explicit scope can still add, delete or reschedule trains.
+        for (const auto& [id,t] : doc.trains) changed(id);
+        for (const auto& [id,t] : sandbox.trains) if (!doc.trains.count(id)) collect(t);
+        for (const auto& [id,s] : doc.railwayNetwork.stations()) yardChanged(id);
+    }
+    if (sections.empty() && stations.empty()) return;
+    const auto before = ConflictChecker::checkSections(doc,sections,stations,opts);
+    const auto after = ConflictChecker::checkSections(sandbox,sections,stations,opts);
     auto differences = [&](const auto& from, const auto& to, const char* prefix, int& count) {
         std::unordered_set<std::string> keys;
         for (auto& c : to) keys.insert(c.conflictKey);
@@ -890,6 +1174,65 @@ void compareConflicts(AiChangeProposal& p, const Doc& doc, const Doc& sandbox, c
     };
     differences(before,after,"消除 ",p.resolvedConflictCount);
     differences(after,before,"新增 ",p.introducedConflictCount);
+}
+
+namespace {
+void reportIssues(AiChangeProposal& p, std::vector<ValidationResult> issues, const Doc& after) {
+    if (p.candidateTrain) {
+        auto timings = TimetableService::validateTrainTimetable(after,*p.candidateTrain);
+        issues.insert(issues.end(),timings.begin(),timings.end());
+    }
+    p.hasBlockingErrors = Validator::hasBlockingErrors(issues);
+    if (p.hasBlockingErrors)
+        std::stable_partition(issues.begin(),issues.end(),Validator::isBlockingError);
+    for (const auto& issue : issues) {
+        const auto& ids = issue.relatedEntityIds;
+        if (p.candidateTrain && issue.severity == ValidationSeverity::BusinessWarning &&
+            std::find(ids.begin(),ids.end(),p.candidateTrain->id) == ids.end()) continue;
+        p.validationIssues.push_back(issue.errorCode + " " + issue.message);
+    }
+}
+
+// A clean full baseline has no dangling type references. CreateTrainTypeCommand
+// checks all constraints on the added type. Descriptive train fields are not
+// inputs to project validation, but single-train timetable checks still apply.
+// Both concrete commands validate before writing, so a failed step leaves the
+// previous prefix intact. Unknown macros never enter this path.
+bool validateMetadata(AiChangeProposal& p, const Doc& before, const LayoutID& layout,
+                      const std::vector<ValidationResult>& baseline, Doc* simulation = nullptr,
+                      Macro* fresh = nullptr) {
+    AiProposalProbe probe("metadata_validation");
+    p.validationIssues.clear();
+    if (!fresh) {
+        p.conflictSummaryLines.clear();
+        p.introducedConflictCount = p.resolvedConflictCount = 0;
+    }
+    try {
+        auto cmd = proposalCommand(p,before,layout);
+        if (fresh) *fresh = proposalCommand(p,before,layout);
+        // Appending must never write into a previously published draft. A
+        // one-step sandbox needs only these commands' actual read/write sets.
+        Doc scratch;
+        if (!simulation) {
+            scratch.trainTypes = before.trainTypes;
+            if (p.candidateTrain) {
+                const auto& id = p.candidateTrain->id;
+                scratch.trains.emplace(id,before.trains.at(id));
+            }
+        }
+        const auto result = cmd->execute(simulation ? *simulation : scratch);
+        require(result.success,result.errorMessage);
+        reportIssues(p,baseline,before);
+        if (p.hasBlockingErrors && fresh) fresh->reset();
+        return true;
+    } catch (const std::exception& ex) {
+        p.validationIssues = {ex.what()};
+    } catch (...) {
+        p.validationIssues = {"重演提案时发生未知错误"};
+    }
+    if (fresh) fresh->reset();
+    p.hasBlockingErrors = true;
+    return false;
 }
 
 // Only the review pass needs the conflict diff. Merge and dependency checks still
@@ -904,24 +1247,11 @@ std::optional<Doc> validateStep(AiChangeProposal& p, const Doc& before, const La
     }
     try {
         Doc after = replayStep(p,before,layout);
-        auto issues = Validator::validateAll(after,false);
-        if (p.candidateTrain) {
-            auto timings = TimetableService::validateTrainTimetable(after,*p.candidateTrain);
-            issues.insert(issues.end(),timings.begin(),timings.end());
-        }
-        p.hasBlockingErrors = Validator::hasBlockingErrors(issues);
-        if (p.hasBlockingErrors)
-            std::stable_partition(issues.begin(),issues.end(),[](const auto& issue) {
-                return Validator::hasBlockingErrors({issue});
-            });
-        for (const auto& issue : issues) {
-            const auto& ids = issue.relatedEntityIds;
-            if (p.candidateTrain && issue.severity == ValidationSeverity::BusinessWarning &&
-                std::find(ids.begin(),ids.end(),p.candidateTrain->id) == ids.end()) continue;
-            p.validationIssues.push_back(issue.errorCode + " " + issue.message);
-        }
+        AiProposalProbe probe("replay_validation");
+        reportIssues(p,Validator::validateAll(after,false),after);
         if (!p.hasBlockingErrors) {
-            if (policy) compareConflicts(p,before,after,*policy);
+            probe.next("replay_conflicts");
+            if (policy) AiBridgeService::compareConflicts(p,before,after,p.conflictOptions.value_or(options(*policy)));
             // Never reuse an executed command. Its undo state belongs to the dry run.
             if (fresh) *fresh = proposalCommand(p,before,layout);
         }
@@ -935,23 +1265,133 @@ std::optional<Doc> validateStep(AiChangeProposal& p, const Doc& before, const La
     return std::nullopt;
 }
 
-void checkDependency(AiChangeProposal& p, const Doc& base, const LayoutID& layout, bool hasEarlier) {
+void checkDependency(AiChangeProposal& p, const Doc& base, const LayoutID& layout, bool hasEarlier,
+                     const std::vector<ValidationResult>* baseline = nullptr) {
     p.dependsOnEarlierPending = false;
     if (hasEarlier && !p.hasBlockingErrors) {
         auto standalone = p;
-        validateStep(standalone,base,layout,nullptr);
+        if (baseline) validateMetadata(standalone,base,layout,*baseline);
+        else validateStep(standalone,base,layout,nullptr);
         p.dependsOnEarlierPending = standalone.hasBlockingErrors;
     }
 }
 }  // namespace
 
+bool AiBridgeService::hasOnlyMetadataProposals() const {
+    return std::all_of(pendingProposals_.begin(),pendingProposals_.end(),metadataOnly);
+}
+
+std::shared_ptr<const AiBridgeService::Issues> AiBridgeService::cleanBaseline(const Doc& doc, uint64_t rev) {
+    const bool reusable = rev && rev != UINT64_MAX;
+    if (reusable && baselineBase_ == &doc && baselineRevision_ == rev) return baselineIssues_;
+    AiProposalProbe probe("metadata_baseline");
+    auto issues = std::make_shared<Issues>();
+    if (reusable && queryCache_ && !queryCache_->draft && queryCache_->base == &doc &&
+        queryCache_->revision == rev && queryCache_->report) {
+        for (const auto& issue : queryCache_->report->issues)
+            if (issue.severity != ValidationSeverity::BusinessWarning) issues->push_back(issue);
+    } else *issues = Validator::validateAll(doc,false);
+    // A new type may repair a missing reference. In that case review the
+    // actual result after every step, just as for any other uncertain change.
+    if (Validator::hasBlockingErrors(*issues)) issues.reset();
+    if (reusable) {
+        baselineBase_ = &doc;
+        baselineRevision_ = rev;
+        baselineIssues_ = issues;
+    }
+    return issues;
+}
+
+void AiBridgeService::pendingChanged(bool reviewOnly, size_t retainedPrefix) {
+    ++pendingVersion_;
+    queryCache_.reset();
+    // Review dots affect presentation only. Re-key the immutable replay and validation results.
+    if (reviewOnly) {
+        if (cachedEffectiveDoc_) cachedEffectivePendingVer_ = pendingVersion_;
+        if (lastValidatedPendingVer_ == pendingVersion_ - 1) lastValidatedPendingVer_ = pendingVersion_;
+        return;
+    }
+    cachedGeometry_ = {};
+    if (lastValidatedPendingVer_ == pendingVersion_ - 1) {
+        lastValidatedPendingVer_ = pendingVersion_;
+        validatedCount_ = std::min(validatedCount_,retainedPrefix);
+    }
+    if (retainedPrefix && previousEffectiveDoc_ && cachedEffectiveCount_ == retainedPrefix + 1) {
+        cachedEffectiveDoc_ = std::move(previousEffectiveDoc_);
+        cachedEffectiveCount_ = retainedPrefix;
+    }
+    previousEffectiveDoc_.reset();
+    if (!retainedPrefix || cachedEffectiveCount_ > retainedPrefix) cachedEffectiveDoc_.reset();
+    if (cachedEffectiveDoc_) cachedEffectivePendingVer_ = pendingVersion_;
+}
+
+void AiBridgeService::cacheEffective(const Doc& base, std::shared_ptr<Doc> doc, const LayoutID& layout,
+                                     uint64_t revision) const {
+    queryCache_.reset();
+    cachedGeometry_ = {};
+    previousEffectiveDoc_.reset();
+    cachedEffectiveBase_ = &base;
+    cachedEffectiveDoc_ = std::move(doc);
+    cachedEffectiveCount_ = pendingProposals_.size();
+    cachedEffectiveLayout_ = layout;
+    cachedEffectiveDocRev_ = revision;
+    cachedEffectivePendingVer_ = pendingVersion_;
+}
+
+bool AiBridgeService::validationCurrent(const Doc& base, const LayoutID& layout, const Policy& policy, uint64_t rev) const {
+    return rev && rev != UINT64_MAX && lastValidatedBase_ == &base &&
+           lastValidatedDocRev_ == rev && lastValidatedPendingVer_ == pendingVersion_ &&
+           lastValidatedLayout_ == layout && lastValidatedPolicyLevel_ == policy.conflictLevel &&
+           lastValidatedHeadway_ == policy.safetyHeadwaySeconds;
+}
+
+void AiBridgeService::rememberValidation(const Doc& base, const LayoutID& layout, const Policy& policy, uint64_t rev) {
+    validatedCount_ = pendingProposals_.size();
+    lastValidatedBase_ = &base;
+    lastValidatedDocRev_ = rev;
+    lastValidatedPendingVer_ = pendingVersion_;
+    lastValidatedLayout_ = layout;
+    lastValidatedPolicyLevel_ = policy.conflictLevel;
+    lastValidatedHeadway_ = policy.safetyHeadwaySeconds;
+}
+
+std::shared_ptr<const Doc> AiBridgeService::effectiveDocumentSnapshot(
+    const Doc& base, const LayoutID& layout, uint64_t revision) const {
+    if (revision && revision != UINT64_MAX && cachedEffectiveBase_ == &base &&
+        cachedEffectiveDoc_ && cachedEffectiveDocRev_ == revision &&
+        cachedEffectivePendingVer_ == pendingVersion_ && cachedEffectiveLayout_ == layout) {
+        if (cachedEffectiveCount_ == pendingProposals_.size()) return cachedEffectiveDoc_;
+        // Extend a private prefix only. Existing overlays and callers can hold
+        // immutable snapshots across append, edit, removal and merge.
+        auto begin = pendingProposals_.begin() + cachedEffectiveCount_;
+        if (std::all_of(begin,pendingProposals_.end(),metadataOnly)) {
+            auto next = cachedEffectiveDoc_.unique() ? std::move(cachedEffectiveDoc_)
+                                                     : std::make_shared<Doc>(*cachedEffectiveDoc_);
+            try {
+                for (; begin != pendingProposals_.end(); ++begin) applyMetadata(*begin,*next,layout);
+                cacheEffective(base,next,layout,revision);
+                return next;
+            } catch (...) {
+                // Failed steps are skipped individually by the normal replay.
+            }
+        }
+    }
+    auto snapshot = std::make_shared<Doc>(buildEffectiveDocument(base,layout));
+    if (revision && revision != UINT64_MAX) cacheEffective(base,snapshot,layout,revision);
+    return snapshot;
+}
+
 Doc AiBridgeService::buildEffectiveDocument(const Doc& base, const LayoutID& layout, size_t stop,
-                                             std::vector<std::string>* errors) const {
+                                             std::vector<std::string>* errors, uint64_t revision) const {
+    // Prefix replay and explicit error collection have distinct semantics.
+    if (!errors && revision != UINT64_MAX && stop >= pendingProposals_.size())
+        return *effectiveDocumentSnapshot(base,layout,revision);
     Doc sim = base;
     for (size_t i = 0; i < std::min(stop,pendingProposals_.size()); ++i) {
         const auto& p = pendingProposals_[i];
         try {
-            sim = replayStep(p,sim,layout);
+            if (metadataOnly(p)) applyMetadata(p,sim,layout);
+            else sim = replayStep(p,sim,layout);
         } catch (const std::exception& ex) {
             if (errors) errors->push_back(p.id + ": " + ex.what());
         } catch (...) {
@@ -961,23 +1401,300 @@ Doc AiBridgeService::buildEffectiveDocument(const Doc& base, const LayoutID& lay
     return sim;
 }
 
+namespace {
+bool trainRunChanged(const Train& a, const Train& b) {
+    const auto& x = a.route;
+    const auto& y = b.route;
+    if (a.trainNumber != b.trainNumber || a.trainTypeId != b.trainTypeId ||
+        x.sectionIds != y.sectionIds || x.directions != y.directions ||
+        x.anchorOccurrenceIds != y.anchorOccurrenceIds) return true;
+    if (!std::equal(x.occurrences.begin(), x.occurrences.end(), y.occurrences.begin(), y.occurrences.end(),
+                    [](const auto& l, const auto& r) {
+                        return l.occurrenceId == r.occurrenceId && l.stationId == r.stationId;
+                    })) return true;
+    auto stopKey = [](const ScheduleRecord& s) {
+        return std::tie(s.occurrenceId, s.stationId, s.arrivalTime, s.departureTime,
+                        s.stopType, s.platform, s.trackId);
+    };
+    return !std::equal(a.schedule.records.begin(), a.schedule.records.end(),
+                       b.schedule.records.begin(), b.schedule.records.end(),
+                       [&](const auto& l, const auto& r) { return stopKey(l) == stopKey(r); });
+}
+}  // namespace
+
+AiDraftVisualOverlay AiBridgeService::buildDraftVisualOverlay(
+    const Doc& base, const LayoutID& layout, const std::string& focusedProposalId, uint64_t revision) const {
+    if (pendingProposals_.empty()) return {};
+    AiDraftVisualOverlay overlay;
+    overlay.effectiveDoc = effectiveDocumentSnapshot(base,layout,revision);
+    if (hasOnlyMetadataProposals()) return overlay;
+    const auto& doc = *overlay.effectiveDoc;
+    const auto& net = doc.railwayNetwork;
+
+    // A chain may touch the same entity more than once. Prefer the focused step,
+    // otherwise show the last proposal affecting that entity.
+    using Owners = std::unordered_map<std::string, const AiChangeProposal*>;
+    Owners stations, sections, lines, trains;
+    for (const auto& p : pendingProposals_) {
+        auto link = [&](Owners& owners, const std::string& id) {
+            if (id.empty()) return;
+            auto& owner = owners[id];
+            if (!owner || owner->id != focusedProposalId) owner = &p;
+        };
+        auto index = [&](Owners& owners, std::initializer_list<const char*> keys) {
+            for (auto key : keys) {
+                const auto& value = field(p.createdEntities, key);
+                if (value.isString()) link(owners, value.asString());
+                if (value.isArray())
+                    for (const auto& id : value.asArray()) link(owners, id.asString());
+            }
+        };
+        index(stations, {"createdStationId", "stationId", "stationIds"});
+        index(sections, {"createdSectionIds", "sectionId"});
+        index(lines, {"createdLineId"});
+        index(trains, {"createdTrainId", "createdTrainIds", "trainId", "trainIds"});
+        if (p.candidateTrain) link(trains, p.candidateTrain->id);
+    }
+    auto annotate = [&](auto& item, const Owners& owners, const std::string& id) {
+        auto it = owners.find(id);
+        if (it == owners.end()) return false;
+        const auto& p = *it->second;
+        item.proposalId = p.id;
+        item.reviewed = p.reviewed;
+        item.isFocused = p.id == focusedProposalId;
+        return p.isHighRisk;
+    };
+
+    if (cachedGeometry_.effectiveDoc == overlay.effectiveDoc) {
+        overlay = cachedGeometry_;
+        for (auto& item : overlay.stations) item.isHighRisk = annotate(item,stations,item.stationId);
+        for (auto& item : overlay.sections) annotate(item,sections,item.sectionId);
+        for (auto& item : overlay.lines) annotate(item,lines,item.lineId);
+        for (auto& item : overlay.trains) {
+            item.isHighRisk = annotate(item,trains,item.trainId);
+            const auto& t = (item.isDeleted ? base : doc).trains.at(item.trainId);
+            if (t.syncWithBase && t.baseTrainId && !trains.count(t.id))
+                item.isHighRisk = annotate(item,trains,*t.baseTrainId);
+        }
+        return overlay;
+    }
+
+    if (auto map = doc.networkLayouts.find(layout); map != doc.networkLayouts.end()) {
+        const auto& positions = map->second.stationLayouts;
+        const auto& tracks = map->second.sectionLayouts;
+        for (const auto& [id, s] : net.stations()) {
+            const auto* old = base.railwayNetwork.getStation(id);
+            if (old && old->name == s.name && old->shortName == s.shortName &&
+                old->kind == s.kind && old->level == s.level &&
+                old->yard == s.yard && old->platformAppearances == s.platformAppearances) continue;
+            auto pos = positions.find(id);
+            if (pos == positions.end()) continue;
+            auto& item = overlay.stations.emplace_back();
+            item.stationId = id;
+            item.name = s.name;
+            item.shortName = s.shortName;
+            item.kind = s.kind;
+            item.level = s.level;
+            item.pos = pos->second.pos;
+            item.isNew = !old;
+            item.isHighRisk = annotate(item, stations, id);
+        }
+        for (const auto& [id, s] : net.sections()) {
+            if (base.railwayNetwork.getSection(id)) continue;
+            auto a = positions.find(s.startStationId), b = positions.find(s.endStationId);
+            if (a == positions.end() || b == positions.end()) continue;
+            auto& item = overlay.sections.emplace_back();
+            item.sectionId = id;
+            item.name = s.name;
+            item.startStationId = s.startStationId;
+            item.endStationId = s.endStationId;
+            item.startPos = a->second.pos;
+            item.endPos = b->second.pos;
+            item.direction = s.direction;
+            if (auto it = tracks.find(id); it != tracks.end()) item.parallelOffset = it->second.parallelOffset;
+            annotate(item, sections, id);
+        }
+        for (const auto& [id, l] : net.lines()) {
+            if (base.railwayNetwork.getLine(id)) continue;
+            AiDraftLineOverlay item;
+            item.lineId = id;
+            item.name = l.name;
+            for (const auto& sid : l.stationIds) {
+                auto it = positions.find(sid);
+                if (it == positions.end()) break;
+                item.polylinePoints.push_back(it->second.pos);
+            }
+            if (item.polylinePoints.size() != l.stationIds.size()) continue;
+            annotate(item, lines, id);
+            overlay.lines.push_back(std::move(item));
+        }
+    }
+    auto addTrain = [&](const Train& t, bool created, bool deleted) {
+        auto& item = overlay.trains.emplace_back();
+        item.trainId = t.id;
+        item.trainNumber = t.trainNumber;
+        item.isNew = created;
+        item.isDeleted = deleted;
+        item.isModified = !created && !deleted;
+        item.isHighRisk = annotate(item, trains, t.id);
+        if (t.syncWithBase && t.baseTrainId && item.proposalId.empty())
+            item.isHighRisk = annotate(item, trains, *t.baseTrainId);
+    };
+    for (const auto& [id, t] : doc.trains) {
+        if (t.isTemplateOnly) continue;
+        auto old = base.trains.find(id);
+        if (old == base.trains.end()) addTrain(t, true, false);
+        else if (trainRunChanged(old->second, t)) addTrain(t, false, false);
+    }
+    for (const auto& [id, t] : base.trains)
+        if (!t.isTemplateOnly && !doc.trains.count(id)) addTrain(t, false, true);
+    overlay.hasAny = !overlay.stations.empty() || !overlay.sections.empty() ||
+                     !overlay.lines.empty() || !overlay.trains.empty();
+    if (revision && revision != UINT64_MAX) cachedGeometry_ = overlay;
+    return overlay;
+}
+
+bool AiBridgeService::markProposalReviewed(const std::string& id, bool reviewed) {
+    for (auto& p : pendingProposals_) {
+        if (p.id != id) continue;
+        if (p.reviewed == reviewed) return false;
+        p.reviewed = reviewed;
+        pendingChanged(true);
+        return true;
+    }
+    return false;
+}
+
+int AiBridgeService::markAllProposalsReviewed(bool reviewed) {
+    int changed = 0;
+    for (auto& p : pendingProposals_) {
+        if (p.reviewed != reviewed) ++changed;
+        p.reviewed = reviewed;
+    }
+    if (changed) pendingChanged(true);
+    return changed;
+}
+
+AiDraftBadgeSummary AiBridgeService::computeDraftBadges() const {
+    using State = AiReviewDotState;
+    using Category = AiProposalCategory;
+    AiDraftBadgeSummary badges;
+    for (const auto& p : pendingProposals_) {
+        ++badges.totalCount;
+        if (!p.reviewed) ++badges.unreadCount;
+        auto include = [&](State& state) {
+            if (!p.reviewed) state = State::UnreadRed;
+            else if (state == State::None) state = State::ReviewedGreen;
+        };
+        include(badges.overall);
+        include(p.category >= Category::TrainsAndTimetables ?
+                badges.schedulingWorkbench : badges.networkWorkbench);
+        switch (p.category) {
+        case Category::NetworkStations:
+        case Category::StationYards: include(badges.stationsEntry); break;
+        case Category::SectionsAndNets: include(badges.sectionsEntry); break;
+        case Category::Lines: include(badges.linesEntry); break;
+        case Category::TypesAndRanges: include(badges.typesEntry); break;
+        case Category::ConflictFixes:
+            include(badges.conflictsEntry);
+            [[fallthrough]];
+        case Category::TrainsAndTimetables:
+            include(badges.trainsEntry);
+            include(badges.timetableEntry);
+            break;
+        }
+    }
+    return badges;
+}
+
+std::optional<AiProposalJumpTarget> AiBridgeService::resolveProposalJumpTarget(
+    const std::string& id, const Doc& base, const LayoutID& layout, uint64_t revision) const {
+    const auto it = std::find_if(pendingProposals_.begin(),pendingProposals_.end(),
+                                 [&](const auto& p) { return p.id == id; });
+    if (it == pendingProposals_.end()) return std::nullopt;
+    const auto snapshot = effectiveDocumentSnapshot(base,layout,revision);
+    const auto& doc = *snapshot;
+    const auto& net = doc.railwayNetwork;
+    const auto& entities = it->createdEntities;
+    auto firstId = [&](const char* key) {
+        const auto& v = field(entities,key);
+        if (v.isArray() && !v.asArray().empty()) return v.asArray().front().asString();
+        return str(entities,key);
+    };
+    AiProposalJumpTarget target;
+    target.category = it->category;
+    target.description = it->title;
+    target.preferSchedulingWorkbench = it->category >= AiProposalCategory::TrainsAndTimetables;
+    if (!target.preferSchedulingWorkbench) {
+        target.stationId = str(entities,"createdStationId",str(entities,"stationId",firstId("stationIds")));
+        target.sectionId = str(entities,"sectionId",firstId("createdSectionIds"));
+        target.lineId = str(entities,"createdLineId",str(entities,"lineId"));
+        const auto map = doc.networkLayouts.find(layout);
+        if (map == doc.networkLayouts.end()) return target;
+        const auto& stations = map->second.stationLayouts;
+        auto midpoint = [&](const StationID& from, const StationID& to) {
+            auto a = stations.find(from), b = stations.find(to);
+            if (a != stations.end() && b != stations.end())
+                target.focusPoint = Point2D{(a->second.pos.x+b->second.pos.x)/2,
+                                            (a->second.pos.y+b->second.pos.y)/2};
+        };
+        if (const auto* s = net.getSection(target.sectionId))
+            midpoint(s->startStationId,s->endStationId);
+        else if (const auto* line = net.getLine(target.lineId); line && !line->stationIds.empty())
+            midpoint(line->stationIds.front(),line->stationIds.back());
+        else if (auto s = stations.find(target.stationId); s != stations.end())
+            target.focusPoint = s->second.pos;
+        return target;
+    }
+    target.trainTypeId = str(entities,"createdTrainTypeId",str(entities,"trainTypeId"));
+    if (auto r = doc.trainNumberRanges.find(str(entities,"createdNumberRangeId"));
+        r != doc.trainNumberRanges.end() && target.trainTypeId.empty())
+        target.trainTypeId = r->second.defaultTrainTypeId.value_or("");
+    target.trainId = it->candidateTrain ? it->candidateTrain->id :
+        str(entities,"trainId",str(entities,"createdTrainId",firstId("createdTrainIds")));
+    if (target.trainId.empty()) target.trainId = firstId("trainIds");
+    // A pending deletion still has a useful location in the live timetable.
+    const auto& source = doc.trains.count(target.trainId) ? doc : base;
+    if (auto t = source.trains.find(target.trainId); t != source.trains.end()) {
+        const auto& train = t->second;
+        target.trainTypeId = train.trainTypeId;
+        const auto route = RouteService::describeRoute(source.railwayNetwork,train.route);
+        target.lineId = str(entities,"lineId");
+        if (target.lineId.empty() && !route.coveredLineIds.empty()) target.lineId = route.coveredLineIds.front();
+        for (const auto& stop : train.schedule.records) {
+            if (!stop.departureTime) continue;
+            target.focusTime = stop.departureTime;
+            break;
+        }
+    }
+    return target;
+}
+
 void AiBridgeService::revalidateProposal(AiChangeProposal& p, const Doc& doc, const Policy& policy) const {
     validateStep(p,doc,{},&policy);
 }
 
-void AiBridgeService::revalidateAllProposals(const Doc& base, const LayoutID& layout, const Policy& policy) {
-    if (pendingProposals_.empty()) return;
-    Doc sim = base;
-    for (size_t i = 0; i < pendingProposals_.size(); ++i) {
+void AiBridgeService::revalidateAllProposals(const Doc& base, const LayoutID& layout, const Policy& policy,
+                                              uint64_t revision) {
+    const size_t first = validationCurrent(base,layout,policy,revision) ? validatedCount_ : 0;
+    if (first == pendingProposals_.size()) return;
+    const auto clean = hasOnlyMetadataProposals() ? cleanBaseline(base,revision) : nullptr;
+    const bool cachedPrefix = first && cachedEffectiveBase_ == &base && cachedEffectiveDoc_ &&
+        cachedEffectiveDocRev_ == revision && cachedEffectivePendingVer_ == pendingVersion_ &&
+        cachedEffectiveLayout_ == layout && cachedEffectiveCount_ == first;
+    Doc sim = cachedPrefix ? *cachedEffectiveDoc_ : buildEffectiveDocument(base,layout,first);
+    for (size_t i = first; i < pendingProposals_.size(); ++i) {
         auto& p = pendingProposals_[i];
-        auto after = validateStep(p,sim,layout,&policy);
-        checkDependency(p,base,layout,i > 0);
-        if (after) sim = std::move(*after);
+        if (clean) validateMetadata(p,sim,layout,*clean,&sim);
+        else if (auto after = validateStep(p,sim,layout,&policy)) sim = std::move(*after);
+        checkDependency(p,base,layout,i > 0,clean.get());
     }
+    rememberValidation(base,layout,policy,revision);
+    if (revision && revision != UINT64_MAX) cacheEffective(base,std::make_shared<Doc>(std::move(sim)),layout,revision);
 }
 
 bool AiBridgeService::updatePendingProposal(const AiChangeProposal& updated, const Doc& doc,
-                                             const Policy& policy, const LayoutID& layout) {
+                                             const Policy& policy, const LayoutID& layout, uint64_t revision) {
     for (auto& p : pendingProposals_) {
         if (p.id != updated.id || p.kind != updated.kind || !updated.candidateTrain || !p.candidateTrain ||
             updated.candidateTrain->id != p.candidateTrain->id) continue;
@@ -985,7 +1702,8 @@ bool AiBridgeService::updatePendingProposal(const AiChangeProposal& updated, con
         p.title = (p.kind == AiProposalKind::CreateTrain ? "新建车次 " : "调整车次 ") + p.candidateTrain->trainNumber;
         if (p.kind == AiProposalKind::CreateTrain) p.createdEntities["trainNumber"] = p.candidateTrain->trainNumber;
         p.lastMergeError.clear();
-        revalidateAllProposals(doc,layout,policy);
+        pendingChanged(false,static_cast<size_t>(&p - pendingProposals_.data()));
+        revalidateAllProposals(doc,layout,policy,revision);
         return true;
     }
     return false;
@@ -1044,19 +1762,23 @@ Macro AiBridgeService::buildMergeAllProposalsCommand(const Doc& doc, const Layou
         if (errorOut) *errorOut = "暂无待审 AI 提案";
         return {};
     }
+    lastValidatedDocRev_ = UINT64_MAX;
     auto all = std::make_unique<MacroCommand>("合并全部 AI 提案 (" + std::to_string(pendingProposals_.size()) + " 项)");
+    // Merge has no trusted revision argument. Always validate the actual live
+    // project again, including edits made since the draft was reviewed.
+    const auto clean = hasOnlyMetadataProposals() ? cleanBaseline(doc,UINT64_MAX) : nullptr;
     Doc sim = doc;
     for (auto& p : pendingProposals_) {
         Macro fresh;
-        auto after = validateStep(p,sim,layout,nullptr,&fresh);
-        if (!after || !fresh) {
+        if (clean) validateMetadata(p,sim,layout,*clean,&sim,&fresh);
+        else if (auto after = validateStep(p,sim,layout,nullptr,&fresh)) sim = std::move(*after);
+        if (!fresh) {
             auto reason = p.title + "：" + (p.validationIssues.empty() ? "提案校验失败" : p.validationIssues.front());
             recordMergeFailure(p.id,reason);
             if (errorOut) *errorOut = reason;
             return {};
         }
         all->addCommand(std::move(fresh));
-        sim = std::move(*after);
     }
     return all;
 }
@@ -1064,7 +1786,9 @@ Macro AiBridgeService::buildMergeAllProposalsCommand(const Doc& doc, const Layou
 bool AiBridgeService::removePendingProposal(const std::string& id) {
     for (auto it=pendingProposals_.begin(); it!=pendingProposals_.end(); ++it) {
         if (it->id != id) continue;
+        const size_t prefix = it - pendingProposals_.begin();
         pendingProposals_.erase(it);
+        pendingChanged(false,prefix);
         return true;
     }
     return false;
@@ -1089,29 +1813,24 @@ O relatedEntity(const Doc& doc, const std::string& id) {
     return entity("unknown",id);
 }
 
-O diagnosticReport(const Doc& doc, const O& args, const AiBridgeService& service) {
+O diagnosticReport(const Doc& doc, const O& args, const AiBridgeService& service, AiQueryCache& cache) {
     Page page(args);
     const auto limit = size_t(page.limit);
     const auto code = str(args,"errorCode");
-    O counts, blockingCounts;
     const bool warnings = field(args,"includeWarnings").asBool(true);
+    const auto report = cache.validation(doc,warnings);
+    const auto& counts = warnings ? report->counts : report->blockingCounts;
+    const auto blockingCount = report->blockingCount;
+    const auto warningCount = warnings ? int64_t(report->issues.size())-blockingCount : 0;
     A issues, recent, pending;
-    int blockingCount = 0, warningCount = 0;
-    for (const auto& issue : Validator::validateAll(doc,warnings)) {
-        const bool blocking = Validator::hasBlockingErrors({issue});
+    for (const auto& issue : report->issues) {
+        if (issues.size() == limit) break;
+        const bool blocking = Validator::isBlockingError(issue);
         if (!blocking && !warnings) continue;
-        increment(counts,issue.errorCode);
-        if (blocking) {
-            ++blockingCount;
-            increment(blockingCounts,issue.errorCode);
-        } else ++warningCount;
         if ((!code.empty() && issue.errorCode != code) || !page.take()) continue;
         A entities;
         for (const auto& id : issue.relatedEntityIds) entities.emplace_back(relatedEntity(doc,id));
-        const char* severity = issue.severity == ValidationSeverity::Basic ? "basic" :
-            issue.severity == ValidationSeverity::Structural ? "structural" :
-            issue.severity == ValidationSeverity::Global ? "global" : "warning";
-        issues.emplace_back(O{{"severity",severity},{"isBlocking",blocking},{"errorCode",issue.errorCode},
+        issues.emplace_back(O{{"severity",severityName(issue.severity)},{"isBlocking",blocking},{"errorCode",issue.errorCode},
                               {"message",issue.message},{"relatedEntities",entities},{"relatedEntityIds",arrayOf(issue.relatedEntityIds)}});
     }
     const auto& records = service.diagnostics();
@@ -1122,7 +1841,8 @@ O diagnosticReport(const Doc& doc, const O& args, const AiBridgeService& service
     }
     for (const auto& p : service.pendingProposals())
         if (p.hasBlockingErrors || !p.lastMergeError.empty()) pending.emplace_back(proposalInfo(p));
-    return page.finish({{"countsByErrorCode",counts},{"blockingCountsByErrorCode",blockingCounts},
+    page.total = code.empty() ? blockingCount+warningCount : number(counts,code);
+    return page.finish({{"countsByErrorCode",counts},{"blockingCountsByErrorCode",report->blockingCounts},
             {"totalReturnedIssues",int64_t(issues.size())},{"blockingErrorCount",blockingCount},{"warningCount",warningCount},{"validationIssues",issues},
             {"recentGuiErrors",recent},{"pendingProposalErrors",pending}},"totalMatchedIssues");
 }
@@ -1168,7 +1888,7 @@ J AiBridgeService::handleJsonRpcRequest(const J& request, const Doc& doc, const 
                 const auto before = pendingProposals_.size();
                 if (clear) clearPendingProposals();
                 else require(removePendingProposal(required(args,"proposalId")),"提案不存在或不可用");
-                revalidateAllProposals(doc,layout,policy);
+                revalidateAllProposals(doc,layout,policy,revision);
                 A remaining;
                 for (const auto& p : pendingProposals_) remaining.emplace_back(proposalInfo(p));
                 response["result"] = resultContent(O{{"removedCount",int64_t(before-pendingProposals_.size())},
@@ -1179,10 +1899,33 @@ J AiBridgeService::handleJsonRpcRequest(const J& request, const Doc& doc, const 
                 require(read && args.at("includePendingDraft").isBool(),"参数类型错误或不支持 includePendingDraft");
             const bool include = !read || field(args,"includePendingDraft").asBool(true);
             if (name == "list_pending_proposals" || name == "get_diagnostics_and_recent_errors")
-                revalidateAllProposals(doc,layout,policy);
-            std::optional<Doc> draft;
-            if (include && !pendingProposals_.empty()) draft = buildEffectiveDocument(doc,layout);
+                revalidateAllProposals(doc,layout,policy,revision);
+            std::shared_ptr<const Doc> draft;
+            if (include && !pendingProposals_.empty()) draft = effectiveDocumentSnapshot(doc,layout,revision);
             const auto& effective = draft ? *draft : doc;
+            std::shared_ptr<AiQueryCache> cache;
+            if (read) {
+                // 0 is also the default for callers without a revision source.
+                const bool reusable = revision && revision != UINT64_MAX;
+                if (!reusable || (queryCache_ && (queryCache_->base != &doc || queryCache_->revision != revision ||
+                    queryCache_->pending != pendingVersion_ || queryCache_->layout != layout ||
+                    queryCache_->draft != bool(draft) || queryCache_->level != policy.conflictLevel ||
+                    queryCache_->headway != policy.safetyHeadwaySeconds))) queryCache_.reset();
+                cache = queryCache_;
+                if (!cache) {
+                    cache = std::make_shared<AiQueryCache>();
+                    cache->base = &doc;
+                    cache->revision = revision;
+                    cache->pending = pendingVersion_;
+                    cache->layout = layout;
+                    cache->draft = bool(draft);
+                    cache->level = policy.conflictLevel;
+                    cache->headway = policy.safetyHeadwaySeconds;
+                    if (provider_.createReader) cache->reader = provider_.createReader();
+                    else cache->reader.decorateTrainJson = provider_.decorateTrainJson;
+                    if (reusable) queryCache_ = cache;
+                }
+            }
             auto stage = [&](AiChangeProposal p) {
                 require(!read && policy.allowWriteProposals,"当前为只读模式，无法提交提案");
                 require(!p.isHighRisk || policy.allowDangerousOperations,"高危操作未获授权，请先在 AI 助手的权限设置中开启");
@@ -1191,11 +1934,38 @@ J AiBridgeService::handleJsonRpcRequest(const J& request, const Doc& doc, const 
                     for (const auto& id : ids->second.asArray())
                         require(!doc.trains.count(id.asString()),"生成的车次 ID 仍在正式工程中，请重新提交");
                 p.id = "ai_prop_" + std::to_string(nextProposalSeq_++);
+                p.category = proposalCategory(p.sourceTool);
+                p.reviewed = false;
                 p.baseDocumentRevision = revision;
-                // The provider has already computed the macro's conflict diff during planning.
-                validateStep(p,effective,layout,p.conflictOptions ? nullptr : &policy);
-                checkDependency(p,doc,layout,!pendingProposals_.empty());
+                const auto count = pendingProposals_.size();
+                const bool reusable = revision && revision != UINT64_MAX;
+                const bool validatedPrefix = !count || (validationCurrent(doc,layout,policy,revision) &&
+                                                         validatedCount_ == count);
+                const auto clean = reusable && validatedPrefix && metadataOnly(p) && hasOnlyMetadataProposals()
+                    ? cleanBaseline(doc,revision) : nullptr;
+                std::optional<Doc> after;
+                bool applied = false;
+                if (clean) applied = validateMetadata(p,effective,layout,*clean);
+                else {
+                    after = validateStep(p,effective,layout,&policy);
+                    applied = after.has_value();
+                }
+                // Extension plans used to reject command failures in a separate
+                // preview. Keep that behavior without replaying the same macro twice.
+                if (p.conflictOptions && !applied)
+                    throw std::invalid_argument(p.validationIssues.empty() ? "提案命令执行失败" : p.validationIssues.front());
+                checkDependency(p,doc,layout,count != 0,clean.get());
+                auto previous = reusable && after && draft && draft == cachedEffectiveDoc_
+                    ? cachedEffectiveDoc_ : nullptr;
                 pendingProposals_.push_back(std::move(p));
+                pendingChanged(false,count);
+                if (reusable && applied) {
+                    if (after) {
+                        cacheEffective(doc,std::make_shared<Doc>(std::move(*after)),layout,revision);
+                        previousEffectiveDoc_ = std::move(previous);
+                    }
+                    if (validatedPrefix) rememberValidation(doc,layout,policy,revision);
+                }
                 return pendingProposals_.back().id;
             };
             J data;
@@ -1205,13 +1975,19 @@ J AiBridgeService::handleJsonRpcRequest(const J& request, const Doc& doc, const 
                 data = proposalInfo(p);
                 for (const auto& [key,value] : p.createdEntities) data[key] = value;
             } else if (name == "get_diagnostics_and_recent_errors") {
-                data = diagnosticReport(effective,args,*this);
-            } else if (builtin) data = queryTool(name,args,effective,policy,pendingProposals_,provider_);
+                data = diagnosticReport(effective,args,*this,*cache);
+            } else if (builtin) data = queryTool(name,args,effective,policy,pendingProposals_,*cache);
             else {
                 auto forwarded = args;
                 forwarded.erase("includePendingDraft");
-                auto extra = provider_.callExtraTool ?
-                    provider_.callExtraTool(name,forwarded,effective,layout,policy,stage) : std::nullopt;
+                std::optional<J> extra;
+                if (read && cache->reader.call) {
+                    extra = cache->reader.call(name,forwarded,effective,policy,
+                        [&](const ConflictCheckOptions& opts,const O& filter) {
+                            return cache->lookup(effective,opts,filter);
+                        });
+                } else if (provider_.callExtraTool)
+                    extra = provider_.callExtraTool(name,forwarded,effective,layout,policy,stage);
                 require(extra.has_value(),"未知工具 " + name);
                 data = std::move(*extra);
                 if (!read && !pendingProposals_.empty() && data.find("proposalId") &&

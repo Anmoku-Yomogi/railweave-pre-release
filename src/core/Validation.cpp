@@ -45,7 +45,320 @@ ValidationResult makeResult(ValidationSeverity severity,
     };
 }
 
+void validateTrainBasic(const TrainID& mapKey, const Train& train, std::vector<ValidationResult>& results) {
+    if (train.id.empty() || train.id != mapKey) {
+        results.push_back(makeResult(ValidationSeverity::Basic, "INVALID_TRAIN_ID",
+                                     "Train ID is empty or mismatched with map key.", {mapKey}));
+    }
+    if (train.trainNumber.empty()) {
+        results.push_back(makeResult(ValidationSeverity::Basic, "EMPTY_TRAIN_NUMBER",
+                                     "Train number cannot be empty.", {train.id}));
+    }
+    for (const auto& rec : train.schedule.records) {
+        if (rec.arrivalTime && !rec.arrivalTime->isValid()) {
+            results.push_back(makeResult(ValidationSeverity::Basic, "NEGATIVE_SERVICE_TIME",
+                                         "Arrival time cannot be negative.",
+                                         {train.id, rec.occurrenceId}));
+        }
+        if (rec.departureTime && !rec.departureTime->isValid()) {
+            results.push_back(makeResult(ValidationSeverity::Basic, "NEGATIVE_SERVICE_TIME",
+                                         "Departure time cannot be negative.",
+                                         {train.id, rec.occurrenceId}));
+        }
+    }
+    if (train.nimbySource.has_value()) {
+        const auto& ns = *train.nimbySource;
+        if (ns.scheduleId.empty()) {
+            results.push_back(makeResult(ValidationSeverity::Basic,
+                                         "EMPTY_NIMBY_SOURCE_SCHEDULE_ID",
+                                         "NIMBY source scheduleId cannot be empty.",
+                                         {train.id}));
+        }
+        if (ns.legIndex < 0) {
+            results.push_back(makeResult(ValidationSeverity::Basic,
+                                         "INVALID_NIMBY_LEG_INDEX",
+                                         "NIMBY source legIndex cannot be negative.",
+                                         {train.id}));
+        }
+        if (ns.operatingEntryIndex < -1 || ns.operatingStackedIndex < -1) {
+            results.push_back(makeResult(
+                ValidationSeverity::Basic, "INVALID_NIMBY_ENTRY_INDEX",
+                "NIMBY source operatingEntryIndex/operatingStackedIndex must be >= -1.",
+                {train.id}));
+        }
+        if (ns.operatingOrderId < 0) {
+            results.push_back(makeResult(ValidationSeverity::Basic,
+                                         "NEGATIVE_NIMBY_ORDER_ID",
+                                         "NIMBY source operatingOrderId cannot be negative.",
+                                         {train.id}));
+        }
+        if (ns.dispatchIndex < -1) {
+            results.push_back(makeResult(ValidationSeverity::Basic,
+                                         "INVALID_NIMBY_DISPATCH_INDEX",
+                                         "NIMBY source dispatchIndex must be >= -1.",
+                                         {train.id}));
+        }
+        if (ns.importedTemplateCycleSec < 0) {
+            results.push_back(makeResult(
+                ValidationSeverity::Basic, "NEGATIVE_NIMBY_DURATION",
+                "NIMBY source importedTemplateCycleSec cannot be negative.", {train.id}));
+        }
+        if (ns.importedFirstDeparture && !ns.importedFirstDeparture->isValid()) {
+            results.push_back(makeResult(
+                ValidationSeverity::Basic, "NEGATIVE_SERVICE_TIME",
+                "NIMBY source importedFirstDeparture cannot be negative.", {train.id}));
+        }
+        for (const auto& b : ns.importedStopBaselines) {
+            if (b.rawStopIndex < -1) {
+                results.push_back(makeResult(
+                    ValidationSeverity::Basic, "INVALID_NIMBY_STOP_INDEX",
+                    "NIMBY stop baseline rawStopIndex must be >= -1.",
+                    {train.id, b.occurrenceId}));
+            }
+            if (b.dwellSec < 0 || b.runFromPrevSec < 0) {
+                results.push_back(makeResult(
+                    ValidationSeverity::Basic, "NEGATIVE_NIMBY_DURATION",
+                    "NIMBY stop baseline dwellSec/runFromPrevSec cannot be negative.",
+                    {train.id, b.occurrenceId}));
+            }
+        }
+    }
+}
+
+void validateTrainStructure(const ProjectDocument& doc, const TrainID& trainId, const Train& train,
+                            std::vector<ValidationResult>& results) {
+    const auto& net = doc.railwayNetwork;
+    if (doc.trainTypes.find(train.trainTypeId) == doc.trainTypes.end()) {
+        results.push_back(makeResult(ValidationSeverity::Structural, "TRAIN_MISSING_TYPE",
+                                     "Train references a non-existent TrainType.",
+                                     {trainId, train.trainTypeId}));
+    }
+
+    const auto& route = train.route;
+    std::unordered_map<OccurrenceID, StationID> occStationMap;
+    std::unordered_map<OccurrenceID, std::size_t> occIndexMap;
+
+    for (std::size_t i = 0; i < route.occurrences.size(); ++i) {
+        const auto& occ = route.occurrences[i];
+        if (occ.occurrenceId.empty()) {
+            results.push_back(makeResult(ValidationSeverity::Structural, "EMPTY_OCCURRENCE_ID",
+                                         "RouteOccurrence ID cannot be empty.", {trainId}));
+        } else if (!occStationMap.emplace(occ.occurrenceId, occ.stationId).second) {
+            results.push_back(makeResult(ValidationSeverity::Structural, "DUPLICATE_OCCURRENCE_ID",
+                                         "Duplicate occurrenceId in TrainRoute.",
+                                         {trainId, occ.occurrenceId}));
+        }
+        occIndexMap[occ.occurrenceId] = i;
+        if (!net.getStation(occ.stationId)) {
+            results.push_back(makeResult(ValidationSeverity::Structural, "ROUTE_MISSING_STATION",
+                                         "TrainRoute references a non-existent station.",
+                                         {trainId, occ.stationId}));
+        }
+    }
+
+    if (route.occurrences.size() < 2) {
+        if (!route.sectionIds.empty() || !route.directions.empty()) {
+            results.push_back(makeResult(ValidationSeverity::Structural,
+                                         "ROUTE_SECTION_COUNT_MISMATCH",
+                                         "TrainRoute with <2 occurrences must have no sections.",
+                                         {trainId}));
+        }
+    } else {
+        const StationID& originStId = route.occurrences.front().stationId;
+        if (const Station* originSt = net.getStation(originStId);
+            originSt && originSt->isSignalBox()) {
+            results.push_back(makeResult(
+                ValidationSeverity::Structural, "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+                "SignalBox cannot be the origin station of a TrainRoute.",
+                {trainId, originStId}));
+        }
+        const StationID& destStId = route.occurrences.back().stationId;
+        if (destStId != originStId) {
+            if (const Station* destSt = net.getStation(destStId);
+                destSt && destSt->isSignalBox()) {
+                results.push_back(makeResult(
+                    ValidationSeverity::Structural, "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
+                    "SignalBox cannot be the destination station of a TrainRoute.",
+                    {trainId, destStId}));
+            }
+        }
+
+        const std::size_t expectedEdges = route.occurrences.size() - 1;
+        if (route.sectionIds.size() != expectedEdges || route.directions.size() != expectedEdges) {
+            results.push_back(makeResult(
+                ValidationSeverity::Structural, "ROUTE_SECTION_COUNT_MISMATCH",
+                "TrainRoute sectionIds and directions must equal occurrences.size() - 1.",
+                {trainId}));
+        } else {
+            std::vector<bool> hopValid(expectedEdges, false);
+            for (std::size_t i = 0; i < expectedEdges; ++i) {
+                const Section* sec = net.getSection(route.sectionIds[i]);
+                if (!sec) {
+                    results.push_back(makeResult(ValidationSeverity::Structural,
+                                                 "ROUTE_MISSING_SECTION",
+                                                 "TrainRoute references a non-existent section.",
+                                                 {trainId, route.sectionIds[i]}));
+                    continue;
+                }
+                const StationID& fromSt = route.occurrences[i].stationId;
+                const StationID& toSt = route.occurrences[i + 1].stationId;
+                const TraversalDirection dir = route.directions[i];
+                const bool endpointsOk =
+                    (dir == TraversalDirection::StartToEnd &&
+                     sec->startStationId == fromSt && sec->endStationId == toSt) ||
+                    (dir == TraversalDirection::EndToStart &&
+                     sec->endStationId == fromSt && sec->startStationId == toSt);
+                if (!endpointsOk || !directionMatchesSection(*sec, dir)) {
+                    results.push_back(makeResult(
+                        ValidationSeverity::Structural, "ROUTE_INVALID_SECTION_TRAVERSAL",
+                        "TrainRoute section endpoints or direction violate Section definition.",
+                        {trainId, sec->id, fromSt, toSt}));
+                } else {
+                    hopValid[i] = true;
+                }
+            }
+            for (std::size_t i = 0; i + 1 < expectedEdges; ++i) {
+                if (!hopValid[i] || !hopValid[i + 1]) {
+                    continue;
+                }
+                const StationID& midStId = route.occurrences[i + 1].stationId;
+                if (!net.getStation(midStId)) {
+                    continue;
+                }
+                const SectionID& inSecId = route.sectionIds[i];
+                const SectionID& outSecId = route.sectionIds[i + 1];
+                const NodeTransitionPurpose purpose =
+                    deduceRouteNodeTransitionPurpose(net, route, i + 1);
+                if (!net.isNodeTransitionAllowed(midStId, inSecId, outSecId, purpose)) {
+                    results.push_back(makeResult(
+                        ValidationSeverity::Structural, "NODE_TRANSITION_FORBIDDEN",
+                        "TrainRoute transition through node is forbidden by signal box / station / depot interlocking rules.",
+                        {trainId, midStId, inSecId, outSecId}));
+                }
+            }
+        }
+    }
+
+    // ScheduleRecord 检查
+    std::unordered_set<OccurrenceID> seenScheduleOcc;
+    const std::size_t nRecs = train.schedule.records.size();
+    for (std::size_t idx = 0; idx < nRecs; ++idx) {
+        const auto& rec = train.schedule.records[idx];
+        if (rec.trackId && !rec.trackId->empty()) {
+            auto* station = net.getStation(rec.stationId);
+            if (!station || !station->yard.findTrack(*rec.trackId))
+                results.push_back(makeResult(ValidationSeverity::Structural, "SCHEDULE_UNKNOWN_TRACK",
+                    "Schedule references an unknown station track.", {trainId, rec.occurrenceId, *rec.trackId}));
+        }
+        auto occIt = occStationMap.find(rec.occurrenceId);
+        if (occIt == occStationMap.end()) {
+            results.push_back(makeResult(ValidationSeverity::Structural,
+                                         "SCHEDULE_UNKNOWN_OCCURRENCE",
+                                         "ScheduleRecord occurrenceId not found in TrainRoute.",
+                                         {trainId, rec.occurrenceId}));
+            continue;
+        }
+        if (occIt->second != rec.stationId) {
+            results.push_back(makeResult(ValidationSeverity::Structural,
+                                         "SCHEDULE_STATION_MISMATCH",
+                                         "ScheduleRecord stationId disagrees with TrainRoute occurrence.",
+                                         {trainId, rec.occurrenceId, rec.stationId}));
+        }
+        if (!seenScheduleOcc.insert(rec.occurrenceId).second) {
+            results.push_back(makeResult(ValidationSeverity::Structural,
+                                         "DUPLICATE_SCHEDULE_OCCURRENCE",
+                                         "Duplicate ScheduleRecord for the same occurrenceId.",
+                                         {trainId, rec.occurrenceId}));
+        }
+
+        if (const Station* st = net.getStation(rec.stationId);
+            st && st->isSignalBox() && rec.stopType == StopType::Stop) {
+            results.push_back(makeResult(
+                ValidationSeverity::Structural, "SIGNAL_BOX_STOP_FORBIDDEN",
+                "SignalBox node cannot be scheduled with StopType::Stop.",
+                {trainId, rec.occurrenceId, st->id}));
+        }
+
+        switch (rec.stopType) {
+            case StopType::None:
+                if (rec.arrivalTime.has_value() || rec.departureTime.has_value()) {
+                    results.push_back(makeResult(
+                        ValidationSeverity::Structural, "STOP_TYPE_NONE_HAS_TIME",
+                        "ScheduleRecord with StopType::None must not carry times.",
+                        {trainId, rec.occurrenceId}));
+                }
+                break;
+            case StopType::Pass:
+                if (rec.arrivalTime.has_value()) {
+                    results.push_back(makeResult(
+                        ValidationSeverity::Structural, "PASS_HAS_ARRIVAL_TIME",
+                        "ScheduleRecord with StopType::Pass must keep arrivalTime empty and use departureTime.",
+                        {trainId, rec.occurrenceId}));
+                }
+                break;
+            case StopType::Stop:
+                if (rec.arrivalTime && rec.departureTime &&
+                    *rec.departureTime < *rec.arrivalTime) {
+                    results.push_back(makeResult(
+                        ValidationSeverity::Structural, "ARRIVAL_AFTER_DEPARTURE",
+                        "ScheduleRecord departureTime cannot be earlier than arrivalTime.",
+                        {trainId, rec.occurrenceId}));
+                }
+                break;
+        }
+    }
+}
+
+void validateTrainWarnings(const TrainID& trainId, const Train& train, std::vector<ValidationResult>& results) {
+    if (train.route.occurrences.size() == 1) {
+        results.push_back(makeResult(
+            ValidationSeverity::BusinessWarning, "INCOMPLETE_ROUTE",
+            "Train route has only 1 station and cannot form a section traversal.",
+            {trainId}));
+    }
+
+    std::unordered_map<OccurrenceID, const ScheduleRecord*> recByOcc;
+    for (const auto& rec : train.schedule.records) {
+        recByOcc[rec.occurrenceId] = &rec;
+    }
+
+    std::optional<ServiceTime> prevTime;
+    for (const auto& occ : train.route.occurrences) {
+        auto it = recByOcc.find(occ.occurrenceId);
+        if (it == recByOcc.end()) {
+            continue;
+        }
+        const ScheduleRecord* rec = it->second;
+        if (rec->arrivalTime) {
+            if (prevTime && *rec->arrivalTime < *prevTime) {
+                results.push_back(makeResult(
+                    ValidationSeverity::BusinessWarning, "SCHEDULE_TIME_INVERSION",
+                    "Train arrival time is earlier than previous station time.",
+                    {trainId, occ.occurrenceId}));
+            }
+            prevTime = rec->arrivalTime;
+        }
+        if (rec->departureTime) {
+            if (prevTime && *rec->departureTime < *prevTime) {
+                results.push_back(makeResult(
+                    ValidationSeverity::BusinessWarning, "SCHEDULE_TIME_INVERSION",
+                    "Train departure time is earlier than previous recorded time.",
+                    {trainId, occ.occurrenceId}));
+            }
+            prevTime = rec->departureTime;
+        }
+    }
+}
+
 }  // namespace
+
+std::vector<ValidationResult> ProjectValidator::validateTrain(const ProjectDocument& doc, const Train& train) {
+    std::vector<ValidationResult> results;
+    validateTrainBasic(train.id, train, results);
+    validateTrainStructure(doc, train.id, train, results);
+    validateTrainWarnings(train.id, train, results);
+    return results;
+}
 
 std::vector<ValidationResult> ProjectValidator::validateBasic(const ProjectDocument& doc) {
     std::vector<ValidationResult> results;
@@ -146,85 +459,7 @@ std::vector<ValidationResult> ProjectValidator::validateBasic(const ProjectDocum
         }
     }
 
-    for (const auto& [mapKey, train] : doc.trains) {
-        if (train.id.empty() || train.id != mapKey) {
-            results.push_back(makeResult(ValidationSeverity::Basic, "INVALID_TRAIN_ID",
-                                         "Train ID is empty or mismatched with map key.", {mapKey}));
-        }
-        if (train.trainNumber.empty()) {
-            results.push_back(makeResult(ValidationSeverity::Basic, "EMPTY_TRAIN_NUMBER",
-                                         "Train number cannot be empty.", {train.id}));
-        }
-        for (const auto& rec : train.schedule.records) {
-            if (rec.arrivalTime && !rec.arrivalTime->isValid()) {
-                results.push_back(makeResult(ValidationSeverity::Basic, "NEGATIVE_SERVICE_TIME",
-                                             "Arrival time cannot be negative.",
-                                             {train.id, rec.occurrenceId}));
-            }
-            if (rec.departureTime && !rec.departureTime->isValid()) {
-                results.push_back(makeResult(ValidationSeverity::Basic, "NEGATIVE_SERVICE_TIME",
-                                             "Departure time cannot be negative.",
-                                             {train.id, rec.occurrenceId}));
-            }
-        }
-        if (train.nimbySource.has_value()) {
-            const auto& ns = *train.nimbySource;
-            if (ns.scheduleId.empty()) {
-                results.push_back(makeResult(ValidationSeverity::Basic,
-                                             "EMPTY_NIMBY_SOURCE_SCHEDULE_ID",
-                                             "NIMBY source scheduleId cannot be empty.",
-                                             {train.id}));
-            }
-            if (ns.legIndex < 0) {
-                results.push_back(makeResult(ValidationSeverity::Basic,
-                                             "INVALID_NIMBY_LEG_INDEX",
-                                             "NIMBY source legIndex cannot be negative.",
-                                             {train.id}));
-            }
-            if (ns.operatingEntryIndex < -1 || ns.operatingStackedIndex < -1) {
-                results.push_back(makeResult(
-                    ValidationSeverity::Basic, "INVALID_NIMBY_ENTRY_INDEX",
-                    "NIMBY source operatingEntryIndex/operatingStackedIndex must be >= -1.",
-                    {train.id}));
-            }
-            if (ns.operatingOrderId < 0) {
-                results.push_back(makeResult(ValidationSeverity::Basic,
-                                             "NEGATIVE_NIMBY_ORDER_ID",
-                                             "NIMBY source operatingOrderId cannot be negative.",
-                                             {train.id}));
-            }
-            if (ns.dispatchIndex < -1) {
-                results.push_back(makeResult(ValidationSeverity::Basic,
-                                             "INVALID_NIMBY_DISPATCH_INDEX",
-                                             "NIMBY source dispatchIndex must be >= -1.",
-                                             {train.id}));
-            }
-            if (ns.importedTemplateCycleSec < 0) {
-                results.push_back(makeResult(
-                    ValidationSeverity::Basic, "NEGATIVE_NIMBY_DURATION",
-                    "NIMBY source importedTemplateCycleSec cannot be negative.", {train.id}));
-            }
-            if (ns.importedFirstDeparture && !ns.importedFirstDeparture->isValid()) {
-                results.push_back(makeResult(
-                    ValidationSeverity::Basic, "NEGATIVE_SERVICE_TIME",
-                    "NIMBY source importedFirstDeparture cannot be negative.", {train.id}));
-            }
-            for (const auto& b : ns.importedStopBaselines) {
-                if (b.rawStopIndex < -1) {
-                    results.push_back(makeResult(
-                        ValidationSeverity::Basic, "INVALID_NIMBY_STOP_INDEX",
-                        "NIMBY stop baseline rawStopIndex must be >= -1.",
-                        {train.id, b.occurrenceId}));
-                }
-                if (b.dwellSec < 0 || b.runFromPrevSec < 0) {
-                    results.push_back(makeResult(
-                        ValidationSeverity::Basic, "NEGATIVE_NIMBY_DURATION",
-                        "NIMBY stop baseline dwellSec/runFromPrevSec cannot be negative.",
-                        {train.id, b.occurrenceId}));
-                }
-            }
-        }
-    }
+    for (const auto& [mapKey, train] : doc.trains) validateTrainBasic(mapKey, train, results);
 
     for (const auto& [mapKey, layout] : doc.networkLayouts) {
         if (layout.id.empty() || layout.id != mapKey) {
@@ -482,187 +717,7 @@ std::vector<ValidationResult> ProjectValidator::validateStructural(const Project
     }
 
     // 3. Train、TrainRoute 与 Schedule 语义一致性
-    for (const auto& [trainId, train] : doc.trains) {
-        if (doc.trainTypes.find(train.trainTypeId) == doc.trainTypes.end()) {
-            results.push_back(makeResult(ValidationSeverity::Structural, "TRAIN_MISSING_TYPE",
-                                         "Train references a non-existent TrainType.",
-                                         {trainId, train.trainTypeId}));
-        }
-
-        const auto& route = train.route;
-        std::unordered_map<OccurrenceID, StationID> occStationMap;
-        std::unordered_map<OccurrenceID, std::size_t> occIndexMap;
-
-        for (std::size_t i = 0; i < route.occurrences.size(); ++i) {
-            const auto& occ = route.occurrences[i];
-            if (occ.occurrenceId.empty()) {
-                results.push_back(makeResult(ValidationSeverity::Structural, "EMPTY_OCCURRENCE_ID",
-                                             "RouteOccurrence ID cannot be empty.", {trainId}));
-            } else if (!occStationMap.emplace(occ.occurrenceId, occ.stationId).second) {
-                results.push_back(makeResult(ValidationSeverity::Structural, "DUPLICATE_OCCURRENCE_ID",
-                                             "Duplicate occurrenceId in TrainRoute.",
-                                             {trainId, occ.occurrenceId}));
-            }
-            occIndexMap[occ.occurrenceId] = i;
-            if (!net.getStation(occ.stationId)) {
-                results.push_back(makeResult(ValidationSeverity::Structural, "ROUTE_MISSING_STATION",
-                                             "TrainRoute references a non-existent station.",
-                                             {trainId, occ.stationId}));
-            }
-        }
-
-        if (route.occurrences.size() < 2) {
-            if (!route.sectionIds.empty() || !route.directions.empty()) {
-                results.push_back(makeResult(ValidationSeverity::Structural,
-                                             "ROUTE_SECTION_COUNT_MISMATCH",
-                                             "TrainRoute with <2 occurrences must have no sections.",
-                                             {trainId}));
-            }
-        } else {
-            const StationID& originStId = route.occurrences.front().stationId;
-            if (const Station* originSt = net.getStation(originStId);
-                originSt && originSt->isSignalBox()) {
-                results.push_back(makeResult(
-                    ValidationSeverity::Structural, "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
-                    "SignalBox cannot be the origin station of a TrainRoute.",
-                    {trainId, originStId}));
-            }
-            const StationID& destStId = route.occurrences.back().stationId;
-            if (destStId != originStId) {
-                if (const Station* destSt = net.getStation(destStId);
-                    destSt && destSt->isSignalBox()) {
-                    results.push_back(makeResult(
-                        ValidationSeverity::Structural, "SIGNAL_BOX_ENDPOINT_FORBIDDEN",
-                        "SignalBox cannot be the destination station of a TrainRoute.",
-                        {trainId, destStId}));
-                }
-            }
-
-            const std::size_t expectedEdges = route.occurrences.size() - 1;
-            if (route.sectionIds.size() != expectedEdges || route.directions.size() != expectedEdges) {
-                results.push_back(makeResult(
-                    ValidationSeverity::Structural, "ROUTE_SECTION_COUNT_MISMATCH",
-                    "TrainRoute sectionIds and directions must equal occurrences.size() - 1.",
-                    {trainId}));
-            } else {
-                std::vector<bool> hopValid(expectedEdges, false);
-                for (std::size_t i = 0; i < expectedEdges; ++i) {
-                    const Section* sec = net.getSection(route.sectionIds[i]);
-                    if (!sec) {
-                        results.push_back(makeResult(ValidationSeverity::Structural,
-                                                     "ROUTE_MISSING_SECTION",
-                                                     "TrainRoute references a non-existent section.",
-                                                     {trainId, route.sectionIds[i]}));
-                        continue;
-                    }
-                    const StationID& fromSt = route.occurrences[i].stationId;
-                    const StationID& toSt = route.occurrences[i + 1].stationId;
-                    const TraversalDirection dir = route.directions[i];
-                    const bool endpointsOk =
-                        (dir == TraversalDirection::StartToEnd &&
-                         sec->startStationId == fromSt && sec->endStationId == toSt) ||
-                        (dir == TraversalDirection::EndToStart &&
-                         sec->endStationId == fromSt && sec->startStationId == toSt);
-                    if (!endpointsOk || !directionMatchesSection(*sec, dir)) {
-                        results.push_back(makeResult(
-                            ValidationSeverity::Structural, "ROUTE_INVALID_SECTION_TRAVERSAL",
-                            "TrainRoute section endpoints or direction violate Section definition.",
-                            {trainId, sec->id, fromSt, toSt}));
-                    } else {
-                        hopValid[i] = true;
-                    }
-                }
-                for (std::size_t i = 0; i + 1 < expectedEdges; ++i) {
-                    if (!hopValid[i] || !hopValid[i + 1]) {
-                        continue;
-                    }
-                    const StationID& midStId = route.occurrences[i + 1].stationId;
-                    if (!net.getStation(midStId)) {
-                        continue;
-                    }
-                    const SectionID& inSecId = route.sectionIds[i];
-                    const SectionID& outSecId = route.sectionIds[i + 1];
-                    const NodeTransitionPurpose purpose =
-                        deduceRouteNodeTransitionPurpose(net, route, i + 1);
-                    if (!net.isNodeTransitionAllowed(midStId, inSecId, outSecId, purpose)) {
-                        results.push_back(makeResult(
-                            ValidationSeverity::Structural, "NODE_TRANSITION_FORBIDDEN",
-                            "TrainRoute transition through node is forbidden by signal box / station / depot interlocking rules.",
-                            {trainId, midStId, inSecId, outSecId}));
-                    }
-                }
-            }
-        }
-
-        // ScheduleRecord 检查
-        std::unordered_set<OccurrenceID> seenScheduleOcc;
-        const std::size_t nRecs = train.schedule.records.size();
-        for (std::size_t idx = 0; idx < nRecs; ++idx) {
-            const auto& rec = train.schedule.records[idx];
-            if (rec.trackId && !rec.trackId->empty()) {
-                auto* station = net.getStation(rec.stationId);
-                if (!station || !station->yard.findTrack(*rec.trackId))
-                    results.push_back(makeResult(ValidationSeverity::Structural, "SCHEDULE_UNKNOWN_TRACK",
-                        "Schedule references an unknown station track.", {trainId, rec.occurrenceId, *rec.trackId}));
-            }
-            auto occIt = occStationMap.find(rec.occurrenceId);
-            if (occIt == occStationMap.end()) {
-                results.push_back(makeResult(ValidationSeverity::Structural,
-                                             "SCHEDULE_UNKNOWN_OCCURRENCE",
-                                             "ScheduleRecord occurrenceId not found in TrainRoute.",
-                                             {trainId, rec.occurrenceId}));
-                continue;
-            }
-            if (occIt->second != rec.stationId) {
-                results.push_back(makeResult(ValidationSeverity::Structural,
-                                             "SCHEDULE_STATION_MISMATCH",
-                                             "ScheduleRecord stationId disagrees with TrainRoute occurrence.",
-                                             {trainId, rec.occurrenceId, rec.stationId}));
-            }
-            if (!seenScheduleOcc.insert(rec.occurrenceId).second) {
-                results.push_back(makeResult(ValidationSeverity::Structural,
-                                             "DUPLICATE_SCHEDULE_OCCURRENCE",
-                                             "Duplicate ScheduleRecord for the same occurrenceId.",
-                                             {trainId, rec.occurrenceId}));
-            }
-
-            if (const Station* st = net.getStation(rec.stationId);
-                st && st->isSignalBox() && rec.stopType == StopType::Stop) {
-                results.push_back(makeResult(
-                    ValidationSeverity::Structural, "SIGNAL_BOX_STOP_FORBIDDEN",
-                    "SignalBox node cannot be scheduled with StopType::Stop.",
-                    {trainId, rec.occurrenceId, st->id}));
-            }
-
-            switch (rec.stopType) {
-                case StopType::None:
-                    if (rec.arrivalTime.has_value() || rec.departureTime.has_value()) {
-                        results.push_back(makeResult(
-                            ValidationSeverity::Structural, "STOP_TYPE_NONE_HAS_TIME",
-                            "ScheduleRecord with StopType::None must not carry times.",
-                            {trainId, rec.occurrenceId}));
-                    }
-                    break;
-                case StopType::Pass:
-                    if (rec.arrivalTime.has_value()) {
-                        results.push_back(makeResult(
-                            ValidationSeverity::Structural, "PASS_HAS_ARRIVAL_TIME",
-                            "ScheduleRecord with StopType::Pass must keep arrivalTime empty and use departureTime.",
-                            {trainId, rec.occurrenceId}));
-                    }
-                    break;
-                case StopType::Stop:
-                    if (rec.arrivalTime && rec.departureTime &&
-                        *rec.departureTime < *rec.arrivalTime) {
-                        results.push_back(makeResult(
-                            ValidationSeverity::Structural, "ARRIVAL_AFTER_DEPARTURE",
-                            "ScheduleRecord departureTime cannot be earlier than arrivalTime.",
-                            {trainId, rec.occurrenceId}));
-                    }
-                    break;
-            }
-        }
-    }
+    for (const auto& [trainId, train] : doc.trains) validateTrainStructure(doc, trainId, train, results);
 
     return results;
 }
@@ -764,44 +819,7 @@ std::vector<ValidationResult> ProjectValidator::validateBusinessWarnings(
         if (!train.isTemplateOnly && !train.trainNumber.empty()) {
             trainsByNumber[train.trainNumber].push_back(trainId);
         }
-        if (train.route.occurrences.size() == 1) {
-            results.push_back(makeResult(
-                ValidationSeverity::BusinessWarning, "INCOMPLETE_ROUTE",
-                "Train route has only 1 station and cannot form a section traversal.",
-                {trainId}));
-        }
-
-        std::unordered_map<OccurrenceID, const ScheduleRecord*> recByOcc;
-        for (const auto& rec : train.schedule.records) {
-            recByOcc[rec.occurrenceId] = &rec;
-        }
-
-        std::optional<ServiceTime> prevTime;
-        for (const auto& occ : train.route.occurrences) {
-            auto it = recByOcc.find(occ.occurrenceId);
-            if (it == recByOcc.end()) {
-                continue;
-            }
-            const ScheduleRecord* rec = it->second;
-            if (rec->arrivalTime) {
-                if (prevTime && *rec->arrivalTime < *prevTime) {
-                    results.push_back(makeResult(
-                        ValidationSeverity::BusinessWarning, "SCHEDULE_TIME_INVERSION",
-                        "Train arrival time is earlier than previous station time.",
-                        {trainId, occ.occurrenceId}));
-                }
-                prevTime = rec->arrivalTime;
-            }
-            if (rec->departureTime) {
-                if (prevTime && *rec->departureTime < *prevTime) {
-                    results.push_back(makeResult(
-                        ValidationSeverity::BusinessWarning, "SCHEDULE_TIME_INVERSION",
-                        "Train departure time is earlier than previous recorded time.",
-                        {trainId, occ.occurrenceId}));
-                }
-                prevTime = rec->departureTime;
-            }
-        }
+        validateTrainWarnings(trainId, train, results);
     }
 
     // 2. 同一 Section 上相邻列车区间占用时间重叠检查（单线相向/同向重叠或 minHeadway 不足）
@@ -938,19 +956,14 @@ std::vector<ValidationResult> ProjectValidator::validateAll(const ProjectDocumen
     return all;
 }
 
+bool ProjectValidator::isBlockingError(const ValidationResult& r) {
+    return r.severity == ValidationSeverity::Basic || r.severity == ValidationSeverity::Structural ||
+           (r.severity == ValidationSeverity::Global && r.errorCode != "ISOLATED_STATION" &&
+            r.errorCode != "NODE_STALE_TRANSITION");
+}
+
 bool ProjectValidator::hasBlockingErrors(const std::vector<ValidationResult>& results) {
-    for (const auto& r : results) {
-        if (r.severity == ValidationSeverity::Basic ||
-            r.severity == ValidationSeverity::Structural) {
-            return true;
-        }
-        if (r.severity == ValidationSeverity::Global &&
-            r.errorCode != "ISOLATED_STATION" &&
-            r.errorCode != "NODE_STALE_TRANSITION") {
-            return true;
-        }
-    }
-    return false;
+    return std::any_of(results.begin(), results.end(), isBlockingError);
 }
 
 }  // namespace topodia::validation

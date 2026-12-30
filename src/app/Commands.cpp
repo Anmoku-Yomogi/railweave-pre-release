@@ -1,4 +1,5 @@
 #include "app/Commands.h"
+#include "app/ImportCommitProbe.h"
 #include "app/LayoutFormatter.h"
 #include "app/TrainCommands.h"
 
@@ -625,11 +626,21 @@ void MacroCommand::addCommand(std::unique_ptr<EditorCommand> cmd) {
 }
 
 OperationResult<void> MacroCommand::execute(ProjectDocument& doc) {
+    ImportCommitProbe phase;
     events_.clear();
     undoEvents_.clear();
     std::size_t executedCount = 0;
 
     for (std::size_t i = 0; i < children_.size(); ++i) {
+        if (phase.enabled()) {
+            const auto* child = children_[i].get();
+            if (dynamic_cast<const CreateTrainCommand*>(child) ||
+                dynamic_cast<const ImportTrainsCommand*>(child)) phase.next("macro.trains");
+            else if (dynamic_cast<const CreateStationCommand*>(child)) phase.next("macro.stations");
+            else if (dynamic_cast<const CreateSectionCommand*>(child)) phase.next("macro.sections");
+            else if (dynamic_cast<const AutoLayoutStationLabelsCommand*>(child)) phase.next("macro.labels");
+            else phase.next("macro.other");
+        }
         auto res = children_[i]->execute(doc);
         if (!res.success) {
             // 失败时逆序回滚已经成功的子命令
@@ -644,6 +655,7 @@ OperationResult<void> MacroCommand::execute(ProjectDocument& doc) {
         events_.insert(events_.end(), evs.begin(), evs.end());
     }
 
+    phase.next("macro.undo_events");
     for (std::size_t i = children_.size(); i > 0; --i) {
         const auto& uevs = children_[i - 1]->undoEvents();
         undoEvents_.insert(undoEvents_.end(), uevs.begin(), uevs.end());

@@ -52,18 +52,18 @@ namespace topodia::gui {
 // TrainsPage
 // ============================================================================
 
-TrainsPage::TrainsPage(QtSessionBridge* bridge, QWidget* parent)
-    : QWidget(parent), bridge_(bridge) {
+TrainsPage::TrainsPage(QtSessionBridge* bridge, QWidget* parent, PanelMode mode)
+    : QWidget(parent), refreshState_(this, mode, [this] { refresh(); }), bridge_(bridge) {
     buildUi();
 
     if (bridge_) {
         connect(bridge_, &QtSessionBridge::dataChanged,
                 this, &TrainsPage::onDataChanged);
         connect(bridge_, &QtSessionBridge::documentReset,
-                this, &TrainsPage::refresh);
+                this, [this] { pendingSelection_.clear(); refreshState_.request(); });
     }
 
-    refresh();
+    refreshState_.request();
 }
 
 void TrainsPage::buildUi() {
@@ -332,7 +332,7 @@ void TrainsPage::onDataChanged(const std::vector<core::DataChangedEvent>& events
             ev.entity == core::DataChangedEvent::EntityType::TrainType ||
             ev.entity == core::DataChangedEvent::EntityType::Station ||
             ev.entity == core::DataChangedEvent::EntityType::Section) {
-            refresh();
+            refreshState_.request();
             return;
         }
     }
@@ -800,6 +800,7 @@ void TrainsPage::populateTree(const core::ProjectDocument& doc) {
 }
 
 void TrainsPage::refresh() {
+    refreshState_.markClean();
     if (!bridge_ || !tree_) {
         return;
     }
@@ -827,9 +828,16 @@ void TrainsPage::refresh() {
     }
 
     updateButtonStates();
+    if (!pendingSelection_.empty()) selectTrain(std::exchange(pendingSelection_, {}));
+}
+
+void TrainsPage::syncTrainSelection(const core::TrainID& trainId) {
+    if (refreshState_.pending()) pendingSelection_ = trainId;
+    else selectTrain(trainId);
 }
 
 void TrainsPage::selectTrain(const core::TrainID& trainId) {
+    refreshState_.ensure();
     if (!tree_) {
         return;
     }
@@ -858,6 +866,7 @@ void TrainsPage::selectTrain(const core::TrainID& trainId) {
 }
 
 core::TrainID TrainsPage::selectedTrainId() const {
+    refreshState_.ensure();
     const auto ids = selectedTrainIds();
     if (ids.empty()) {
         return {};

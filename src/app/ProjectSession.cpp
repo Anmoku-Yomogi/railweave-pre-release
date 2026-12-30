@@ -1,4 +1,5 @@
 #include "app/ProjectSession.h"
+#include "app/ImportCommitProbe.h"
 #include "app/TrainCommands.h"
 #include "core/Validation.h"
 
@@ -155,12 +156,15 @@ OperationResult<void> ProjectSession::execute(std::unique_ptr<EditorCommand> cmd
     if (!cmd) {
         return OperationResult<void>::fail("NULL_COMMAND", "Command cannot be null.");
     }
+    ImportCommitProbe phase("session.execute");
     auto res = cmd->execute(doc_);
     if (!res.success) {
         return res;
     }
 
+    phase.next("session.copy_events");
     const auto emittedEvents = cmd->events();
+    phase.next("session.history");
 
     // 若之前在撤销位置上执行新命令，丢弃 redo 分支；如果已保存点在 redo 分支，则文档必然永久脏
     if (cursor_ < stack_.size()) {
@@ -178,8 +182,11 @@ OperationResult<void> ProjectSession::execute(std::unique_ptr<EditorCommand> cmd
     }
 
     ensureValidActiveLayout();
+    phase.next("session.notify_events");
     notifyEvents(emittedEvents);
+    phase.next("session.notify_state");
     notifyStateChanged();
+    phase.next(nullptr);
     return OperationResult<void>::ok();
 }
 
@@ -188,12 +195,14 @@ OperationResult<void> ProjectSession::undo() {
         return OperationResult<void>::fail("CANNOT_UNDO", "Nothing to undo.");
     }
     auto& cmd = stack_[cursor_ - 1];
+    ImportCommitProbe phase("session.undo");
     auto res = cmd->undo(doc_);
     if (!res.success) {
         return res;
     }
     --cursor_;
     ensureValidActiveLayout();
+    phase.next("session.undo_notify");
     notifyEvents(cmd->undoEvents());
     notifyStateChanged();
     return OperationResult<void>::ok();
@@ -204,12 +213,14 @@ OperationResult<void> ProjectSession::redo() {
         return OperationResult<void>::fail("CANNOT_REDO", "Nothing to redo.");
     }
     auto& cmd = stack_[cursor_];
+    ImportCommitProbe phase("session.redo");
     auto res = cmd->execute(doc_);
     if (!res.success) {
         return res;
     }
     ++cursor_;
     ensureValidActiveLayout();
+    phase.next("session.redo_notify");
     notifyEvents(cmd->events());
     notifyStateChanged();
     return OperationResult<void>::ok();

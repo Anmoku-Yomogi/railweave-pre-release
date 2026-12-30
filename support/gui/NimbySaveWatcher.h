@@ -1,15 +1,12 @@
 #pragma once
 
-#include "import/NimbySaveStationImporter.h"
+#include "gui/NimbyImportTask.h"
 
 #include <QFileSystemWatcher>
 #include <QObject>
 #include <QString>
 #include <QTimer>
-#include <atomic>
-#include <cstdint>
 #include <memory>
-#include <thread>
 
 namespace topodia::gui {
 
@@ -50,10 +47,6 @@ private slots:
     void onDebounceTimeout();
 
 private:
-    QString resolveTargetFilePathCaseInsensitive() const;
-    void startBackgroundParse(const QString& resolvedPath, const QString& fingerprint);
-    void joinFinishedWorkerIfPossible();
-
     QFileSystemWatcher fsWatcher_;
     QTimer debounceTimer_;
     int debounceMs_ = 1500;
@@ -65,11 +58,8 @@ private:
     QString lastKnownFingerprint_;
     QString lastDispatchedFingerprint_;
 
-    std::uint64_t generation_ = 0;
-    std::shared_ptr<std::atomic<bool>> cancelToken_;
-    std::atomic<bool> workerRunning_{false};
+    NimbyTaskRunner runner_;
     bool recheckPending_ = false;
-    std::thread workerThread_;
 };
 
 }  // namespace topodia::gui

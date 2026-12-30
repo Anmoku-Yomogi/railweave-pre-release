@@ -379,18 +379,18 @@ void JapaneseStationTimetableWidget::mouseDoubleClickEvent(QMouseEvent* event) {
 // StationTimetablePage
 // ============================================================================
 
-StationTimetablePage::StationTimetablePage(QtSessionBridge* bridge, QWidget* parent)
-    : QWidget(parent), bridge_(bridge) {
+StationTimetablePage::StationTimetablePage(QtSessionBridge* bridge, QWidget* parent, PanelMode mode)
+    : QWidget(parent), refreshState_(this, mode, [this] { refresh(); }), bridge_(bridge) {
     buildUi();
 
     if (bridge_) {
         connect(bridge_, &QtSessionBridge::dataChanged,
                 this, &StationTimetablePage::onDataChanged);
         connect(bridge_, &QtSessionBridge::documentReset,
-                this, &StationTimetablePage::refresh);
+                this, [this] { refreshState_.request(); });
     }
 
-    refresh();
+    refreshState_.request();
 }
 
 void StationTimetablePage::buildUi() {
@@ -537,6 +537,7 @@ bool StationTimetablePage::eventFilter(QObject* watched, QEvent* event) {
 }
 
 QStringList StationTimetablePage::availableCorridorKeys() const {
+    refreshState_.ensure();
     QStringList keys;
     for (auto* action : corridorFilterMenu_->actions()) {
         if (action->isCheckable()) keys << action->data().toString();
@@ -545,10 +546,12 @@ QStringList StationTimetablePage::availableCorridorKeys() const {
 }
 
 QStringList StationTimetablePage::selectedCorridorKeys() const {
+    refreshState_.ensure();
     return QStringList(selectedCorridorKeys_.begin(), selectedCorridorKeys_.end());
 }
 
 void StationTimetablePage::setSelectedCorridorKeys(const QStringList& keys) {
+    refreshState_.ensure();
     selectedCorridorKeys_ = std::set<QString>(keys.begin(), keys.end());
     onFilterChanged();
 }
@@ -613,8 +616,9 @@ void StationTimetablePage::onDataChanged(const std::vector<core::DataChangedEven
             ev.entity == core::DataChangedEvent::EntityType::Schedule ||
             ev.entity == core::DataChangedEvent::EntityType::TrainType ||
             ev.entity == core::DataChangedEvent::EntityType::Line ||
+            ev.entity == core::DataChangedEvent::EntityType::StationLevelConfig ||
             ev.entity == core::DataChangedEvent::EntityType::Station) {
-            refresh();
+            refreshState_.request();
             return;
         }
     }
@@ -648,10 +652,7 @@ void StationTimetablePage::populateStationAndFilters(const core::ProjectDocument
                   }
                   return a->id < b->id;
               });
-    for (const core::Station* st : stations) {
-        stationCombo_->addItem(formatStationSearchLabel(*st, &doc.railwayNetwork.stationLevelConfig()),
-                               QtSessionBridge::toQString(st->id));
-    }
+    appendStationRows(stationCombo_, stations, doc.railwayNetwork.stationLevelConfig());
     const int stIdx = stationCombo_->findData(prevStation);
     if (stIdx >= 0) {
         stationCombo_->setCurrentIndex(stIdx);
@@ -908,6 +909,7 @@ void StationTimetablePage::populateTable(const core::ProjectDocument& doc) {
 }
 
 void StationTimetablePage::refresh() {
+    refreshState_.markClean();
     if (!bridge_ || !stationCombo_ || !timetableWidget_) {
         return;
     }
@@ -935,6 +937,7 @@ StationTimetablePage::StationViewState StationTimetablePage::viewState() const {
 }
 
 void StationTimetablePage::restoreViewState(const StationViewState& state) {
+    refreshState_.ensure();
     if (!bridge_) return;
     ScopedBoolGuard guard(populating_);
     stationCombo_->setCurrentIndex(stationCombo_->findData(QtSessionBridge::toQString(state.stationId)));
@@ -950,6 +953,7 @@ void StationTimetablePage::restoreViewState(const StationViewState& state) {
 }
 
 void StationTimetablePage::selectStation(const core::StationID& stationId) {
+    refreshState_.ensure();
     if (!bridge_ || !stationCombo_) {
         return;
     }
@@ -965,6 +969,7 @@ void StationTimetablePage::selectStation(const core::StationID& stationId) {
 }
 
 core::StationID StationTimetablePage::selectedStationId() const {
+    refreshState_.ensure();
     if (!stationCombo_) {
         return {};
     }

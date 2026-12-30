@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -466,26 +467,33 @@ OperationResult<void> ResetDefaultTrainTypesCommand::undo(ProjectDocument& doc) 
 // Train & TrainRoute 命令
 // ============================================================================
 
+namespace {
+OperationResult<void> validateNewTrain(const ProjectDocument& doc, const Train& train,
+                                       bool duplicateInBatch = false) {
+    if (train.id.empty()) {
+        return OperationResult<void>::fail("INVALID_TRAIN_ID", "Train ID cannot be empty.");
+    }
+    if (train.trainNumber.empty()) {
+        return OperationResult<void>::fail("EMPTY_TRAIN_NUMBER", "Train number cannot be empty.");
+    }
+    if (duplicateInBatch || doc.trains.count(train.id) > 0) {
+        return OperationResult<void>::fail("DUPLICATE_TRAIN_ID",
+                                           "Train ID already exists: " + train.id);
+    }
+    if (!train.trainTypeId.empty() && doc.trainTypes.count(train.trainTypeId) == 0) {
+        return OperationResult<void>::fail("TRAIN_MISSING_TYPE",
+                                           "TrainType does not exist: " + train.trainTypeId);
+    }
+    return OperationResult<void>::ok();
+}
+} // namespace
+
 CreateTrainCommand::CreateTrainCommand(Train train) : train_(std::move(train)) {}
 
 OperationResult<void> CreateTrainCommand::execute(ProjectDocument& doc) {
-    if (train_.id.empty()) {
-        return OperationResult<void>::fail("INVALID_TRAIN_ID", "Train ID cannot be empty.");
-    }
-    if (train_.trainNumber.empty()) {
-        return OperationResult<void>::fail("EMPTY_TRAIN_NUMBER", "Train number cannot be empty.");
-    }
-    if (doc.trains.count(train_.id) > 0) {
-        return OperationResult<void>::fail("DUPLICATE_TRAIN_ID",
-                                           "Train ID already exists: " + train_.id);
-    }
-    if (!train_.trainTypeId.empty() && doc.trainTypes.count(train_.trainTypeId) == 0) {
-        return OperationResult<void>::fail("TRAIN_MISSING_TYPE",
-                                           "TrainType does not exist: " + train_.trainTypeId);
-    }
-    if (train_.schedule.id.empty()) {
-        train_.schedule.id = "sched_" + train_.id;
-    }
+    auto result = validateNewTrain(doc, train_);
+    if (!result.success) return result;
+    if (train_.schedule.id.empty()) train_.schedule.id = "sched_" + train_.id;
 
     doc.trains.emplace(train_.id, train_);
     events_ = {{DataChangedEvent::EntityType::Train,
@@ -497,6 +505,65 @@ OperationResult<void> CreateTrainCommand::execute(ProjectDocument& doc) {
 
 OperationResult<void> CreateTrainCommand::undo(ProjectDocument& doc) {
     doc.trains.erase(train_.id);
+    return OperationResult<void>::ok();
+}
+
+void ImportTrainsCommand::addTrain(Train&& train) {
+    if (applied_) throw std::logic_error("Cannot append to an applied import.");
+    if (firstDuplicate_) return;
+    if (train.schedule.id.empty()) train.schedule.id = "sched_" + train.id;
+    // 先独立取得键；try_emplace 失败时不移动实参。保留首个重复项，
+    // 让它之前的缺种别、工程 ID 冲突等错误仍按旧顺序优先返回。
+    TrainID id = train.id;
+    if (!pending_.try_emplace(id, std::move(train)).second) {
+        firstDuplicate_ = std::move(train);
+        return;
+    }
+    ids_.push_back(std::move(id));
+}
+
+OperationResult<void> ImportTrainsCommand::execute(ProjectDocument& doc) {
+    if (applied_) return OperationResult<void>::fail("CANNOT_REDO", "Import already applied.");
+    events_.clear();
+    undoEvents_.clear();
+    for (const auto& id : ids_) {
+        auto result = validateNewTrain(doc, pending_.at(id));
+        if (!result.success) return result;
+    }
+    if (firstDuplicate_) return validateNewTrain(doc, *firstDuplicate_, true);
+
+    events_.reserve(ids_.size());
+    undoEvents_.reserve(ids_.size());
+    for (const auto& id : ids_)
+        events_.push_back({DataChangedEvent::EntityType::Train, DataChangedEvent::ChangeType::Created, id});
+    for (auto it = ids_.rbegin(); it != ids_.rend(); ++it)
+        undoEvents_.push_back({DataChangedEvent::EntityType::Train, DataChangedEvent::ChangeType::Deleted, *it});
+
+    // 所有可失败的校验先完成。新工程可直接交换整张表，增量导入只转移本批节点。
+    if (doc.trains.empty()) {
+        doc.trains.swap(pending_);
+    } else if (!ids_.empty()) {
+        doc.trains.reserve(doc.trains.size() + ids_.size());
+        for (const auto& id : ids_) doc.trains.insert(pending_.extract(id));
+    }
+    applied_ = true;
+    return OperationResult<void>::ok();
+}
+
+OperationResult<void> ImportTrainsCommand::undo(ProjectDocument& doc) {
+    if (!applied_) return OperationResult<void>::fail("CANNOT_UNDO", "Import not applied.");
+    for (const auto& id : ids_) {
+        auto it = doc.trains.find(id);
+        if (it == doc.trains.end() || it->second.id != id)
+            return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + id);
+    }
+    if (doc.trains.size() == ids_.size()) {
+        doc.trains.swap(pending_);
+    } else if (!ids_.empty()) {
+        pending_.reserve(ids_.size());
+        for (const auto& id : ids_) pending_.insert(doc.trains.extract(id));
+    }
+    applied_ = false;
     return OperationResult<void>::ok();
 }
 

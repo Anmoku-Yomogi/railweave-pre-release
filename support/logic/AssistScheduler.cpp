@@ -6,6 +6,7 @@
 #include "logic/TimetableService.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <optional>
 #include <sstream>
@@ -201,9 +202,17 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
     const GlobalConflict& targetConflict,
     const std::unordered_set<TrainID>& lockedTrainIds,
     const ConflictCheckOptions& opts,
-    bool nimbyWriteBackCompatible) {
-    const auto baselineConflicts = ConflictChecker::checkAll(doc, opts);
-    const int conflictsBefore = static_cast<int>(baselineConflicts.size());
+    bool nimbyWriteBackCompatible,
+    const AssistFixBudgetOptions& budget) {
+    const auto startClock = std::chrono::steady_clock::now();
+    int evaluatedCount = 0;
+    auto budgetExhausted = [&] {
+        return (budget.maxCandidateEvaluations > 0 && evaluatedCount >= budget.maxCandidateEvaluations) ||
+               (budget.timeBudgetMs > 0 && std::chrono::steady_clock::now() - startClock >=
+                                            std::chrono::milliseconds(budget.timeBudgetMs));
+    };
+    const int conflictsBefore = budget.precomputedBaselineConflictCount
+        ? *budget.precomputedBaselineConflictCount : int(ConflictChecker::checkAll(doc, opts).size());
 
     auto itA = doc.trains.find(targetConflict.trainA);
     auto itB = doc.trains.find(targetConflict.trainB);
@@ -258,24 +267,22 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
     std::vector<RankedProposal> ranked;
     std::unordered_set<std::string> seenFingerprints;
 
-    auto evaluateSandboxCandidate = [&](const MoveTarget& tgt,
-                                        ProjectDocument sandbox,
+    auto evaluateOverrides = [&](const MoveTarget& tgt,
+                                        const std::vector<SchedulePreviewOverride>& overrides,
                                         std::vector<ScheduleEditDelta> edits,
                                         int64_t cost,
                                         const std::string& fp,
                                         const std::string& title,
                                         const std::string& rationale) {
-        if (!seenFingerprints.insert(fp).second) {
+        if (budgetExhausted() || !seenFingerprints.insert(fp).second) {
             return;
         }
 
-        const auto afterConflicts = ConflictChecker::checkAll(sandbox, opts);
-        if (containsConflictKey(afterConflicts, targetConflict.conflictKey)) {
-            return;
-        }
-
-        const int conflictsAfter = static_cast<int>(afterConflicts.size());
-        const int netReduction = conflictsBefore - conflictsAfter;
+        ++evaluatedCount;
+        const auto diff = ConflictChecker::compareSchedulePreview(doc, overrides, opts);
+        if (!containsConflictKey(diff.resolved, targetConflict.conflictKey)) return;
+        const int netReduction = int(diff.resolved.size()) - int(diff.introduced.size());
+        const int conflictsAfter = std::max(0, conflictsBefore - netReduction);
 
         FixProposal prop;
         prop.title = title;
@@ -295,17 +302,17 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
                                  const std::string& rationale,
                                  const std::string& deltaSummary) {
         const std::string fp = tgt.yieldId + "|" + scheduleFingerprint(candidateSched);
-        ProjectDocument sandbox = doc;
-        sandbox.trains[tgt.yieldId].schedule = candidateSched;
+        const std::vector<SchedulePreviewOverride> overrides{{tgt.yieldId, candidateSched}};
 
         const int64_t cost = computeScheduleDisruption(yieldTrain.schedule, candidateSched);
         std::vector<ScheduleEditDelta> edits;
         edits.push_back(ScheduleEditDelta{tgt.yieldId, candidateSched, deltaSummary});
-        evaluateSandboxCandidate(tgt, std::move(sandbox), std::move(edits), cost, fp,
+        evaluateOverrides(tgt, overrides, std::move(edits), cost, fp,
                                  title, rationale);
     };
 
     for (const auto& tgt : targets) {
+        if (budgetExhausted()) break;
         const Train& yieldTrain = doc.trains.at(tgt.yieldId);
         const Train& otherTrain = doc.trains.at(tgt.otherId);
         const std::size_t nRecs = yieldTrain.schedule.records.size();
@@ -371,7 +378,8 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
                 }
             }
 
-            ProjectDocument sandbox = doc;
+            std::vector<SchedulePreviewOverride> overrides;
+            overrides.reserve(groupIds.size());
             std::vector<ScheduleEditDelta> edits;
             edits.reserve(groupIds.size());
             int64_t totalCost = 0;
@@ -388,7 +396,7 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
                 if (!res.success) {
                     return;
                 }
-                sandbox.trains[tid].schedule = res.value;
+                overrides.push_back({tid, res.value});
                 totalCost += computeScheduleDisruption(tr.schedule, res.value);
                 fpOss << tid << "|" << scheduleFingerprint(res.value) << "#";
 
@@ -415,7 +423,7 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
                     : ("NIMBY 写回兼容模式：" + groupNote + "，整体前移 -" + durStr +
                        " 抢先通过冲突区间/站台。");
 
-            evaluateSandboxCandidate(tgt, std::move(sandbox), std::move(edits), totalCost,
+            evaluateOverrides(tgt, overrides, std::move(edits), totalCost,
                                      fpOss.str(), title, rationale);
         };
 
@@ -467,15 +475,18 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
             }
             const Schedule& newTplSched = res.value;
 
-            ProjectDocument sandbox = doc;
-            sandbox.trains[tplTrain.id].schedule = newTplSched;
+            std::vector<SchedulePreviewOverride> overrides;
+            overrides.reserve(siblingIds.size());
             int64_t totalCost = computeScheduleDisruption(tplTrain.schedule, newTplSched);
             for (const auto& sid : siblingIds) {
-                Train& sib = sandbox.trains.at(sid);
+                const Train& sib = doc.trains.at(sid);
+                if (sib.isTemplateOnly) continue;
                 if (sib.route.occurrences.size() == newTplSched.records.size()) {
+                    Schedule derived = sib.schedule;  // 与命令层一致，保留派生车次自己的股道绑定。
                     buildDerivedScheduleFromBase(newTplSched, sib.route,
-                                                 sib.baseTimeOffsetSeconds, sib.schedule);
-                    totalCost += computeScheduleDisruption(doc.trains.at(sid).schedule, sib.schedule);
+                                                 sib.baseTimeOffsetSeconds, derived);
+                    totalCost += computeScheduleDisruption(sib.schedule, derived);
+                    overrides.push_back({sid, std::move(derived)});
                 }
             }
 
@@ -505,7 +516,7 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
             const std::string fp = "nimby_tpl_dwell|" + tplTrain.id + "|" +
                                    scheduleFingerprint(newTplSched);
 
-            evaluateSandboxCandidate(tgt, std::move(sandbox), std::move(edits), totalCost,
+            evaluateOverrides(tgt, overrides, std::move(edits), totalCost,
                                      fp, title, rationale);
         };
 
@@ -524,6 +535,7 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
             }
         }
 
+        if (budgetExhausted()) break;
         // 策略 2: 整列提前 (-deltaBwd)
         if (useNimbyCompat && !yieldTrain.nimbySource->operatingGroupId.empty() &&
             yieldTrain.nimbySource->operatingEntryIndex >= 0) {
@@ -539,6 +551,7 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
             }
         }
 
+        if (budgetExhausted()) break;
         // 策略 3: 在前置停靠站延长停站并顺延后续站
         if (auto occIdxOpt = findRecordIndexByOcc(yieldTrain.schedule, tgt.yieldOcc)) {
             std::size_t holdIdx = *occIdxOpt;
@@ -596,14 +609,18 @@ std::vector<FixProposal> AssistScheduler::generateConflictFixes(
 
             // 策略 4b: 单线对向冲突时回溯至最近前方既有停车站待避（若当前位置为通过站或需要更长避让）
             if (targetConflict.type == GlobalConflictType::SingleTrackHeadOn && *occIdxOpt > 1) {
+                if (budgetExhausted()) break;
+                int checkedBackStops = 0;
                 const auto oTraversals = ConflictChecker::extractTrainTraversals(doc, otherTrain);
                 for (std::size_t backIdx = *occIdxOpt - 1; backIdx > 0; --backIdx) {
+                    if (checkedBackStops >= budget.maxBacktrackStops || budgetExhausted()) break;
                     const auto& backRec = yieldTrain.schedule.records[backIdx];
                     if (backRec.stopType != StopType::Stop ||
                         !backRec.arrivalTime.has_value() ||
                         !backRec.departureTime.has_value()) {
                         continue;
                     }
+                    ++checkedBackStops;
                     std::optional<int64_t> otherArrAtBack;
                     for (const auto& otv : oTraversals) {
                         if (otv.toStationId == backRec.stationId) {

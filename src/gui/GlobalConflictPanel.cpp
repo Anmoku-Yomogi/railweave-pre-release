@@ -10,13 +10,17 @@
 #include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
+#include <QEvent>
 #include <QFont>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QMetaMethod>
 #include <QPushButton>
+#include <QScopedValueRollback>
+#include <QScrollBar>
 #include <QSignalBlocker>
+#include <QStandardItemModel>
 #include <QTableWidget>
 #include <QVBoxLayout>
 
@@ -118,8 +122,8 @@ QString conflictWindow(const logic::GlobalConflict& conflict, bool precise = fal
 // GlobalConflictPanel
 // ============================================================================
 
-GlobalConflictPanel::GlobalConflictPanel(QtSessionBridge* bridge, QWidget* parent)
-    : QWidget(parent), bridge_(bridge) {
+GlobalConflictPanel::GlobalConflictPanel(QtSessionBridge* bridge, QWidget* parent, PanelMode mode)
+    : QWidget(parent), refreshState_(this, mode, [this] { refreshAll(); }), bridge_(bridge) {
     buildUi();
     connectSignals();
     onSettingsChanged();
@@ -243,7 +247,7 @@ void GlobalConflictPanel::buildUi() {
     empty->addStretch();
     root->addLayout(empty);
     connect(emptyAction_, &QPushButton::clicked, this, [this] {
-        if (!scopedConflicts_.empty()) {
+        if (!canvasConflicts().empty()) {
             viewportOnlyCheck_->setChecked(false);
             return;
         }
@@ -363,6 +367,9 @@ void GlobalConflictPanel::connectSignals() {
             this, &GlobalConflictPanel::onCellDoubleClicked);
     connect(table_, &QTableWidget::itemSelectionChanged,
             this, &GlobalConflictPanel::onSelectionChanged);
+    table_->viewport()->installEventFilter(this);
+    connect(table_->verticalScrollBar(), &QScrollBar::valueChanged,
+            this, &GlobalConflictPanel::updateVisibleRows);
     connect(toggleIgnoreBtn_, &QPushButton::clicked,
             this, &GlobalConflictPanel::onToggleIgnoreClicked);
     connect(assistFixBtn_, &QPushButton::clicked,
@@ -371,7 +378,12 @@ void GlobalConflictPanel::connectSignals() {
             this, &GlobalConflictPanel::onClearIgnoredClicked);
 }
 
+void GlobalConflictPanel::setCanvasActive(bool active) {
+    canvasActive_ = active;
+}
+
 int GlobalConflictPanel::conflictCount() const {
+    refreshState_.ensure();
     return table_->rowCount();
 }
 
@@ -380,6 +392,7 @@ logic::ConflictCheckOptions GlobalConflictPanel::currentScanOptions() const {
 }
 
 void GlobalConflictPanel::refreshAll() {
+    refreshState_.markClean();
     allConflicts_.clear();
     if (bridge_) {
         allConflicts_ = logic::ConflictChecker::checkAll(bridge_->document(), currentScanOptions());
@@ -435,11 +448,17 @@ void GlobalConflictPanel::repopulateFilterCombos() {
                       }
                       return a->id < b->id;
                   });
+        QList<QStandardItem*> rows;
+        rows.reserve(trains.size());
         for (const core::Train* tr : trains) {
             const QString label = tr->trainNumber.empty() ? QtSessionBridge::toQString(tr->id)
                                                           : QtSessionBridge::toQString(tr->trainNumber);
-            trainFilterCombo_->addItem(label, QtSessionBridge::toQString(tr->id));
+            auto* item = new QStandardItem(label);
+            item->setData(QtSessionBridge::toQString(tr->id), Qt::UserRole);
+            rows.append(item);
         }
+        auto* model = qobject_cast<QStandardItemModel*>(trainFilterCombo_->model());
+        model->invisibleRootItem()->appendRows(rows);
     }
 
     const int lineIdx = lineFilterCombo_->findData(prevLine);
@@ -468,7 +487,7 @@ QString GlobalConflictPanel::formatTrainName(const core::TrainID& trainId) const
 }
 
 void GlobalConflictPanel::applyFilterAndPopulateTable() {
-    scopedConflicts_.clear();
+    scopedConflicts_.reset();
 
     const int typeFilter = typeFilterCombo_->currentData().toInt();
     const core::LineID lineFilter = QtSessionBridge::fromQString(lineFilterCombo_->currentData().toString());
@@ -493,6 +512,12 @@ void GlobalConflictPanel::applyFilterAndPopulateTable() {
     }
 
     ignoredTotal_ = 0;
+    if (typeFilter < 0 && lineFilter.empty() && trainFilter.empty() && ignoredKeys_.empty()) {
+        populateRows();
+        emit filteredConflictsChanged();
+        return;
+    }
+    auto& scoped = scopedConflicts_.emplace();
     for (const auto& c : allConflicts_) {
         const bool isIgnored = ignoredKeys_.count(c.conflictKey) > 0;
         if (isIgnored) {
@@ -514,7 +539,7 @@ void GlobalConflictPanel::applyFilterAndPopulateTable() {
         if (!trainFilter.empty() && c.trainA != trainFilter && c.trainB != trainFilter) {
             continue;
         }
-        scopedConflicts_.push_back(c);
+        scoped.push_back(c);
     }
     populateRows();
     emit filteredConflictsChanged();
@@ -523,15 +548,59 @@ void GlobalConflictPanel::applyFilterAndPopulateTable() {
 void GlobalConflictPanel::populateRows() {
     const int row = table_->currentRow();
     QSignalBlocker blocker(table_);
-    table_->setRowCount(0);
-    filteredConflicts_.clear();
-    for (const auto& c : scopedConflicts_)
-        if (!viewportOnlyCheck_->isChecked() || viewportVisibleKeys_.count(c.conflictKey))
-            filteredConflicts_.push_back(c);
+    {
+        QScopedValueRollback updating(updatingRows_, true);
+        table_->setRowCount(0);
+        cachedBegin_ = cachedEnd_ = 0;
+        viewportConflicts_.reset();
+        if (viewportOnlyCheck_->isChecked()) {
+            auto& visible = viewportConflicts_.emplace();
+            for (const auto& c : canvasConflicts())
+                if (viewportVisibleKeys_.count(c.conflictKey)) visible.push_back(c);
+        }
+        table_->setRowCount(static_cast<int>(filteredConflicts().size()));
+    }
+    updateVisibleRows();
+    updateSummary();
+    if (!lastSelectedKey_.isEmpty() && !selectConflictByKey(lastSelectedKey_) && conflictCount())
+        table_->selectRow(std::clamp(row, 0, conflictCount() - 1));
+    blocker.unblock();
+    if (conflictCount()) onSelectionChanged();
+    else {
+        updateButtonStates();
+        emit selectedConflictChanged({});
+    }
+}
 
-    table_->setRowCount(static_cast<int>(filteredConflicts_.size()));
-    for (int i = 0; i < static_cast<int>(filteredConflicts_.size()); ++i) {
-        const auto& c = filteredConflicts_[static_cast<std::size_t>(i)];
+bool GlobalConflictPanel::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == table_->viewport() &&
+        (event->type() == QEvent::Show || event->type() == QEvent::Resize))
+        updateVisibleRows();
+    return QWidget::eventFilter(watched, event);
+}
+
+void GlobalConflictPanel::updateVisibleRows() {
+    if (updatingRows_ || refreshState_.pending() || !conflictCount()) return;
+    QScopedValueRollback updating(updatingRows_, true);
+    // 保留完整行号及选择模型。只为视口附近生成四列文本、图刷和提示。
+    const int first = std::max(0, table_->rowAt(0));
+    const int height = table_->viewport()->height();
+    const int bottom = table_->rowAt(std::max(0, height - 1));
+    const int last = bottom >= first ? bottom
+        : std::min(conflictCount() - 1, first + height / std::max(1, table_->rowHeight(first)) + 1);
+    if (first >= cachedBegin_ && last < cachedEnd_) return;
+    constexpr int buffer = 64;
+    const int begin = std::max(0, first - buffer);
+    const int end = std::min(conflictCount(), last + 1 + buffer);
+    for (int i = cachedBegin_; i < cachedEnd_; ++i) {
+        if (i >= begin && i < end) continue;
+        for (int col = 0; col < table_->columnCount(); ++col)
+            delete table_->takeItem(i, col);
+    }
+    const auto& conflicts = filteredConflicts();
+    for (int i = begin; i < end; ++i) {
+        if (i >= cachedBegin_ && i < cachedEnd_) continue;
+        const auto& c = conflicts[static_cast<std::size_t>(i)];
         const bool isIgnored = ignoredKeys_.count(c.conflictKey) > 0;
 
         using Type = logic::GlobalConflictType;
@@ -572,15 +641,8 @@ void GlobalConflictPanel::populateRows() {
         table_->setItem(i, 3, timeItem);
     }
 
-    updateSummary();
-    if (!lastSelectedKey_.isEmpty() && !selectConflictByKey(lastSelectedKey_) && conflictCount())
-        table_->selectRow(std::clamp(row, 0, conflictCount() - 1));
-    blocker.unblock();
-    if (conflictCount()) onSelectionChanged();
-    else {
-        updateButtonStates();
-        emit selectedConflictChanged({});
-    }
+    cachedBegin_ = begin;
+    cachedEnd_ = end;
 }
 
 void GlobalConflictPanel::setCanvasVisibility(const std::unordered_set<std::string>& axis,
@@ -598,22 +660,22 @@ void GlobalConflictPanel::setCanvasVisibility(const std::unordered_set<std::stri
 void GlobalConflictPanel::updateSummary() {
     const int active = static_cast<int>(allConflicts_.size()) - ignoredTotal_;
     QString summary = QStringLiteral("全网活跃 %1 条 · 筛选后 %2 条 · 当前轴可见 %3 条 · 当前视野 %4 条")
-        .arg(active).arg(scopedConflicts_.size()).arg(axisVisibleKeys_.size()).arg(viewportVisibleKeys_.size());
+        .arg(active).arg(canvasConflicts().size()).arg(axisVisibleKeys_.size()).arg(viewportVisibleKeys_.size());
     if (ignoredTotal_) summary += QStringLiteral(" · 已忽略 %1 条").arg(ignoredTotal_);
     summaryLabel_->setText(summary);
     clearIgnoredBtn_->setEnabled(!AppSettings::instance().ignoredConflictKeys().isEmpty());
-    const bool empty = filteredConflicts_.empty();
+    const bool empty = filteredConflicts().empty();
     table_->setVisible(!empty);
     emptyLabel_->setVisible(empty);
     emptyAction_->setVisible(empty && !allConflicts_.empty());
     prevConflictBtn_->setEnabled(!empty);
     nextConflictBtn_->setEnabled(!empty);
     if (!empty) return;
-    if (!scopedConflicts_.empty()) {
+    if (!canvasConflicts().empty()) {
         const auto where = axisVisibleKeys_.empty() ? QStringLiteral("位于其他线路")
             : QStringLiteral("当前轴可见 %1 条").arg(axisVisibleKeys_.size());
         emptyLabel_->setText(QStringLiteral("当前筛选下有 %1 条冲突，但均不在当前视野内（%2）")
-                             .arg(scopedConflicts_.size()).arg(where));
+                             .arg(canvasConflicts().size()).arg(where));
         emptyAction_->setText(QStringLiteral("显示全部视野"));
     } else if (active || (ignoredTotal_ && showIgnoredCheck_->isChecked())) {
         emptyLabel_->setText(QStringLiteral("全网有 %1 条冲突，已被当前筛选条件隐藏")
@@ -659,12 +721,13 @@ const core::Line* GlobalConflictPanel::targetLine(const logic::GlobalConflict& c
 
 bool GlobalConflictPanel::selectConflictByKey(const QString& conflictKey) {
     const auto key = QtSessionBridge::fromQString(conflictKey);
-    const auto it = std::find_if(filteredConflicts_.begin(), filteredConflicts_.end(),
+    const auto& conflicts = filteredConflicts();
+    const auto it = std::find_if(conflicts.begin(), conflicts.end(),
                                  [&key](const auto& c) { return c.conflictKey == key; });
-    if (it == filteredConflicts_.end()) return false;
-    const int row = static_cast<int>(it - filteredConflicts_.begin());
+    if (it == conflicts.end()) return false;
+    const int row = static_cast<int>(it - conflicts.begin());
     table_->setCurrentCell(row, 0, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
-    table_->scrollToItem(table_->item(row, 0), QAbstractItemView::PositionAtCenter);
+    table_->scrollTo(table_->model()->index(row, 0), QAbstractItemView::PositionAtCenter);
     return true;
 }
 
@@ -723,13 +786,14 @@ void GlobalConflictPanel::updateButtonStates() {
 }
 
 std::optional<logic::GlobalConflict> GlobalConflictPanel::selectedConflict() const {
+    refreshState_.ensure();
     const auto selected = table_->selectionModel()->selectedRows();
     if (selected.isEmpty()) return std::nullopt;
     const int row = selected.front().row();
-    if (row < 0 || row >= static_cast<int>(filteredConflicts_.size())) {
+    if (row < 0 || row >= static_cast<int>(filteredConflicts().size())) {
         return std::nullopt;
     }
-    return filteredConflicts_[static_cast<std::size_t>(row)];
+    return filteredConflicts()[static_cast<std::size_t>(row)];
 }
 
 bool GlobalConflictPanel::toggleIgnoreSelected() {
@@ -771,16 +835,16 @@ bool GlobalConflictPanel::selectNextUnresolvedConflictAfter(const std::string& p
     assistKey_.clear();
     assistRow_ = -1;
     for (int i = 0; i < conflictCount(); ++i)
-        if (filteredConflicts_[i].conflictKey == previousKey) start = i + 1;
+        if (filteredConflicts()[i].conflictKey == previousKey) start = i + 1;
     int last = -1;
     for (int i = 0; i < conflictCount(); ++i) {
-        const auto& key = filteredConflicts_[i].conflictKey;
+        const auto& key = filteredConflicts()[i].conflictKey;
         if (key == previousKey || ignoredKeys_.count(key)) continue;
         last = i;
         if (i >= start) break;
     }
     if (last >= 0)
-        return selectConflictByKey(QtSessionBridge::toQString(filteredConflicts_[last].conflictKey));
+        return selectConflictByKey(QtSessionBridge::toQString(filteredConflicts()[last].conflictKey));
     table_->clearSelection();
     lastSelectedKey_.clear();
     return false;
@@ -790,7 +854,19 @@ void GlobalConflictPanel::onDataChanged(const std::vector<core::DataChangedEvent
     if (!bridge_) {
         return;
     }
-    if (!hasScanned_) {
+    if (!canvasActive_ && refreshState_.deferred()) {
+        using Entity = core::DataChangedEvent::EntityType;
+        for (const auto& event : events) {
+            if (event.entity == Entity::Train || event.entity == Entity::Schedule ||
+                event.entity == Entity::SectionNet || event.entity == Entity::Section ||
+                event.entity == Entity::Station || event.entity == Entity::Line) {
+                refreshState_.request();
+                break;
+            }
+        }
+        return;
+    }
+    if (!hasScanned_ || refreshState_.pending()) {
         refreshAll();
         return;
     }
@@ -946,8 +1022,12 @@ void GlobalConflictPanel::onDocumentReset() {
     assistKey_.clear();
     assistRow_ = -1;
     lastSelectedKey_.clear();
-    table_->clearSelection();
-    refreshAll();
+    {
+        const QSignalBlocker blocker(table_);
+        table_->clearSelection();
+    }
+    if (canvasActive_) refreshAll();
+    else refreshState_.request();
 }
 
 void GlobalConflictPanel::onSettingsChanged() {
@@ -962,14 +1042,20 @@ void GlobalConflictPanel::onSettingsChanged() {
         headwaySpin_->setValue(seconds);
         headwaySpin_->setEnabled(level > 0);
         platformOverlapCheck_->setChecked(level == 2);
-        refreshAll();
+        if (canvasActive_) refreshAll();
+        else refreshState_.request();
         return;
     }
-    applyFilterAndPopulateTable();
+    if (refreshState_.pending()) return;
+    const auto ignored = settings.ignoredConflictKeys();
+    if (ignored.size() != static_cast<qsizetype>(ignoredKeys_.size()) ||
+        std::any_of(ignored.cbegin(), ignored.cend(), [this](const QString& key) {
+            return !ignoredKeys_.count(QtSessionBridge::fromQString(key));
+        })) applyFilterAndPopulateTable();
 }
 
 void GlobalConflictPanel::onFilterChanged() {
-    if (populatingFilters_) {
+    if (populatingFilters_ || refreshState_.pending()) {
         return;
     }
     applyFilterAndPopulateTable();
@@ -986,10 +1072,10 @@ void GlobalConflictPanel::onPlatformCheckToggled(bool checked) {
 
 void GlobalConflictPanel::onCellDoubleClicked(int row, int col) {
     (void)col;
-    if (row < 0 || row >= static_cast<int>(filteredConflicts_.size())) {
+    if (row < 0 || row >= static_cast<int>(filteredConflicts().size())) {
         return;
     }
-    const auto& c = filteredConflicts_[static_cast<std::size_t>(row)];
+    const auto& c = filteredConflicts()[static_cast<std::size_t>(row)];
     emit jumpToConflictRequested(QtSessionBridge::toQString(c.trainA),
                                  QtSessionBridge::toQString(c.sectionId),
                                  QtSessionBridge::toQString(c.occA));

@@ -48,7 +48,7 @@ public:
     QToolButton* pickerButton() const { return pickerBtn_; }
     QToolButton* filterButton() const { return filterBtn_; }
     QFrame* popupFrame() const { return popup_; }
-    QTreeWidget* popupTree() const { return tree_; }
+    QTreeWidget* popupTree() const;
     QLineEdit* popupSearchEdit() const { return searchEdit_; }
     QCheckBox* foldDerivedCheck() const { return foldDerivedCheck_; }
 
@@ -58,14 +58,16 @@ signals:
 private:
     void buildUi();
     void updateBarDisplay();
-    void repopulateTree();
+    void invalidateTree();
+    void repopulateTree() const;
     void showPopup();
-    void focusCurrentInTree();
+    void focusCurrentInTree() const;
     QString formatTrainLabel(const core::ProjectDocument& doc, const core::Train& tr) const;
 
     QtSessionBridge* bridge_ = nullptr;
+    mutable bool treeDirty_ = true;
+    mutable bool treeExposed_ = false;
     bool requireValidRoute_ = false;
-    bool populating_ = false;
     core::TrainID currentTrainId_;
     TrainFilterCriteria criteria_;
     QString emptyPlaceholder_;

@@ -192,6 +192,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         refreshNetworkEmptyGuideCard();
     });
     connect(bridge_, &QtSessionBridge::activeLayoutChanged, this, [this]() {
+        refreshAiStatus();
         updateWindowTitleAndActions();
         if (minimap_) {
             minimap_->invalidateCache();
@@ -200,6 +201,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     });
     connect(bridge_, &QtSessionBridge::dataChanged, this,
             [this](const std::vector<core::DataChangedEvent>& events) {
+                if (!aiMcpServer_->service().pendingProposals().empty()) refreshAiStatus();
                 if (minimap_) minimap_->invalidateCache();
                 for (const auto& ev : events) {
                     if (ev.entity == core::DataChangedEvent::EntityType::NimbySyncBinding) {
@@ -290,6 +292,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     updateRecentFilesMenu();
     syncNimbySaveWatcherFromDocument();
     refreshNetworkEmptyGuideCard();
+    QString autoStartErr;
+    if (!aiMcpServer_->restoreAutoStartIfEnabled(&autoStartErr))
+        statusBar()->showMessage(tr("本地 AI 服务自动启动失败：%1").arg(autoStartErr),5000);
 }
 
 MainWindow::~MainWindow() {
@@ -487,6 +492,7 @@ void MainWindow::setupCentralWorkspace() {
 
     // 工作台 1: 独立列车排图与运行图工作台
     schedulingWorkbench_ = new SchedulingWorkbench(bridge_, workspaceStack_);
+    schedulingWorkbench_->setWorkspaceActive(false);
     workspaceStack_->addWidget(schedulingWorkbench_);
 
     centralLayout->addWidget(workspaceStack_, 1);
@@ -608,7 +614,7 @@ void MainWindow::setupCentralWorkspace() {
             }
             scene_->setHighlightedTrainRoute(tid);
             if (TrainsPage* tp = secondaryDrawer_->trainsPage()) {
-                tp->selectTrain(tid);
+                tp->syncTrainSelection(tid);
             }
             setWorkspaceMode(WorkspaceMode::Scheduling);
             if (schedulingWorkbench_) {
@@ -1014,6 +1020,7 @@ void MainWindow::keyReleaseEvent(QKeyEvent* event) {
 
 void MainWindow::setWorkspaceMode(WorkspaceMode mode) {
     workspaceMode_ = mode;
+    if (schedulingWorkbench_) schedulingWorkbench_->setWorkspaceActive(mode == WorkspaceMode::Scheduling);
     if (workspaceStack_) {
         workspaceStack_->setCurrentIndex(static_cast<int>(mode));
     }
@@ -1036,7 +1043,6 @@ void MainWindow::setWorkspaceMode(WorkspaceMode mode) {
         actModeScheduling_->setChecked(!isNet);
     }
     if (!isNet && schedulingWorkbench_) {
-        schedulingWorkbench_->refreshAll();
         lblToolHint_->setText(schedulingWorkbench_->diagramToolHint());
     } else if (isNet && scene_) {
         lblToolHint_->setText(toolHintText(scene_->toolMode()));
@@ -1207,12 +1213,91 @@ void MainWindow::openAiAssistantDialog() {
 }
 
 void MainWindow::openAiProposalReviewDialog() {
-    AiProposalReviewDialog(aiMcpServer_,bridge_,this).exec();
+    if (!aiReviewCard_) {
+        aiReviewCard_ = new AiProposalReviewDialog(aiMcpServer_,bridge_,this);
+        connect(aiReviewCard_,&AiProposalReviewDialog::jumpToProposalRequested,this,&MainWindow::jumpToAiProposal);
+    }
+    aiReviewCard_->show();
+    aiReviewCard_->raise();
+    aiReviewCard_->activateWindow();
+}
+
+void MainWindow::jumpToAiProposal(const QString& proposalId) {
+    auto& service = aiMcpServer_->service();
+    const auto id = proposalId.toStdString();
+    const auto& doc = bridge_->document();
+    const auto target = service.resolveProposalJumpTarget(id,doc,bridge_->activeLayoutId(),aiMcpServer_->documentRevision());
+    if (!target) {
+        statusBar()->showMessage(tr("该 AI 草稿已不在待审列表中"),5000);
+        return;
+    }
+    focusedAiProposalId_ = id;
+    if (service.markProposalReviewed(id)) emit aiMcpServer_->proposalsChanged();
+    else refreshAiStatus();
+    const auto& net = doc.railwayNetwork;
+    QString message = tr("已定位至 AI 草稿区域：%1").arg(QString::fromStdString(target->description));
+    if (target->preferSchedulingWorkbench) {
+        setWorkspaceMode(WorkspaceMode::Scheduling);
+        if (target->category == app::AiProposalCategory::TypesAndRanges) {
+            schedulingWorkbench_->showTrainTypesPage();
+        } else {
+            if (net.getLine(target->lineId)) schedulingWorkbench_->selectLineAxis(target->lineId);
+            if (doc.trains.count(target->trainId)) schedulingWorkbench_->showTrainInTimetable(target->trainId);
+            if (target->category == app::AiProposalCategory::ConflictFixes)
+                schedulingWorkbench_->showGlobalConflictTab();
+            if (target->focusTime) {
+                schedulingWorkbench_->focusAiDeparture(*target->focusTime);
+                message += tr(" · 首发 %1").arg(QString::fromStdString(target->focusTime->format(true)));
+            }
+        }
+    } else {
+        setWorkspaceMode(WorkspaceMode::Network);
+        if (net.getStation(target->stationId)) scene_->selectEntities({target->stationId},{});
+        else if (net.getSection(target->sectionId)) scene_->selectEntities({},{target->sectionId});
+        else if (net.getLine(target->lineId)) {
+            auto options = scene_->renderOptions();
+            options.highlightedLineId = target->lineId;
+            scene_->setRenderOptions(options);
+        }
+        if (target->focusPoint) {
+            const QPointF point(target->focusPoint->x,target->focusPoint->y);
+            if (view_->currentZoom() < 0.5) view_->setZoomFactor(1.0);
+            auto bounds = view_->mapToScene(view_->viewport()->rect()).boundingRect();
+            bounds.moveCenter(point);
+            scene_->ensureSceneCoversRect(bounds);
+            view_->centerOn(point);
+        } else {
+            message = tr("当前布局中暂无该草稿的位置：%1").arg(QString::fromStdString(target->description));
+        }
+    }
+    statusBar()->showMessage(message,5000);
+    if (aiReviewCard_ && aiReviewCard_->isVisible()) aiReviewCard_->raise();
 }
 
 void MainWindow::refreshAiStatus() {
+    if (aiMcpServer_->mergingProposals()) return;
     const auto& proposals = aiMcpServer_->service().pendingProposals();
-    const int count = int(proposals.size());
+    if (proposals.empty() || aiMcpServer_->service().hasOnlyMetadataProposals()) {
+        if (proposals.empty()) focusedAiProposalId_.clear();
+        scene_->clearAiDraftOverlay();
+        schedulingWorkbench_->clearAiDraftOverlay();
+    } else {
+        const auto overlay = aiMcpServer_->service().buildDraftVisualOverlay(
+            bridge_->document(), bridge_->activeLayoutId(), focusedAiProposalId_, aiMcpServer_->documentRevision());
+        scene_->setAiDraftOverlay(overlay);
+        schedulingWorkbench_->setAiDraftOverlay(overlay);
+    }
+    const auto badges = aiMcpServer_->service().computeDraftBadges();
+    const int count = badges.totalCount;
+    setAiDraftDot(btnModeNetwork_,badges.networkWorkbench);
+    setAiDraftDot(btnModeScheduling_,badges.schedulingWorkbench);
+    setAiDraftDot(btnOverviewStations_,badges.stationsEntry);
+    setAiDraftDot(btnOverviewSections_,badges.sectionsEntry);
+    setAiDraftDot(btnOverviewLines_,badges.linesEntry);
+    setAiDraftDot(btnOverviewTrains_,badges.trainsEntry);
+    schedulingWorkbench_->setAiDraftBadges(badges);
+    setAiDraftDot(btnAiStatusPill_,badges.overall);
+    setAiDraftDot(aiProposalBanner_,badges.overall);
     const bool listening = aiMcpServer_->isListening();
     const auto& config = aiMcpServer_->config();
     aiPermReadOnly_->setChecked(!config.allowWriteProposals);
@@ -1220,15 +1305,19 @@ void MainWindow::refreshAiStatus() {
     aiPermDangerous_->setEnabled(aiPermDangerous_->isVisible() && config.allowWriteProposals);
     aiPermDangerous_->setChecked(config.allowDangerousOperations);
     aiToggle_->setChecked(listening);
-    aiReview_->setText(tr("查看待审 AI 修改总览 (%1)…").arg(count));
+    const auto summary = badges.unreadCount ? tr("待审 %1 (未读 %2)").arg(count).arg(badges.unreadCount)
+        : count ? tr("待审 %1 (已全读)").arg(count) : tr("待审 0");
+    aiReview_->setText(tr("AI 草稿审阅 · %1…").arg(summary));
+    aiReview_->setIcon(aiReviewIcon(badges.overall));
     aiProposalBanner_->setVisible(count > 0);
-    if (count) aiBannerLabel_->setText(tr("收到 %1 项 AI 修改建议（最新：「%2」）")
-        .arg(count).arg(QString::fromStdString(proposals.back().title).left(80)));
-    btnAiStatusPill_->setVisible(listening);
+    if (count) aiBannerLabel_->setText(tr("AI: %1（最新：「%2」）")
+        .arg(summary,QString::fromStdString(proposals.back().title).left(80)));
+    btnAiStatusPill_->setVisible(listening || count);
     const auto port = aiMcpServer_->serverPort();
-    btnAiStatusPill_->setText(aiMcpServer_->config().allowWriteProposals ?
-        (config.allowDangerousOperations ? tr("AI: 可提案·含高危 (%1 · 待审 %2)") :
-         tr("AI: 可提案 (%1 · 待审 %2)")).arg(port).arg(count) : tr("AI: 只读 (%1)").arg(port));
+    const auto mode = !listening ? tr("服务已关闭") : !config.allowWriteProposals ? tr("只读 (%1)").arg(port)
+        : (config.allowDangerousOperations ? tr("可提案·含高危 (%1)") : tr("可提案 (%1)")).arg(port);
+    btnAiStatusPill_->setText(tr("AI: %1").arg(count ? summary : mode));
+    btnAiStatusPill_->setToolTip(mode);
 }
 
 void MainWindow::setupStatusBar() {

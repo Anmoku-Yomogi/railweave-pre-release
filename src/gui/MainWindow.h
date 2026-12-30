@@ -38,6 +38,7 @@ namespace topodia::gui {
 
 class MinimapWidget;
 class AiMcpServer;
+class AiProposalReviewDialog;
 enum class EditorTool;
 class NetworkScene;
 class NetworkView;
@@ -86,6 +87,7 @@ public:
     QPushButton* aiStatusPillButton() const { return btnAiStatusPill_; }
     void openAiAssistantDialog();
     void openAiProposalReviewDialog();
+    void jumpToAiProposal(const QString& proposalId);
     QMenu* lineFilterMenu() const { return lineFilterMenu_; }
     QAction* showStationNamesAction() const { return actShowStationNames_; }
     QAction* showLabelLeaderLinesAction() const { return actShowLabelLeaderLines_; }
@@ -187,6 +189,8 @@ private:
     QtSessionBridge* bridge_ = nullptr;
     void refreshAiStatus();
     AiMcpServer* aiMcpServer_ = nullptr;
+    std::string focusedAiProposalId_;
+    QPointer<AiProposalReviewDialog> aiReviewCard_;
     QMenu* aiMenu_ = nullptr;
     QAction* aiPermReadOnly_ = nullptr;
     QAction* aiPermPropose_ = nullptr;
@@ -245,6 +249,8 @@ private:
     QToolButton* btnFmtTidy_ = nullptr;
 
     QActionGroup* modeGroup_ = nullptr;
+    QToolButton* btnModeNetwork_ = nullptr;
+    QToolButton* btnModeScheduling_ = nullptr;
     QAction* actModeNetwork_ = nullptr;
     QAction* actModeScheduling_ = nullptr;
     QList<QAction*> networkOnlyTopActions_;

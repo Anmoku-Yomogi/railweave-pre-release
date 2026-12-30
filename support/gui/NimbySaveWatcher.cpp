@@ -5,7 +5,6 @@
 
 #include <QDir>
 #include <QFileInfo>
-#include <QMetaObject>
 #include <algorithm>
 
 namespace topodia::gui {
@@ -63,17 +62,8 @@ void NimbySaveWatcher::setTarget(const QString& savePath,
 void NimbySaveWatcher::stopWatching() {
     watching_ = false;
     debounceTimer_.stop();
-    ++generation_;
+    runner_.cancel();
     recheckPending_ = false;
-
-    if (cancelToken_) {
-        cancelToken_->store(true);
-    }
-    if (workerThread_.joinable()) {
-        workerThread_.join();
-    }
-    workerRunning_.store(false);
-    cancelToken_.reset();
 
     const QStringList dirs = fsWatcher_.directories();
     if (!dirs.isEmpty()) {
@@ -114,112 +104,56 @@ void NimbySaveWatcher::onDirectoryChanged(const QString& dirPath) {
     if (QDir::cleanPath(dirPath).compare(QDir::cleanPath(watchedDir_), Qt::CaseInsensitive) != 0) {
         return;
     }
-    if (resolveTargetFilePathCaseInsensitive().isEmpty()) {
-        return;
-    }
     debounceTimer_.start(debounceMs_);
 }
 
-QString NimbySaveWatcher::resolveTargetFilePathCaseInsensitive() const {
-    if (watchedDir_.isEmpty() || targetFileName_.isEmpty()) {
-        return {};
-    }
-    const QFileInfo directInfo(targetSavePath_);
-    if (directInfo.exists() && directInfo.isFile()) {
-        return directInfo.absoluteFilePath();
-    }
-    const QDir dir(watchedDir_);
-    if (!dir.exists()) {
-        return {};
-    }
-    const QFileInfoList entries = dir.entryInfoList(QDir::Files | QDir::Readable);
-    for (const QFileInfo& entry : entries) {
-        if (entry.fileName().compare(targetFileName_, Qt::CaseInsensitive) == 0) {
+static QString resolveTargetFilePath(const QString& path) {
+    const QFileInfo file(path);
+    if (file.isFile()) return file.absoluteFilePath();
+    const auto entries = file.dir().entryInfoList(QDir::Files | QDir::Readable);
+    for (const auto& entry : entries)
+        if (entry.fileName().compare(file.fileName(), Qt::CaseInsensitive) == 0)
             return entry.absoluteFilePath();
-        }
-    }
     return {};
-}
-
-void NimbySaveWatcher::joinFinishedWorkerIfPossible() {
-    if (!workerRunning_.load() && workerThread_.joinable()) {
-        workerThread_.join();
-    }
 }
 
 void NimbySaveWatcher::onDebounceTimeout() {
     if (!watching_ || targetSavePath_.isEmpty()) return;
-
-    const QString resolvedPath = resolveTargetFilePathCaseInsensitive();
-    if (resolvedPath.isEmpty()) return;
-
-    const QFileInfo fi(resolvedPath);
-    if (!fi.exists() || !fi.isFile() || !fi.isReadable() || fi.size() <= 0) {
-        return;
-    }
-
-    std::string fpStd;
-    std::string fpErr;
-    const std::string utf8Path = QtSessionBridge::fromQString(resolvedPath);
-    if (!import::computeSaveFileFingerprint(utf8Path, fpStd, fpErr) || fpStd.empty()) {
-        return;
-    }
-
-    const QString fpQ = QtSessionBridge::toQString(fpStd);
-    if (fpQ == lastKnownFingerprint_ || fpQ == lastDispatchedFingerprint_) {
-        return;
-    }
-
-    if (workerRunning_.load()) {
+    if (runner_.running()) {
         recheckPending_ = true;
         return;
     }
 
-    joinFinishedWorkerIfPossible();
-    startBackgroundParse(resolvedPath, fpQ);
-}
-
-void NimbySaveWatcher::startBackgroundParse(const QString& resolvedPath,
-                                            const QString& fingerprint) {
-    lastDispatchedFingerprint_ = fingerprint;
-    const std::uint64_t gen = ++generation_;
-    auto token = std::make_shared<std::atomic<bool>>(false);
-    cancelToken_ = token;
-    workerRunning_.store(true);
-
-    const std::string utf8Path = QtSessionBridge::fromQString(resolvedPath);
-    const QString emitSavePath = targetSavePath_;
-
-    workerThread_ = std::thread([this, gen, token, utf8Path, emitSavePath, fingerprint]() {
-        std::shared_ptr<import::NimbySaveParseResult> parsedPtr;
-        if (!token->load()) {
-            auto res = import::NimbySaveStationImporter::parseSaveFile(utf8Path);
-            if (!token->load() && res.success) {
-                parsedPtr = std::make_shared<import::NimbySaveParseResult>(std::move(res.value));
-            }
-        }
-        workerRunning_.store(false);
-        if (token->load()) {
+    struct Result {
+        QString fingerprint;
+        std::shared_ptr<import::NimbySaveParseResult> parsed;
+        bool changedAgain = false;
+    };
+    auto result = std::make_shared<Result>();
+    const auto path = targetSavePath_;
+    runner_.start([path, result, known = lastKnownFingerprint_, sent = lastDispatchedFingerprint_] {
+        const auto resolved = resolveTargetFilePath(path);
+        if (resolved.isEmpty()) return;
+        const auto utf8 = QtSessionBridge::fromQString(resolved);
+        result->fingerprint = QtSessionBridge::toQString(nimbyFingerprint(utf8));
+        if (result->fingerprint == known || result->fingerprint == sent) return;
+        import::NimbyImportProgress::checkpoint();
+        auto save = import::NimbySaveStationImporter::parseSaveFile(utf8);
+        import::NimbyImportProgress::checkpoint();
+        result->changedAgain = result->fingerprint != QtSessionBridge::toQString(nimbyFingerprint(utf8));
+        if (save.success && !result->changedAgain)
+            result->parsed = std::make_shared<import::NimbySaveParseResult>(std::move(save.value));
+    }, [this, path, result](const std::string& error) {
+        if (!watching_ || targetSavePath_ != path) return;
+        if (recheckPending_ || result->changedAgain) {
+            recheckPending_ = false;
+            debounceTimer_.start(debounceMs_);
             return;
         }
-        QMetaObject::invokeMethod(
-            this,
-            [this, gen, token, emitSavePath, fingerprint, parsedPtr]() {
-                if (token->load() || gen != generation_ || !watching_) {
-                    return;
-                }
-                joinFinishedWorkerIfPossible();
-                if (parsedPtr) {
-                    emit saveChangedOnDisk(emitSavePath, fingerprint, parsedPtr);
-                } else if (lastDispatchedFingerprint_ == fingerprint) {
-                    lastDispatchedFingerprint_.clear();
-                }
-                if (recheckPending_) {
-                    recheckPending_ = false;
-                    onDebounceTimeout();
-                }
-            },
-            Qt::QueuedConnection);
+        if (!error.empty() || !result->parsed || result->fingerprint == lastKnownFingerprint_
+            || result->fingerprint == lastDispatchedFingerprint_) return;
+        lastDispatchedFingerprint_ = result->fingerprint;
+        emit saveChangedOnDisk(path, result->fingerprint, std::move(result->parsed));
     });
 }
 

@@ -236,6 +236,7 @@ void SchedulingWorkbench::clearActiveDiagramConfigSelection(bool keepFocus) {
 }
 
 bool SchedulingWorkbench::applyDiagramConfig(const core::DiagramID& diagramId) {
+    ensureCurrent();
     if (!bridge_ || diagramId.empty()) {
         return false;
     }

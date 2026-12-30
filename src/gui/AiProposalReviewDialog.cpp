@@ -9,7 +9,10 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
+#include <QTreeWidget>
+#include <QPainter>
+#include <QEvent>
+#include <QScopedValueRollback>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSignalBlocker>
@@ -17,10 +20,41 @@
 #include <QTableWidget>
 #include <QTextEdit>
 #include <QVBoxLayout>
+#include <algorithm>
+#include <array>
 
 namespace topodia::gui {
 namespace {
 using core::StopType;
+using State = app::AiReviewDotState;
+using Category = app::AiProposalCategory;
+constexpr int categoryCount = int(Category::ConflictFixes) + 1;
+const char* const categoryNames[]{"路网站点","站场股道与模板","区间与平行线网","逻辑线路",
+                                  "车次与时刻表","种别与车次号段","冲突消解方案"};
+
+class BadgeDot final : public QWidget {
+public:
+    explicit BadgeDot(QWidget* host) : QWidget(host) {
+        setObjectName("aiBadgeDot");
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setFixedSize(10,10);
+        host->installEventFilter(this);
+        reposition();
+    }
+    void reposition() { move(parentWidget()->width()-width()-2,2); }
+    bool eventFilter(QObject*, QEvent* event) override {
+        if (event->type() == QEvent::Resize || event->type() == QEvent::Show) reposition();
+        return false;
+    }
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::white);
+        painter.setBrush(property("aiDotState").toString() == "unread" ? QColor("#EF4444") : QColor("#10B981"));
+        painter.drawEllipse(QRectF(0.5,0.5,9,9));
+    }
+};
+
 QString q(const std::string& text) { return QString::fromStdString(text); }
 
 QString displayTime(const std::optional<core::ServiceTime>& value) {
@@ -48,21 +82,68 @@ QTableWidgetItem* item(const QString& text, bool editable = false) {
 }
 }  // namespace
 
+QIcon aiReviewIcon(State state) {
+    if (state == State::None) return {};
+    QPixmap pixmap(16,16);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(Qt::white);
+    painter.setBrush(state == State::UnreadRed ? QColor("#EF4444") : QColor("#10B981"));
+    painter.drawEllipse(QRectF(2,2,12,12));
+    painter.end();
+    return QIcon(pixmap);
+}
+
+void setAiDraftDot(QWidget* host, State state) {
+    auto* dot = host->findChild<QWidget*>("aiBadgeDot",Qt::FindDirectChildrenOnly);
+    if (!dot) dot = new BadgeDot(host);
+    const QString value = state == State::None ? "none" : state == State::UnreadRed ? "unread" : "reviewed";
+    dot->setProperty("aiDotState",value);
+    dot->setVisible(state != State::None);
+    dot->raise();
+    dot->update();
+}
+
 AiProposalReviewDialog::AiProposalReviewDialog(AiMcpServer* server, QtSessionBridge* bridge, QWidget* parent)
-    : QDialog(parent),server_(server),bridge_(bridge) {
+    : QDialog(parent,Qt::Tool),server_(server),bridge_(bridge) {
     setObjectName("dlgAiProposalReview");
-    setWindowTitle(tr("AI 修改总览"));
-    resize(1130,660);
+    setWindowTitle(tr("AI 草稿审阅卡片"));
+    resize(980,580);
     auto* layout = new QVBoxLayout(this);
+    auto* header = new QHBoxLayout;
+    layout->addLayout(header);
+    counts_ = new QLabel;
+    header->addWidget(counts_,1);
+    auto* all = new QPushButton(tr("合并全部（单步可撤销）"));
+    all->setObjectName("btnMergeAllAiProposals");
+    header->addWidget(all);
+    auto* collapse = new QPushButton(tr("折叠"));
+    collapse->setObjectName("btnCollapseAiCard");
+    collapse->setCheckable(true);
+    header->addWidget(collapse);
+    auto* body = new QWidget;
+    layout->addWidget(body,1);
+    auto* content = new QVBoxLayout(body);
+    content->setContentsMargins(0,0,0,0);
+    connect(collapse,&QPushButton::toggled,this,[this,body,collapse](bool compact) {
+        if (compact) expandedSize_ = size();
+        body->setVisible(!compact);
+        collapse->setText(compact ? tr("展开") : tr("折叠"));
+        this->layout()->activate();
+        resize(compact ? sizeHint() : expandedSize_);
+    });
     auto* split = new QSplitter;
-    layout->addWidget(split,1);
-    list_ = new QListWidget;
-    list_->setWordWrap(true);
-    list_->setSpacing(4);
-    split->addWidget(list_);
+    content->addWidget(split,1);
+    tree_ = new QTreeWidget;
+    tree_->setObjectName("aiProposalTree");
+    tree_->setHeaderHidden(true);
+    tree_->setWordWrap(true);
+    tree_->setIndentation(16);
+    split->addWidget(tree_);
     auto* details = new QWidget;
     split->addWidget(details);
-    split->setSizes({265,865});
+    split->setSizes({310,670});
     auto* right = new QVBoxLayout(details);
     title_ = new QLabel;
     title_->setTextFormat(Qt::PlainText);
@@ -94,35 +175,53 @@ AiProposalReviewDialog::AiProposalReviewDialog(AiMcpServer* server, QtSessionBri
     table_->horizontalHeader()->setStretchLastSection(true);
     right->addWidget(table_,1);
     auto* buttons = new QHBoxLayout;
-    layout->addLayout(buttons);
+    content->addLayout(buttons);
     auto* discard = new QPushButton(tr("删除/丢弃当前"));
     discard->setObjectName("btnDiscardAiProposal");
     auto* merge = new QPushButton(tr("合并当前提案（可撤销）"));
     merge->setObjectName("btnMergeAiProposal");
-    auto* all = new QPushButton(tr("合并全部（单步可撤销）"));
-    all->setObjectName("btnMergeAllAiProposals");
+    auto* jump = new QPushButton(tr("定位查看"));
+    jump->setObjectName("btnJumpAiProposal");
+    auto* markAll = new QPushButton(tr("全部标为已读"));
+    markAll->setObjectName("btnMarkAllAiReviewed");
+    auto* discardAll = new QPushButton(tr("全部丢弃"));
+    discardAll->setObjectName("btnDiscardAllAiProposals");
     auto* close = new QPushButton(tr("关闭"));
-    for (auto* button : {discard,merge,all,close}) button->setAutoDefault(false);
+    for (auto* button : {discard,merge,all,close,jump,markAll,discardAll,collapse}) button->setAutoDefault(false);
     buttons->addWidget(discard);
+    buttons->addWidget(discardAll);
+    buttons->addWidget(markAll);
     buttons->addStretch();
+    buttons->addWidget(jump);
     buttons->addWidget(merge);
-    buttons->addWidget(all);
     buttons->addWidget(close);
     connect(close,&QPushButton::clicked,this,&QDialog::accept);
     connect(discard,&QPushButton::clicked,this,[this] {
-        if (server_->service().removePendingProposal(current_.id)) emit server_->proposalsChanged();
+        if (server_->service().removePendingProposal(current_.id)) {
+            server_->service().revalidateAllProposals(bridge_->document(),bridge_->activeLayoutId(),
+                                                      server_->policy(),server_->documentRevision());
+            emit server_->proposalsChanged();
+        }
     });
     connect(merge,&QPushButton::clicked,this,[this] { this->merge(false); });
     connect(all,&QPushButton::clicked,this,[this] { this->merge(true); });
+    connect(jump,&QPushButton::clicked,this,&AiProposalReviewDialog::jumpToCurrent);
+    connect(markAll,&QPushButton::clicked,this,[this] {
+        if (server_->service().markAllProposalsReviewed()) publishLocalChange();
+    });
+    connect(discardAll,&QPushButton::clicked,this,[this] {
+        server_->service().clearPendingProposals();
+        emit server_->proposalsChanged();
+    });
     connect(server_,&AiMcpServer::proposalsChanged,this,[this] {
         if (!publishingEdit_) refreshList();
     });
-    connect(list_,&QListWidget::currentRowChanged,this,[this](int row) {
-        auto& service = server_->service();
-        service.revalidateAllProposals(bridge_->document(),bridge_->activeLayoutId(),server_->policy());
-        for (int i=0; i<list_->count(); ++i)
-            list_->item(i)->setText(listText(service.pendingProposals().at(size_t(i)),i));
-        selectProposal(row);
+    connect(tree_,&QTreeWidget::itemClicked,this,&AiProposalReviewDialog::reviewItem);
+    connect(tree_,&QTreeWidget::currentItemChanged,this,&AiProposalReviewDialog::reviewItem);
+    connect(tree_,&QTreeWidget::itemDoubleClicked,this,[this](QTreeWidgetItem* item) {
+        if (!item->parent()) return;
+        reviewItem(item);
+        jumpToCurrent();
     });
     connect(table_,&QTableWidget::cellChanged,this,&AiProposalReviewDialog::applyEdits);
     connect(type_,&QComboBox::currentIndexChanged,this,&AiProposalReviewDialog::applyEdits);
@@ -132,22 +231,81 @@ AiProposalReviewDialog::AiProposalReviewDialog(AiMcpServer* server, QtSessionBri
 }
 
 void AiProposalReviewDialog::refreshList() {
-    server_->service().revalidateAllProposals(bridge_->document(),bridge_->activeLayoutId(),server_->policy());
-    QSignalBlocker blocker(list_);
-    list_->clear();
-    int selected = -1;
-    for (auto& p : server_->service().pendingProposals()) {
-        if (p.id == current_.id) selected = list_->count();
-        list_->addItem(listText(p,list_->count()));
+    server_->service().revalidateAllProposals(bridge_->document(),bridge_->activeLayoutId(),server_->policy(),
+                                              server_->documentRevision());
+    const auto& pending = server_->service().pendingProposals();
+    QSignalBlocker blocker(tree_);
+    tree_->clear();
+    std::array<QTreeWidgetItem*,categoryCount> groups{};
+    QTreeWidgetItem* selected = nullptr;
+    for (int i = 0; i < int(pending.size()); ++i) {
+        const auto& p = pending[i];
+        auto*& group = groups[int(p.category)];
+        if (!group) {
+            group = new QTreeWidgetItem;
+            group->setData(0,Qt::UserRole,int(p.category));
+            group->setFlags(group->flags() & ~Qt::ItemIsSelectable);
+        }
+        auto* child = new QTreeWidgetItem(group);
+        child->setData(0,Qt::UserRole,i);
+        if (p.id == current_.id) selected = child;
     }
-    if (selected >= 0) {
-        list_->setCurrentRow(selected);
-        current_ = server_->service().pendingProposals().at(size_t(selected));
-        showSummary();
-        return;  // An incoming proposal must not replace an in-progress edit.
+    for (auto* group : groups) if (group) tree_->addTopLevelItem(group);
+    tree_->expandAll();
+    refreshIndicators();
+    if (selected) {
+        tree_->setCurrentItem(selected);
+        current_ = pending.at(selected->data(0,Qt::UserRole).toInt());
+        showSummary();  // Keep in-progress cell edits when a new draft arrives.
+    } else {
+        auto* first = pending.empty() ? nullptr : tree_->topLevelItem(0)->child(0);
+        tree_->setCurrentItem(first);
+        selectProposal(first ? first->data(0,Qt::UserRole).toInt() : -1);
     }
-    list_->setCurrentRow(list_->count() ? 0 : -1);
-    selectProposal(list_->currentRow());
+}
+
+void AiProposalReviewDialog::refreshIndicators() {
+    const auto& pending = server_->service().pendingProposals();
+    const auto red = aiReviewIcon(State::UnreadRed), green = aiReviewIcon(State::ReviewedGreen);
+    int totalUnread = 0;
+    for (int i = 0; i < tree_->topLevelItemCount(); ++i) {
+        auto* group = tree_->topLevelItem(i);
+        int unread = 0;
+        for (int j = 0; j < group->childCount(); ++j) {
+            auto* child = group->child(j);
+            const int row = child->data(0,Qt::UserRole).toInt();
+            const auto& p = pending.at(row);
+            if (!p.reviewed) ++unread;
+            child->setText(0,listText(p,row));
+            child->setIcon(0,p.reviewed ? green : red);
+        }
+        totalUnread += unread;
+        group->setIcon(0,unread ? red : green);
+        group->setText(0,tr("%1 (%2 · %3 未读)").arg(tr(categoryNames[group->data(0,Qt::UserRole).toInt()]))
+                       .arg(group->childCount()).arg(unread));
+    }
+    counts_->setText(tr("待审 %1 · 未读 %2").arg(pending.size()).arg(totalUnread));
+}
+
+void AiProposalReviewDialog::publishLocalChange() {
+    // Keep the clicked item alive through Qt's click / double-click sequence.
+    QScopedValueRollback<bool> guard(publishingEdit_,true);
+    refreshIndicators();
+    emit server_->proposalsChanged();
+}
+
+void AiProposalReviewDialog::reviewItem(QTreeWidgetItem* item) {
+    if (!item || !item->parent()) return;
+    const int row = item->data(0,Qt::UserRole).toInt();
+    auto& service = server_->service();
+    if (service.pendingProposals().at(row).id != current_.id) selectProposal(row);
+    if (service.markProposalReviewed(current_.id)) publishLocalChange();
+}
+
+void AiProposalReviewDialog::jumpToCurrent() {
+    if (current_.id.empty()) return;
+    if (server_->service().markProposalReviewed(current_.id)) publishLocalChange();
+    emit jumpToProposalRequested(q(current_.id));
 }
 
 void AiProposalReviewDialog::selectProposal(int row) {
@@ -175,7 +333,20 @@ void AiProposalReviewDialog::selectProposal(int row) {
             table_->setItem(i,2,item(q(diff.afterText)));
         }
     } else if (current_.candidateTrain) {
-        const auto draft = server_->service().buildEffectiveDocument(bridge_->document(),bridge_->activeLayoutId(),size_t(row));
+        // The editor only reads station yards and train types. Later train edits cannot change them.
+        const auto& proposals = server_->service().pendingProposals();
+        const bool needPrefix = std::any_of(proposals.begin()+row+1,proposals.end(),[](const auto& p) {
+            return p.category == app::AiProposalCategory::StationYards ||
+                   p.category == app::AiProposalCategory::NetworkStations ||
+                   p.category == app::AiProposalCategory::TypesAndRanges;
+        });
+        const auto revision = server_->documentRevision();
+        const auto snapshot = needPrefix ? nullptr : server_->service().effectiveDocumentSnapshot(
+            bridge_->document(),bridge_->activeLayoutId(),revision);
+        std::optional<core::ProjectDocument> prefix;
+        if (needPrefix && row > 0) prefix = server_->service().buildEffectiveDocument(
+            bridge_->document(),bridge_->activeLayoutId(),size_t(row),nullptr,revision);
+        const auto& draft = snapshot ? *snapshot : prefix ? *prefix : bridge_->document();
         fields_->show();
         const auto& train = *current_.candidateTrain;
         number_->setText(q(train.trainNumber));
@@ -261,15 +432,12 @@ void AiProposalReviewDialog::applyEdits() {
         }
     }
     if (!invalidTime_ && server_->service().updatePendingProposal(current_,bridge_->document(),server_->policy(),
-                                                                  bridge_->activeLayoutId())) {
+                                                                  bridge_->activeLayoutId(),server_->documentRevision())) {
         // The service already revalidated every row. Preserve the active cell editor.
-        const auto& pending = server_->service().pendingProposals();
-        current_ = pending.at(size_t(list_->currentRow()));
-        for (int i=0; i<list_->count(); ++i)
-            list_->item(i)->setText(listText(pending.at(size_t(i)),i));
-        publishingEdit_ = true;
-        emit server_->proposalsChanged();
-        publishingEdit_ = false;
+        server_->service().markProposalReviewed(current_.id);
+        for (const auto& proposal : server_->service().pendingProposals())
+            if (proposal.id == current_.id) { current_ = proposal; break; }
+        publishLocalChange();
     }
     showSummary();
 }
@@ -320,18 +488,30 @@ void AiProposalReviewDialog::merge(bool all) {
                 auto* cancel = confirm.addButton(tr("取消"),QMessageBox::RejectRole);
                 confirm.setDefaultButton(cancel);
                 confirm.setEscapeButton(cancel);
-                // A new MCP request can change the pending set during the modal event loop.
+                // A nested event loop can invalidate the command built above.
+                const auto revision = server_->documentRevision();
+                const auto layout = bridge_->activeLayoutId();
+                const auto pending = service.pendingVersion();
+                const auto permissions = server_->policy();
                 connect(server_,&AiMcpServer::proposalsChanged,&confirm,&QDialog::reject);
+                connect(bridge_,&QtSessionBridge::dataChanged,&confirm,&QDialog::reject);
+                connect(bridge_,&QtSessionBridge::activeLayoutChanged,&confirm,&QDialog::reject);
+                connect(server_,&AiMcpServer::listeningChanged,&confirm,&QDialog::reject);
                 confirm.exec();
+                const auto currentPolicy = server_->policy();
+                if (server_->documentRevision() != revision || bridge_->activeLayoutId() != layout ||
+                    service.pendingVersion() != pending ||
+                    currentPolicy.allowWriteProposals != permissions.allowWriteProposals ||
+                    currentPolicy.allowDangerousOperations != permissions.allowDangerousOperations ||
+                    currentPolicy.conflictLevel != permissions.conflictLevel ||
+                    currentPolicy.safetyHeadwaySeconds != permissions.safetyHeadwaySeconds) {
+                    refreshList();
+                    return;
+                }
                 if (confirm.clickedButton() != accept) return;
             }
-            auto result = bridge_->execute(std::move(cmd),false);
-            if (result.success) {
-                if (all) service.clearPendingProposals();
-                else service.removePendingProposal(current_.id);
-                emit server_->proposalsChanged();
-                return;
-            }
+            auto result = server_->executeProposalMerge(std::move(cmd),all ? std::string{} : current_.id);
+            if (result.success) return;
             error = result.errorMessage;
             if (all) server_->recordGuiDiagnostic("merge_error",tr("合并全部失败"),q(error));
             else service.recordMergeFailure(current_.id,error);

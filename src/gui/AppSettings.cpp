@@ -488,6 +488,14 @@ QString AppSettings::generateAiToken() {
     return QString::fromLatin1(bytes.toHex());
 }
 
+bool AppSettings::aiServerEnabled() const {
+    return makeAppQSettings().value("ai/enabled",false).toBool();
+}
+
+void AppSettings::setAiServerEnabled(bool enabled) {
+    makeAppQSettings().setValue("ai/enabled",enabled);
+}
+
 int AppSettings::aiServerPort() const {
     int port = makeAppQSettings().value("ai/port", 17890).toInt();
     return port == 0 || (port >= 1024 && port <= 65535) ? port : 17890;

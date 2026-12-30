@@ -1,7 +1,7 @@
 #include "support/logic/SupportAiTools.h"
+#include "app/AiProposalProbe.h"
 
 #include "app/TrainCommands.h"
-#include "core/Persistence.h"
 #include "core/Validation.h"
 #include "logic/RouteService.h"
 #include "logic/TimeUtils.h"
@@ -14,7 +14,10 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <map>
+#include <set>
 #include <sstream>
+#include <type_traits>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -71,16 +74,18 @@ O property(const std::string& key, const std::string& tool) {
         {"lineDirection",{"forward","backward"}},{"targetKind",{"station","depot","both"}},
         {"kind",{"station","signalbox","depot"}},{"mode",{"single","double","forward","backward"}},
         {"entity",{"train_type","number_range"}},{"action",{"shift","delete"}},
-        {"numberingMode",{"sequential","number_range","custom_prefix"}},{"parity",{"any","odd","even"}}
+        {"numberingMode",{"sequential","number_range","custom_prefix"}},{"parity",{"any","odd","even"}},
+        {"lineStyle",{"solid","dashed","dotted","dashdot"}}
     };
     static const std::unordered_set<std::string> flags{
         "includeChildren","clearBaseTrainId","summaryOnly","onlySupport","applyPlatformAppearances","newNetIsDoubleLine","includeReverse",
-        "markBaseAsTemplateOnly","syncChildrenWithBase","linkToBase","nimbyWriteBackCompatible"};
+        "markBaseAsTemplateOnly","syncChildrenWithBase","linkToBase","nimbyWriteBackCompatible",
+        "convertStoppingTrainsToPass","skipBlocked"};
     static const std::unordered_set<std::string> positive{
         "baseRunSeconds","step","seqStep","stepOverride","limit"};
     static const std::unordered_set<std::string> nonnegative{
         "minStationLevel","safetyHeadwaySeconds","minHeadwaySeconds","startNumber","endNumber",
-        "customStartSeq","candidateIndex","offset","childrenOffset","index"};
+        "customStartSeq","candidateIndex","offset","childrenOffset","index","zeroPadWidth"};
     if (key == "action" && tool == "propose_manage_train_template_link")
         return {{"type","string"},{"enum",A{"detach","adjust_offset","attach","resync"}}};
     if (key == "childrenLimit" || (key == "limit" && tool == "list_template_trains"))
@@ -90,15 +95,38 @@ O property(const std::string& key, const std::string& tool) {
             "headway_violation","illegal_overtake","platform_overlap"}}}}};
     if (key == "updates") {
         O props;
-        for (auto k : {"index","stationId","occurrenceId","stopType","arrival","departure","trackId","platform"})
-            props[k] = property(k,tool);
-        return {{"type","array"},{"items",O{{"type","object"},{"properties",props},
-            {"required",A{}},{"additionalProperties",false}}}};
+        A required;
+        if (tool == "propose_batch_update_stations") {
+            for (auto k : {"stationId","kind","level","name","shortName"})
+                props[k] = property(k,tool);
+            required = A{"stationId"};
+        } else if (tool == "propose_batch_update_train_types_or_ranges") {
+            for (auto k : {"trainTypeId","numberRangeId","name","diaName","level","defaultStopLevel",
+                           "runTimeFactor","color","lineStyle","parentTypeId","label","prefix",
+                           "startNumber","endNumber","step","zeroPadWidth","defaultTrainTypeId","parentRangeId"})
+                props[k] = property(k,tool);
+        } else {
+            for (auto k : {"index","stationId","occurrenceId","stopType","arrival","departure","trackId","platform"})
+                props[k] = property(k,tool);
+        }
+        O spec{{"type","array"},{"items",O{{"type","object"},{"properties",props},
+            {"required",required},{"additionalProperties",false}}}};
+        if (tool == "propose_batch_update_stations" || tool == "propose_batch_update_train_types_or_ranges") {
+            spec["minItems"] = 1;
+            spec["maxItems"] = 200;
+        }
+        return spec;
     }
     if (key == "stopType") return {{"type","string"},{"enum",A{"stop","pass","none"}}};
     if (key == "arrival" || key == "departure") return {{"type",A{"string","integer","null"}}};
+    if ((key == "parentTypeId" || key == "defaultTrainTypeId" || key == "parentRangeId") &&
+        tool == "propose_batch_update_train_types_or_ranges")
+        return {{"type",A{"string","null"}}};
     if (key == "offsetDeltaSeconds" || key == "baseTimeOffsetSeconds") return {{"type","integer"}};
-    if (key == "level" && tool != "propose_create_station")
+    if (key == "level" && tool != "propose_create_station" &&
+        tool != "propose_batch_update_stations" &&
+        tool != "propose_batch_update_train_types_or_ranges" &&
+        tool != "propose_create_train_type_or_range")
         return {{"type","string"},{"enum",A{"light","medium","heavy"}}};
     if (choices.count(key)) return {{"type","string"},{"enum",choices.at(key)}};
     if (flags.count(key)) return {{"type","boolean"}};
@@ -108,11 +136,21 @@ O property(const std::string& key, const std::string& tool) {
     if (key.size() >= 3 && key.compare(key.size()-3,3,"Ids") == 0) {
         O spec{{"type","array"},{"items",O{{"type","string"}}}};
         if (key == "trainIds" || key == "stationIds" || key == "sectionIds")
-            spec["minItems"] = key == "stationIds" && tool != "propose_apply_yard_template" ? 2 : 1;
-        if (key == "trainIds") spec["maxItems"] = 200;
+            spec["minItems"] = key == "stationIds" &&
+                tool != "propose_apply_yard_template" &&
+                tool != "propose_batch_update_stations" ? 2 : 1;
+        if (key == "trainIds" ||
+            (key == "stationIds" && tool == "propose_batch_update_stations") ||
+            ((key == "trainTypeIds" || key == "numberRangeIds") &&
+             tool == "propose_batch_update_train_types_or_ranges")) {
+            spec["minItems"] = 1;
+            spec["maxItems"] = 200;
+        }
         return spec;
     }
-    if (key == "level" || key == "minStationLevel") return {{"type","integer"},{"minimum",0},{"maximum",10}};
+    if (key == "level" || key == "minStationLevel" || key == "defaultStopLevel")
+        return {{"type","integer"},{"minimum",0},{"maximum",10}};
+    if (key == "zeroPadWidth") return {{"type","integer"},{"minimum",0},{"maximum",12}};
     if (key == "stepSeconds") return {{"type","integer"},{"minimum",30},{"maximum",3600}};
     if (key == "intervalSeconds") return {{"type","integer"},{"minimum",60}};
     if (key == "shiftSeconds") return {{"type","integer"}};
@@ -149,6 +187,8 @@ const A& catalog() {
         tool("list_support_yard_templates","查看可用的内置与自定义站场模板","targetKind onlySupport"),
         tool("propose_create_station","提议创建车站、信号场或列车所，可附站场模板",
              "name shortName kind level x y templateId",{"name"}),
+        tool("propose_batch_update_stations","提议批量修改车站/信号场/列车所属性（最多 200 座，支持统一或逐站差异化修改及受阻跳过）",
+             "stationIds updates kind level name shortName convertStoppingTrainsToPass skipBlocked"),
         tool("propose_apply_yard_template","提议批量套用站场模板",
              "stationIds templateId applyPlatformAppearances",{"stationIds","templateId"}),
         tool("propose_create_section","提议创建区间，默认复线，可指定现有线网或新线网名",
@@ -159,6 +199,9 @@ const A& catalog() {
         tool("propose_create_train_type_or_range","提议创建种别（需 name）或号段（需 label、起止编号）",
              "entity name diaName runTimeFactor parentTypeId color label prefix startNumber endNumber step parentRangeId defaultTrainTypeId",
              {"entity"}),
+        tool("propose_batch_update_train_types_or_ranges","提议批量修改列车种别或车次号段属性（最多 200 项，支持统一或逐项差异化修改）",
+             "entity trainTypeIds numberRangeIds updates name diaName level defaultStopLevel runTimeFactor color lineStyle parentTypeId "
+             "label prefix startNumber endNumber step zeroPadWidth defaultTrainTypeId parentRangeId",{"entity"}),
         tool("propose_batch_generate_trains","按基底 ID 或车次号提议生成最多 200 趟列车，默认独立复制",
              "baseTrainId baseTrainNumber startTime endTime intervalSeconds numberingMode numberRangeId customPrefix customStartSeq "
              "seqStep markBaseAsTemplateOnly syncChildrenWithBase linkToBase",{"startTime","endTime","intervalSeconds"}),
@@ -186,7 +229,17 @@ void validate(const J& schema, const O& args, bool nested = false) {
         const auto& type = *spec->find("type");
         const auto error = "参数类型或范围错误 " + key;
         if (type.isArray()) {
-            check(v.isInt() || nonblank(v) || (nested && (v.isNull() || v.isString())),error);
+            bool matched = false;
+            const bool allowEmptyStr = (nested && (key == "arrival" || key == "departure"));
+            for (const auto& allowed : type.asArray()) {
+                const auto& t = allowed.asString();
+                if (t == "null" && v.isNull()) { matched = true; break; }
+                if (t == "integer" && v.isInt() &&
+                    v.asInt() >= std::numeric_limits<int>::min() &&
+                    v.asInt() <= std::numeric_limits<int>::max()) { matched = true; break; }
+                if (t == "string" && (nonblank(v) || (allowEmptyStr && v.isString()))) { matched = true; break; }
+            }
+            check(matched, error);
         } else if (type.asString() == "integer") {
             check(v.isInt() && v.asInt() >= std::numeric_limits<int>::min() &&
                   v.asInt() <= std::numeric_limits<int>::max(),error);
@@ -310,21 +363,56 @@ int syncedCount(const Children& children) {
     return int(std::count_if(children.begin(),children.end(),[](auto t) { return t->syncWithBase; }));
 }
 
-void decorateTrain(const Doc& doc, const Train& t, O& out) {
+struct DerivedIndex {
+    struct Family {
+        Ids children;
+        int synced = 0;
+    };
+    using Families = std::map<TrainID,Family>;
+    std::optional<Families> families;
+
+    const Families& all(const Doc& doc) {
+        if (!families) {
+            Families index;
+            for (const auto& [id,t] : doc.trains) {
+                if (t.isTemplateOnly) index.try_emplace(id);
+                if (!t.baseTrainId || *t.baseTrainId == id || !doc.trains.count(*t.baseTrainId)) continue;
+                auto& family = index[*t.baseTrainId];
+                family.children.push_back(id);
+                family.synced += t.syncWithBase;
+            }
+            for (auto& [id,family] : index)
+                std::sort(family.children.begin(),family.children.end(),[&](const auto& a,const auto& b) {
+                    return doc.trains.at(a).id < doc.trains.at(b).id;
+                });
+            families.emplace(std::move(index));
+        }
+        return *families;
+    }
+
+    const Family& family(const Doc& doc, const Train& t) {
+        static const Family empty;
+        const auto& index = all(doc);
+        auto it = index.find(t.id);
+        return it == index.end() ? empty : it->second;
+    }
+};
+
+void decorateTrain(const Doc& doc, const Train& t, O& out, DerivedIndex& index) {
     if (t.baseTrainId) {
         auto base = doc.trains.find(*t.baseTrainId);
         out["templateLink"] = O{{"baseTrainId",*t.baseTrainId},
             {"baseTrainNumber",base == doc.trains.end() ? "" : base->second.trainNumber},
             {"syncWithBase",t.syncWithBase},{"baseTimeOffsetSeconds",t.baseTimeOffsetSeconds}};
     }
-    const auto children = childrenOf(doc,t);
-    if (!children.empty()) {
-        out["derivedChildCount"] = int(children.size());
-        out["syncedChildCount"] = syncedCount(children);
+    const auto& family = index.family(doc,t);
+    if (!family.children.empty()) {
+        out["derivedChildCount"] = int(family.children.size());
+        out["syncedChildCount"] = family.synced;
     }
 }
 
-const Train& templateTarget(const Doc& doc, const O& a) {
+const Train& templateTarget(const Doc& doc, const O& a, DerivedIndex* index = nullptr) {
     const Train* target = nullptr;
     if (a.count("trainId")) {
         auto it = doc.trains.find(text(a,"trainId"));
@@ -338,7 +426,8 @@ const Train& templateTarget(const Doc& doc, const O& a) {
         }
     }
     check(target,"找不到车次");
-    check(target->isTemplateOnly || !childrenOf(doc,*target).empty(),"目标车次不是模板或基底车次");
+    check(target->isTemplateOnly || (index ? !index->family(doc,*target).children.empty() :
+        !childrenOf(doc,*target).empty()),"目标车次不是模板或基底车次");
     return *target;
 }
 
@@ -372,27 +461,18 @@ O templateSummary(const Doc& doc, const Train& t, int count, int synced) {
     return out;
 }
 
-J templateList(const Doc& doc, const O& a) {
-    std::map<TrainID,std::pair<int,int>> counts;
-    for (const auto& [id,t] : doc.trains) {
-        if (t.isTemplateOnly) counts.try_emplace(id);
-        if (t.baseTrainId && *t.baseTrainId != id && doc.trains.count(*t.baseTrainId)) {
-            auto& n = counts[*t.baseTrainId];
-            ++n.first;
-            if (t.syncWithBase) ++n.second;
-        }
-    }
+J templateList(const Doc& doc, const O& a, DerivedIndex& index) {
     const auto q = text(a,"query"), type = text(a,"trainTypeId");
     const int offset = integer(a,"offset"), limit = integer(a,"limit",50);
     A rows;
     int total = 0;
-    for (const auto& [id,n] : counts) {
+    for (const auto& [id,family] : index.all(doc)) {
         const auto& t = doc.trains.at(id);
         if (!type.empty() && type != t.trainTypeId) continue;
         if (id.find(q) == std::string::npos && t.trainNumber.find(q) == std::string::npos &&
             t.trainName.find(q) == std::string::npos) continue;
         if (total++ >= offset && int(rows.size()) < limit)
-            rows.emplace_back(templateSummary(doc,t,n.first,n.second));
+            rows.emplace_back(templateSummary(doc,t,int(family.children.size()),family.synced));
     }
     return O{{"templates",rows},{"total",total},{"offset",offset},{"appliedLimit",limit},{"hasMore",total-offset > limit}};
 }
@@ -405,11 +485,12 @@ O stopInfo(const Doc& doc, const ScheduleRecord& r) {
         {"trackId",r.trackId ? J(*r.trackId) : J()},{"platform",r.platform}};
 }
 
-J templateDetail(const Doc& doc, const O& a) {
-    const auto& t = templateTarget(doc,a);
-    const auto children = childrenOf(doc,t);
-    auto out = templateSummary(doc,t,int(children.size()),syncedCount(children));
-    A stations, directions, stops, issues;
+J templateDetail(const Doc& doc, const O& a, DerivedIndex& index) {
+    const auto& t = templateTarget(doc,a,&index);
+    const auto& family = index.family(doc,t);
+    const auto& children = family.children;
+    auto out = templateSummary(doc,t,int(children.size()),family.synced);
+    A stations, directions, stops;
     for (const auto& occ : t.route.occurrences)
         stations.emplace_back(O{{"stationId",occ.stationId},{"name",stationLabel(doc,occ.stationId)},
             {"occurrenceId",occ.occurrenceId}});
@@ -417,16 +498,16 @@ J templateDetail(const Doc& doc, const O& a) {
     out["route"] = O{{"stations",stations},{"sectionIds",A(t.route.sectionIds.begin(),t.route.sectionIds.end())},
                      {"directions",directions}};
     for (const auto& r : t.schedule.records) stops.emplace_back(stopInfo(doc,r));
-    for (const auto& issue : TimetableService::validateTrainTimetable(doc,t)) issues.emplace_back(issue.message);
     out["stops"] = std::move(stops);
-    out["validationIssues"] = std::move(issues);
+    AiBridgeService::appendTrainValidation(doc,t,out);
     if (field(a,"includeChildren").asBool(true)) {
         const int offset = integer(a,"childrenOffset"), limit = integer(a,"childrenLimit",50);
         A rows;
         for (size_t i = offset; i < children.size() && int(rows.size()) < limit; ++i) {
-            auto row = trainTimes(*children[i]);
-            row["syncWithBase"] = children[i]->syncWithBase;
-            row["baseTimeOffsetSeconds"] = children[i]->baseTimeOffsetSeconds;
+            const auto& child = doc.trains.at(children[i]);
+            auto row = trainTimes(child);
+            row["syncWithBase"] = child.syncWithBase;
+            row["baseTimeOffsetSeconds"] = child.baseTimeOffsetSeconds;
             rows.emplace_back(std::move(row));
         }
         out["children"] = std::move(rows);
@@ -454,11 +535,19 @@ A hotspots(const Doc& doc, const std::map<std::string,int>& counts, bool station
     return rows;
 }
 
+struct SupportReadIndex {
+    DerivedIndex derived;
+    // A weak reference cannot keep a large result alive after eviction.
+    std::weak_ptr<const std::vector<GlobalConflict>> analyzed;
+    std::string filter;
+    O totals;
+};
+
 J query(const std::string& name, const O& a, const Doc& doc, const Policy& policy,
-        const SupportAiToolDeps& deps) {
+        const SupportAiToolDeps& deps, SupportReadIndex& index, const AiConflictLookup& lookup) {
     A rows;
-    if (name == "list_template_trains") return templateList(doc,a);
-    if (name == "get_template_train_detail") return templateDetail(doc,a);
+    if (name == "list_template_trains") return templateList(doc,a,index.derived);
+    if (name == "get_template_train_detail") return templateDetail(doc,a,index.derived);
     if (name == "analyze_conflicts_advanced") {
         const auto types = ids(a,"conflictTypes",false);
         const int offset = integer(a,"offset");
@@ -468,23 +557,38 @@ J query(const std::string& name, const O& a, const Doc& doc, const Policy& polic
         const auto opts = options(a,policy,ConflictAnalysisLevel::Heavy);
         const int limit = std::min(200,integer(a,"limit",50));
         int total = 0;
-        for (const auto& c : ConflictChecker::checkAll(doc,opts)) {
+        const auto conflicts = lookup(opts,a);
+        auto filters = a;
+        for (auto key : {"offset","limit","summaryOnly"}) filters.erase(key);
+        const auto key = J(std::move(filters)).dump(0);
+        const bool cached = index.analyzed.lock() == conflicts && index.filter == key;
+        for (const auto& c : *conflicts) {
+            if (cached && (summary || int(rows.size()) >= limit)) break;
             if (!matches(c,a)) continue;
             const char* kind = c.type == GlobalConflictType::SingleTrackHeadOn ? "single_track_head_on" :
                 c.type == GlobalConflictType::HeadwayViolation ? "headway_violation" :
                 c.type == GlobalConflictType::IllegalOvertake ? "illegal_overtake" : "platform_overlap";
             if (!types.empty() && std::find(types.begin(),types.end(),kind) == types.end()) continue;
-            counts[kind] = counts.at(kind).asInt()+1;
-            if (!c.stationId.empty()) ++stations[c.stationId];
-            if (!c.sectionId.empty()) ++sections[c.sectionId];
+            if (!cached) {
+                counts[kind] = counts.at(kind).asInt()+1;
+                if (!c.stationId.empty()) ++stations[c.stationId];
+                if (!c.sectionId.empty()) ++sections[c.sectionId];
+            }
             if (++total <= offset || summary || int(rows.size()) >= limit) continue;
             rows.emplace_back(O{{"conflictKey",c.conflictKey},{"type",kind},{"trainA",c.trainA},{"trainB",c.trainB},
                 {"stationId",c.stationId},{"sectionId",c.sectionId},{"start",c.startSeconds},{"end",c.endSeconds},
                 {"description",c.description}});
         }
-        return O{{"conflicts",rows},{"total",total},{"countsByType",counts},{"summaryOnly",summary},
-            {"topStations",hotspots(doc,stations,true)},{"topSections",hotspots(doc,sections,false)},
-            {"offset",offset},{"appliedLimit",limit},{"hasMore",total-offset > limit}};
+        if (!cached) {
+            index.totals = O{{"total",total},{"countsByType",counts},
+                {"topStations",hotspots(doc,stations,true)},{"topSections",hotspots(doc,sections,false)}};
+            index.filter = key;
+            index.analyzed = conflicts;
+        }
+        auto result = index.totals;
+        result.insert({{"conflicts",std::move(rows)},{"summaryOnly",summary},{"offset",offset},
+            {"appliedLimit",limit},{"hasMore",result.at("total").asInt()-offset > limit}});
+        return result;
     }
     if (name == "find_conflict_free_slots") {
         auto type = text(a,"trainTypeId");
@@ -560,8 +664,20 @@ J query(const std::string& name, const O& a, const Doc& doc, const Policy& polic
 }
 
 // Freeze command inputs at submission. Each invocation creates fresh undo state.
+struct DependencyScope {
+    std::set<std::string> trains, types, ranges, stations, sections, nets, lines;
+    std::unordered_set<TrainID> cascadeBases;
+    LayoutID layout;
+    bool checkLayout = false;
+    bool renumber = false;
+    bool createStation = false;
+    bool deleting = false;
+};
+
 struct Plan {
+    DependencyScope scope;
     AiChangeProposal proposal;
+    std::optional<TrainType> createdType;
     O response;
     std::vector<std::function<std::unique_ptr<EditorCommand>(const Doc&)>> steps;
     void row(std::string label, std::string before, std::string after) {
@@ -741,6 +857,9 @@ void linePlan(Plan& plan, const O& a, const Doc& doc, const LayoutID& layout) {
     for (size_t i=0; i<line.sectionIds.size(); ++i)
         plan.row("区间 " + line.sectionIds[i],"无",net.getStation(line.stationIds[i])->name +
             " → " + net.getStation(line.stationIds[i+1])->name);
+    plan.scope.stations.insert(line.stationIds.begin(),line.stationIds.end());
+    plan.scope.sections.insert(line.sectionIds.begin(),line.sectionIds.end());
+    for (const auto& id : line.reverseSectionIds) if (id) plan.scope.sections.insert(*id);
     plan.add<CreateLineCommand>(line,layout,text(a,"color"));
 }
 
@@ -764,7 +883,7 @@ void typeOrRangePlan(Plan& plan, const O& a, const Doc& doc) {
         plan.proposal.title = "新建种别 " + t.name;
         plan.row("种别","无",t.name + " · " + t.diaName + " · " + t.color);
         plan.row("运行时间系数","无",std::to_string(t.runTimeFactor));
-        plan.add<CreateTrainTypeCommand>(t);
+        plan.createdType = std::move(t);
     } else {
         for (auto key : {"name","diaName","runTimeFactor","parentTypeId","color"})
             check(!a.count(key),"号段不接受种别参数 " + std::string(key));
@@ -790,6 +909,364 @@ void typeOrRangePlan(Plan& plan, const O& a, const Doc& doc) {
     }
 }
 
+void markRisk(Plan& plan, const Policy& policy, const std::string& action, const std::string& reason);
+
+std::string stationKindName(StationKind kind) {
+    return kind == StationKind::SignalBox ? "signalbox" : kind == StationKind::Depot ? "depot" : "station";
+}
+
+StationKind parseStationKind(const std::string& value) {
+    return value == "signalbox" ? StationKind::SignalBox : value == "depot" ? StationKind::Depot : StationKind::Station;
+}
+
+std::string lineStyleName(LineStyleEnum style) {
+    switch (style) {
+    case LineStyleEnum::Dashed: return "dashed";
+    case LineStyleEnum::Dotted: return "dotted";
+    case LineStyleEnum::DashDot: return "dashdot";
+    default: return "solid";
+    }
+}
+
+LineStyleEnum parseLineStyle(const std::string& value) {
+    if (value == "dashed") return LineStyleEnum::Dashed;
+    if (value == "dotted") return LineStyleEnum::Dotted;
+    if (value == "dashdot") return LineStyleEnum::DashDot;
+    return LineStyleEnum::Solid;
+}
+
+std::string formatStationSummary(const Station& s) {
+    std::string out = s.name + " (" + stationKindName(s.kind) + ", L" + std::to_string(s.level);
+    if (!s.shortName.empty()) out += ", 简称:" + s.shortName;
+    return out + ")";
+}
+
+void batchUpdateStationsPlan(Plan& plan, const O& a, const Doc& doc, const Policy& policy) {
+    check(a.count("stationIds") + a.count("updates") == 1,"stationIds 与 updates 必须二选一");
+    const bool convertStopping = field(a,"convertStoppingTrainsToPass").asBool(false);
+    const bool skipBlocked = field(a,"skipBlocked").asBool(false);
+    struct Patch {
+        StationID id;
+        std::optional<StationKind> kind;
+        std::optional<int> level;
+        std::optional<std::string> name;
+        std::optional<std::string> shortName;
+    };
+    auto readPatch = [](const StationID& id, const O& src) {
+        Patch p;
+        p.id = id;
+        if (src.count("kind")) p.kind = parseStationKind(text(src,"kind"));
+        if (src.count("level")) p.level = integer(src,"level");
+        if (src.count("name")) p.name = text(src,"name");
+        if (src.count("shortName")) p.shortName = text(src,"shortName");
+        check(p.kind || p.level || p.name || p.shortName,"站点 " + id + " 至少需要指定一项修改字段");
+        return p;
+    };
+    std::vector<Patch> patches;
+    if (a.count("stationIds")) {
+        for (const auto& id : ids(a,"stationIds")) patches.push_back(readPatch(id,a));
+    } else {
+        for (auto k : {"kind","level","name","shortName"})
+            check(!a.count(k),"逐站差异化模式请在 updates 各项中指定修改字段 " + std::string(k));
+        std::unordered_set<std::string> seen;
+        for (const auto& entry : a.at("updates").asArray()) {
+            const auto& obj = entry.asObject();
+            const auto id = text(obj,"stationId");
+            check(seen.insert(id).second,"重复的站点 ID " + id);
+            patches.push_back(readPatch(id,obj));
+        }
+    }
+
+    Doc preview = doc;
+    A updatedIds, skippedArr;
+    std::set<TrainID> affectedTrainIds;
+    std::vector<StationID> passConvertedStations;
+    for (const auto& patch : patches) {
+        const auto* currentPtr = preview.railwayNetwork.getStation(patch.id);
+        check(currentPtr,"站点不存在 " + patch.id);
+        const Station before = *currentPtr;
+        const bool kindChanging = patch.kind && *patch.kind != before.kind;
+        if (kindChanging) {
+            const auto targetKind = *patch.kind;
+            const auto impact = inspectStationKindConversionImpact(preview,patch.id,targetKind);
+            std::string errCode, reason;
+            std::vector<TrainID> blocking;
+            if (targetKind == StationKind::Depot && !impact.illegalTransitTrainIds.empty()) {
+                errCode = "DEPOT_AUTO_TRANSIT_CONFLICT";
+                reason = "存在 " + std::to_string(impact.illegalTransitTrainIds.size()) +
+                         " 趟未经授权穿行且无通过股道的车次";
+                blocking = impact.illegalTransitTrainIds;
+            } else if (targetKind == StationKind::SignalBox && !impact.endpointTrainIds.empty()) {
+                errCode = "SIGNAL_BOX_ENDPOINT_CONFLICT";
+                reason = "存在 " + std::to_string(impact.endpointTrainIds.size()) +
+                         " 趟以该站为始发/终到站的车次";
+                blocking = impact.endpointTrainIds;
+            } else if (targetKind == StationKind::SignalBox &&
+                       !impact.stoppingTrainIds.empty() && !convertStopping) {
+                errCode = "SIGNAL_BOX_STOP_CONFLICT";
+                reason = "存在 " + std::to_string(impact.stoppingTrainIds.size()) +
+                         " 趟中途停靠车次（如需自动转为通过，请开启 convertStoppingTrainsToPass）";
+                blocking = impact.stoppingTrainIds;
+            }
+            if (!errCode.empty()) {
+                if (skipBlocked) {
+                    skippedArr.emplace_back(O{
+                        {"stationId",patch.id},
+                        {"stationName",before.name},
+                        {"errorCode",errCode},
+                        {"reason",reason},
+                        {"blockingTrainIds",A(blocking.begin(),blocking.end())}
+                    });
+                    continue;
+                }
+                std::string detail;
+                for (size_t i = 0; i < blocking.size() && i < 10; ++i) {
+                    if (!detail.empty()) detail += "、";
+                    detail += blocking[i];
+                }
+                throw std::invalid_argument("站点 " + before.name + " (" + patch.id + ") 无法转换为 " +
+                    stationKindName(targetKind) + "：" + reason +
+                    (detail.empty() ? "" : "，阻塞车次：" + detail));
+            }
+            if (targetKind == StationKind::SignalBox && convertStopping &&
+                (!impact.stoppingTrainIds.empty() || !impact.trackReferenceTrainIds.empty())) {
+                check(policy.allowDangerousOperations,
+                      "将车站降级为信号场并将停站车次改为通过属于高危操作，请先在「AI 助手 → 权限设置」中开启「允许高危操作」后再重试");
+                passConvertedStations.push_back(patch.id);
+                affectedTrainIds.insert(impact.stoppingTrainIds.begin(),impact.stoppingTrainIds.end());
+                affectedTrainIds.insert(impact.trackReferenceTrainIds.begin(),impact.trackReferenceTrainIds.end());
+            }
+            const int convLevel = patch.level.value_or(before.level);
+            auto convCmd = take(buildConvertStationKindCommand(
+                preview,patch.id,targetKind,convLevel,convertStopping));
+            auto convRes = convCmd->execute(preview);
+            check(convRes.success,convRes.errorMessage);
+            plan.steps.emplace_back([id=patch.id,targetKind,convLevel,convertStopping](const Doc& live) {
+                return take(buildConvertStationKindCommand(live,id,targetKind,convLevel,convertStopping));
+            });
+            for (const auto* sec : preview.railwayNetwork.getConnectedSections(patch.id))
+                plan.scope.sections.insert(sec->id);
+
+            const Station afterConv = *preview.railwayNetwork.getStation(patch.id);
+            Station modified = afterConv;
+            if (patch.name) modified.name = *patch.name;
+            if (patch.shortName) modified.shortName = *patch.shortName;
+            if (patch.level) modified.level = *patch.level;
+            if (modified.name != afterConv.name || modified.shortName != afterConv.shortName ||
+                modified.level != afterConv.level) {
+                plan.add<ModifyStationCommand>(modified);
+                check(preview.railwayNetwork.updateStation(modified).success,"修改站点属性失败 " + patch.id);
+            }
+        } else {
+            Station modified = before;
+            if (patch.name) modified.name = *patch.name;
+            if (patch.shortName) modified.shortName = *patch.shortName;
+            if (patch.level) modified.level = *patch.level;
+            if (modified.name == before.name && modified.shortName == before.shortName &&
+                modified.level == before.level) continue;
+            plan.add<ModifyStationCommand>(modified);
+            check(preview.railwayNetwork.updateStation(modified).success,"修改站点属性失败 " + patch.id);
+        }
+        const Station& after = *preview.railwayNetwork.getStation(patch.id);
+        plan.row(before.name + " (" + patch.id + ")",formatStationSummary(before),formatStationSummary(after));
+        updatedIds.emplace_back(patch.id);
+    }
+    check(!updatedIds.empty(),skippedArr.empty() ?
+          "没有需要生效的站点修改（属性未发生变更）" :
+          "跳过受阻站点后没有任何可生效的站点修改");
+    if (!passConvertedStations.empty()) {
+        markRisk(plan,policy,"将车站降级为信号场并将停站车次改为通过",
+                 "将 " + std::to_string(passConvertedStations.size()) + " 座站点降级为信号场，并自动将 " +
+                 std::to_string(affectedTrainIds.size()) + " 趟停站或引用股道的车次改为通过/清理股道引用");
+    }
+    plan.proposal.title = "批量修改站点属性（" + std::to_string(updatedIds.size()) + " 座" +
+        (skippedArr.empty() ? "" : "，跳过 " + std::to_string(skippedArr.size()) + " 座") + "）";
+    plan.proposal.createdEntities["stationIds"] = updatedIds;
+    if (!affectedTrainIds.empty())
+        plan.proposal.createdEntities["trainIds"] = A(affectedTrainIds.begin(),affectedTrainIds.end());
+    plan.response = {{"updatedCount",int(updatedIds.size())},
+                     {"skippedCount",int(skippedArr.size())},
+                     {"skipped",std::move(skippedArr)},
+                     {"stationIds",std::move(updatedIds)}};
+}
+
+std::string formatTrainTypeSummary(const TrainType& t) {
+    return t.name + " (L" + std::to_string(t.level) + ", " + t.color + ", " +
+           lineStyleName(t.lineStyle) + ", 父:" + (t.parentTypeId ? *t.parentTypeId : "无") + ")";
+}
+
+std::string formatNumberRangeSummary(const TrainNumberRange& r) {
+    return r.label + " [" + formatTrainNumberRangeDisplay(r) + "] 步长:" + std::to_string(r.step) +
+           " 默认种别:" + (r.defaultTrainTypeId ? *r.defaultTrainTypeId : "无") +
+           " 父:" + (r.parentRangeId ? *r.parentRangeId : "无");
+}
+
+void batchUpdateTypesOrRangesPlan(Plan& plan, const O& a, const Doc& doc) {
+    const std::string entity = text(a,"entity");
+    if (entity == "train_type") {
+        for (auto key : {"numberRangeIds","label","prefix","startNumber","endNumber","step",
+                         "zeroPadWidth","defaultTrainTypeId","parentRangeId"})
+            check(!a.count(key),"种别不接受号段参数 " + std::string(key));
+        check(a.count("trainTypeIds") + a.count("updates") == 1,"trainTypeIds 与 updates 必须二选一");
+        static const std::initializer_list<const char*> typeFields{
+            "name","diaName","level","defaultStopLevel","runTimeFactor","color","lineStyle","parentTypeId"};
+        auto hasAnyField = [&](const O& obj) {
+            return std::any_of(typeFields.begin(),typeFields.end(),[&](const char* k) { return obj.count(k) > 0; });
+        };
+        std::vector<std::pair<TrainTypeID,O>> items;
+        if (a.count("trainTypeIds")) {
+            check(hasAnyField(a),"请至少指定一项种别修改字段");
+            for (const auto& id : ids(a,"trainTypeIds")) items.emplace_back(id,a);
+        } else {
+            for (auto k : typeFields)
+                check(!a.count(k),"逐项差异化模式请在 updates 各项中指定修改字段 " + std::string(k));
+            std::unordered_set<std::string> seen;
+            for (const auto& entry : a.at("updates").asArray()) {
+                const auto& obj = entry.asObject();
+                check(obj.count("trainTypeId"),"updates 各项必须包含 trainTypeId");
+                for (auto key : {"numberRangeId","label","prefix","startNumber","endNumber","step",
+                                 "zeroPadWidth","defaultTrainTypeId","parentRangeId"})
+                    check(!obj.count(key),"种别 updates 不接受号段参数 " + std::string(key));
+                const auto id = text(obj,"trainTypeId");
+                check(seen.insert(id).second,"重复的种别 ID " + id);
+                check(hasAnyField(obj),"种别 " + id + " 至少需要指定一项修改字段");
+                items.emplace_back(id,obj);
+            }
+        }
+
+        Doc preview = doc;
+        A updatedIds;
+        for (const auto& [id,patch] : items) {
+            auto it = preview.trainTypes.find(id);
+            check(it != preview.trainTypes.end(),"种别不存在 " + id);
+            const TrainType before = it->second;
+            TrainType updated = before;
+            if (patch.count("name")) updated.name = text(patch,"name");
+            if (patch.count("diaName")) updated.diaName = text(patch,"diaName");
+            if (patch.count("level")) updated.level = integer(patch,"level");
+            if (patch.count("defaultStopLevel")) updated.defaultStopLevel = integer(patch,"defaultStopLevel");
+            if (patch.count("runTimeFactor")) {
+                updated.runTimeFactor = field(patch,"runTimeFactor").asDouble();
+                check(updated.runTimeFactor > 0,"运行时间系数必须为正");
+            }
+            if (patch.count("color")) updated.color = text(patch,"color");
+            if (patch.count("lineStyle")) updated.lineStyle = parseLineStyle(text(patch,"lineStyle"));
+            if (patch.count("parentTypeId")) {
+                if (patch.at("parentTypeId").isNull()) {
+                    updated.parentTypeId.reset();
+                } else {
+                    const auto pid = text(patch,"parentTypeId");
+                    updated.parentTypeId = pid;
+                    plan.scope.types.insert(pid);
+                }
+            }
+            const bool changed =
+                updated.name != before.name || updated.diaName != before.diaName ||
+                updated.parentTypeId != before.parentTypeId || updated.level != before.level ||
+                updated.defaultStopLevel != before.defaultStopLevel ||
+                updated.runTimeFactor != before.runTimeFactor ||
+                updated.color != before.color || updated.lineStyle != before.lineStyle;
+            if (!changed) continue;
+            ModifyTrainTypeCommand cmd(updated);
+            auto res = cmd.execute(preview);
+            check(res.success,"修改种别失败 " + id + "：" + res.errorMessage);
+            plan.add<ModifyTrainTypeCommand>(updated);
+            plan.row(before.name + " (" + id + ")",formatTrainTypeSummary(before),formatTrainTypeSummary(updated));
+            updatedIds.emplace_back(id);
+        }
+        check(!updatedIds.empty(),"没有需要生效的种别修改（属性未发生变更）");
+        plan.proposal.title = "批量修改列车种别（" + std::to_string(updatedIds.size()) + " 个）";
+        plan.proposal.createdEntities["trainTypeIds"] = updatedIds;
+        plan.response = {{"entity",entity},{"updatedCount",int(updatedIds.size())},
+                         {"trainTypeIds",std::move(updatedIds)}};
+    } else {
+        for (auto key : {"trainTypeIds","name","diaName","level","defaultStopLevel",
+                         "runTimeFactor","color","lineStyle","parentTypeId"})
+            check(!a.count(key),"号段不接受种别参数 " + std::string(key));
+        check(a.count("numberRangeIds") + a.count("updates") == 1,"numberRangeIds 与 updates 必须二选一");
+        static const std::initializer_list<const char*> rangeFields{
+            "label","prefix","startNumber","endNumber","step","zeroPadWidth","defaultTrainTypeId","parentRangeId"};
+        auto hasAnyField = [&](const O& obj) {
+            return std::any_of(rangeFields.begin(),rangeFields.end(),[&](const char* k) { return obj.count(k) > 0; });
+        };
+        std::vector<std::pair<NumberRangeID,O>> items;
+        if (a.count("numberRangeIds")) {
+            check(hasAnyField(a),"请至少指定一项号段修改字段");
+            for (const auto& id : ids(a,"numberRangeIds")) items.emplace_back(id,a);
+        } else {
+            for (auto k : rangeFields)
+                check(!a.count(k),"逐项差异化模式请在 updates 各项中指定修改字段 " + std::string(k));
+            std::unordered_set<std::string> seen;
+            for (const auto& entry : a.at("updates").asArray()) {
+                const auto& obj = entry.asObject();
+                check(obj.count("numberRangeId"),"updates 各项必须包含 numberRangeId");
+                for (auto key : {"trainTypeId","name","diaName","level","defaultStopLevel",
+                                 "runTimeFactor","color","lineStyle","parentTypeId"})
+                    check(!obj.count(key),"号段 updates 不接受种别参数 " + std::string(key));
+                const auto id = text(obj,"numberRangeId");
+                check(seen.insert(id).second,"重复的号段 ID " + id);
+                check(hasAnyField(obj),"号段 " + id + " 至少需要指定一项修改字段");
+                items.emplace_back(id,obj);
+            }
+        }
+
+        Doc preview = doc;
+        A updatedIds;
+        for (const auto& [id,patch] : items) {
+            auto it = preview.trainNumberRanges.find(id);
+            check(it != preview.trainNumberRanges.end(),"号段不存在 " + id);
+            const TrainNumberRange before = it->second;
+            TrainNumberRange updated = before;
+            if (patch.count("label")) updated.label = text(patch,"label");
+            if (patch.count("prefix")) updated.prefix = text(patch,"prefix");
+            if (patch.count("startNumber")) updated.startNumber = integer(patch,"startNumber");
+            if (patch.count("endNumber")) updated.endNumber = integer(patch,"endNumber");
+            if (patch.count("step")) updated.step = integer(patch,"step");
+            if (patch.count("zeroPadWidth")) updated.zeroPadWidth = integer(patch,"zeroPadWidth");
+            if (patch.count("defaultTrainTypeId")) {
+                if (patch.at("defaultTrainTypeId").isNull()) {
+                    updated.defaultTrainTypeId.reset();
+                } else {
+                    const auto tid = text(patch,"defaultTrainTypeId");
+                    check(preview.trainTypes.count(tid),"默认种别不存在 " + tid);
+                    updated.defaultTrainTypeId = tid;
+                    plan.scope.types.insert(tid);
+                }
+            }
+            if (patch.count("parentRangeId")) {
+                if (patch.at("parentRangeId").isNull()) {
+                    updated.parentRangeId.reset();
+                } else {
+                    const auto pid = text(patch,"parentRangeId");
+                    updated.parentRangeId = pid;
+                    plan.scope.ranges.insert(pid);
+                }
+            }
+            check(updated.step >= 1 && updated.startNumber <= updated.endNumber &&
+                  updated.endNumber <= std::numeric_limits<int>::max() - updated.step,
+                  "号段 " + id + " 范围无效、步长非法或递增后溢出");
+            const bool changed =
+                updated.label != before.label || updated.prefix != before.prefix ||
+                updated.startNumber != before.startNumber || updated.endNumber != before.endNumber ||
+                updated.step != before.step || updated.zeroPadWidth != before.zeroPadWidth ||
+                updated.defaultTrainTypeId != before.defaultTrainTypeId ||
+                updated.parentRangeId != before.parentRangeId;
+            if (!changed) continue;
+            ModifyTrainNumberRangeCommand cmd(updated);
+            auto res = cmd.execute(preview);
+            check(res.success,"修改号段失败 " + id + "：" + res.errorMessage);
+            plan.add<ModifyTrainNumberRangeCommand>(updated);
+            plan.row(before.label + " (" + id + ")",formatNumberRangeSummary(before),formatNumberRangeSummary(updated));
+            updatedIds.emplace_back(id);
+        }
+        check(!updatedIds.empty(),"没有需要生效的号段修改（属性未发生变更）");
+        plan.proposal.title = "批量修改车次号段（" + std::to_string(updatedIds.size()) + " 个）";
+        plan.proposal.createdEntities["numberRangeIds"] = updatedIds;
+        plan.response = {{"entity",entity},{"updatedCount",int(updatedIds.size())},
+                         {"numberRangeIds",std::move(updatedIds)}};
+    }
+}
+
 void generatePlan(Plan& plan, const O& a, const Doc& doc) {
     check(a.count("baseTrainId") + a.count("baseTrainNumber") == 1,"请指定基底车次 ID 或车次号之一");
     auto base = text(a,"baseTrainId");
@@ -801,6 +1278,7 @@ void generatePlan(Plan& plan, const O& a, const Doc& doc) {
         }
     }
     check(doc.trains.count(base),"基底车次不存在");
+    plan.scope.trains.insert(base);
     const auto& train = doc.trains.at(base);
     const auto start = timeArg(a.at("startTime")), end = timeArg(a.at("endTime"));
     const auto interval = integer(a,"intervalSeconds");
@@ -1092,13 +1570,40 @@ void renumberPlan(Plan& plan, const O& a, const Doc& doc) {
 }
 
 void fixPlan(Plan& plan, const O& a, const Doc& doc, const ConflictCheckOptions& opts, const Policy& policy) {
-    const auto conflicts = ConflictChecker::checkAll(doc,opts);
+    AiProposalProbe probe("fix_lookup");
+    std::unordered_set<SectionID> sections;
+    std::unordered_set<StationID> stations;
+    const auto key = text(a,"conflictKey");
+    const auto sep = key.find('|');
+    const auto end = sep == std::string::npos ? sep : key.find('|',sep+1);
+    if (a.count("sectionId")) sections.insert(text(a,"sectionId"));
+    else if (a.count("stationId")) stations.insert(text(a,"stationId"));
+    else if (end != std::string::npos && std::count(key.begin(),key.end(),'|') == 5) {
+        const auto entity = key.substr(sep+1,end-sep-1);
+        if (key.substr(0,sep) == "PLATFORM") stations.insert(entity);
+        else sections.insert(entity);
+    } else if (a.count("trainId")) {
+        auto it = doc.trains.find(text(a,"trainId"));
+        check(it != doc.trains.end(),"未找到匹配冲突，请重新分析");
+        const auto& route = it->second.route;
+        sections.insert(route.sectionIds.begin(),route.sectionIds.end());
+        for (const auto& occ : route.occurrences) stations.insert(occ.stationId);
+    }
+    const bool local = !sections.empty() || !stations.empty();
+    const auto conflicts = local ? ConflictChecker::checkSections(doc,sections,stations,opts)
+                                 : ConflictChecker::checkAll(doc,opts);
     const auto target = std::find_if(conflicts.begin(),conflicts.end(),[&](const auto& c) { return matches(c,a); });
     check(target != conflicts.end(),"未找到匹配冲突，请重新分析");
     const auto locked = ids(a,"lockedTrainIds");
     for (const auto& id : locked) check(doc.trains.count(id),"锁定车次不存在 " + id);
+    plan.scope.trains.insert(target->trainA);
+    plan.scope.trains.insert(target->trainB);
+    AssistFixBudgetOptions budget;
+    budget.precomputedBaselineConflictCount = int(conflicts.size());
+    probe.next("fix_candidates");
     const auto fixes = AssistScheduler::generateConflictFixes(doc,*target,{locked.begin(),locked.end()},opts,
-        field(a,"nimbyWriteBackCompatible").asBool());
+        field(a,"nimbyWriteBackCompatible").asBool(),budget);
+    probe.next("fix_plan");
     check(!fixes.empty(),"暂无可用消解方案，请检查锁定车次或调整运行条件");
     const auto index = size_t(integer(a,"candidateIndex"));
     check(index < fixes.size(),"候选方案序号越界");
@@ -1106,7 +1611,7 @@ void fixPlan(Plan& plan, const O& a, const Doc& doc, const ConflictCheckOptions&
     for (const auto& fix : fixes)
         candidates.emplace_back(O{{"candidateIndex",int(candidates.size())},{"title",fix.title},{"rationale",fix.rationale},
             {"conflictsBefore",fix.conflictsBefore},{"conflictsAfter",fix.conflictsAfter},{"netReduction",fix.netReduction}});
-    plan.response = {{"conflictKey",target->conflictKey},{"candidateCount",int(fixes.size())},{"candidateIndex",int(index)},
+    plan.response = {{"baselineScope",local ? "local" : "network"},{"conflictKey",target->conflictKey},{"candidateCount",int(fixes.size())},{"candidateIndex",int(index)},
         {"selectedCandidate",candidates[index]},{"candidates",candidates}};
     const auto& selected = fixes[index];
     plan.proposal.title = "消解冲突 · " + selected.title;
@@ -1132,34 +1637,221 @@ void fixPlan(Plan& plan, const O& a, const Doc& doc, const ConflictCheckOptions&
 }
 
 
-// A frozen plan must never overwrite edits made while the review dialog was closed.
-// Ignore diagram windows and viewport changes, which are unrelated to the commands.
-std::string dependencies(const Doc& doc, const std::string& name, const LayoutID& layout) {
-    Doc relevant;
-    const bool createStation = name == "propose_create_station";
-    const bool createMetadata = name == "propose_create_train_type_or_range";
-    const bool createLink = name == "propose_create_line" || name == "propose_create_section";
-    if (!createStation && !createMetadata) relevant.railwayNetwork = doc.railwayNetwork;
-    if (!createStation && !createLink) {
-        relevant.trainTypes = doc.trainTypes;
-        relevant.trainNumberRanges = doc.trainNumberRanges;
-        if (!createMetadata) relevant.trains = doc.trains;
+// Collect IDs while the plan is still available, including IDs allocated by builders.
+void finishScope(Plan& plan, const O& args, const Doc& doc, const LayoutID& layout) {
+    auto& scope = plan.scope;
+    auto& p = plan.proposal;
+    auto& impact = p.conflictScope.emplace();
+    const auto& created = p.createdEntities;
+    const auto& net = doc.railwayNetwork;
+    auto add = [](auto& set, const O& source, std::initializer_list<const char*> keys) {
+        for (const auto* key : keys) {
+            const auto it = source.find(key);
+            if (it == source.end()) continue;
+            const auto& value = it->second;
+            if (value.isString() && !value.asString().empty()) set.insert(value.asString());
+            if (value.isArray()) for (const auto& id : value.asArray()) set.insert(id.asString());
+        }
+    };
+    scope.createStation = created.count("createdStationId");
+    scope.renumber = p.sourceTool == "propose_batch_renumber_trains";
+    scope.deleting = text(args,"action") == "delete";
+    add(scope.types,args,{"trainTypeId","parentTypeId","defaultTrainTypeId"});
+    add(scope.types,created,{"createdTrainTypeId","trainTypeIds"});
+    add(scope.ranges,args,{"numberRangeId","parentRangeId"});
+    add(scope.ranges,created,{"createdNumberRangeId","numberRangeIds"});
+    add(scope.lines,args,{"lineId","parentLineId"});
+    add(scope.lines,created,{"createdLineId"});
+    add(scope.stations,args,{"fromStationId","toStationId"});
+    add(scope.stations,created,{"createdStationId","stationIds"});
+    add(scope.sections,created,{"createdSectionIds"});
+    add(scope.nets,created,{"sectionNetId","createdNetId"});
+    if (p.sourceTool == "propose_apply_yard_template") {
+        add(impact.yards,created,{"stationIds"});
+        for (const auto& id : impact.yards)
+            for (const auto* s : net.getConnectedSections(id)) scope.sections.insert(s->id);
+    } else if (p.sourceTool == "propose_batch_update_stations") {
+        add(impact.yards,created,{"stationIds"});
     }
-    if (name == "propose_apply_yard_template" || createStation) {
-        auto it = doc.networkLayouts.find(layout);
-        if (it != doc.networkLayouts.end()) {
-            auto& selected = relevant.networkLayouts[layout];
-            selected.id = layout;
-            selected.stationLayouts = it->second.stationLayouts;
+    for (const auto& id : scope.sections) {
+        if (const auto* s = net.getSection(id)) {
+            scope.nets.insert(s->sectionNetId);
+            scope.stations.insert(s->startStationId);
+            scope.stations.insert(s->endStationId);
         }
     }
-    return persistence::ProjectWriter::serializeToString(relevant,0).value;
+    const bool usesLayout = p.sourceTool == "propose_create_station" || p.sourceTool == "propose_create_section" ||
+                            p.sourceTool == "propose_create_line" || p.sourceTool == "propose_apply_yard_template";
+    if (usesLayout && (!scope.stations.empty() || !scope.lines.empty())) {
+        scope.layout = layout;
+        scope.checkLayout = true;
+    }
+    if (!scope.renumber) {
+        add(scope.trains,created,{"trainId","trainIds","createdTrainIds"});
+        add(scope.trains,args,{"baseTrainId"});
+        add(scope.cascadeBases,created,{"trainId","trainIds"});
+        // A generated batch can turn an existing running train into a template.
+        for (const auto& id : std::vector<TrainID>(scope.trains.begin(),scope.trains.end())) {
+            auto it = doc.trains.find(id);
+            if (it != doc.trains.end() && it->second.baseTrainId) scope.trains.insert(*it->second.baseTrainId);
+        }
+        if (!scope.trains.empty()) {
+            const auto roots = scope.trains;
+            for (const auto& [id,t] : doc.trains)
+                if (t.baseTrainId && roots.count(*t.baseTrainId) && (t.syncWithBase || scope.deleting))
+                    scope.trains.insert(id);
+            impact.trains.insert(scope.trains.begin(),scope.trains.end());
+            for (const auto& id : scope.trains) {
+                auto it = doc.trains.find(id);
+                if (it == doc.trains.end()) continue;
+                const auto& t = it->second;
+                scope.types.insert(t.trainTypeId);
+                if (auto r = doc.findMostSpecificNumberRange(t.trainNumber)) scope.ranges.insert(*r);
+            }
+        }
+    }
+    for (auto id : std::vector<NumberRangeID>(scope.ranges.begin(),scope.ranges.end())) {
+        for (size_t depth = 0; depth < doc.trainNumberRanges.size(); ++depth) {
+            auto it = doc.trainNumberRanges.find(id);
+            if (it == doc.trainNumberRanges.end()) break;
+            const auto& r = it->second;
+            if (r.defaultTrainTypeId) scope.types.insert(*r.defaultTrainTypeId);
+            if (!r.parentRangeId || !scope.ranges.insert(*r.parentRangeId).second) break;
+            id = *r.parentRangeId;
+        }
+    }
+    for (const auto& id : std::vector<TrainTypeID>(scope.types.begin(),scope.types.end())) {
+        auto it = doc.trainTypes.find(id);
+        if (it != doc.trainTypes.end() && it->second.parentTypeId) scope.types.insert(*it->second.parentTypeId);
+    }
 }
 
-void preview(Plan& plan, const Doc& doc, const Factory& build, const ConflictCheckOptions& opts) {
+// In-process FNV-1a. Frame variable length fields and optionals, never hash object padding.
+struct Fingerprint {
+    uint64_t value = 14695981039346656037ULL;
+    void bytes(const void* data, size_t size) {
+        auto p = static_cast<const unsigned char*>(data);
+        while (size--) value = (value ^ *p++) * 1099511628211ULL;
+    }
+    template<class T> void add(const T& v) {
+        static_assert(std::is_arithmetic_v<T> || std::is_enum_v<T>);
+        bytes(&v,sizeof(v));
+    }
+    void add(const std::string& v) { add(v.size()); bytes(v.data(),v.size()); }
+    void add(ServiceTime t) { add(t.seconds); }
+    void add(Duration t) { add(t.seconds); }
+    template<class T> void add(const std::optional<T>& v) {
+        add(v.has_value());
+        if (v) add(*v);
+    }
+    template<class T> void add(const std::vector<T>& v) {
+        add(v.size());
+        for (const auto& item : v) add(item);
+    }
+    template<class... T> void operator()(const T&... fields) { (add(fields), ...); }
+
+    void train(const Train& t) {
+        auto& h = *this;
+        h(t.id,t.trainNumber,t.trainName,t.trainTypeId,t.formation,t.directionLabel,t.isTemplateOnly,
+          t.baseTrainId,t.syncWithBase,t.baseTimeOffsetSeconds,t.route.sectionIds,t.route.directions,
+          t.route.anchorOccurrenceIds,t.route.occurrences.size());
+        for (const auto& o : t.route.occurrences) h(o.occurrenceId,o.stationId);
+        h(t.schedule.id,t.schedule.records.size());
+        for (const auto& r : t.schedule.records)
+            h(r.occurrenceId,r.stationId,r.arrivalTime,r.departureTime,r.stopType,r.platform,r.trackId);
+        h(t.nimbySource.has_value());
+        if (!t.nimbySource) return;
+        const auto& m = *t.nimbySource;
+        h(m.scheduleId,m.lineId,m.legIndex,m.operatingGroupId,m.operatingEntryIndex,m.operatingStackedIndex,
+          m.operatingOrderId,m.dispatchIndex,m.importedTemplateCycleSec,m.importedFirstDeparture,
+          m.importedStopBaselines.size());
+        for (const auto& b : m.importedStopBaselines)
+            h(b.occurrenceId,b.stationId,b.rawStopIndex,b.dwellSec,b.runFromPrevSec);
+    }
+
+    void station(const Station& s) {
+        auto& h = *this;
+        const auto& y = s.yard;
+        h(s.id,s.name,s.shortName,s.level,s.notes,s.kind,s.depotDataJson,s.forbiddenTransitions.size(),
+          y.layers.size(),y.tracks.size(),y.attachments.size(),y.links.size(),s.platformAppearances.size());
+        for (const auto& t : s.forbiddenTransitions) h(t.fromSectionId,t.toSectionId);
+        for (const auto& l : y.layers) h(l.id,l.name,l.order,l.notes);
+        for (const auto& t : y.tracks) {
+            const auto& c = t.capabilities;
+            h(t.id,t.layerId,t.code,t.name,t.order,t.direction,t.endKind,
+              c.canStopPassenger,c.canPassThrough,c.canTurnback,c.canStoreTrain);
+        }
+        for (const auto& a : y.attachments) h(a.sectionId,a.layerId,a.side,a.order);
+        for (const auto& l : y.links) h(l.sectionId,l.trackId,l.side);
+        for (const auto& a : s.platformAppearances) h(a.id,a.name,a.layerId,a.kind,a.trackIds,a.order);
+    }
+};
+
+uint64_t dependencyFingerprint(const Doc& doc, const DependencyScope& scope) {
+    Fingerprint h;
+    const auto& net = doc.railwayNetwork;
+    auto visit = [&](const auto& keys, const auto& map, auto hash) {
+        for (const auto& id : keys) {
+            auto it = map.find(id);
+            h(it != map.end());
+            if (it != map.end()) hash(it->second);
+        }
+    };
+    visit(scope.trains,doc.trains,[&](const Train& t) { h.train(t); });
+    visit(scope.types,doc.trainTypes,[&](const TrainType& t) {
+        h(t.id,t.name,t.diaName,t.parentTypeId,t.level,t.defaultStopLevel,t.runTimeFactor,t.color,t.lineStyle);
+    });
+    visit(scope.ranges,doc.trainNumberRanges,[&](const TrainNumberRange& r) {
+        h(r.id,r.label,r.prefix,r.startNumber,r.endNumber,r.step,r.zeroPadWidth,r.defaultTrainTypeId,r.parentRangeId);
+    });
+    if (scope.renumber) {
+        // Copies and rehashes may reorder an unordered_map. Combine independent row hashes.
+        uint64_t rows = 0;
+        for (const auto& [id,t] : doc.trains) {
+            Fingerprint row;
+            row(id,t.trainNumber,t.trainTypeId);
+            rows ^= row.value;
+        }
+        h(doc.trains.size(),rows);
+    }
+    visit(scope.stations,net.stations(),[&](const Station& s) { h.station(s); });
+    visit(scope.sections,net.sections(),[&](const Section& s) {
+        h(s.id,s.name,s.startStationId,s.endStationId,s.baseRunTime,s.direction,s.sectionNetId,s.minHeadway);
+    });
+    visit(scope.nets,net.sectionNets(),[&](const SectionNet& n) { h(n.id,n.name,n.isDoubleLine,n.isDefault); });
+    visit(scope.lines,net.lines(),[&](const Line& l) {
+        h(l.id,l.name,l.stationIds,l.sectionIds,l.parentLineId,l.reverseSectionIds);
+    });
+    if (scope.checkLayout) {
+        auto it = doc.networkLayouts.find(scope.layout);
+        h(it != doc.networkLayouts.end());
+        if (it != doc.networkLayouts.end()) {
+            const auto& map = it->second;
+            if (scope.createStation) h(map.stationLayouts.size());
+            visit(scope.stations,map.stationLayouts,[&](const StationLayout& l) {
+                h(l.stationId,l.pos.x,l.pos.y,l.labelOffset.x,l.labelOffset.y,l.visible,l.locked);
+            });
+            visit(scope.sections,map.sectionLayouts,[&](const SectionLayout& l) {
+                h(l.sectionId,l.parallelOffset,l.color,l.visible,l.waypoints.size());
+                for (const auto& pt : l.waypoints) h(pt.x,pt.y);
+            });
+            visit(scope.lines,map.lineLayouts,[&](const LineLayout& l) {
+                h(l.lineId,l.color,l.width,l.visible,l.useParentColor);
+            });
+        }
+    }
+    return h.value;
+}
+
+// Only these two operations need to inspect the result before staging.
+// The bridge runs project validation and conflict comparison on its own replay.
+void inspectBatch(Plan& plan, const Doc& doc, const Factory& build) {
+    AiProposalProbe probe("preview_build");
     auto cmd = build(doc);
     check(cmd && !cmd->isEmpty(),"提案没有可执行的修改");
+    probe.next("preview_copy");
     Doc sandbox = doc;
+    probe.next("preview_execute");
     auto result = cmd->execute(sandbox);
     check(result.success,result.errorMessage);
     auto& p = plan.proposal;
@@ -1191,24 +1883,6 @@ void preview(Plan& plan, const Doc& doc, const Factory& build, const ConflictChe
             }
         }
     }
-    const auto issues = validation::ProjectValidator::validateAll(sandbox,false);
-    p.hasBlockingErrors = validation::ProjectValidator::hasBlockingErrors(issues);
-    for (const auto& issue : issues) p.validationIssues.push_back(issue.errorCode + " " + issue.message);
-    const auto before = ConflictChecker::checkAll(doc,opts);
-    const auto after = ConflictChecker::checkAll(sandbox,opts);
-    auto difference = [&](const auto& from, const auto& to, const char* prefix) {
-        std::unordered_set<std::string> keys;
-        for (const auto& c : to) keys.insert(c.conflictKey);
-        int count = 0;
-        for (const auto& c : from) {
-            if (keys.count(c.conflictKey)) continue;
-            ++count;
-            p.conflictSummaryLines.push_back(prefix + c.description);
-        }
-        return count;
-    };
-    p.resolvedConflictCount = difference(before,after,"消除 ");
-    p.introducedConflictCount = difference(after,before,"新增 ");
 }
 
 J propose(const std::string& name, const O& a, const Doc& doc, const LayoutID& layout,
@@ -1221,9 +1895,11 @@ J propose(const std::string& name, const O& a, const Doc& doc, const LayoutID& l
     auto opts = ConflictChecker::optionsForLevel(policy.conflictLevel,policy.safetyHeadwaySeconds);
     if (name == "propose_create_station" || name == "propose_apply_yard_template")
         stationPlan(plan,a,doc,layout,deps);
+    else if (name == "propose_batch_update_stations") batchUpdateStationsPlan(plan,a,doc,policy);
     else if (name == "propose_create_section") sectionPlan(plan,a,doc,layout,deps);
     else if (name == "propose_create_line") linePlan(plan,a,doc,layout);
     else if (name == "propose_create_train_type_or_range") typeOrRangePlan(plan,a,doc);
+    else if (name == "propose_batch_update_train_types_or_ranges") batchUpdateTypesOrRangesPlan(plan,a,doc);
     else if (name == "propose_batch_generate_trains") generatePlan(plan,a,doc);
     else if (name == "propose_update_template_train") updateTemplatePlan(plan,a,doc);
     else if (name == "propose_manage_train_template_link") linkPlan(plan,a,doc,policy);
@@ -1239,16 +1915,29 @@ J propose(const std::string& name, const O& a, const Doc& doc, const LayoutID& l
         for (const auto& make : steps) macro->addCommand(make(live));
         return macro;
     };
-    preview(plan,doc,build,opts);
+    finishScope(plan,a,doc,layout);
+    if (name == "propose_batch_generate_trains" || name == "propose_batch_modify_or_delete_trains")
+        inspectBatch(plan,doc,build);
     p.conflictOptions = opts;
-    const auto baseline = std::make_shared<const std::string>(dependencies(doc,name,layout));
+    const auto scope = std::make_shared<const DependencyScope>(std::move(plan.scope));
+    const auto baseline = dependencyFingerprint(doc,*scope);
     const bool usesLayout = name == "propose_create_station" || name == "propose_create_section" ||
                             name == "propose_create_line" || name == "propose_apply_yard_template";
-    p.customCommandBuilder = [baseline,name,layout,usesLayout,build=std::move(build)](
+    if (plan.createdType) {
+        p.customCommandBuilder = AiCreateTypeBuilder{std::move(*plan.createdType), [baseline,scope](const Doc& live) {
+            return dependencyFingerprint(live,*scope) == baseline;
+        }};
+    } else p.customCommandBuilder = [baseline,scope,layout,usesLayout,build=std::move(build)](
             const Doc& live, const LayoutID& active) -> Macro {
         if (usesLayout && ((!active.empty() && active != layout) ||
             (!live.networkLayouts.empty() && !live.networkLayouts.count(layout)))) return {};
-        if (dependencies(live,name,layout) != *baseline) return {};
+        if (dependencyFingerprint(live,*scope) != baseline) return {};
+        // A newly attached child was not in the original snapshot. Never overwrite it by cascade.
+        if (!scope->cascadeBases.empty()) {
+            for (const auto& [id,t] : live.trains)
+                if (t.baseTrainId && (t.syncWithBase || scope->deleting) &&
+                    scope->cascadeBases.count(*t.baseTrainId) && !scope->trains.count(id)) return {};
+        }
         try { return build(live); }
         catch (const std::invalid_argument&) { return {}; }
     };
@@ -1259,11 +1948,7 @@ J propose(const std::string& name, const O& a, const Doc& doc, const LayoutID& l
     out["title"] = p.title;
     out["kind"] = int(p.kind);
     out["status"] = "pending_review";
-    out["hasBlockingErrors"] = p.hasBlockingErrors;
-    out["validationIssues"] = A(p.validationIssues.begin(),p.validationIssues.end());
-    out["resolvedConflictCount"] = p.resolvedConflictCount;
-    out["introducedConflictCount"] = p.introducedConflictCount;
-    out["conflictSummaryLines"] = A(p.conflictSummaryLines.begin(),p.conflictSummaryLines.end());
+    // The service appends the definitive validation and conflict fields to the reply.
     out["proposalId"] = stage(std::move(p));
     return std::move(out);
 }
@@ -1271,8 +1956,24 @@ J propose(const std::string& name, const O& a, const Doc& doc, const LayoutID& l
 
 app::AiExternalToolProvider createSupportAiToolProvider(SupportAiToolDeps deps) {
     app::AiExternalToolProvider provider;
-    provider.decorateTrainJson = decorateTrain;
     provider.listExtraTools = [](const Policy&) { return catalog(); };
+    provider.createReader = [deps] {
+        auto index = std::make_shared<SupportReadIndex>();
+        AiReadTools reader;
+        reader.decorateTrainJson = [index](const Doc& doc,const Train& t,O& row) {
+            decorateTrain(doc,t,row,index->derived);
+        };
+        reader.call = [index,deps](const std::string& name, const O& args, const Doc& doc,
+                                   const Policy& policy, const AiConflictLookup& lookup) -> std::optional<J> {
+            for (const auto& entry : catalog()) {
+                if (entry.find("name")->asString() != name) continue;
+                validate(*entry.find("inputSchema"),args);
+                return query(name,args,doc,policy,deps,*index,lookup);
+            }
+            return std::nullopt;
+        };
+        return reader;
+    };
     provider.callExtraTool = [deps=std::move(deps)](const std::string& name, const O& args, const Doc& doc,
             const LayoutID& layout, const Policy& policy, std::function<std::string(AiChangeProposal)> stage)
             -> std::optional<J> {
@@ -1280,7 +1981,7 @@ app::AiExternalToolProvider createSupportAiToolProvider(SupportAiToolDeps deps) 
             if (entry.find("name")->asString() != name) continue;
             validate(*entry.find("inputSchema"),args);
             if (name.rfind("propose_",0) == 0) return propose(name,args,doc,layout,policy,deps,stage);
-            return query(name,args,doc,policy,deps);
+            return std::nullopt;
         }
         return std::nullopt;
     };

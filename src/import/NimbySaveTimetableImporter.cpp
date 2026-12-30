@@ -108,6 +108,7 @@ NimbyTimetableImportPlan NimbySaveTimetableImporter::buildTimetablePlan(
     SegmentRouteCache segCache;
     plan.items.reserve(bundle.lineTimetables.size());
     for (std::size_t ri = 0; ri < bundle.lineTimetables.size(); ++ri) {
+        NimbyImportProgress::checkpoint("规划运行线", ri, bundle.lineTimetables.size());
         const auto& rawLine = bundle.lineTimetables[ri];
         if (rawLine.stops.size() < 2) {
             continue;  // 结构过滤：少于 2 站的基地/停放线不构成本线运行区间
@@ -392,6 +393,7 @@ NimbyTimetableImportPlan NimbySaveTimetableImporter::buildTimetablePlan(
         existingTypeNames.insert(tt.name);
     }
     std::unordered_set<std::string> neededNewTypeNames;
+    NimbyImportProgress::checkpoint("汇总班次");
     for (auto& item : plan.items) {
         for (auto& leg : item.legs) {
             auto& planned = leg.plannedDispatches;
@@ -478,6 +480,7 @@ NimbyNumberingAssignmentPlan buildTimetableNumberingPlan(
 
     auto pool = NimbyTrainIdAllocator::fromDocument(doc);
     for (const auto& line : timetable.items) {
+        NimbyImportProgress::checkpoint();
         if (!line.selectedForImport || !line.routeValid) continue;
         for (std::size_t i = 0; i < line.legs.size(); ++i) {
             const auto& leg = line.legs[i];
@@ -663,6 +666,7 @@ void NimbySaveTimetableImporter::appendImportCommands(
 
     // 2. 创建需要的列车种别（优先复用同名既有关联种别）
     for (const auto& item : plan.items) {
+        NimbyImportProgress::checkpoint();
         if (!included(item)) continue;
         const std::string tName =
             item.targetTrainTypeName.empty() ? item.name : item.targetTrainTypeName;
@@ -687,7 +691,9 @@ void NimbySaveTimetableImporter::appendImportCommands(
     }
 
     // 3. 为每条运行线与各拓扑拆分趟次生成模板列车及全天派生班次
+    auto trains = std::make_unique<ImportTrainsCommand>();
     for (const auto& item : plan.items) {
+        NimbyImportProgress::checkpoint();
         if (!included(item)) continue;
         const std::string tName =
             item.targetTrainTypeName.empty() ? item.name : item.targetTrainTypeName;
@@ -714,11 +720,10 @@ void NimbySaveTimetableImporter::appendImportCommands(
         }
         createdTemplates += static_cast<int>(templates.size());
         createdDispatched += static_cast<int>(runs.size());
-        for (auto& tpl : templates)
-            macro.addCommand(std::make_unique<CreateTrainCommand>(std::move(tpl)));
-        for (auto& run : runs)
-            macro.addCommand(std::make_unique<CreateTrainCommand>(std::move(run)));
+        for (auto& tpl : templates) trains->addTrain(std::move(tpl));
+        for (auto& run : runs) trains->addTrain(std::move(run));
     }
+    if (createdTemplates || createdDispatched) macro.addCommand(std::move(trains));
 
     if (outTrainTypesCreated) *outTrainTypesCreated = createdTypes;
     if (outTemplatesCreated) *outTemplatesCreated = createdTemplates;

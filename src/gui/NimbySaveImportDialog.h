@@ -2,13 +2,16 @@
 
 #include "import/NimbySaveStationImporter.h"
 #include "import/NimbySaveTimetableImporter.h"
+#include "gui/NimbyImportTask.h"
 
 #include <QDialog>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QPointF>
 #include <QSet>
 #include <QString>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -65,6 +68,16 @@ public:
 
     /// 编程辅助接口：加载 `.nimbyrails5` 存档并构建增量导入预演计划。
     bool loadSaveFile(const QString& filePath, QString* outError = nullptr);
+    void loadSaveFileAsync(const QString& filePath);
+    void acceptImportAsync();
+    void cancelImportTask();
+    bool importTaskRunning() const { return busy_; }
+
+signals:
+    void importTaskProgress(const QString& stage, quint64 completed, quint64 total, qint64 elapsedMs);
+    void importTaskFinished(bool success);
+
+public:
 
     /// 执行当前勾选的导入计划（单步可撤销 MacroCommand，不弹阻塞模态框）。
     virtual bool acceptImportNow();
@@ -130,6 +143,21 @@ protected:
     void dragLeaveEvent(QDragLeaveEvent* event) override;
     void dropEvent(QDropEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
+    void done(int result) override;
+
+    using TaskKind = NimbyImportTask::Kind;
+    virtual std::shared_ptr<NimbyImportTask> createTask(TaskKind kind);
+    virtual void installTask(NimbyImportTask&) {}
+    void startTask(TaskKind kind, const QString& path,
+                   std::shared_ptr<const import::NimbySaveParseResult> cached = {},
+                   const QString& fingerprint = {});
+    void populateRows(QTableWidget* table, int count, std::function<void(int)> fill);
+    bool asyncMode_ = false;
+    bool previewConsumed_ = false;
+    bool installing_ = false;
+    bool committing_ = false;
+    bool busy_ = false;
+    std::shared_ptr<NimbyImportTask> prepared_;
 
     QString yardAndTagSummary() const;
     import::NimbyStationImportOptions currentOptions() const;
@@ -364,6 +392,27 @@ private slots:
     void onBindWatchToggled(bool checked);
 
 private:
+    struct Rows {
+        QTableWidget* table;
+        int count;
+        std::function<void(int)> fill;
+        int next = 0;
+    };
+    std::deque<Rows> pendingRows_;
+    NimbyTaskRunner runner_;
+    QElapsedTimer elapsed_;
+    QTimer progressTimer_;
+    std::shared_ptr<const core::ProjectDocument> snapshot_;
+    std::string loadedFingerprint_;
+    quint64 generation_ = 0;
+    void invalidatePreview(const QString& reason);
+    void stopTask();
+    void updateTaskProgress(const QString& stage, quint64 completed = 0, quint64 total = 0);
+    void finishTask(const std::shared_ptr<NimbyImportTask>& task, const std::string& error);
+    void fillNextRows(quint64 generation);
+    void setVisibleStationSelection(bool selected);
+    void setVisibleTimetableSelection(bool selected);
+    void resetLoadedSave(const QString& path);
     void buildUi();
     QWidget* buildStep1SourcePage();
     QWidget* buildStep2SelectPage();

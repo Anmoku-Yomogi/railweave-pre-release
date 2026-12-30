@@ -271,11 +271,8 @@ void NimbySaveImportDialog::refreshTable() {
         }
     }
 
-    const QSignalBlocker blocker(table_);
-    table_->setUpdatesEnabled(false);
-    table_->setRowCount(static_cast<int>(visibleIndices.size()));
-
-    for (int row = 0; row < static_cast<int>(visibleIndices.size()); ++row) {
+    const int count = static_cast<int>(visibleIndices.size());
+    populateRows(table_, count, [this, visibleIndices = std::move(visibleIndices)](int row) {
         const std::size_t idx = visibleIndices[static_cast<std::size_t>(row)];
         const auto& item = plan_.items[idx];
 
@@ -343,12 +340,11 @@ void NimbySaveImportDialog::refreshTable() {
         table_->setItem(row, 4, levelItem);
         table_->setItem(row, 5, coordItem);
         table_->setItem(row, 6, rawItem);
-    }
-
-    table_->setUpdatesEnabled(true);
+    });
 }
 
 void NimbySaveImportDialog::onTableItemChanged(QTableWidgetItem* item) {
+    if (busy_) return;
     onTableItemChangedImpl(item);
 }
 
@@ -371,6 +367,7 @@ void NimbySaveImportDialog::onTableItemChangedImpl(QTableWidgetItem* item) {
         }
     }
     plan_.selectedImportCount = selectedCnt;
+    if (asyncMode_) return rebuildSectionsOnly();
     if (bridge_ && hasLoadedSave_) {
         import::NimbySaveStationImporter::rebuildPlannedSections(
             bridge_->document(), bridge_->activeLayoutId(), parseResult_.trackNodes,
@@ -400,22 +397,28 @@ void NimbySaveImportDialog::refreshNumbering() {
     using Mode = import::NimbyLegNumberingMode;
     using Parity = app::TrainNumberParity;
     const auto q = QtSessionBridge::toQString;
-    const auto& doc = bridge_->document();
     const auto options = currentTimetableOptions();
-    currentNumberingPlan_ = import::buildTimetableNumberingPlan(doc, ttPlan_, options, numberingConfig_);
+    if (!installing_)
+        currentNumberingPlan_ = import::buildTimetableNumberingPlan(bridge_->document(), ttPlan_, options, numberingConfig_);
     const auto& plan = currentNumberingPlan_;
     auto* table = ttNumberingTable_;
-    QSignalBlocker block(table);
-    table->setUpdatesEnabled(false);
-    table->setRowCount(int(plan.legs.size()));
-    int row = 0;
-    for (const auto& line : ttPlan_.items) {
+    std::vector<std::pair<std::size_t, std::size_t>> indices;
+    for (std::size_t l = 0; l < ttPlan_.items.size(); ++l) {
+        const auto& line = ttPlan_.items[l];
         if (!line.selectedForImport || !line.routeValid) continue;
-        for (std::size_t i = 0; i < line.legs.size(); ++i) {
+        for (std::size_t i = 0; i < line.legs.size(); ++i)
+            if (plan.legs.count(import::numberingKey(line, line.legs[i])))
+                indices.emplace_back(l, i);
+    }
+    populateRows(table, int(plan.legs.size()),
+        [this, table, q, options, indices = std::move(indices)](int row) {
+            if (std::size_t(row) >= indices.size()) return;
+            const auto [l, i] = indices[row];
+            const auto& line = ttPlan_.items[l];
             const auto& leg = line.legs[i];
+            const auto& doc = bridge_->document();
             const auto key = import::numberingKey(line, leg);
-            if (!plan.legs.count(key)) continue;
-            const auto& p = plan.legs.at(key);
+            const auto& p = currentNumberingPlan_.legs.at(key);
             const auto& rule = numberingConfig_.ruleByLegKey[key];
             auto put = [&](int col, const QString& text) {
                 auto* cell = new QTableWidgetItem(text);
@@ -467,10 +470,7 @@ void NimbySaveImportDialog::refreshNumbering() {
                 capacity->setToolTip(q(p.issue));
                 preview->setToolTip(q(p.issue));
             }
-            ++row;
-        }
-    }
-    table->setUpdatesEnabled(true);
+        });
     numberingSummary_->setText((options.createTemplateTrains
         ? QStringLiteral("正式班次 %1 · 缺号 %2 · 重复 %3 · 未匹配 %4")
         : QStringLiteral("独立完整车次：%1 · 缺号 %2 · 重复 %3 · 未匹配 %4"))
@@ -498,6 +498,7 @@ void NimbySaveImportDialog::editNumbering(bool create, bool swap) {
             rule.parity = rule.parity == Parity::Odd ? Parity::Even : Parity::Odd;
             rules[str(key)] = rule;
         }
+        if (asyncMode_) return startTask(TaskKind::Numbering, loadedSavePath_);
         refreshNumbering();
         return;
     }
@@ -610,11 +611,12 @@ void NimbySaveImportDialog::editNumbering(bool create, bool swap) {
         }
     }
     if (sync) onAfterNumberingSyncChanged();
+    else if (asyncMode_) startTask(TaskKind::Numbering, loadedSavePath_);
     else refreshNumbering();
 }
 
 void NimbySaveImportDialog::refreshTimetableTable() {
-    refreshNumbering();
+    if (!asyncMode_ || installing_) refreshNumbering();
     if (!ttTable_) return;
     const QString keyword = editTtSearch_ ? editTtSearch_->text().trimmed() : QString();
 
@@ -636,11 +638,8 @@ void NimbySaveImportDialog::refreshTimetableTable() {
     }
 
     const auto options = currentTimetableOptions();
-    const QSignalBlocker blocker(ttTable_);
-    ttTable_->setUpdatesEnabled(false);
-    ttTable_->setRowCount(static_cast<int>(visibleIndices.size()));
-
-    for (int row = 0; row < static_cast<int>(visibleIndices.size()); ++row) {
+    const int count = static_cast<int>(visibleIndices.size());
+    populateRows(ttTable_, count, [this, options, visibleIndices = std::move(visibleIndices)](int row) {
         const std::size_t idx = visibleIndices[static_cast<std::size_t>(row)];
         const auto& item = ttPlan_.items[idx];
 
@@ -730,12 +729,11 @@ void NimbySaveImportDialog::refreshTimetableTable() {
             statusItem->setForeground(QColor("#059669"));
         }
         ttTable_->setItem(row, 7, statusItem);
-    }
-
-    ttTable_->setUpdatesEnabled(true);
+    });
 }
 
 void NimbySaveImportDialog::onTtTableItemChanged(QTableWidgetItem* item) {
+    if (busy_) return;
     onTtTableItemChangedImpl(item);
 }
 
@@ -768,18 +766,7 @@ void NimbySaveImportDialog::onTtSelectAllVisible() {
 }
 
 void NimbySaveImportDialog::onTtSelectAllVisibleImpl() {
-    if (!ttTable_) return;
-    for (int row = 0; row < ttTable_->rowCount(); ++row) {
-        auto* chk = ttTable_->item(row, 0);
-        if (!chk) continue;
-        const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
-        if (idx >= ttPlan_.items.size() || !ttPlan_.items[idx].routeValid ||
-            !ttPlan_.items[idx].hasSimulatedTimings) {
-            continue;
-        }
-        ttSelectionOverrides_.insert(QtSessionBridge::toQString(ttPlan_.items[idx].scheduleId), true);
-    }
-    rebuildTimetablesOnly();
+    setVisibleTimetableSelection(true);
 }
 
 void NimbySaveImportDialog::onTtUnselectAllVisible() {
@@ -787,14 +774,24 @@ void NimbySaveImportDialog::onTtUnselectAllVisible() {
 }
 
 void NimbySaveImportDialog::onTtUnselectAllVisibleImpl() {
-    if (!ttTable_) return;
+    setVisibleTimetableSelection(false);
+}
+
+void NimbySaveImportDialog::setVisibleTimetableSelection(bool selected) {
+    if (busy_ || !ttTable_) return;
+    bool changed = false;
     for (int row = 0; row < ttTable_->rowCount(); ++row) {
         auto* chk = ttTable_->item(row, 0);
-        if (!chk) continue;
+        if (!chk || ttTable_->isRowHidden(row)) continue;
         const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
-        if (idx >= ttPlan_.items.size() || !ttPlan_.items[idx].routeValid) continue;
-        ttSelectionOverrides_.insert(QtSessionBridge::toQString(ttPlan_.items[idx].scheduleId), false);
+        if (idx >= ttPlan_.items.size()) continue;
+        const auto& line = ttPlan_.items[idx];
+        if (!line.routeValid || (selected && !line.hasSimulatedTimings)) continue;
+        changed |= line.selectedForImport != selected;
+        ttSelectionOverrides_.insert(QtSessionBridge::toQString(line.scheduleId), selected);
     }
+    if (!changed) return;
+    if (asyncMode_) return startTask(TaskKind::TimetableSelection, loadedSavePath_);
     rebuildTimetablesOnly();
 }
 
@@ -871,14 +868,7 @@ void NimbySaveImportDialog::onSelectAllVisibleNew() {
 }
 
 void NimbySaveImportDialog::onSelectAllVisibleNewImpl() {
-    for (int row = 0; row < table_->rowCount(); ++row) {
-        auto* chk = table_->item(row, 0);
-        if (!chk) continue;
-        const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
-        if (idx >= plan_.items.size() || plan_.items[idx].alreadyExists) continue;
-        manualCheckOverrides_.insert(QtSessionBridge::toQString(plan_.items[idx].nimbyId), true);
-    }
-    rebuildPlan();
+    setVisibleStationSelection(true);
 }
 
 void NimbySaveImportDialog::onUnselectAllVisibleNew() {
@@ -886,12 +876,29 @@ void NimbySaveImportDialog::onUnselectAllVisibleNew() {
 }
 
 void NimbySaveImportDialog::onUnselectAllVisibleNewImpl() {
+    setVisibleStationSelection(false);
+}
+
+void NimbySaveImportDialog::setVisibleStationSelection(bool selected) {
+    if (busy_ || !table_) return;
+    bool changed = false;
     for (int row = 0; row < table_->rowCount(); ++row) {
         auto* chk = table_->item(row, 0);
-        if (!chk) continue;
+        if (!chk || table_->isRowHidden(row)) continue;
         const std::size_t idx = static_cast<std::size_t>(chk->data(Qt::UserRole).toULongLong());
         if (idx >= plan_.items.size() || plan_.items[idx].alreadyExists) continue;
-        manualCheckOverrides_.insert(QtSessionBridge::toQString(plan_.items[idx].nimbyId), false);
+        auto& station = plan_.items[idx];
+        // 即使当前与默认值相同，也要保留用户的显式选择，供后续选项重算使用。
+        manualCheckOverrides_.insert(QtSessionBridge::toQString(station.nimbyId), selected);
+        if (station.selectedForImport == selected) continue;
+        station.selectedForImport = selected;
+        changed = true;
+    }
+    if (!changed) return;
+    if (asyncMode_) {
+        plan_.selectedImportCount = std::count_if(plan_.items.begin(), plan_.items.end(),
+            [](const auto& station) { return !station.alreadyExists && station.selectedForImport; });
+        return rebuildSectionsOnly();
     }
     rebuildPlan();
 }

@@ -1,6 +1,7 @@
 #include "import/NimbyTrackVoronoiBuilder.h"
 
 #include "import/NimbyBinaryUtils.h"
+#include "import/NimbyImportCommon.h"
 
 #include <algorithm>
 #include <cmath>
@@ -221,6 +222,7 @@ struct TrackCsrGraph {
     std::vector<int> nodeStation;
     std::vector<bool> isTruePlatform;
     std::vector<uint8_t> nodeSignalMask;
+    std::unordered_map<int, std::vector<NimbyRawTrackSignal>> blockSignals;
 
     // 将节点局部方向换算为沿指定入口行进的正向/反向。
     uint8_t orientedSignals(int u, int pIn) const {
@@ -296,6 +298,7 @@ bool buildTrackCsrAndAbsorbPlatforms(
     auto& idToFiltered = g.idToFiltered;
     idToFiltered.reserve(trackNodes.size());
     for (std::size_t i = 0; i < trackNodes.size(); ++i) {
+        if ((i & 4095) == 0) NimbyImportProgress::checkpoint("建网 · 轨道节点", i, trackNodes.size());
         const auto& nd = trackNodes[i];
         if (!options.includePlannedTracks && nd.stateCode != 0) {
             continue;
@@ -709,6 +712,7 @@ DijkstraResult runTwoPortDijkstra(const TrackCsrGraph& g, const std::vector<int>
     }
 
     while (!pq.empty()) {
+        NimbyImportProgress::checkpoint();
         const HeapItem top = pq.top();
         pq.pop();
         if (top.d > res.dist[static_cast<std::size_t>(top.state)]) continue;
@@ -1536,6 +1540,66 @@ struct CorridorDisjointPath {
     double lateralOffsetMeters = 0.0;
     uint64_t tieBreakTrackId = 0;
 };
+
+// 已有单向证据时，核实同一跨界边能否经另一股道反向通行。父轨上只经过
+// 两个接入位置之间的信号。进入同一端口的不同分支不能合并为一个搜索状态。
+bool hasDirectedPlatformPath(const TrackCsrGraph& g, const Pass2Result& pass,
+                             const std::vector<NimbyRawTrackNode>& nodes,
+                             const PortRawEdge& crossing, int from, int to,
+                             bool parallelMain) {
+    auto node = [&](int u) -> const auto& { return nodes[g.filteredToOrig[u]]; };
+    using State = std::pair<int, int>;  // 入口状态、接入父轨的子轨（普通端口为 -1）
+    std::set<State> visited;
+    std::deque<State> queue;
+    auto enqueue = [&](int s, int child) {
+        if (visited.emplace(s, child).second) queue.emplace_back(s, child);
+    };
+    for (int u : g.stationPlatNodes[from]) {
+        if (!g.isTruePlatform[u]) continue;
+        enqueue(2 * u, -1);
+        enqueue(2 * u + 1, -1);
+    }
+    while (!queue.empty()) {
+        const auto [s, child] = queue.front();
+        queue.pop_front();
+        const int u = s / 2, in = s % 2;
+        if (g.isTruePlatform[u] && g.nodeStation[u] == to) return true;
+        const int out = s ^ 1;
+        for (int i = g.portHead[out]; i < g.portHead[out + 1]; ++i) {
+            const auto& edge = g.portCsr[i];
+            const int v = edge.toState / 2;
+            const int owner = pass.combinedOwner[v];
+            if (owner >= 0 && owner != from && owner != to) continue;
+            if (parallelMain) {
+                // 邻近车站的分区可能切入平行正线。只接受不经第三站、信号场、
+                // 道岔或原跨界节点的连续主链，不能借第三站的支路绕行。
+                if (edge.isBranch || v == crossing.u || v == crossing.v) continue;
+            } else if (pass.cellOwner[u] != pass.cellOwner[v] &&
+                       !((u == crossing.u && v == crossing.v) ||
+                         (u == crossing.v && v == crossing.u))) {
+                continue;
+            }
+            const auto& current = node(u);
+            const auto& next = node(v);
+            const bool toChild = edge.isBranch && next.branchParentId == current.trackId;
+            const double entry = child >= 0 ? node(child).branchT : double(in);
+            const double exit = toChild && next.branchT >= 0 ? next.branchT : double(1 - in);
+            if (in == 0 ? entry > exit : entry < exit) continue;
+            if (!g.isTruePlatform[u] && g.nodeSignalMask[u]) {
+                const auto [lo, hi] = std::minmax(entry, exit);
+                uint8_t mask = 0;
+                for (const auto& sig : g.blockSignals.at(u)) {
+                    if (sig.t >= lo && sig.t <= hi)
+                        mask |= (sig.direction > 0) == (in == 0) ? kSigFwd : kSigBwd;
+                }
+                if (mask == kSigBwd) continue;
+            }
+            const bool fromChild = edge.isBranch && current.branchParentId == next.trackId;
+            enqueue(edge.toState, fromChild && current.branchT >= 0 ? u : -1);
+        }
+    }
+    return false;
+}
 
 // 从唯一跨界边向两侧走到第一个分岔或站场。会让线上的出站信号不能决定正线方向。
 SectionDirection singleTrackDirection(const TrackCsrGraph& g, const Pass2Result& pass,
@@ -2717,7 +2781,9 @@ void buildPlannedSectionEdgesAndInterlocking(
 
     std::vector<CorridorCandidate> candidates;
     candidates.reserve(sortedCrossings.size());
+    std::size_t processedCrossings = 0;
     for (const CrossSummary* crossPtr : sortedCrossings) {
+        NimbyImportProgress::checkpoint("建网 · 区间走廊", processedCrossings++, sortedCrossings.size());
         const CrossSummary& cross = *crossPtr;
         const int ea = resolveEntityIdx(cross.pairA);
         const int eb = resolveEntityIdx(cross.pairB);
@@ -2822,6 +2888,7 @@ void buildPlannedSectionEdgesAndInterlocking(
     }
     std::map<std::pair<int, int>, PhysicalHop> directHops;
     for (const auto& candidate : candidates) {
+        NimbyImportProgress::checkpoint();
         const auto& cross = *candidate.cross;
         const auto& disjointPaths = candidate.paths;
         const int kBottleneck = static_cast<int>(disjointPaths.size());
@@ -2882,8 +2949,24 @@ void buildPlannedSectionEdgesAndInterlocking(
             }
             edge.physicalLengthMeters = cross.bestDistM;
             if (cross.count == 1 && !g.nodeSignalMask.empty()) {
-                edge.inferredDirection = singleTrackDirection(
-                    g, pass2, g.rawEdges[cross.rawEdgeIndices.front()], ownerA);
+                const auto& crossing = g.rawEdges[cross.rawEdgeIndices.front()];
+                edge.inferredDirection = singleTrackDirection(g, pass2, crossing, ownerA);
+                if (edge.inferredDirection != SectionDirection::Bidirectional &&
+                    !stA.isSignalBox && !stB.isSignalBox) {
+                    const bool forward = edge.inferredDirection == SectionDirection::ForwardOnly;
+                    const int from = forward ? ownerA : ownerB, to = forward ? ownerB : ownerA;
+                    auto reaches = [&](int a, int b, bool parallel = false) {
+                        return hasDirectedPlatformPath(g, pass2, trackNodes, crossing, a, b, parallel);
+                    };
+                    if (reaches(from, to)) {
+                        if (reaches(to, from)) {
+                            edge.inferredDirection = SectionDirection::Bidirectional;
+                        } else if (reaches(to, from, true)) {
+                            edge.physicalTrackCount = 2;
+                            edge.inferredDirection = SectionDirection::Bidirectional;
+                        }
+                    }
+                }
             }
             if (!disjointPaths.empty()) {
                 edge.representativeLevelCode = disjointPaths.front().representativeLevelCode;
@@ -3541,12 +3624,14 @@ void NimbyTrackVoronoiBuilder::rebuildPlannedSections(
             if (!signal.isOneWayEnforcing()) continue;
             const auto it = graph.idToFiltered.find(signal.trackId);
             if (it == graph.idToFiltered.end()) continue;
+            graph.blockSignals[it->second].push_back(signal);
             if (signal.direction == 1) graph.nodeSignalMask[it->second] |= kSigFwd;
             if (signal.direction == -1) graph.nodeSignalMask[it->second] |= kSigBwd;
         }
     }
 
     // 阶段 2：Pass 1 仅从车站出发做 2-Port Dijkstra
+    NimbyImportProgress::checkpoint("建网 · 计算车站归属");
     const DijkstraResult pass1 = runTwoPortDijkstra(graph, graph.nodeStation);
 
     // 阶段 3：野外分叉信号场聚类合并与次级辅道岔吸收
@@ -3554,12 +3639,14 @@ void NimbyTrackVoronoiBuilder::rebuildPlannedSections(
         clusterSignalBoxJunctions(graph, trackNodes, pass1, options.autoCreateSignalBoxes);
 
     // 阶段 4：Pass 2 裁剪、信号场落点与基础归属计算
+    NimbyImportProgress::checkpoint("建网 · 计算信号场");
     const Pass2Result pass2 = runPass2PruneAndDeriveInterlocking(
         doc, activeLayout, graph, trackNodes, pass1, clusters,
         options.splitMultiTrackCorridors && options.maxParallelCorridorPairs >= 2,
         nStations, activeEntities, plan);
 
     // 阶段 5 & 5b：走廊点不相交最大流分束、短喉护栏、独立折线提取、配轨索引与按束信号场联锁推导
+    NimbyImportProgress::checkpoint("建网 · 区间与联锁");
     buildPlannedSectionEdgesAndInterlocking(
         doc, trackNodes, graph, pass2, nStations, activeEntities, nimbyStationToIdx, options,
         timetables, plan);

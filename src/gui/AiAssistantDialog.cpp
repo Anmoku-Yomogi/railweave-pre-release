@@ -27,7 +27,7 @@ AiAssistantDialog::AiAssistantDialog(AiMcpServer* server, QWidget* parent) : QDi
     setWindowTitle(tr("AI 服务设置与连接指南"));
     resize(740,680);
     auto* layout = new QVBoxLayout(this);
-    auto* service = new QGroupBox(tr("本地 MCP 服务 · 仅限本机 127.0.0.1 · 启动应用时默认关闭"));
+    auto* service = new QGroupBox(tr("本地 MCP 服务 · 仅限本机 127.0.0.1 · 首次默认关闭，开启后自动记住状态"));
     layout->addWidget(service);
     auto* form = new QFormLayout(service);
     const auto initial = server->isListening() ? server->config() : AiServerConfig::fromSettings();
@@ -128,7 +128,8 @@ AiAssistantDialog::AiAssistantDialog(AiMcpServer* server, QWidget* parent) : QDi
     auto config = [=] {
         return AiServerConfig{quint16(automatic->isChecked() ? 0 : port->value()),!skip->isChecked(),
                               token->text().trimmed(),mode->currentIndex() == 1,
-                              support && mode->currentIndex() == 1 && dangerous->isChecked()};
+                              support && mode->currentIndex() == 1 && dangerous->isChecked(),
+                              AppSettings::instance().aiServerEnabled()};
     };
     auto update = [=] {
         bool running = server->isListening();
@@ -158,10 +159,16 @@ AiAssistantDialog::AiAssistantDialog(AiMcpServer* server, QWidget* parent) : QDi
         update();
     };
     connect(toggle,&QPushButton::clicked,this,[=] {
-        if (server->isListening()) return server->stop();
+        if (server->isListening()) {
+            AppSettings::instance().setAiServerEnabled(false);
+            return server->stop();
+        }
         apply();
         QString error;
-        if (!server->start(config(),&error)) QMessageBox::warning(this,tr("无法启动服务"),error);
+        auto cfg = config();
+        cfg.enabled = true;
+        if (server->start(cfg,&error)) AppSettings::instance().setAiServerEnabled(true);
+        else QMessageBox::warning(this,tr("无法启动服务"),error);
     });
     connect(server,&AiMcpServer::listeningChanged,this,[=] {
         QSignalBlocker blockMode(mode), blockDanger(dangerous);

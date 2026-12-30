@@ -9,11 +9,16 @@
 #include <QString>
 #include <string>
 
+class QComboBox;
 class QKeyEvent;
 class QMouseEvent;
 class QTableWidget;
 
 namespace topodia::gui {
+
+/// 一次插入一批车站，保留可搜索下拉框及其补全器绑定的同一个模型。
+void appendStationRows(QComboBox* combo, const std::vector<const core::Station*>& stations,
+                       const core::StationLevelConfig& levels);
 
 /// RAII 布尔防重入守卫（离开作用域自动恢复原值）。
 class ScopedBoolGuard {

@@ -1,6 +1,10 @@
 #include "gui/GuiUtils.h"
 
 #include "gui/QtSessionBridge.h"
+#include "gui/StationSearchUtils.h"
+
+#include <QComboBox>
+#include <QStandardItemModel>
 
 #include <QAbstractItemView>
 #include <QAction>
@@ -17,6 +21,19 @@
 #include <cstdio>
 
 namespace topodia::gui {
+
+void appendStationRows(QComboBox* combo, const std::vector<const core::Station*>& stations,
+                       const core::StationLevelConfig& levels) {
+    QList<QStandardItem*> rows;
+    rows.reserve(stations.size());
+    for (const auto* station : stations) {
+        auto* item = new QStandardItem(formatStationSearchLabel(*station, &levels));
+        item->setData(QtSessionBridge::toQString(station->id), Qt::UserRole);
+        rows.append(item);
+    }
+    auto* model = qobject_cast<QStandardItemModel*>(combo->model());
+    model->invisibleRootItem()->appendRows(rows);
+}
 
 void StayOpenMenu::mouseReleaseEvent(QMouseEvent* event) {
     QAction* act = activeAction();

@@ -8,6 +8,7 @@
 #include <QDateTime>
 #include <QEvent>
 #include <QMessageBox>
+#include <QScopedValueRollback>
 #include <QElapsedTimer>
 #include <QHostAddress>
 #include <QJsonDocument>
@@ -32,12 +33,14 @@ AiServerConfig AiServerConfig::fromSettings() {
     auto& settings = AppSettings::instance();
     return {quint16(settings.aiServerPort()),settings.aiServerRequireAuth(),
             settings.aiServerAuthToken(),settings.aiServerAllowWriteProposals(),
-            isSupportEditionEnabled() && settings.aiServerAllowWriteProposals() && settings.aiServerAllowDangerousOperations()};
+            isSupportEditionEnabled() && settings.aiServerAllowWriteProposals() && settings.aiServerAllowDangerousOperations(),
+            settings.aiServerEnabled()};
 }
 
 void AiServerConfig::save() const {
     auto& settings = AppSettings::instance();
     settings.setAiServerPort(port);
+    settings.setAiServerEnabled(enabled);
     settings.setAiServerRequireAuth(requireAuth);
     settings.setAiServerAuthToken(authToken);
     settings.setAiServerAllowWriteProposals(allowWriteProposals);
@@ -51,12 +54,15 @@ AiMcpServer::AiMcpServer(QtSessionBridge* bridge, QObject* parent)
     connect(listener_, &QTcpServer::newConnection, this, [this] {
         while (auto* socket = listener_->nextPendingConnection()) acceptClient(socket);
     });
-    connect(bridge_, &QtSessionBridge::dataChanged, this, [this] { ++revision_; });
+    connect(bridge_, &QtSessionBridge::dataChanged, this, [this] {
+        ++revision_;
+        service_.invalidateQueryCache();
+    });
     connect(bridge_, &QtSessionBridge::statusMessage, this, [this](const QString& msg, bool isError) {
         if (isError && !msg.trimmed().isEmpty()) recordGuiDiagnostic("command_error",tr("操作失败"),msg);
     });
     if (auto* app = QCoreApplication::instance()) app->installEventFilter(this);
-    connect(bridge_, &QtSessionBridge::documentReset, this, [this] {
+    connect(bridge_, &QtSessionBridge::projectReplaced, this, [this] {
         ++revision_;
         service_.clearPendingProposals();
         service_.clearDiagnostics();
@@ -66,6 +72,22 @@ AiMcpServer::AiMcpServer(QtSessionBridge* bridge, QObject* parent)
 
 AiMcpServer::~AiMcpServer() {
     if (auto* app = QCoreApplication::instance()) app->removeEventFilter(this);
+}
+
+core::OperationResult<void> AiMcpServer::executeProposalMerge(std::unique_ptr<app::MacroCommand> command,
+                                                             std::string proposalId) {
+    // Keep document notifications and revision changes synchronous. Only the
+    // draft overlay waits for the successful removal of the merged proposals.
+    {
+        QScopedValueRollback<bool> merging(mergingProposals_,true);
+        auto result = bridge_->execute(std::move(command),false);
+        if (!result.success) return result;
+        if (proposalId.empty()) service_.clearPendingProposals();
+        else service_.removePendingProposal(proposalId);
+        service_.revalidateAllProposals(bridge_->document(),bridge_->activeLayoutId(),policy(),revision_);
+    }
+    emit proposalsChanged();
+    return core::OperationResult<void>::ok();
 }
 
 void AiMcpServer::recordGuiDiagnostic(const QString& category, const QString& title, const QString& message) {
@@ -89,6 +111,16 @@ bool AiMcpServer::eventFilter(QObject* obj, QEvent* event) {
     parts.removeAll(QString());
     recordGuiDiagnostic(box->icon() == QMessageBox::Critical ? "dialog_error" : "dialog_warning",
                         box->windowTitle(),parts.join('\n'));
+    return false;
+}
+
+bool AiMcpServer::restoreAutoStartIfEnabled(QString* errorOut) {
+    if (errorOut) errorOut->clear();
+    const auto cfg = AiServerConfig::fromSettings();
+    QString error;
+    if (!cfg.enabled || start(cfg,&error)) return true;
+    recordGuiDiagnostic("server_start_error",tr("本地 AI 服务自动启动失败"),error);
+    if (errorOut) *errorOut = error;
     return false;
 }
 
@@ -124,6 +156,7 @@ void AiMcpServer::applyPermissionConfig(bool allowWriteProposals, bool allowDang
 }
 
 void AiMcpServer::stop() {
+    config_.enabled = false;
     listener_->close();
     for (auto* socket : listener_->findChildren<QTcpSocket*>()) socket->abort();
     emit listeningChanged();
@@ -159,7 +192,7 @@ QString AiMcpServer::autoInstallPrompt(const AiServerConfig& config, bool isSupp
               "当前权限为%3。版本范围为%4。所有写入工具只生成待审提案，不会直接修改工程，须由我在界面审阅后手动合并。\n"
               "你可在用户审阅前连续调用多个写入提案工具（后续查询与提案会自动叠加在已有待审草稿之上），如需撤回草稿可调用 discard_pending_proposal；当用户提到软件报错或校验异常时，请先调用 get_diagnostics_and_recent_errors 获取最新报错与校验详情再辅助排查修复。\n"
               "请按你当前运行环境的标准 MCP 配置方式注册。支持热重载时请直接生效，如需重启客户端请告知我。"
-              "配置完成后请立即调用 get_project_summary 验证连通性并汇报当前工程概况。"
+              "配置完成后请立即调用 get_project_summary(includeConflicts=false) 验证连通性并汇报当前工程概况。"
               "请妥善保管访问令牌，不要公开发布或泄露。").arg(host,auth,permission,scope)
         + (isSupportEdition && config.allowWriteProposals
             ? tr("\n解绑模板车次、批量删车等高危操作需用户在「AI 助手 → 权限设置」中显式开启，当前%1。")

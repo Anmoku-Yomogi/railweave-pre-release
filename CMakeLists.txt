@@ -163,6 +163,8 @@ add_library(topodia_gui STATIC
     src/gui/NimbySaveImportDialog.h
     src/gui/NimbySaveImportDialogSteps.cpp
     src/gui/NimbySaveImportDialogTables.cpp
+    src/gui/NimbyImportTask.h
+    src/gui/NimbySaveImportDialogTasks.cpp
     src/gui/Panels.h
     src/gui/QtSessionBridge.cpp
     src/gui/QtSessionBridge.h
@@ -260,10 +262,20 @@ endif()
 set(TOPODIA_EXE_SOURCES
     src/main.cpp
 )
+set(TOPODIA_FREE_EXE_SOURCES
+    src/main.cpp
+)
 if(WIN32)
-    list(APPEND TOPODIA_EXE_SOURCES src/topodia.rc)
     set_source_files_properties(src/topodia.rc PROPERTIES
         OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/topodia.ico")
+    set_source_files_properties(src/topodia_free.rc PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/topodia-free.ico")
+    if(TOPODIA_SUPPORT_ACTIVE)
+        list(APPEND TOPODIA_EXE_SOURCES src/topodia.rc)
+        list(APPEND TOPODIA_FREE_EXE_SOURCES src/topodia_free.rc)
+    else()
+        list(APPEND TOPODIA_EXE_SOURCES src/topodia_free.rc)
+    endif()
 endif()
 
 add_executable(TopoDia WIN32
@@ -277,7 +289,7 @@ if(TOPODIA_SUPPORT_ACTIVE)
 
     # 同步产出纯净 Free 版可执行程序，便于开发期同时启动对比测试 Free 与 Support 双版本
     add_executable(TopoDiaFree WIN32
-        ${TOPODIA_EXE_SOURCES}
+        ${TOPODIA_FREE_EXE_SOURCES}
     )
     target_link_libraries(TopoDiaFree PRIVATE topodia_gui)
     topodia_apply_warnings(TopoDiaFree)
@@ -342,10 +354,23 @@ endif()
 target_compile_definitions(phase2_gui_smoke_test PRIVATE
     TOPODIA_KYUSHU_SAMPLE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/samples/kyushu_station_lines.tdproj"
     TOPODIA_APP_ICON_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/topodia.ico"
+    TOPODIA_FREE_APP_ICON_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/topodia-free.ico"
 )
 topodia_apply_warnings(phase2_gui_smoke_test)
 add_test(NAME Phase2GuiSmokeTest COMMAND phase2_gui_smoke_test)
 set_tests_properties(Phase2GuiSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(large_project_benchmark EXCLUDE_FROM_ALL tests/LargeProjectBenchmark.cpp)
+target_link_libraries(large_project_benchmark PRIVATE topodia_gui)
+if(WIN32)
+    target_link_libraries(large_project_benchmark PRIVATE psapi)
+endif()
+if(TOPODIA_SUPPORT_ACTIVE)
+    target_sources(large_project_benchmark PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
+    target_link_libraries(large_project_benchmark PRIVATE topodia_support_gui)
+    target_compile_definitions(large_project_benchmark PRIVATE TOPODIA_SUPPORT_ENABLED=1)
+endif()
+topodia_apply_warnings(large_project_benchmark)
 
 add_executable(phase34_gui_smoke_test tests/Phase34GuiSmokeTest.cpp)
 target_link_libraries(phase34_gui_smoke_test PRIVATE topodia_gui)

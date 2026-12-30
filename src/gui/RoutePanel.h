@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gui/PanelRefresh.h"
+
 #include "core/Data.h"
 #include "logic/PathFinder.h"
 #include "logic/RouteService.h"
@@ -33,7 +35,9 @@ class RoutePanel : public QWidget {
 public:
     RoutePanel(QtSessionBridge* bridge,
                NetworkScene* scene,
-               QWidget* parent = nullptr);
+               QWidget* parent = nullptr,
+               PanelMode mode = PanelMode::Standalone);
+    void ensureCurrent() const { refreshState_.ensure(); }
 
     void refresh();
     void loadTrainForEditing(const core::TrainID& trainId);
@@ -41,9 +45,9 @@ public:
     bool isPickModeActive() const;
     void setPickModeActive(bool active);
     std::optional<core::StationID> currentPickAnchorStation() const;
-    QComboBox* originStationCombo() const { return originCombo_; }
-    QComboBox* destStationCombo() const { return destCombo_; }
-    QComboBox* viaStationCombo() const { return viaAddCombo_; }
+    QComboBox* originStationCombo() const { refreshState_.ensure(); return originCombo_; }
+    QComboBox* destStationCombo() const { refreshState_.ensure(); return destCombo_; }
+    QComboBox* viaStationCombo() const { refreshState_.ensure(); return viaAddCombo_; }
 
 public slots:
     void onCanvasStationClicked(const QString& stationId);
@@ -62,6 +66,7 @@ signals:
 private:
     void buildUi();
     void connectSignals();
+    void validateDraft();
 
     void refreshTrainCombo(const core::TrainID& preferredTrainId = {});
     void refreshLineTab();
@@ -100,6 +105,7 @@ private:
     void openStationPickerForCombo(QComboBox* targetCombo, const QString& title);
     void filterAvoidStations();
 
+    PanelRefresh refreshState_;
     QtSessionBridge* bridge_ = nullptr;
     NetworkScene* scene_ = nullptr;
     bool populating_ = false;

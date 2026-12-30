@@ -19,6 +19,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QStatusBar>
 
@@ -125,6 +126,8 @@ void MainWindow::onExportPng() {
         GuiFileFilters::kPngImage());
     if (path.isEmpty()) return;
 
+    scene_->setAiDraftOverlayVisible(false);
+    auto restoreDraft = qScopeGuard([this] { scene_->setAiDraftOverlayVisible(true); });
     QRectF bounds = scene_->itemsBoundingRect();
     if (bounds.isNull()) bounds = QRectF(-400, -300, 800, 600);
     bounds.adjust(-60, -60, 60, 60);
@@ -145,6 +148,8 @@ void MainWindow::onExportPng() {
     painter.setRenderHint(QPainter::Antialiasing, true);
     scene_->render(&painter, QRectF(0, 0, w, h), bounds);
     painter.end();
+    scene_->setAiDraftOverlayVisible(true);
+    restoreDraft.dismiss();
 
     if (savedOpts.adaptiveLod) {
         scene_->setRenderOptions(savedOpts);

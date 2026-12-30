@@ -59,6 +59,7 @@ struct NimbyRawTrackNode {
     uint32_t variant = 0;         ///< NIMBY 轨道样式/轨种变体 ID
     uint16_t levelCode = 0;       ///< NIMBY 轨道高程/层编码（0=地面，1/2=高架，200=地下隧道等）
     uint16_t platformIndex = 0;   ///< NIMBY 站台编号（由原始 uvarint platIdx / 2 解码）
+    double branchT = -1.0;        ///< 在父轨 connA → connB 上的接入位置 [0,1]，负值表示未知
 };
 
 enum class NimbySignalKind : uint16_t {

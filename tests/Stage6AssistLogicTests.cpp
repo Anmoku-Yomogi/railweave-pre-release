@@ -1,6 +1,8 @@
 #include "core/Data.h"
 #include "core/Persistence.h"
 #include "app/ProjectSession.h"
+#include "app/TrainCommands.h"
+#include <algorithm>
 #include "support/logic/SupportAiTools.h"
 #include "core/Validation.h"
 #include "support/logic/SupportStationYardTemplates.h"
@@ -12,6 +14,7 @@
 #include <chrono>
 #include <cassert>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -498,7 +501,7 @@ void testSupportAiTools(ProjectDocument sample) {
         return data;
     };
     auto list = rpc("tools/list");
-    assert(list.find("tools")->asArray().size() == 26 + 2 + 4);
+    assert(list.find("tools")->asArray().size() == 26 + 2 + 4 + 2);
     for (const auto& entry : list.find("tools")->asArray())
         assert(entry.find("inputSchema")->find("properties")->find("timetableId"));
     auto analysis = call("analyze_conflicts_advanced",{{"sectionId","sec_BC"},{"limit",1}});
@@ -508,6 +511,22 @@ void testSupportAiTools(ProjectDocument sample) {
     assert(analysis.find("countsByType")->find("single_track_head_on")->asInt() == 1);
     assert(analysis.find("topSections")->asArray().at(0).find("sectionId")->asString() == "sec_BC");
     assert(analysis.find("topStations")->isArray() && !analysis.find("hasMore")->asBool());
+    auto advancedPage = call("analyze_conflicts_advanced",{{"sectionId","sec_BC"},{"offset",1},{"limit",1}});
+    assert(advancedPage.find("total")->asInt() == 1 && advancedPage.find("conflicts")->asArray().empty());
+    assert(advancedPage.find("countsByType")->dump() == analysis.find("countsByType")->dump());
+    const auto& train = analysis.find("conflicts")->asArray().at(0).find("trainA")->asString();
+    const auto byTrain = call("analyze_conflicts_advanced",{{"trainId",train}});
+    const auto byTrainCommon = call("list_conflicts",{{"trainId",train}});
+    assert(byTrain.find("conflicts")->dump() == byTrainCommon.find("conflicts")->dump());
+    for (const auto* level : {"light","heavy"}) {
+        O args{{"level",level},{"safetyHeadwaySeconds",60},{"limit",1}};
+        const auto result = call("analyze_conflicts_advanced",args);
+        const auto opts = ConflictChecker::optionsForLevel(std::string(level) == "light" ?
+            ConflictAnalysisLevel::Light : ConflictAnalysisLevel::Heavy,60);
+        const auto full = ConflictChecker::checkAll(live,opts);
+        assert(result.find("total")->asInt() == int64_t(full.size()));
+        if (!full.empty()) assert(result.find("conflicts")->asArray().at(0).find("conflictKey")->asString() == full.front().conflictKey);
+    }
     auto summary = call("analyze_conflicts_advanced",{{"conflictTypes",A{"single_track_head_on"}},
         {"conflictKey",key},{"summaryOnly",true}});
     assert(summary.find("summaryOnly")->asBool() && summary.find("conflicts")->asArray().empty());
@@ -573,12 +592,33 @@ void testSupportAiTools(ProjectDocument sample) {
             assert(data.find("candidateCount")->asInt() == int64_t(data.find("candidates")->asArray().size()));
             assert(data.find("selectedCandidate")->find("netReduction")->asInt() == 1);
         }
+        if (name == "propose_apply_yard_template") {
+            auto stale = live;
+            auto station = *stale.railwayNetwork.getStation("X");
+            station.yard.layers.push_back({"manual","手工编辑",0,{}});
+            assert(stale.railwayNetwork.updateStation(station).success);
+            assert(!p.customCommandBuilder(stale,layout));
+        }
+        if (name == "propose_batch_renumber_trains") {
+            auto stale = live;
+            ++stale.trainNumberRanges.at("numbers").step;
+            assert(!p.customCommandBuilder(stale,layout));
+        }
         if (name == "propose_batch_modify_or_delete_trains") {
             auto stale = live;
             stale.trains.at("t_loc").trainNumber = "edited";
             std::string staleError;
             assert(!p.customCommandBuilder(stale,layout));
             assert(!service.buildMergeProposalCommand(p.id,stale,layout,&staleError) && !staleError.empty());
+            stale = live;
+            stale.trains.at("t_loc").schedule.records[1].platform = "manual";
+            assert(!p.customCommandBuilder(stale,layout));
+            stale = live;
+            auto other = stale.trains.at("t_loc");
+            other.id = "unrelated";
+            other.trainNumber = "K999";
+            stale.trains.emplace(other.id,other);
+            assert(p.customCommandBuilder(stale,layout));
             auto missing = p;
             missing.customCommandBuilder = {};
             service.revalidateProposal(missing,live,policy);
@@ -642,6 +682,41 @@ void testSupportAiTools(ProjectDocument sample) {
     exercise("propose_conflict_assist_fix",{{"conflictKey",key},{"lockedTrainIds",A{"t_exp"}}},
              [&] { assert(ConflictChecker::checkAll(live).empty()); });
     assert(covered.size() == 9);
+    {
+        auto check = [](bool ok) { if (!ok) throw std::runtime_error("dependent AI type/range replay failed"); };
+        const auto& queue = service.pendingProposals();
+        auto add = [&](O args) {
+            const auto reply = rpc("tools/call",{{"name","propose_create_train_type_or_range"},
+                                                {"arguments",std::move(args)}});
+            check(!reply.find("isError")->asBool() && !queue.back().hasBlockingErrors);
+            return queue.back().id;
+        };
+        const auto kept = add({{"entity","train_type"},{"name","Keep"}});
+        const auto before = service.effectiveDocumentSnapshot(live,layout,42);
+        const auto parent = add({{"entity","train_type"},{"name","Parent"}});
+        const auto parentType = queue.back().createdEntities.at("createdTrainTypeId").asString();
+        add({{"entity","train_type"},{"name","Child"},{"parentTypeId",parentType}});
+        const auto childType = queue.back().createdEntities.at("createdTrainTypeId").asString();
+        check(queue.back().dependsOnEarlierPending && service.hasOnlyMetadataProposals());
+        const auto types = service.effectiveDocumentSnapshot(live,layout,42);
+        check(!before->trainTypes.count(parentType) && types->trainTypes.at(childType).parentTypeId == parentType);
+        const auto rangeId = add({{"entity","number_range"},{"label","dependent"},{"prefix","Q"},
+                                  {"startNumber",1},{"endNumber",4},{"defaultTrainTypeId",childType}});
+        check(!service.hasOnlyMetadataProposals() && queue.back().dependsOnEarlierPending);
+        const auto numberRange = queue.back().createdEntities.at("createdNumberRangeId").asString();
+        auto merged = service.buildMergeAllProposalsCommand(live,layout);
+        auto sandbox = live;
+        check(merged && merged->execute(sandbox).success);
+        check(sandbox.trainNumberRanges.at(numberRange).defaultTrainTypeId == childType);
+        check(merged->undo(sandbox).success && !sandbox.trainTypes.count(parentType));
+        check(service.removePendingProposal(parent));
+        service.revalidateAllProposals(live,layout,policy,42);
+        check(queue.size() == 3 && queue.front().id == kept && !queue.front().hasBlockingErrors &&
+              queue[1].hasBlockingErrors && queue.back().id == rangeId && queue.back().hasBlockingErrors);
+        check(!service.buildMergeAllProposalsCommand(live,layout) && queue.size() == 3);
+        check(snapshot() == original && types->trainTypes.count(parentType));
+        service.clearPendingProposals();
+    }
     for (auto id : {"t_exp","t_loc"})
         call("propose_update_train_schedule",{{"trainId",id},{"shiftSeconds",std::string(id) == "t_exp" ? 430 : 10},
              {"updates",A{O{{"stationId","st_B"},{"platform","P1"}}}}});
@@ -765,6 +840,21 @@ void testAssistSchedulerFixesAndSlots() {
     assert(fixes[0].netReduction == 1);
     assert(fixes[0].edits.size() == 1);
     assert(fixes[0].edits[0].trainId == "t_loc");
+
+    for (const auto& fix : fixes) {
+        auto applied = doc;
+        for (const auto& edit : fix.edits) applied.trains.at(edit.trainId).schedule = edit.updatedSchedule;
+        const auto after = ConflictChecker::checkAll(applied,opts);
+        assert(fix.conflictsAfter == int(after.size()));
+        assert(fix.netReduction == int(initialConflicts.size()) - int(after.size()));
+        for (const auto& c : after) assert(c.conflictKey != initialConflicts.front().conflictKey);
+    }
+    AssistFixBudgetOptions limited;
+    limited.maxCandidateEvaluations = 1;
+    limited.timeBudgetMs = 0;
+    limited.precomputedBaselineConflictCount = int(initialConflicts.size());
+    const auto one = AssistScheduler::generateConflictFixes(doc,initialConflicts[0],{},opts,false,limited);
+    assert(fixes.size() > 1 && one.size() == 1 && one.front().conflictsBefore == 1);
 
     // Verify applying fix[0] actually removes conflict
     ProjectDocument fixedDoc = doc;
@@ -891,6 +981,10 @@ void testTemplateTools(ProjectDocument doc) {
     assert(detail.find("totalChildren")->asInt() == 2 && !detail.find("childrenHasMore")->asBool());
     assert(detail.find("children")->asArray().at(0).find("trainId")->asString() == "tr_loc_2");
     assert(detail.find("route") && detail.find("validationIssues") && detail.find("stops")->asArray().size() == 3);
+    assert(detail.find("validationDetails")->isArray());
+    const auto firstChild = call("get_template_train_detail",{{"trainId","tpl_loc"},{"childrenLimit",1}});
+    assert(firstChild.find("children")->asArray().at(0).find("trainId")->asString() == "tr_loc_1");
+    assert(firstChild.find("childrenHasMore")->asBool());
     call("get_template_train_detail",{{"trainId","t_exp"}},true);
     call("list_template_trains",{{"limit",201}},true);
     auto trains = call("list_trains",{{"query","L101"}});
@@ -912,12 +1006,22 @@ void testTemplateTools(ProjectDocument doc) {
     });
     auto first = [&]() -> const Train& { return live.trains.at("tr_loc_1"); };
     dangerous(link,{{"action","detach"},{"trainIds",ids}});
+    auto syncedChildren = [&](bool draft) {
+        const auto templates = call("list_template_trains",{{"query","tpl_loc"},{"includePendingDraft",draft}});
+        return templates.find("templates")->asArray().at(0).find("syncedChildCount")->asInt();
+    };
+    const auto draftCount = syncedChildren(true);
+    const auto liveCount = syncedChildren(false);
+    const auto restoredDraftCount = syncedChildren(true);
+    assert(draftCount == 1 && liveCount == 2 && restoredDraftCount == 1);
     call("propose_update_train_schedule",{{"trainId","tr_loc_1"},{"shiftSeconds",60}});
     assert(service.pendingProposals().back().dependsOnEarlierPending);
     merge([&] {
         assert(!first().syncWithBase && first().baseTrainId == "tpl_loc");
         assert(first().schedule.records.front().departureTime->seconds == 29280);
     });
+    const auto restoredCount = syncedChildren(true);
+    assert(restoredCount == 2);
     for (bool shift : {false,true}) {
         if (shift) call(batch,{{"action","shift"},{"trainIds",ids},{"shiftSeconds",90}});
         else call(link,{{"action","adjust_offset"},{"trainIds",ids},{"offsetDeltaSeconds",90}});
@@ -1059,6 +1163,14 @@ void testNimbyWriteBackCompatibleFixes() {
     bool foundTemplateDwellFix = false;
     bool foundOpGroupShiftFix = false;
     for (const auto& f : compatFixes) {
+        auto applied = doc;
+        for (const auto& edit : f.edits) {
+            topodia::app::ModifyScheduleCommand cmd(edit.trainId,edit.updatedSchedule);
+            assert(cmd.execute(applied).success);
+        }
+        const auto after = ConflictChecker::checkAll(applied,opts);
+        assert(f.conflictsAfter == int(after.size()) && f.netReduction == int(conflicts.size())-int(after.size()));
+        for (const auto& c : after) assert(c.conflictKey != conflicts.front().conflictKey);
         if (f.edits.size() == 1 && f.edits[0].trainId == "tpl_loc") {
             foundTemplateDwellFix = true;
             assert(f.edits[0].baseOffsetDeltaSeconds == 0);
@@ -1326,6 +1438,619 @@ void testCustomYardTemplateRoundTrip() {
     assert(!parseCustomYardTemplatesJson(serializeCustomYardTemplatesJson({tpl})).success);
 }
 
+void testLargeScaleAiConflictFixAndCachePerformance() {
+    using namespace topodia::app;
+    using namespace topodia::json;
+    using Clock = std::chrono::steady_clock;
+    using O = JsonObject;
+
+    std::cout << "[Test] Large-scale 2000-train AI conflict fix & cache performance...\n";
+
+    ProjectDocument doc;
+    auto& net = doc.railwayNetwork;
+
+    SectionNet netSingle;
+    netSingle.id = "net_single";
+    netSingle.name = "SingleCorridor";
+    netSingle.isDoubleLine = false;
+    assert(net.addSectionNet(netSingle).success);
+
+    SectionNet netDouble;
+    netDouble.id = "net_double";
+    netDouble.name = "DoubleCorridor";
+    netDouble.isDoubleLine = true;
+    assert(net.addSectionNet(netDouble).success);
+
+    auto attachFourTrackYard = [](Station& st, int idx) {
+        st.yard.layers.push_back(StationTrackLayer{"main", "地面", 0, ""});
+        for (int t = 1; t <= 4; ++t) {
+            StationTrack tr;
+            tr.id = st.id + "_t" + std::to_string(t);
+            tr.layerId = "main";
+            tr.code = std::to_string(t);
+            tr.name = std::to_string(t) + "番线";
+            tr.order = t - 1;
+            tr.capabilities = {true, true, true, false};
+            tr.direction = StationTrackDirection::Bidirectional;
+            tr.endKind = StationTrackEndKind::Through;
+            st.yard.tracks.push_back(std::move(tr));
+        }
+        if (idx > 0) {
+            const SectionID leftSec = "sec_" + std::to_string(idx - 1);
+            st.yard.attachments.push_back(
+                StationThroatAttachment{leftSec, "main", StationThroatSide::Left, 0});
+            for (const auto& tr : st.yard.tracks) {
+                st.yard.links.push_back(
+                    StationThroatLink{leftSec, tr.id, StationThroatSide::Left});
+            }
+        }
+        if (idx < 199) {
+            const SectionID rightSec = "sec_" + std::to_string(idx);
+            st.yard.attachments.push_back(
+                StationThroatAttachment{rightSec, "main", StationThroatSide::Right, 0});
+            for (const auto& tr : st.yard.tracks) {
+                st.yard.links.push_back(
+                    StationThroatLink{rightSec, tr.id, StationThroatSide::Right});
+            }
+        }
+    };
+
+    for (int i = 0; i < 200; ++i) {
+        Station st = makeStation(
+            "st_" + std::to_string(i),
+            (i % 10 == 0 ? "待避站" : "车站") + std::to_string(i),
+            5);
+        attachFourTrackYard(st, i);
+        assert(net.addStation(std::move(st)).success);
+    }
+
+    for (int i = 0; i < 199; ++i) {
+        const std::string netId = ((i / 10) % 2 == 0) ? "net_single" : "net_double";
+        assert(net.addSection(makeSection(
+            "sec_" + std::to_string(i),
+            netId,
+            "st_" + std::to_string(i),
+            "st_" + std::to_string(i + 1),
+            SectionDirection::Bidirectional,
+            120,
+            180)).success);
+    }
+
+    NetworkLayout defaultLayout;
+    defaultLayout.id = "layout_default";
+    defaultLayout.name = "默认布局";
+    doc.networkLayouts.emplace(defaultLayout.id, std::move(defaultLayout));
+    doc.trainTypes["tt_exp"] = makeTrainType("tt_exp", "特急", 5, 3);
+    doc.trainTypes["tt_loc"] = makeTrainType("tt_loc", "普通", 1, 0);
+
+    auto makeCorridorTrain = [](const std::string& id,
+                                const std::string& num,
+                                const std::string& ttId,
+                                int startSt,
+                                int endSt,
+                                int64_t startTimeSec,
+                                int64_t runSec,
+                                int64_t dwellSec,
+                                bool isTemplateOnly = false) {
+        std::vector<StationID> stIds;
+        std::vector<SectionID> secIds;
+        std::vector<TraversalDirection> dirs;
+        std::vector<ScheduleRecord> recs;
+        const int step = (startSt <= endSt) ? 1 : -1;
+        int64_t t = startTimeSec;
+        for (int s = startSt; ; s += step) {
+            const bool isFirst = (s == startSt);
+            const bool isLast = (s == endSt);
+            stIds.push_back("st_" + std::to_string(s));
+            if (isFirst) {
+                recs.push_back(stopRec(std::nullopt, t));
+            } else if (isLast) {
+                recs.push_back(stopRec(t, std::nullopt));
+            } else {
+                recs.push_back(stopRec(t, t + dwellSec));
+                t += dwellSec;
+            }
+            if (isLast) break;
+            const int secIdx = (step > 0) ? s : (s - 1);
+            secIds.push_back("sec_" + std::to_string(secIdx));
+            dirs.push_back(step > 0 ? TraversalDirection::StartToEnd : TraversalDirection::EndToStart);
+            t += runSec;
+        }
+        return makeCustomTrain(id, num, ttId, stIds, secIds, dirs, recs, isTemplateOnly);
+    };
+
+    // Group A: 1 template train + 16 synced child trains on st_0..st_9 (single-track)
+    Train tpl = makeCorridorTrain("tpl_sync", "TPL-S", "tt_loc", 0, 9, 0, 120, 60, true);
+    {
+        NimbyTrainSourceMeta meta;
+        meta.scheduleId = "0x6000000900001";
+        meta.lineId = "0x4000000900001";
+        tpl.nimbySource = meta;
+    }
+    doc.trains[tpl.id] = tpl;
+
+    for (int k = 0; k < 16; ++k) {
+        const int64_t offset = 7 * 3600 + k * 3600;
+        Train child = makeCorridorTrain(
+            "tr_sync_" + std::to_string(k),
+            "L" + std::to_string(100 + k),
+            "tt_loc", 0, 9, offset, 120, 60, false);
+        child.baseTrainId = tpl.id;
+        child.syncWithBase = true;
+        child.baseTimeOffsetSeconds = offset;
+        NimbyTrainSourceMeta meta;
+        meta.scheduleId = "0x6000000900001";
+        meta.lineId = "0x4000000900001";
+        meta.operatingGroupId = "0x6000000909999";
+        meta.operatingEntryIndex = 0;
+        meta.operatingStackedIndex = -1;
+        meta.dispatchIndex = k;
+        meta.importedFirstDeparture = ServiceTime{offset};
+        child.nimbySource = meta;
+        doc.trains[child.id] = std::move(child);
+    }
+    // Rival express colliding head-on with tr_sync_0 in sec_4 (st_4->st_5: 07:12..07:14)
+    doc.trains["tr_sync_rival"] = makeCorridorTrain(
+        "tr_sync_rival", "Z10", "tt_exp", 9, 0, 7 * 3600 + 60, 120, 30);
+
+    // Group B, C, D: 3 ultra-long 70-stop routes (65+ stops) with non-overlapping head-on conflicts
+    // B: st_20..st_89 at 02:00 (reaches st_24->st_25 at 02:12..02:14)
+    doc.trains["tr_long_b_slow"] = makeCorridorTrain(
+        "tr_long_b_slow", "K201", "tt_loc", 20, 89, 2 * 3600, 120, 60);
+    doc.trains["tr_long_b_fast"] = makeCorridorTrain(
+        "tr_long_b_fast", "Z202", "tt_exp", 29, 20, 2 * 3600 + 60, 120, 30);
+
+    // C: st_60..st_129 at 09:00 (reaches st_64->st_65 at 09:12..09:14)
+    doc.trains["tr_long_c_slow"] = makeCorridorTrain(
+        "tr_long_c_slow", "K301", "tt_loc", 60, 129, 9 * 3600, 120, 60);
+    doc.trains["tr_long_c_fast"] = makeCorridorTrain(
+        "tr_long_c_fast", "Z302", "tt_exp", 69, 60, 9 * 3600 + 60, 120, 30);
+
+    // D: st_110..st_179 at 16:00 (reaches st_124->st_125 at 16:42..16:44)
+    doc.trains["tr_long_d_slow"] = makeCorridorTrain(
+        "tr_long_d_slow", "K401", "tt_loc", 110, 179, 16 * 3600, 120, 60);
+    doc.trains["tr_long_d_fast"] = makeCorridorTrain(
+        "tr_long_d_fast", "Z402", "tt_exp", 129, 120, 16 * 3600 + 1860, 120, 30);
+
+    // Fill background trains across 00:00..23:59 away from target conflict sections 0..9, 24, 64, 124
+    std::vector<int> bgSections;
+    bgSections.reserve(186);
+    for (int s = 10; s < 199; ++s) {
+        if (s == 24 || s == 64 || s == 124) continue;
+        bgSections.push_back(s);
+    }
+    for (int k = 0; k < 1980; ++k) {
+        const int s = bgSections[static_cast<std::size_t>(k) % bgSections.size()];
+        const int slot = k / static_cast<int>(bgSections.size());  // 0..10
+        int64_t dep = 600 + slot * 7200 + ((s * 31) % 1800);
+        if (dep > 23 * 3600 + 3000) dep = 23 * 3600 + 3000;
+        const bool rev = (k % 2 == 1);
+        const std::string id = "bg_" + std::to_string(k);
+        doc.trains[id] = makeCorridorTrain(
+            id, "B" + std::to_string(k), "tt_loc",
+            rev ? s + 1 : s, rev ? s : s + 1, dep, 120, 30);
+    }
+    assert(doc.trains.size() >= 2000);
+    assert(doc.trains.at("tr_long_b_slow").route.occurrences.size() >= 65);
+    assert(doc.trains.at("tr_long_c_slow").route.occurrences.size() >= 65);
+    assert(doc.trains.at("tr_long_d_slow").route.occurrences.size() >= 65);
+
+    const ConflictCheckOptions heavyOpts =
+        ConflictChecker::optionsForLevel(ConflictAnalysisLevel::Heavy, 180);
+    const auto allConflicts = ConflictChecker::checkAll(doc, heavyOpts);
+    auto findPairKey = [&](const std::string& a, const std::string& b, const std::string& sec) {
+        for (const auto& c : allConflicts) {
+            const bool pairOk = (c.trainA == a && c.trainB == b) || (c.trainA == b && c.trainB == a);
+            if (pairOk && (sec.empty() || c.sectionId == sec)) {
+                return c.conflictKey;
+            }
+        }
+        return std::string{};
+    };
+
+    const std::string keyA = findPairKey("tr_sync_0", "tr_sync_rival", "");
+    const std::string keyB = findPairKey("tr_long_b_slow", "tr_long_b_fast", "");
+    const std::string keyC = findPairKey("tr_long_c_slow", "tr_long_c_fast", "");
+    const std::string keyD = findPairKey("tr_long_d_slow", "tr_long_d_fast", "");
+    assert(!keyA.empty() && !keyB.empty() && !keyC.empty() && !keyD.empty());
+
+    ProjectSession session;
+    session.loadDocument(std::move(doc), false);
+    const auto& live = session.document();
+    const auto layout = session.activeLayoutId();
+    const auto originalSnapshot = topodia::persistence::ProjectWriter::serializeToString(live, 0).value;
+
+    AiBridgeService service;
+    service.setExternalToolProvider(createSupportAiToolProvider());
+    AiBridgeAccessPolicy policy;
+    policy.allowWriteProposals = true;
+    policy.allowDangerousOperations = true;
+    policy.conflictLevel = ConflictAnalysisLevel::Heavy;
+
+    auto rpcCall = [&](const std::string& name, O args, double* elapsedMsOut = nullptr) {
+        const auto t0 = Clock::now();
+        auto resp = service.handleJsonRpcRequest(
+            O{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+              {"params", O{{"name", name}, {"arguments", std::move(args)}}}},
+            live, layout, policy, 1);
+        const auto t1 = Clock::now();
+        if (elapsedMsOut) {
+            *elapsedMsOut = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+        assert(resp.find("result") != nullptr);
+        return *resp.find("result");
+    };
+
+    struct FixTarget {
+        std::string key;
+        bool compat;
+    };
+    const std::vector<FixTarget> targets = {
+        {keyA, true},
+        {keyB, false},
+        {keyC, false},
+        {keyD, true}
+    };
+    double fixMs[4] = {};
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        const auto res = rpcCall(
+            "propose_conflict_assist_fix",
+            O{{"conflictKey", targets[i].key},
+              {"level", "heavy"},
+              {"candidateIndex", 0},
+              {"nimbyWriteBackCompatible", targets[i].compat}},
+            &fixMs[i]);
+        if (res.find("isError")->asBool()) {
+            std::cerr << "Fix " << i << " failed: " << res.dump() << "\n";
+        }
+        assert(!res.find("isError")->asBool());
+        assert(service.pendingProposals().size() == i + 1);
+        assert(fixMs[i] < 2500.0);
+    }
+
+    const auto listRes = rpcCall("list_pending_proposals", O{});
+    assert(!listRes.find("isError")->asBool());
+
+    // Overlay twice (measure 2nd cache-hit call)
+    (void)service.buildDraftVisualOverlay(live, layout, "", 1);
+    const auto ovT0 = Clock::now();
+    const auto overlay2 = service.buildDraftVisualOverlay(live, layout, "", 1);
+    const double overlayHitMs = std::chrono::duration<double, std::milli>(Clock::now() - ovT0).count();
+    assert(overlay2.hasAny);
+    assert(overlayHitMs < 100.0);
+
+    // Revalidate twice (measure 2nd cache-hit call)
+    service.revalidateAllProposals(live, layout, policy, 1);
+    const auto rvT0 = Clock::now();
+    service.revalidateAllProposals(live, layout, policy, 1);
+    const double revalidateHitMs = std::chrono::duration<double, std::milli>(Clock::now() - rvT0).count();
+    assert(revalidateHitMs < 100.0);
+
+    std::string mergeErr;
+    auto mergeCmd = service.buildMergeAllProposalsCommand(live, layout, &mergeErr);
+    if (!mergeCmd) {
+        std::cerr << "Merge failed: " << mergeErr << "\n";
+    }
+    assert(mergeCmd && mergeErr.empty());
+    assert(session.execute(std::move(mergeCmd), false).success);
+    assert(topodia::persistence::ProjectWriter::serializeToString(live, 0).value != originalSnapshot);
+    assert(session.undo().success);
+    assert(topodia::persistence::ProjectWriter::serializeToString(live, 0).value == originalSnapshot);
+
+    std::cout << "[Perf Synthetic 2000-Train] fix1=" << fixMs[0] << "ms"
+              << " fix2=" << fixMs[1] << "ms"
+              << " fix3=" << fixMs[2] << "ms"
+              << " fix4=" << fixMs[3] << "ms"
+              << " overlayHit=" << overlayHitMs << "ms"
+              << " revalidateHit=" << revalidateHitMs << "ms\n";
+}
+
+void testBatchUpdateStationsAndTypesOrRanges() {
+    using namespace topodia::app;
+    using namespace topodia::json;
+    using O = JsonObject;
+    using A = JsonArray;
+    std::cout << "[Test] Batch update stations, train types and number ranges...\n";
+
+    ProjectDocument doc = buildSingleTrackCorridorDoc();
+    Station s1 = makeStation("st_dep1", "基地甲", 3);
+    s1.shortName = "基甲";
+    Station s2 = makeStation("st_dep2", "基地乙", 2);
+    s2.shortName = "基乙";
+    assert(doc.railwayNetwork.addStation(s1).success);
+    assert(doc.railwayNetwork.addStation(s2).success);
+
+    // Train passing through st_B (no yard) -> blocks converting st_B to Depot, stops at st_B -> needs Pass for SignalBox
+    doc.trains["t_pass_b"] = makeCustomTrain(
+        "t_pass_b", "K501", "tt_local",
+        {"st_A", "st_B", "st_C"},
+        {"sec_AB", "sec_BC"},
+        {TraversalDirection::StartToEnd, TraversalDirection::StartToEnd},
+        {stopRec(std::nullopt, 8 * 3600),
+         stopRec(8 * 3600 + 300, 8 * 3600 + 360),
+         stopRec(8 * 3600 + 660, std::nullopt)});
+
+    // Flat train types for hierarchy reparenting tests
+    doc.trainTypes["tt_parent"] = makeTrainType("tt_parent", "干线父种", 6, 2);
+    doc.trainTypes["tt_c1"] = makeTrainType("tt_c1", "散列一", 1, 0);
+    doc.trainTypes["tt_c2"] = makeTrainType("tt_c2", "散列二", 2, 0);
+    doc.trainTypes["tt_c3"] = makeTrainType("tt_c3", "散列三", 3, 0);
+
+    // Number ranges for hierarchy/update tests
+    doc.trainNumberRanges["nr_root"] = TrainNumberRange{"nr_root", "K母段", "K", 1, 999, 1, 0, "tt_local", std::nullopt};
+    doc.trainNumberRanges["nr_a"] = TrainNumberRange{"nr_a", "K子A", "K", 1, 199, 1, 0, std::nullopt, std::nullopt};
+    doc.trainNumberRanges["nr_b"] = TrainNumberRange{"nr_b", "K子B", "K", 200, 399, 1, 0, "tt_express", std::nullopt};
+
+    ProjectSession session;
+    session.loadDocument(std::move(doc), false);
+    const auto& live = session.document();
+    const auto layout = session.activeLayoutId();
+    auto snapshot = [&] { return topodia::persistence::ProjectWriter::serializeToString(live, 0).value; };
+    const auto original = snapshot();
+
+    AiBridgeService service;
+    service.setExternalToolProvider(createSupportAiToolProvider());
+    AiBridgeAccessPolicy policy;
+    policy.allowWriteProposals = true;
+    policy.conflictLevel = ConflictAnalysisLevel::Heavy;
+
+    auto call = [&](const std::string& name, O args, bool error = false) {
+        const auto beforeCall = snapshot();
+        auto rpc = service.handleJsonRpcRequest(
+            O{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+              {"params", O{{"name", name}, {"arguments", std::move(args)}}}},
+            live, layout, policy, 10);
+        const auto& r = *rpc.find("result");
+        if (r.find("isError")->asBool() != error) {
+            std::cerr << name << " unexpected result: " << r.dump() << std::endl;
+        }
+        assert(r.find("isError")->asBool() == error);
+        JsonValue data;
+        std::string parseErr;
+        assert(JsonValue::parse(r.find("content")->asArray().at(0).find("text")->asString(), data, parseErr));
+        assert(data.isObject() && snapshot() == beforeCall);
+        return data;
+    };
+
+    auto mergeAndUndo = [&](const std::string& proposalId, auto verify) {
+        std::string mergeErr;
+        auto cmd = service.buildMergeProposalCommand(proposalId, live, layout, &mergeErr);
+        if (!cmd) std::cerr << "merge failed: " << mergeErr << std::endl;
+        assert(cmd && mergeErr.empty());
+        assert(session.execute(std::move(cmd), false).success);
+        service.removePendingProposal(proposalId);
+        const auto changed = snapshot();
+        assert(changed != original);
+        verify();
+        assert(session.undo().success && snapshot() == original && !session.canUndo());
+    };
+
+    // 1. Batch convert two stations to Depot + modify level/name/shortName (empty string clears shortName)
+    {
+        auto res = call("propose_batch_update_stations", O{
+            {"stationIds", A{"st_dep1", "st_dep2"}},
+            {"kind", "depot"},
+            {"level", 0},
+            {"shortName", ""}
+        });
+        assert(res.find("updatedCount")->asInt() == 2 && res.find("skippedCount")->asInt() == 0);
+        assert(!res.find("isHighRisk")->asBool());
+        const auto pid = res.find("proposalId")->asString();
+        const auto p = service.pendingProposals().back();
+        // Stale fingerprint blocks merge after manual edit
+        {
+            auto stale = live;
+            auto edited = *stale.railwayNetwork.getStation("st_dep1");
+            edited.name = "手工改名";
+            assert(stale.railwayNetwork.updateStation(edited).success);
+            assert(!p.customCommandBuilder(stale, layout));
+        }
+        mergeAndUndo(pid, [&] {
+            for (const auto* id : {"st_dep1", "st_dep2"}) {
+                const auto* st = live.railwayNetwork.getStation(id);
+                assert(st && st->kind == StationKind::Depot && st->level == 0 && st->shortName.empty());
+            }
+        });
+
+        // Per-station updates mode with rename + kind
+        auto updRes = call("propose_batch_update_stations", O{
+            {"updates", A{
+                O{{"stationId", "st_dep1"}, {"kind", "depot"}, {"name", "新基地甲"}, {"level", 1}},
+                O{{"stationId", "st_dep2"}, {"name", "乙站改"}, {"shortName", "乙改"}}
+            }}
+        });
+        mergeAndUndo(updRes.find("proposalId")->asString(), [&] {
+            const auto* d1 = live.railwayNetwork.getStation("st_dep1");
+            const auto* d2 = live.railwayNetwork.getStation("st_dep2");
+            assert(d1->kind == StationKind::Depot && d1->name == "新基地甲" && d1->level == 1);
+            assert(d2->kind == StationKind::Station && d2->name == "乙站改" && d2->shortName == "乙改");
+        });
+    }
+
+    // 2. Illegal transit blocks Depot conversion: skipBlocked=false rejects, skipBlocked=true skips st_B
+    {
+        auto err = call("propose_batch_update_stations", O{
+            {"stationIds", A{"st_B", "st_dep1"}},
+            {"kind", "depot"},
+            {"skipBlocked", false}
+        }, true);
+        assert(err.find("error")->asString().find("t_pass_b") != std::string::npos);
+
+        auto partial = call("propose_batch_update_stations", O{
+            {"stationIds", A{"st_B", "st_dep1"}},
+            {"kind", "depot"},
+            {"skipBlocked", true}
+        });
+        assert(partial.find("updatedCount")->asInt() == 1);
+        assert(partial.find("skippedCount")->asInt() == 1);
+        const auto& sk = partial.find("skipped")->asArray().at(0);
+        assert(sk.find("stationId")->asString() == "st_B");
+        assert(sk.find("errorCode")->asString() == "DEPOT_AUTO_TRANSIT_CONFLICT");
+        assert(sk.find("blockingTrainIds")->asArray().at(0).asString() == "t_pass_b");
+        mergeAndUndo(partial.find("proposalId")->asString(), [&] {
+            assert(live.railwayNetwork.getStation("st_B")->kind == StationKind::Station);
+            assert(live.railwayNetwork.getStation("st_dep1")->kind == StationKind::Depot);
+        });
+
+        // All blocked with skipBlocked=true fails cleanly
+        call("propose_batch_update_stations", O{
+            {"stationIds", A{"st_B"}},
+            {"kind", "depot"},
+            {"skipBlocked", true}
+        }, true);
+    }
+
+    // 3. Station -> SignalBox with stopping train: permission gate + high-risk flag + convert to Pass + undo
+    {
+        call("propose_batch_update_stations", O{
+            {"stationIds", A{"st_B"}},
+            {"kind", "signalbox"},
+            {"convertStoppingTrainsToPass", false}
+        }, true);
+        policy.allowDangerousOperations = false;
+        auto denied = call("propose_batch_update_stations", O{
+            {"stationIds", A{"st_B"}},
+            {"kind", "signalbox"},
+            {"convertStoppingTrainsToPass", true}
+        }, true);
+        assert(denied.find("error")->asString().find("允许高危操作") != std::string::npos);
+        assert(service.pendingProposals().empty());
+
+        policy.allowDangerousOperations = true;
+        auto risky = call("propose_batch_update_stations", O{
+            {"stationIds", A{"st_B"}},
+            {"kind", "signalbox"},
+            {"convertStoppingTrainsToPass", true}
+        });
+        assert(risky.find("isHighRisk")->asBool());
+        assert(!risky.find("highRiskReason")->asString().empty());
+        assert(risky.find("trainIds")->asArray().at(0).asString() == "t_pass_b");
+        mergeAndUndo(risky.find("proposalId")->asString(), [&] {
+            assert(live.railwayNetwork.getStation("st_B")->kind == StationKind::SignalBox);
+            assert(live.trains.at("t_pass_b").schedule.records[1].stopType == StopType::Pass);
+        });
+        policy.allowDangerousOperations = false;
+    }
+
+    // 4. Batch update train types: reparent, modify color/level/lineStyle, clear parentTypeId=null, 2-level limit & stale check
+    {
+        auto reparent = call("propose_batch_update_train_types_or_ranges", O{
+            {"entity", "train_type"},
+            {"trainTypeIds", A{"tt_c1", "tt_c2"}},
+            {"parentTypeId", "tt_parent"},
+            {"color", "#1D4ED8"},
+            {"level", 5},
+            {"lineStyle", "dashed"}
+        });
+        assert(reparent.find("updatedCount")->asInt() == 2);
+        const auto pid = reparent.find("proposalId")->asString();
+        const auto p = service.pendingProposals().back();
+        // Stale check on parent type
+        {
+            auto stale = live;
+            stale.trainTypes.at("tt_parent").name = "父改名";
+            assert(!p.customCommandBuilder(stale, layout));
+        }
+        // Reject mixing number range params
+        call("propose_batch_update_train_types_or_ranges", O{
+            {"entity", "train_type"},
+            {"trainTypeIds", A{"tt_c1"}},
+            {"prefix", "G"}
+        }, true);
+        // Merge reparent
+        std::string mergeErr;
+        auto cmd = service.buildMergeProposalCommand(pid, live, layout, &mergeErr);
+        assert(cmd && session.execute(std::move(cmd), false).success);
+        service.removePendingProposal(pid);
+        assert(live.trainTypes.at("tt_c1").parentTypeId == std::optional<TrainTypeID>("tt_parent"));
+        assert(live.trainTypes.at("tt_c2").lineStyle == LineStyleEnum::Dashed);
+        assert(live.trainTypes.at("tt_c1").color == "#1D4ED8" && live.trainTypes.at("tt_c1").level == 5);
+
+        // 2-level depth limit: attaching tt_c3 under tt_c1 (already a child) must fail
+        call("propose_batch_update_train_types_or_ranges", O{
+            {"entity", "train_type"},
+            {"trainTypeIds", A{"tt_c3"}},
+            {"parentTypeId", "tt_c1"}
+        }, true);
+        // Attaching parent to tt_parent (already has children) must fail
+        call("propose_batch_update_train_types_or_ranges", O{
+            {"entity", "train_type"},
+            {"trainTypeIds", A{"tt_parent"}},
+            {"parentTypeId", "tt_c3"}
+        }, true);
+        // Clear parentTypeId with null back to root
+        auto detach = call("propose_batch_update_train_types_or_ranges", O{
+            {"entity", "train_type"},
+            {"updates", A{O{{"trainTypeId", "tt_c1"}, {"parentTypeId", JsonValue()}}}}
+        });
+        auto detachCmd = service.buildMergeProposalCommand(detach.find("proposalId")->asString(), live, layout, &mergeErr);
+        assert(detachCmd && session.execute(std::move(detachCmd), false).success);
+        service.removePendingProposal(detach.find("proposalId")->asString());
+        assert(!live.trainTypes.at("tt_c1").parentTypeId.has_value());
+        // Undo detach, then undo reparent -> back to original
+        assert(session.undo().success);
+        assert(live.trainTypes.at("tt_c1").parentTypeId == std::optional<TrainTypeID>("tt_parent"));
+        assert(session.undo().success && snapshot() == original);
+    }
+
+    // 5. Batch update number ranges: reparent, updates mode, null clearing, cycle rejection & stale check
+    {
+        auto res = call("propose_batch_update_train_types_or_ranges", O{
+            {"entity", "number_range"},
+            {"updates", A{
+                O{{"numberRangeId", "nr_a"}, {"parentRangeId", "nr_root"}, {"zeroPadWidth", 3}, {"defaultTrainTypeId", "tt_c1"}},
+                O{{"numberRangeId", "nr_b"}, {"parentRangeId", "nr_root"}, {"startNumber", 210}, {"endNumber", 350}, {"defaultTrainTypeId", JsonValue()}}
+            }}
+        });
+        assert(res.find("updatedCount")->asInt() == 2);
+        const auto pid = res.find("proposalId")->asString();
+        const auto p = service.pendingProposals().back();
+        // Stale check on target number range
+        {
+            auto stale = live;
+            stale.trainNumberRanges.at("nr_a").label = "外改";
+            assert(!p.customCommandBuilder(stale, layout));
+        }
+        // Reject mixing train type params
+        call("propose_batch_update_train_types_or_ranges", O{
+            {"entity", "number_range"},
+            {"numberRangeIds", A{"nr_a"}},
+            {"color", "#123456"}
+        }, true);
+        // Merge
+        std::string mergeErr;
+        auto cmd = service.buildMergeProposalCommand(pid, live, layout, &mergeErr);
+        assert(cmd && session.execute(std::move(cmd), false).success);
+        service.removePendingProposal(pid);
+        assert(live.trainNumberRanges.at("nr_a").parentRangeId == std::optional<NumberRangeID>("nr_root"));
+        assert(live.trainNumberRanges.at("nr_a").zeroPadWidth == 3);
+        assert(live.trainNumberRanges.at("nr_a").defaultTrainTypeId == std::optional<TrainTypeID>("tt_c1"));
+        assert(live.trainNumberRanges.at("nr_b").startNumber == 210 && live.trainNumberRanges.at("nr_b").endNumber == 350);
+        assert(!live.trainNumberRanges.at("nr_b").defaultTrainTypeId.has_value());
+
+        // Cycle rejection: nr_root -> parentRangeId = nr_a
+        call("propose_batch_update_train_types_or_ranges", O{
+            {"entity", "number_range"},
+            {"numberRangeIds", A{"nr_root"}},
+            {"parentRangeId", "nr_a"}
+        }, true);
+
+        // Clear parentRangeId & prefix with "" via null/empty string
+        auto clearRes = call("propose_batch_update_train_types_or_ranges", O{
+            {"entity", "number_range"},
+            {"updates", A{O{{"numberRangeId", "nr_a"}, {"parentRangeId", JsonValue()}, {"prefix", ""}}}}
+        });
+        auto clearCmd = service.buildMergeProposalCommand(clearRes.find("proposalId")->asString(), live, layout, &mergeErr);
+        assert(clearCmd && session.execute(std::move(clearCmd), false).success);
+        service.removePendingProposal(clearRes.find("proposalId")->asString());
+        assert(!live.trainNumberRanges.at("nr_a").parentRangeId.has_value());
+        assert(live.trainNumberRanges.at("nr_a").prefix.empty());
+
+        // Undo both back to original
+        assert(session.undo().success && session.undo().success && snapshot() == original);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1338,6 +2063,8 @@ int main() {
     testAssistSchedulerFixesAndSlots();
     testSlotIndex();
     testNimbyWriteBackCompatibleFixes();
+    testBatchUpdateStationsAndTypesOrRanges();
+    testLargeScaleAiConflictFixAndCachePerformance();
     std::cout << "All Stage6AssistLogicTests passed!\n";
     return 0;
 }

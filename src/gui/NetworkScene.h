@@ -19,6 +19,7 @@
 class QKeySequence;
 class QTimer;
 
+namespace topodia::app { struct AiDraftVisualOverlay; }
 namespace topodia::gui {
 
 class CrossingOverpassOverlayItem;
@@ -64,6 +65,10 @@ class NetworkScene : public QGraphicsScene {
 public:
     explicit NetworkScene(QtSessionBridge* bridge, QObject* parent = nullptr);
     ~NetworkScene() override;
+    void setAiDraftOverlay(const app::AiDraftVisualOverlay& overlay);
+    void clearAiDraftOverlay();
+    void setAiDraftOverlayVisible(bool visible);
+    int aiDraftOverlayItemCount() const;
 
     EditorTool toolMode() const { return toolMode_; }
     void setToolMode(EditorTool tool);
@@ -340,6 +345,8 @@ private:
     };
 
     QtSessionBridge* bridge_ = nullptr;
+    std::vector<QGraphicsItem*> aiDraftOverlayItems_;
+    bool aiDraftOverlayVisible_ = true;
     EditorTool toolMode_ = EditorTool::Select;
     RenderOptions renderOptions_;
     CrossingOverpassOverlayItem* crossingOverlay_ = nullptr;

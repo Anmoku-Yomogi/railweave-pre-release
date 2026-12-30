@@ -1,4 +1,5 @@
 #pragma once
+#include "app/AiBridgeService.h"
 #include "logic/StationTrackQuery.h"
 
 #include "core/Data.h"
@@ -88,6 +89,11 @@ public:
     ~SchedulingWorkbench() override = default;
 
     void refreshAll();
+    void setWorkspaceActive(bool active);
+    void setAiDraftBadges(const app::AiDraftBadgeSummary& badges);
+    void setAiDraftOverlay(const app::AiDraftVisualOverlay& overlay);
+    void clearAiDraftOverlay();
+    void focusAiDeparture(core::ServiceTime departure);
     void setAxisMode(logic::DiagramAxisMode mode);
     void selectLineAxis(const core::LineID& lineId);
     void selectTrainAxis(const core::TrainID& trainId);
@@ -127,8 +133,8 @@ public:
     void filterPlanStations(const QString& keyword, int stopFilterIndex = 0);
     int visiblePlanRowCount() const;
 
-    DiagramCanvasWidget* diagramCanvas() const { return diagramCanvas_; }
-    const std::vector<core::TrainID>& pinnedCompareTrains() const { return pinnedCompareTrains_; }
+    DiagramCanvasWidget* diagramCanvas() const { ensureCurrent(); return diagramCanvas_; }
+    const std::vector<core::TrainID>& pinnedCompareTrains() const { ensureCurrent(); return pinnedCompareTrains_; }
     bool isTrainPinnedForCompare(const core::TrainID& id) const;
     void pinTrainForCompare(const core::TrainID& id);
     void pinTrainsForCompare(const std::vector<core::TrainID>& ids);
@@ -139,12 +145,12 @@ public:
     void leaveStationFullscreen();
     bool isStationFullscreenActive() const { return stationFullscreen_.has_value(); }
     StationTimetablePage* stationTimetablePage() const { return stationTimetablePage_; }
-    LineTimetableWidget* lineTimetableWidget() const { return lineTable_; }
-    QTableView* axisTimetableTable() const { return axisTimetableTable_; }
+    LineTimetableWidget* lineTimetableWidget() const { ensureCurrent(); return lineTable_; }
+    QTableView* axisTimetableTable() const { ensureCurrent(); return axisTimetableTable_; }
     BatchGeneratePanel* batchGeneratePanel() const { return batchPanel_; }
     QPushButton* previewPlanButton() const { return previewPlanBtn_; }
     QPushButton* cancelPlanButton() const { return cancelPlanBtn_; }
-    QTableWidget* planTable() const { return planTable_; }
+    QTableWidget* planTable() const { ensureCurrent(); return planTable_; }
     QTabWidget* leftTabs() const { return leftTabs_; }
     QToolButton* editorMoreButton() const { return editorMoreBtn_; }
     void showEditorPage(int index);
@@ -170,18 +176,18 @@ public:
     QCheckBox* parallelNetsCheckBox() const { return parallelNetsCheck_; }
     QPushButton* batchRenumberBtn() const { return batchRenumberBtn_; }
     RoutePanel* routePanel() const { return routePanel_; }
-    TrainPickerWidget* axisTrainPicker() const { return axisTrainPicker_; }
-    TrainPickerWidget* schedTrainPicker() const { return schedTrainPicker_; }
-    QComboBox* customOriginCombo() const { return customOriginCombo_; }
-    QComboBox* customDestCombo() const { return customDestCombo_; }
-    QComboBox* customNetCombo() const { return customNetCombo_; }
-    QComboBox* customCandidateCombo() const { return customCandidateCombo_; }
+    TrainPickerWidget* axisTrainPicker() const { ensureCurrent(); return axisTrainPicker_; }
+    TrainPickerWidget* schedTrainPicker() const { ensureCurrent(); return schedTrainPicker_; }
+    QComboBox* customOriginCombo() const { ensureCurrent(); return customOriginCombo_; }
+    QComboBox* customDestCombo() const { ensureCurrent(); return customDestCombo_; }
+    QComboBox* customNetCombo() const { ensureCurrent(); return customNetCombo_; }
+    QComboBox* customCandidateCombo() const { ensureCurrent(); return customCandidateCombo_; }
 
     bool applyDiagramConfig(const core::DiagramID& diagramId);
     core::DiagramID saveCurrentAsDiagramConfig(const QString& name);
     bool renameDiagramConfig(const core::DiagramID& diagramId, const QString& newName);
     bool deleteDiagramConfig(const core::DiagramID& diagramId);
-    QComboBox* diagramConfigCombo() const { return diagramConfigCombo_; }
+    QComboBox* diagramConfigCombo() const { ensureCurrent(); return diagramConfigCombo_; }
     QComboBox* focusModeCombo() const { return focusModeCombo_; }
     QPushButton* saveDiagramConfigButton() const { return saveDiagramConfigBtn_; }
     QPushButton* newDiagramConfigButton() const { return newDiagramConfigBtn_; }
@@ -248,6 +254,22 @@ private slots:
                                  bool cascadeFollowing);
 
 private:
+    // 隐藏期间只合并刷新范围，不保留大量事件或工程对象指针。
+    struct PendingRefresh {
+        bool full = false;
+        bool axis = false;
+        bool configs = false;
+        bool trains = false;
+        bool display = false;
+        bool currentTrain = false;
+        bool times = false;
+        bool network = false;
+    } pending_;
+    bool workspaceActive_ = true;
+    bool syncingConflictCanvas_ = false;
+    void refreshWorkspace();
+    void ensureCurrent();
+    void ensureCurrent() const { const_cast<SchedulingWorkbench*>(this)->ensureCurrent(); }
     struct AxisExtension {
         std::size_t pivot = 0;
         bool overwrites = false;
@@ -347,6 +369,7 @@ private:
     void syncFocusRelatedTrains();
     void setTrainAxisControls(const core::TrainID& trainId);
 
+    void refreshAxisTrainPicker();
     void repopulateAxisSelectors();
     void repopulateDiagramConfigCombo();
     void clearActiveDiagramConfigSelection(bool keepFocus = false);
@@ -381,6 +404,7 @@ private:
     bool populating_ = false;
     void previewPlan();
     void projectSchedulePreview();
+    void syncAiDraftRunsToCanvas();
     void resetPreviewResults();
     void invalidatePlanPreview();
     void updatePreviewBar();
@@ -409,6 +433,7 @@ private:
     bool axisInverted_ = false;
     std::vector<logic::DiagramAxis> customAxes_;
     logic::DiagramDisplayData displayData_;
+    app::AiDraftVisualOverlay aiDraftOverlay_;
     core::DiagramID currentDiagramConfigId_;
 
     // 当前排图计划与按列车 ID 缓存的未提交草稿

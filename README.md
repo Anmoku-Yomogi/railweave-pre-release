@@ -1,9 +1,11 @@
-# TopoDia (`beta-1.1.0-pre13`)
+# TopoDia (`beta-1.1.0-pre14`)
 
 TopoDia 是一款基于 **C++17 + Qt6 Widgets** 开发的桌面端铁路网络拓扑规划、列车时刻表编辑与列车运行图（排图）综合编辑器。
 
 > **架构设计文档**：详见 [design/ArchitectureDesign.md](design/ArchitectureDesign.md)  
-> **版本更新记录**：详见 [version/version.md](version/version.md)（当前版本：`beta-1.1.0-pre13`）
+> **版本更新记录**：详见 [version/version.md](version/version.md)（当前版本：`beta-1.1.0-pre14`）
+
+本版新增 AI 草稿审阅卡片和双画布预览，Support 版支持批量修改车站、种别与号段。大存档导入可查看分阶段进度并在准备期间取消。排图工作台按需刷新，连续提案、撤回和合并减少了重复计算。
 
 ---
 
@@ -21,7 +23,7 @@ TopoDia 是一款基于 **C++17 + Qt6 Widgets** 开发的桌面端铁路网络�
 - **信号场、智能吸附与路网建模**：
   - 支持 `SectionNet`（单/复线规则校验）、逻辑线路 `Line`（起终点自动寻路 / 逐站串联建线、首末双向自动寻路延长（含信号场端点及对向复线）、单向或对向复线同步构建、左行/右行默认方向配置、管理/编辑界面标志色展示、拖动归属支线及拖至空白处升为主线、支线自动继承父线路标志色及「使用父线路颜色」开关、新建线路自动分配防重复标志色）、`SignalBox` 独立信号场实体（支持与普通车站安全互转、名称 `[信]` 贴靠缩写与圆形进路编辑器），以及普通车站 **多层次「站内股道」与轻量化工程平面图编辑器**（多用途复合股道能力、45° 扇形梯线、多束平行分道防叠色、浅/深图纸切换、跨咽喉延伸高亮、「仅看选中进路」专注模式与 Support 专属岛/侧/港湾式站台外观设定）。
   - **智能吸附移动与快捷编辑**：支持邻站参考线、交点准星、`Shift` 八方向极坐标交点、`Alt` 沿区间延长线滑动、`Ctrl` 临时纯自由移动、车站锁定以及多选按住区间联动拖动；支持 `+`/`-`/`0`–`9`/`~` 快捷键调级、带悬停二级引出类型菜单的右键快捷编辑、空画布四步起步引导卡与一键「体验示例路网」、连续放站不打断与一键批量命名、**连续串联快速区间 (`Q`)**（带显式结束/退出按钮、指针旁提示胶囊及复复线缺线网时弹窗快捷建网）、双层发光贴轨构筑/延长线路预览、删线后平行复线自动对称居中、**统一区间平滑路径点（`waypoints`）插入/拖动/删除（平行复线联动同步）**、真实轨道沿线高亮查看车次路径及站名防重叠自动排版。
-  - **工程持久化**：纯 C++17 JSON 序列化（统一 `.tdproj` / `.json` 格式；含工程级默认引出区间类型、默认新建车站等级与「允许独立信号场折返」默认关闭开关存档）、UTF-8 路径原子写入、`.bak` 自动备份与 `.tdrecovery` 崩溃恢复快照。
+  - **工程持久化**：纯 C++17 JSON 序列化（统一 `.tdproj` / `.json` 格式；含工程级默认引出区间类型、默认新建车站等级与「允许独立信号场折返」默认关闭开关存档）、UTF-8 路径临时文件写入、`.bak` 自动备份与 `.tdrecovery` 崩溃恢复快照。
 
 ### 2. 路径引擎与列车时刻表
 - **确定性寻路与路径编辑**：无权重 BFS 最短路与 Yen 前 K 候选路径、`RouteService` 跨线拼接与最长公共子序列 `occurrenceId` 稳定对齐、支持多途经点与折返环线。
@@ -43,33 +45,35 @@ TopoDia 是一款基于 **C++17 + Qt6 Widgets** 开发的桌面端铁路网络�
 
 项目遵循严格的分层隔离原则（核心与业务逻辑层零 Qt 依赖）：
 
-- `src/core/` (`topodia_core`)：核心数据模型、四级工程校验、纯 C++17 JSON 解析与原子持久化。
+- `src/core/` (`topodia_core`)：核心数据模型、四级工程校验、纯 C++17 JSON 解析与工程持久化。
 - `src/logic/` (`topodia_logic`)：BFS/Yen 寻路、径路服务、时间工具、时刻表与可达股道占用查询、运行图计算、独立股道冲突扫描。
 - `src/app/` (`topodia_app`)：撤销/重做命令栈（`EditorCommand` / `MacroCommand` / 股道改派与区间拆分迁移）、`ProjectSession` 会话管理与排版格式化。
 - `src/import/` (`topodia_import`)：`.nimbyrails5` 存档车站、标签、轨道拓扑、真实站内股道、内置 `topodia` 标签规则与时刻表直读导入及首次导入分号规划。
 - `src/gui/` (`topodia_gui` & `TopoDiaFree`)：Qt6 Widgets 图形视图、信号场编辑器、多层次站内股道工程平面图编辑器、股道选择器、纯彩色线缩略图、双悬浮抽屉/属性卡片、无底栏排图工作台、四步单向导入向导、「帮助 → 关于 TopoDia…」弹窗与 Free/Support 公共扩展插槽（`SupportExtension`）。
 - `support/` (`topodia_support_logic` / `topodia_support_import` / `topodia_support_gui` & `TopoDia`)：Support 扩展版模块，包含站台外观设定、单线交会与冲突智能消解引擎、NIMBY 实时监听与保号差异同步、受限安全写回副本、旧工程批量重新分配号段及对应界面；通过 `-DTOPODIA_ENABLE_SUPPORT=ON/OFF` 控制双目标构建。
 - `version/`：版本发布与变更记录（[version/version.md](version/version.md)）。
-- `tests/`：覆盖全部 13 个 CTest 自动化测试套件。
+- `tests/` 包含 CTest 自动化测试、离屏 GUI 冒烟和单独构建的 `large_project_benchmark` 大工程基准。
 
 ---
 
 ## 构建与运行
 
 ### 环境要求
-- 支持 **C++17** 的编译器（Windows 下已在 MinGW GCC 13.1 验证，开启 `-Wall -Wextra -Wpedantic` 零警告）
+- 支持 **C++17** 的编译器（Windows 下已在 MinGW GCC 13.1 验证，开启 `-Wall -Wextra -Wpedantic` 警告检查）
 - **CMake** >= 3.16
 - **Qt 6** (`Core`, `Gui`, `Widgets`, `Network`)
 
 ### 编译与测试（Windows PowerShell 示例）
 
 ```powershell
-# 配置工程
-cmake -S . -B build -G Ninja
+# 使用 Ninja 和 MinGW 构建保留断言的优化测试版本
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE=-O3 -DTOPODIA_ENABLE_SUPPORT=ON
 
 # 编译全部目标与测试
 cmake --build build -j 8
 
 # 运行全部自动化测试
-ctest --test-dir build --timeout 45 --output-on-failure
+ctest --test-dir build -j 1 --output-on-failure --no-tests=error
 ```
+
+独立 Free 版请使用新构建目录并设置 `-DTOPODIA_ENABLE_SUPPORT=OFF`。完整真档测试依赖本地九州、JR 四国等存档及 Zstd 运行库。个人存档不随仓库分发，缺少样本时不能据此确认真档回归通过。

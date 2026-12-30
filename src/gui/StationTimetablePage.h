@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gui/PanelRefresh.h"
+
 #include "core/Data.h"
 
 #include <QColor>
@@ -100,9 +102,11 @@ class StationTimetablePage : public QWidget {
     Q_OBJECT
 
 public:
-    explicit StationTimetablePage(QtSessionBridge* bridge, QWidget* parent = nullptr);
+    explicit StationTimetablePage(QtSessionBridge* bridge, QWidget* parent = nullptr,
+        PanelMode mode = PanelMode::Standalone);
+    void ensureCurrent() const { refreshState_.ensure(); }
 
-    JapaneseStationTimetableWidget* timetableWidget() const { return timetableWidget_; }
+    JapaneseStationTimetableWidget* timetableWidget() const { refreshState_.ensure(); return timetableWidget_; }
     core::StationID selectedStationId() const;
     struct StationViewState {
         core::StationID stationId;
@@ -118,14 +122,14 @@ public:
     void restoreViewState(const StationViewState&);
     void setFullscreenMode(bool fullscreen);
     bool isFullscreenMode() const { return fullscreenMode_; }
-    QComboBox* lineFilterCombo() const { return lineFilterCombo_; }
+    QComboBox* lineFilterCombo() const { refreshState_.ensure(); return lineFilterCombo_; }
     QToolButton* corridorFilterButton() const { return corridorFilterBtn_; }
-    QMenu* corridorFilterMenu() const { return corridorFilterMenu_; }
+    QMenu* corridorFilterMenu() const { refreshState_.ensure(); return corridorFilterMenu_; }
     QCheckBox* hideTerminalCheck() const { return hideTerminalCheck_; }
     QStringList availableCorridorKeys() const;
     QStringList selectedCorridorKeys() const;
     void setSelectedCorridorKeys(const QStringList& keys);
-    QComboBox* typeFilterCombo() const { return typeFilterCombo_; }
+    QComboBox* typeFilterCombo() const { refreshState_.ensure(); return typeFilterCombo_; }
     QCheckBox* showPassCheck() const { return showPassCheck_; }
     QScrollArea* scrollArea() const { return scrollArea_; }
     QPushButton* fullscreenButton() const { return fullscreenBtn_; }
@@ -154,6 +158,7 @@ private:
     void populateStationAndFilters(const core::ProjectDocument& doc);
     void populateTable(const core::ProjectDocument& doc);
 
+    PanelRefresh refreshState_;
     QtSessionBridge* bridge_ = nullptr;
     bool populating_ = false;
 

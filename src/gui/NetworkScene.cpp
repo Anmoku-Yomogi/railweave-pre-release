@@ -1,11 +1,14 @@
 #include "gui/NetworkScene.h"
+#include "app/ImportCommitProbe.h"
 
 #include "app/Commands.h"
+#include "app/AiBridgeService.h"
 #include "gui/GuiUtils.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/RouteOverlay.h"
 
 #include <QGraphicsView>
+#include <QPainter>
 #include <QTimer>
 #include <QStyleOptionGraphicsItem>
 #include <algorithm>
@@ -93,6 +96,41 @@ int NetworkScene::crossingOverpassCount() const {
 
 
 namespace {
+// NetworkView also uses itemAt() to start a blank-space drag in overview mode.
+// NoButton alone does not exclude an item from those hit tests.
+template<class GraphicsItem>
+class AiDraftItem : public GraphicsItem {
+public:
+    using GraphicsItem::GraphicsItem;
+    bool contains(const QPointF&) const override { return false; }
+    bool collidesWithPath(const QPainterPath&, Qt::ItemSelectionMode) const override { return false; }
+};
+
+class AiDraftBadge final : public AiDraftItem<QGraphicsSimpleTextItem> {
+public:
+    AiDraftBadge(const QString& label, bool focused) : AiDraftItem(label), focused_(focused) {
+        auto f = font();
+        f.setPixelSize(12);
+        f.setBold(true);
+        setFont(f);
+        setBrush(Qt::white);
+    }
+    QRectF boundingRect() const override {
+        return QGraphicsSimpleTextItem::boundingRect().adjusted(-6, -3, 6, 3);
+    }
+    void paint(QPainter* painter, const QStyleOptionGraphicsItem* option, QWidget* widget) override {
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor(focused_ ? "#9333EA" : "#6D28D9"));
+        painter->drawRoundedRect(boundingRect(), 5, 5);
+        painter->restore();
+        QGraphicsSimpleTextItem::paint(painter, option, widget);
+    }
+private:
+    bool focused_;
+};
+
 // 区间事件到达时模型已更新，保留旧端点以便换端、删除时同时刷新原车站。
 constexpr int kSectionEndpoints = 1;
 
@@ -245,6 +283,7 @@ NetworkScene::NetworkScene(QtSessionBridge* bridge, QObject* parent)
 
 NetworkScene::~NetworkScene() {
     QSignalBlocker blocker(this);
+    clearAiDraftOverlay();
     disconnect(this, nullptr, this, nullptr);
     bridge_ = nullptr;
     if (routeOverlay_) {
@@ -257,6 +296,105 @@ NetworkScene::~NetworkScene() {
     sectionCasingItems_.clear();
     cpHandles_.clear();
     clear();
+}
+
+void NetworkScene::clearAiDraftOverlay() {
+    for (auto* item : aiDraftOverlayItems_) delete item;
+    aiDraftOverlayItems_.clear();
+}
+
+void NetworkScene::setAiDraftOverlayVisible(bool visible) {
+    if (visible == aiDraftOverlayVisible_) return;
+    aiDraftOverlayVisible_ = visible;
+    // itemsBoundingRect() also counts hidden items. Detach them for the export pass.
+    for (auto* item : aiDraftOverlayItems_) {
+        if (visible) addItem(item);
+        else removeItem(item);
+    }
+}
+
+int NetworkScene::aiDraftOverlayItemCount() const {
+    return static_cast<int>(std::count_if(aiDraftOverlayItems_.begin(), aiDraftOverlayItems_.end(),
+        [this](const auto* item) { return item->scene() == this && item->isVisible(); }));
+}
+
+void NetworkScene::setAiDraftOverlay(const app::AiDraftVisualOverlay& overlay) {
+    clearAiDraftOverlay();
+    if (!overlay.hasAny) return;
+    const QColor violet("#7C3AED");
+    auto place = [this](QGraphicsItem* item, double z) {
+        item->setZValue(z);
+        item->setFlag(QGraphicsItem::ItemIsSelectable, false);
+        item->setFlag(QGraphicsItem::ItemIsMovable, false);
+        item->setAcceptedMouseButtons(Qt::NoButton);
+        aiDraftOverlayItems_.push_back(item);
+        if (aiDraftOverlayVisible_) addItem(item);
+    };
+    auto badge = [&](QPointF anchor, const QString& text, bool focused) {
+        auto* item = new AiDraftBadge(text, focused);
+        item->setPos(anchor - item->boundingRect().center());
+        place(item, 98);
+    };
+    auto stroke = [&](const QPainterPath& path, QColor color, double width, double z,
+                      bool focused, QBrush fill = Qt::NoBrush) {
+        if (focused) {
+            auto* glow = new AiDraftItem<QGraphicsPathItem>(path);
+            glow->setPen(QPen(QColor(168, 85, 247, 95), width + 8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            place(glow, z - 0.1);
+        }
+        auto* item = new AiDraftItem<QGraphicsPathItem>(path);
+        item->setPen(QPen(color, width, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin));
+        item->setBrush(fill);
+        place(item, z);
+    };
+    for (const auto& line : overlay.lines) {
+        if (line.polylinePoints.size() < 2) continue;
+        QPainterPath path;
+        const auto& first = line.polylinePoints.front();
+        path.moveTo(first.x, first.y);
+        for (size_t i = 1; i < line.polylinePoints.size(); ++i)
+            path.lineTo(line.polylinePoints[i].x, line.polylinePoints[i].y);
+        stroke(path, QColor(139, 92, 246, 85), line.isFocused ? 18 : 13, 95, line.isFocused);
+        const QPointF mid = path.pointAtPercent(path.percentAtLength(path.length() / 2));
+        badge(mid + QPointF(0, 24), tr("[AI线路] %1").arg(QString::fromStdString(line.name)), line.isFocused);
+    }
+    for (const auto& s : overlay.sections) {
+        const QPointF a(s.startPos.x, s.startPos.y), b(s.endPos.x, s.endPos.y);
+        const auto normal = unitNormal(a, b);
+        const auto offset = normal * s.parallelOffset;
+        QPainterPath path(a + offset);
+        path.lineTo(b + offset);
+        stroke(path, violet, s.isFocused ? 3.8 : 2.6, 96, s.isFocused);
+        if (s.direction == core::SectionDirection::Bidirectional || a == b) continue;
+        const QPointF mid = (a + b) / 2 + offset;
+        const QPointF along = QPointF(normal.y(), -normal.x()) *
+            (s.direction == core::SectionDirection::ForwardOnly ? 1 : -1);
+        auto* arrow = new AiDraftItem<QGraphicsPolygonItem>(
+            QPolygonF{mid + along * 7, mid - along * 5 + normal * 4, mid - along * 5 - normal * 4});
+        arrow->setPen(Qt::NoPen);
+        arrow->setBrush(violet);
+        place(arrow, 96.1);
+    }
+    for (const auto& s : overlay.stations) {
+        const QPointF center(s.pos.x, s.pos.y);
+        const double radius = (s.isNew ? 9.0 : 16.0) + s.level * 0.6;
+        QPainterPath path;
+        if (!s.isNew || s.kind == core::StationKind::Station) {
+            path.addEllipse(center, radius, radius);
+        } else if (s.kind == core::StationKind::SignalBox) {
+            path.moveTo(center + QPointF(0, -radius));
+            path.lineTo(center + QPointF(radius, 0));
+            path.lineTo(center + QPointF(0, radius));
+            path.lineTo(center + QPointF(-radius, 0));
+            path.closeSubpath();
+        } else {
+            path.addRect(QRectF(center - QPointF(radius, radius), QSizeF(2 * radius, 2 * radius)));
+        }
+        stroke(path, violet, s.isFocused ? 3.2 : 2.2, 97, s.isFocused,
+               s.isNew ? QBrush(QColor(167, 139, 250, 155)) : QBrush(Qt::NoBrush));
+        const auto text = s.isNew ? tr("[AI新增] %1").arg(QString::fromStdString(s.name)) : tr("[AI站场]");
+        badge(center + QPointF(0, -radius - 18), text, s.isFocused);
+    }
 }
 
 const RenderFilterCache& NetworkScene::ensureFilterCache() const {
@@ -430,6 +568,7 @@ void NetworkScene::selectEntities(const std::vector<core::StationID>& stationIds
 }
 
 void NetworkScene::rebuildFromActiveLayout() {
+    clearAiDraftOverlay();
     positionedLineBadgeZoom_.clear();
     lodFullSyncDirty_ = transfersDirty_ = true;
     ++fullRebuildCount_;
@@ -494,6 +633,13 @@ void NetworkScene::rebuildFromActiveLayout() {
 
 void NetworkScene::applyEvents(const std::vector<core::DataChangedEvent>& events) {
     if (!bridge_) return;
+    app::ImportCommitProbe phase;
+    if (phase.enabled()) {
+        const auto attached = views();
+        phase.next(std::any_of(attached.begin(), attached.end(), [](const auto* v) {
+            return v->isVisible();
+        }) ? "scene.visible" : "scene.hidden");
+    }
     const core::LayoutID activeId = bridge_->activeLayoutId();
 
     lodFullSyncDirty_ = true;

@@ -15,6 +15,16 @@
 
 namespace topodia::gui {
 
+struct AiDraftDiagramRun {
+    logic::DiagramTrainRun run;
+    bool isNew = false;
+    bool isModified = false;
+    bool isDeleted = false;
+    bool isFocused = false;
+    bool isHighRisk = false;
+    std::string proposalId;
+};
+
 /// 交互式时间—站序列车运行图画布：支持自适应纵向站距与滚动条、自适应时间刻度、车次运行线、停站标注、双向单线提示与冲突高亮。
 class DiagramCanvasWidget : public QWidget {
     Q_OBJECT
@@ -95,6 +105,10 @@ public:
     void setPreviewTrainId(const core::TrainID& trainId);
 
     void setDisplayData(const logic::DiagramDisplayData& data);
+    void setAiDraftRuns(const std::vector<AiDraftDiagramRun>& runs);
+    void clearAiDraftRuns();
+    bool hasAiDraftRuns() const;
+    const std::vector<AiDraftDiagramRun>& aiDraftRuns() const;
     void setSchedulePreviewRuns(const std::vector<logic::DiagramTrainRun>& runs);
     void clearSchedulePreviewRuns();
     bool hasSchedulePreviewRuns() const;

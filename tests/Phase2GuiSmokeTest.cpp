@@ -2,6 +2,8 @@
 #include "gui/AiMcpServer.h"
 #include "gui/AiAssistantDialog.h"
 #include "gui/AiProposalReviewDialog.h"
+#include "gui/DiagramCanvasWidget.h"
+#include "gui/SchedulingWorkbench.h"
 #include <QClipboard>
 #include <QHostAddress>
 #include <QTcpSocket>
@@ -79,6 +81,8 @@
 #include <QThread>
 #include <QToolButton>
 #include <QTreeWidget>
+#include <QTcpServer>
+#include <QStatusBar>
 #include "import/NimbyTopoDiaTagRules.h"
 #include <QUrl>
 #include <algorithm>
@@ -89,6 +93,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <stdexcept>
 
 namespace fs = std::filesystem;
 using namespace topodia::core;
@@ -132,6 +137,50 @@ static void testAboutTopoDia(MainWindow& window) {
     });
     about->trigger();
     assert(inspected);
+}
+
+// 有界等待真实完成信号。计时器和异步结果均由正常 Qt 事件循环派发。
+static bool awaitNimbyTask(NimbySaveImportDialog& dialog) {
+    assert(dialog.importTaskRunning());
+    QEventLoop loop;
+    bool finished = false, success = false;
+    QObject::connect(&dialog, &NimbySaveImportDialog::importTaskFinished, &loop, [&](bool ok) {
+        finished = true;
+        success = ok;
+        loop.quit();
+    });
+    QTimer::singleShot(60000, &loop, &QEventLoop::quit);
+    loop.exec();
+    assert(finished && !dialog.importTaskRunning());
+    return success;
+}
+
+static void finishNimbySelection(NimbySaveImportDialog& dialog) {
+    if (!dialog.importTaskRunning()) qFatal("Expected an asynchronous selection task");
+    const bool ok = awaitNimbyTask(dialog);
+    assert(ok);
+    if (!ok) qFatal("Selection preview did not finish successfully");
+}
+
+static void clickNimbySelection(NimbySaveImportDialog& dialog, int tab, bool select,
+                               bool expectTask, bool cancel = false) {
+    auto* tabs = dialog.tabWidget();
+    tabs->setCurrentIndex(tab);
+    const auto text = !select ? QStringLiteral("取消全选") :
+        tab == 0 ? QStringLiteral("全选可见新增") : QStringLiteral("全选可见可导入");
+    for (auto* button : tabs->currentWidget()->findChildren<QPushButton*>()) {
+        if (button->text() != text) continue;
+        assert(button->isEnabled());
+        button->click();
+        assert(dialog.importTaskRunning() == expectTask);
+        if (dialog.importTaskRunning() != expectTask) qFatal("Unexpected selection task state");
+        if (cancel) dialog.cancelImportTask();
+        else if (expectTask) finishNimbySelection(dialog);
+        assert(!dialog.importTaskRunning() && tabs->isEnabled());
+        return;
+    }
+    assert(false && "missing batch selection button");
+    qFatal("Missing batch selection button");
 }
 
 static void testNimbyImportWizardStage13(const fs::path& tempDir) {
@@ -188,6 +237,22 @@ static void testNimbyImportWizardStage13(const fs::path& tempDir) {
         assert(dlg.pathEdit()->text() == corruptQ);
         assert(dlg.loadErrorLabel()->text().contains(QStringLiteral("Zstd")) ||
                dlg.loadErrorLabel()->text().contains(QStringLiteral("读取 NIMBY 存档失败")));
+
+        dlg.loadSaveFileAsync(corruptQ);
+        assert(!awaitNimbyTask(dlg));
+        assert(dlg.currentStepIndex() == 0 && dlg.loadErrorLabel()->isVisible());
+        dlg.loadSaveFileAsync(missingPath);
+        dlg.loadSaveFileAsync(corruptQ);
+        assert(!awaitNimbyTask(dlg));
+        assert(dlg.pathEdit()->text() == corruptQ);
+        dlg.loadSaveFileAsync(corruptQ);
+        dlg.cancelImportTask();
+        assert(!dlg.importTaskRunning() && dlg.currentStepIndex() == 0);
+        dlg.loadSaveFileAsync(corruptQ);
+        dlg.close();
+        assert(!dlg.importTaskRunning() && !dlg.isVisible());
+        assert(bridge.document().railwayNetwork.stations().empty());
+        assert(bridge.document().trains.empty());
     }
 
 #ifdef TOPODIA_SUPPORT_ENABLED
@@ -273,6 +338,35 @@ static void testNimbyImportWizardStage13(const fs::path& tempDir) {
             taggedSave->timetables.assignments.push_back({"grp_1", 1, {"line_1", "line_2"}});
         }
 
+        {
+            QtSessionBridge scratch;
+            NimbySaveSyncDialog async(&scratch, 2, QPointF());
+            async.openInSyncDiffModeAsync({}, taggedSave);
+            finishNimbySelection(async);
+            assert(async.previewTable()->rowCount() == 3 && async.timetablePreviewTable()->rowCount() == 2);
+            clickNimbySelection(async, 0, true, false);
+            clickNimbySelection(async, 1, true, false);
+            clickNimbySelection(async, 1, false, true);
+            clickNimbySelection(async, 1, false, false);
+            assert(!async.currentSyncDiffPlan().timetableItems.at(0).selected);
+            clickNimbySelection(async, 1, true, true);
+            assert(async.currentSyncDiffPlan().timetableItems.at(0).selected);
+            auto* tags = async.stationTagFilterMenu();
+            auto* branch = tags->findChild<QAction*>("tagAction_32");
+            auto* selectAll = tags->findChild<QAction*>("tagAction_selectAll");
+            if (!branch || !selectAll) qFatal("Missing station tag actions");
+            branch->trigger();
+            assert(async.previewTable()->rowCount() == 1);
+            clickNimbySelection(async, 0, false, true);
+            clickNimbySelection(async, 0, false, false);
+            selectAll->trigger();
+            assert(async.previewTable()->rowCount() == 3);
+            assert(async.previewTable()->item(0, 0)->checkState() == Qt::Unchecked);
+            assert(async.previewTable()->item(1, 0)->checkState() == Qt::Checked);
+            clickNimbySelection(async, 0, true, true);
+            clickNimbySelection(async, 0, true, false);
+            assert(async.currentSyncDiffPlan().stationItems.at(0).selected);
+        }
         NimbySaveSyncDialog dlg(&bridge, 2, QPointF(0, 0));
         dlg.show();
         QApplication::processEvents();
@@ -399,6 +493,21 @@ static void testNimbyImportWizardStage13(const fs::path& tempDir) {
         };
         v1Save->builtTrackNodeCount = 3;
 
+        {
+            QtSessionBridge scratch;
+            NimbySaveSyncDialog async(&scratch, 2, QPointF());
+            async.openInSyncDiffModeAsync({}, v1Save);
+            async.cancelImportTask();
+            assert(!async.importTaskRunning() && scratch.document().railwayNetwork.stations().empty());
+            async.openInSyncDiffModeAsync({}, v1Save);
+            assert(awaitNimbyTask(async));
+            assert(async.currentSyncDiffPlan().addedStationCount == 2);
+            async.goToStep(NimbySaveImportDialog::StepConfirm);
+            async.acceptImportAsync();
+            assert(awaitNimbyTask(async) && async.hasCommittedImport());
+            assert(scratch.document().railwayNetwork.sections().size() == 1);
+            assert(scratch.undo().success && scratch.document().railwayNetwork.stations().empty());
+        }
         NimbySaveSyncDialog v1Dlg(&bridge, 2, QPointF(0, 0));
         assert(v1Dlg.openInSyncDiffMode({}, v1Save));
         v1Dlg.goToStep(NimbySaveImportDialog::StepConfirm);
@@ -570,6 +679,45 @@ static void testTimetableImportEdition() {
     class TestImportDialog : public NimbySaveImportDialog {
     public:
         using NimbySaveImportDialog::NimbySaveImportDialog;
+        using NimbySaveImportDialog::chkSkipUnnamed_;
+        using NimbySaveImportDialog::editTtSearch_;
+        using NimbySaveImportDialog::manualCheckOverrides_;
+        using NimbySaveImportDialog::ttSelectionOverrides_;
+        void checkAgainstFullPreview() {
+            const auto stations = currentPlan();
+            const auto lines = currentTimetablePlan();
+            const auto numbers = currentNumberingPlan();
+            rebuildPlan();
+            finishNimbySelection(*this);
+            assert(stations.selectedImportCount == currentPlan().selectedImportCount);
+            assert(stations.plannedNewSectionEntityCount == currentPlan().plannedNewSectionEntityCount);
+            assert(stations.items.size() == currentPlan().items.size());
+            for (std::size_t i = 0; i < stations.items.size(); ++i)
+                assert(stations.items[i].selectedForImport == currentPlan().items[i].selectedForImport);
+            const auto& full = currentTimetablePlan();
+            assert(lines.items.size() == full.items.size() && lines.selectedLineCount == full.selectedLineCount);
+            assert(lines.plannedNewTrainTypeCount == full.plannedNewTrainTypeCount);
+            assert(lines.plannedTemplateTrainCount == full.plannedTemplateTrainCount);
+            assert(lines.plannedDispatchedTrainCount == full.plannedDispatchedTrainCount);
+            for (std::size_t i = 0; i < lines.items.size(); ++i) {
+                assert(lines.items[i].scheduleId == full.items[i].scheduleId);
+                assert(lines.items[i].selectedForImport == full.items[i].selectedForImport);
+                assert(lines.items[i].targetTrainTypeName == full.items[i].targetTrainTypeName);
+                assert(lines.items[i].routeValid == full.items[i].routeValid);
+                assert(lines.items[i].legs.size() == full.items[i].legs.size());
+            }
+            const auto& rebuilt = currentNumberingPlan();
+            assert(numbers.totalDispatchCount == rebuilt.totalDispatchCount);
+            assert(numbers.issues == rebuilt.issues && numbers.legs.size() == rebuilt.legs.size());
+            for (const auto& [key, leg] : numbers.legs) {
+                const auto& fresh = rebuilt.legs.at(key);
+                assert(leg.assignedNumbersByDispatchIdx == fresh.assignedNumbersByDispatchIdx);
+                assert(leg.excluded == fresh.excluded && leg.issue == fresh.issue);
+            }
+        }
+        void startSample(std::shared_ptr<const topodia::import::NimbySaveParseResult> sample) {
+            startTask(TaskKind::Load, {}, std::move(sample));
+        }
         void loadSample(const topodia::import::NimbySaveParseResult& save) {
             parseResult_ = save;
             hasLoadedSave_ = true;
@@ -577,6 +725,154 @@ static void testTimetableImportEdition() {
             goToStep(StepConfirm);
         }
     };
+    {
+        QtSessionBridge local;
+        const auto layout = local.activeLayoutId();
+        for (const auto& id : {"nimby_a", "nimby_b"}) {
+            Station station;
+            station.id = station.name = id;
+            auto created = local.execute(std::make_unique<CreateStationCommand>(
+                station, layout, Point2D{station.id == "nimby_a" ? 0.0 : 200.0, 0.0}), false);
+            assert(created.success);
+            if (!created.success) qFatal("Selection test station creation failed");
+        }
+        Section section;
+        section.id = "ab";
+        section.startStationId = "nimby_a";
+        section.endStationId = "nimby_b";
+        section.sectionNetId = RailwayNetwork::kDefaultNetId;
+        section.direction = SectionDirection::Bidirectional;
+        auto created = local.execute(std::make_unique<CreateSectionCommand>(section, layout, 0.0), false);
+        assert(created.success);
+        if (!created.success) qFatal("Selection test section creation failed");
+        auto save = std::make_shared<topodia::import::NimbySaveParseResult>();
+        save->stations = {
+            {"0xa", "nimby_a", "nimby_a", "", false, 14500000, 3900000, 130.25, 33.0},
+            {"0xc", "未命名站", "未命名站", "", true, 14504000, 3900000, 130.29, 33.0},
+            {"0xd", "丁站", "丁站", "", false, 14508000, 3900000, 130.33, 33.0},
+        };
+        auto& lines = save->timetables.lineTimetables;
+        auto& source = lines.emplace_back();
+        source.name = "测试运行线";
+        source.lineId = "line";
+        source.scheduleId = "source";
+        source.cycleSeconds = 660;
+        source.stops = {{"0xa", 0, 60}, {"0xb", 660, 660}};
+        auto& group = save->timetables.operatingGroups.emplace_back();
+        group.scheduleId = "group";
+        auto& entry = group.entries.emplace_back();
+        entry.lineId = source.lineId;
+        entry.timeSeconds = 21600;
+        entry.repeatCount = 2;
+        save->timetables.assignments.push_back({"group", 1, {"line"}});
+        auto extra = lines.front();
+        extra.scheduleId = extra.lineId = "extra";
+        extra.code = "ONLY2";
+        lines.push_back(extra);
+        extra.scheduleId = extra.lineId = "zero";
+        extra.code = "ZERO";
+        extra.cycleSeconds = 0;
+        extra.stops = {{"0xa", 0, 0}, {"0xb", 0, 0}};
+        lines.push_back(extra);
+        extra.scheduleId = extra.lineId = "invalid";
+        extra.stops = {{"0xa", 0, 0}, {"0xff", 660, 660}};
+        lines.push_back(extra);
+
+        TestImportDialog wizard(&local, 2, QPointF());
+        wizard.chkSkipUnnamed_->setChecked(false);
+        wizard.startSample(save);
+        finishNimbySelection(wizard);
+        assert(wizard.currentPlan().selectedImportCount == 2 && wizard.currentPlan().items[0].alreadyExists);
+        clickNimbySelection(wizard, 0, true, false);
+        assert(wizard.manualCheckOverrides_.size() == 2);
+        assert(!wizard.manualCheckOverrides_.contains(QStringLiteral("0xa")));
+        wizard.chkSkipUnnamed_->setChecked(true);
+        finishNimbySelection(wizard);
+        assert(wizard.currentPlan().items[1].selectedForImport);
+        clickNimbySelection(wizard, 0, false, true);
+        assert(wizard.currentPlan().selectedImportCount == 0);
+        clickNimbySelection(wizard, 0, false, false);
+        clickNimbySelection(wizard, 0, true, true);
+        wizard.checkAgainstFullPreview();
+
+        assert(wizard.currentTimetablePlan().selectedLineCount == 1);
+        assert(wizard.currentTimetablePlan().items.at(2).routeValid);
+        assert(!wizard.currentTimetablePlan().items.at(3).routeValid);
+        wizard.editTtSearch_->setText(QStringLiteral("ONLY2"));
+        assert(wizard.timetablePreviewTable()->rowCount() == 1);
+        clickNimbySelection(wizard, 1, true, true);
+        wizard.editTtSearch_->clear();
+        assert(wizard.currentTimetablePlan().selectedLineCount == 2);
+        assert(wizard.ttSelectionOverrides_.size() == 1);
+        clickNimbySelection(wizard, 1, true, false);
+        assert(wizard.ttSelectionOverrides_.size() == 2);
+        assert(!wizard.currentTimetablePlan().items.at(2).selectedForImport);
+        wizard.checkAgainstFullPreview();
+        clickNimbySelection(wizard, 1, false, true);
+        assert(wizard.currentTimetablePlan().selectedLineCount == 0);
+        assert(wizard.currentNumberingPlan().legs.empty());
+        clickNimbySelection(wizard, 1, false, false);
+        wizard.checkAgainstFullPreview();
+        clickNimbySelection(wizard, 1, true, true, true);
+        assert(wizard.currentStepIndex() == NimbySaveImportDialog::StepSource);
+        assert(local.document().trains.empty() && local.document().railwayNetwork.stations().size() == 2);
+        wizard.startSample(save);
+        finishNimbySelection(wizard);
+        assert(wizard.currentTimetablePlan().selectedLineCount == 1);
+        clickNimbySelection(wizard, 1, true, true);
+        assert(wizard.currentTimetablePlan().selectedLineCount == 2);
+        wizard.checkAgainstFullPreview();
+    }
+    {
+        QtSessionBridge local;
+        auto save = makeNumberingSave(local);
+        {
+            TestImportDialog transient(&local, 2, QPointF());
+            transient.startSample(save);
+            assert(transient.importTaskRunning());
+        }
+        TestImportDialog wizard(&local, 2, QPointF());
+        wizard.loadSaveFileAsync({});
+        assert(!awaitNimbyTask(wizard));
+        wizard.startSample(save);
+        local.newProject();
+        assert(!wizard.importTaskRunning() && wizard.currentStepIndex() == 0);
+        save = makeNumberingSave(local);
+        wizard.startSample(save);
+        assert(local.execute(std::make_unique<CreateStationCommand>(
+            Station{"scratch", "临时", "", 2, ""}, local.activeLayoutId(), Point2D{}), false).success);
+        assert(!wizard.importTaskRunning() && local.document().trains.empty());
+        assert(local.undo().success);
+        NetworkLayout alternate;
+        alternate.id = "alternate";
+        alternate.name = "备用布局";
+        assert(local.execute(std::make_unique<CreateLayoutCommand>(alternate), false).success);
+        const auto originalLayout = QtSessionBridge::toQString(local.activeLayoutId());
+        wizard.startSample(save);
+        assert(local.setActiveLayout(QStringLiteral("alternate")).success);
+        assert(!wizard.importTaskRunning() && wizard.currentStepIndex() == 0);
+        assert(local.setActiveLayout(originalLayout).success);
+        wizard.startSample(save);
+        const bool planned = wizard.includePlannedTracksCheck()->isChecked();
+        wizard.includePlannedTracksCheck()->setChecked(!planned);
+        assert(!wizard.importTaskRunning() && local.document().trains.empty());
+        wizard.includePlannedTracksCheck()->setChecked(planned);
+        wizard.startSample(save);
+        assert(awaitNimbyTask(wizard));
+        assert(wizard.currentTimetablePlan().selectedLineCount == 1);
+        wizard.goToStep(NimbySaveImportDialog::StepConfirm);
+        wizard.acceptImportAsync();
+        assert(wizard.importTaskRunning());
+        wizard.cancelImportTask();
+        assert(!wizard.hasCommittedImport() && local.document().trains.empty());
+        wizard.startSample(save);
+        assert(awaitNimbyTask(wizard));
+        wizard.goToStep(NimbySaveImportDialog::StepConfirm);
+        wizard.acceptImportAsync();
+        assert(awaitNimbyTask(wizard) && wizard.hasCommittedImport());
+        assert(!local.document().trains.empty());
+        assert(local.undo().success && local.document().trains.empty());
+    }
     {
         QtSessionBridge local;
         TestImportDialog wizard(&local, 2, QPointF());
@@ -2231,6 +2527,41 @@ static void testDefaultYardTemplates() {
     settings.save();
 }
 
+static void testAiServerPreference() {
+    auto& settings = AppSettings::instance();
+    assert(!settings.aiServerEnabled() && !AiServerConfig::fromSettings().enabled);
+    settings.setAiServerPort(0);
+    const auto token = settings.aiServerAuthToken();
+    {
+        MainWindow first;
+        assert(!first.aiMcpServer()->isListening());
+        first.findChild<QAction*>("actAiToggleServer")->trigger();
+        assert(first.aiMcpServer()->isListening() && settings.aiServerEnabled());
+    }
+    {
+        MainWindow second;
+        auto* server = second.aiMcpServer();
+        assert(server->isListening() && server->config().enabled && server->config().port == 0);
+        assert(server->config().authToken == token && server->config().requireAuth);
+        second.findChild<QAction*>("actAiToggleServer")->trigger();
+        assert(!server->isListening() && !settings.aiServerEnabled());
+    }
+    {
+        MainWindow third;
+        assert(!third.aiMcpServer()->isListening());
+    }
+    QTcpServer occupied;
+    assert(occupied.listen(QHostAddress::LocalHost,0));
+    settings.setAiServerPort(occupied.serverPort());
+    settings.setAiServerEnabled(true);
+    MainWindow blocked;
+    assert(!blocked.aiMcpServer()->isListening() && settings.aiServerEnabled());
+    assert(blocked.statusBar()->currentMessage().contains("自动启动失败"));
+    const auto& log = blocked.aiMcpServer()->service().diagnostics();
+    assert(!log.empty() && log.back().category == "server_start_error");
+    AiServerConfig{}.save();
+}
+
 static void testAiAssistantWorkflow() {
     MainWindow window;
     window.show();
@@ -2282,6 +2613,12 @@ static void testAiAssistantWorkflow() {
     section.sectionNetId = RailwayNetwork::kDefaultNetId;
     section.baseRunTime = Duration{180};
     assert(bridge->execute(std::make_unique<CreateSectionCommand>(section,bridge->activeLayoutId())).success);
+    const Line aiLine{"ai_line", "AI test", {"ai_a", "ai_b"}, {"ai_ab"}, {}, {}};
+    assert(bridge->execute(std::make_unique<CreateLineCommand>(aiLine,bridge->activeLayoutId())).success);
+    auto* workbench = window.schedulingWorkbench();
+    workbench->selectLineAxis(aiLine.id);
+    auto* canvas = workbench->diagramCanvas();
+    assert(!canvas->hasAiDraftRuns() && canvas->displayData().stationRows.size() == 2);
     config.port = 0;
     config.allowWriteProposals = true;
     assert(server->start(config) && server->isListening() && server->serverPort() != 0);
@@ -2304,6 +2641,7 @@ static void testAiAssistantWorkflow() {
     };
     const auto prompt = server->buildAutoInstallPrompt();
     assert(prompt.contains("topodia") && prompt.contains("Streamable HTTP") && prompt.contains("get_project_summary"));
+    assert(prompt.contains("get_project_summary(includeConflicts=false)"));
     assert(prompt.contains(QString("http://127.0.0.1:%1/mcp").arg(server->serverPort())));
     assert(prompt.contains("Authorization: Bearer " + config.authToken));
     for (auto brand : {"DSH","DeepSeek","Claude","Cursor","Antigravity","Codex","Windsurf"})
@@ -2355,27 +2693,87 @@ static void testAiAssistantWorkflow() {
         assert(post(create).contains("pending_review"));
         assert(window.aiProposalBanner()->isVisible() && bridge->document().trains.empty());
         assert(server->service().pendingProposals().size() == 1);
+        assert(canvas->hasAiDraftRuns() && canvas->aiDraftRuns().size() == 1);
+        const auto& draft = canvas->aiDraftRuns().front();
+        assert(draft.isNew && draft.run.trainNumber == "AI1" && !draft.run.segments.empty());
+        assert(draft.proposalId == server->service().pendingProposals().front().id);
     };
     propose();
-    QTimer::singleShot(0,&window,[&] {
+    auto dot = [&](const char* name) {
+        auto* host = window.findChild<QWidget*>(name);
+        assert(host);
+        auto* badge = host->findChild<QWidget*>("aiBadgeDot",Qt::FindDirectChildrenOnly);
+        assert(badge && badge->testAttribute(Qt::WA_TransparentForMouseEvents));
+        return badge->property("aiDotState").toString();
+    };
+    assert(dot("btnModeNetwork") == "none" && dot("btnModeScheduling") == "unread");
+    assert(dot("btnOverviewTrains") == "unread" && dot("editorPage0Btn") == "unread");
+    assert(dot("editorPage1Btn") == "unread" && dot("BtnAiStatusPill") == "unread");
+    assert(dot("AiProposalBanner") == "unread" && window.aiStatusPillButton()->text().contains("未读 1"));
+    window.openAiProposalReviewDialog();
+    {
         auto* dialog = window.findChild<AiProposalReviewDialog*>("dlgAiProposalReview");
-        assert(dialog);
+        assert(dialog && dialog->isVisible() && !dialog->isModal() && !QApplication::activeModalWidget());
+        window.openAiProposalReviewDialog();
+        assert(window.findChildren<AiProposalReviewDialog*>().size() == 1);
+        auto* tree = dialog->findChild<QTreeWidget*>("aiProposalTree");
+        assert(tree && tree->topLevelItemCount() == 1 && tree->topLevelItem(0)->isExpanded());
+        auto* group = tree->topLevelItem(0);
+        assert(group->text(0).contains("车次与时刻表") && group->childCount() == 1);
+        auto* collapse = dialog->findChild<QPushButton*>("btnCollapseAiCard");
+        collapse->click();
+        assert(!tree->isVisible() && dialog->findChild<QPushButton*>("btnMergeAllAiProposals")->isVisible());
+        collapse->click();
+        assert(tree->isVisible());
+        QApplication::processEvents();
+        const auto pos = tree->visualItemRect(group->child(0)).center();
+        for (auto event : {QEvent::MouseButtonPress,QEvent::MouseButtonRelease}) {
+            QMouseEvent click(event,QPointF(pos),QPointF(tree->viewport()->mapToGlobal(pos)),Qt::LeftButton,
+                              event == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(tree->viewport(),&click);
+        }
+        assert(server->service().pendingProposals().size() == 1 && server->service().pendingProposals().front().reviewed);
+        assert(dot("btnModeScheduling") == "reviewed" && dot("btnOverviewTrains") == "reviewed");
+        assert(window.workspaceMode() == WorkspaceMode::Network);
+        dialog->findChild<QPushButton*>("btnJumpAiProposal")->click();
+        assert(window.workspaceMode() == WorkspaceMode::Scheduling && dialog->isVisible());
+        QApplication::processEvents();
+        assert(canvas->hasAiDraftRuns() && canvas->aiDraftRuns().front().isFocused);
+        const auto runs = canvas->aiDraftRuns();
+        const auto screen = canvas->grab().toImage();
+        const auto exported = canvas->renderToImage();
+        assert(!screen.isNull() && !exported.isNull());
+        canvas->clearAiDraftRuns();
+        assert(canvas->grab().toImage() != screen);
+        assert(canvas->renderToImage() == exported);
+        canvas->setSchedulePreviewRuns({runs.front().run});
+        canvas->setAiDraftRuns(runs);
+        assert(canvas->hasSchedulePreviewRuns() && canvas->hasAiDraftRuns());
+        canvas->clearAiDraftRuns();
+        assert(canvas->schedulePreviewRuns().size() == 1);
+        canvas->setAiDraftRuns(runs);
+        canvas->clearSchedulePreviewRuns();
+        assert(canvas->hasAiDraftRuns());
+        assert(dot("editorPage0Btn") == "reviewed" && dot("editorPage1Btn") == "reviewed");
+        assert(window.aiStatusPillButton()->text().contains("已全读") && server->service().pendingProposals().size() == 1);
         dialog->findChild<QLineEdit*>("aiTrainNumber")->setText("AI2");
         dialog->findChild<QPushButton*>("btnMergeAiProposal")->click();
         dialog->accept();
-    });
-    window.openAiProposalReviewDialog();
+    }
+    assert(dot("btnModeScheduling") == "none");
+    assert(!canvas->hasAiDraftRuns());
     assert(bridge->document().trains.size() == 1 && bridge->document().trains.begin()->second.trainNumber == "AI2");
     assert(bridge->undo().success && bridge->document().trains.empty());
     propose();
-    QTimer::singleShot(0,&window,[&] {
+    window.openAiProposalReviewDialog();
+    {
         auto* dialog = window.findChild<AiProposalReviewDialog*>();
-        assert(dialog);
+        assert(dialog && dialog->isVisible());
         dialog->findChild<QPushButton*>("btnDiscardAiProposal")->click();
         dialog->accept();
-    });
-    window.openAiProposalReviewDialog();
+    }
     assert(server->service().pendingProposals().empty() && !window.aiProposalBanner()->isVisible());
+    assert(!canvas->hasAiDraftRuns());
     assert(bridge->document().trains.empty() && bridge->session().canRedo());
     propose();
     auto risk = server->service().pendingProposals().front();
@@ -2400,10 +2798,44 @@ static void testAiAssistantWorkflow() {
     assert(server->service().pendingProposals().empty());
     stageRisk(true);
     emit server->proposalsChanged();
-    QTimer::singleShot(0,&window,[&] {
+    window.openAiProposalReviewDialog();
+    {
         auto* dialog = window.findChild<AiProposalReviewDialog*>("dlgAiProposalReview");
-        assert(dialog && dialog->findChild<QListWidget*>()->item(0)->text().contains("[高危]"));
+        assert(dialog && dialog->isVisible() && dialog->findChild<QTreeWidget*>("aiProposalTree")
+               ->topLevelItem(0)->child(0)->text(0).contains("[高危]"));
         assert(dialog->findChild<QTextEdit*>()->toPlainText().startsWith("⚠ 高危操作警告：测试高危原因"));
+        auto checkMerge = [](bool ok) { if (!ok) throw std::runtime_error("AI merge notification mismatch"); };
+        int published = 0;
+        const auto watch = QObject::connect(server,&AiMcpServer::proposalsChanged,dialog,[&] { ++published; });
+        auto failing = std::make_unique<MacroCommand>("AI merge failure test");
+        failing->addCommand(std::make_unique<ModifyLayoutCommand>(
+            "missing_ai_layout","test",NewEntityPolicy::AutoAdd,LayoutConfig{}));
+        const auto failed = server->executeProposalMerge(std::move(failing),{});
+        checkMerge(!failed.success && published == 0 && server->service().pendingProposals().size() == 1);
+        // A command built before entering the nested event loop is stale once
+        // the live layout changes, even if the same proposal remains selected.
+        bool editedDuringConfirmation = false;
+        QTimer::singleShot(0,dialog,[&] {
+            auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if (!box || box->objectName() != "msgAiHighRiskConfirm") return;
+            const auto& layout = *bridge->activeLayout();
+            const auto edit = bridge->execute(std::make_unique<ModifyLayoutCommand>(
+                layout.id,layout.name + "_changed",layout.newEntityPolicy,layout.layoutConfig),false);
+            editedDuringConfirmation = edit.success;
+            if (box->isVisible()) {
+                for (auto* button : box->buttons()) {
+                    if (box->buttonRole(button) == QMessageBox::AcceptRole) {
+                        button->click();
+                        return;
+                    }
+                }
+                box->reject();
+            }
+        });
+        dialog->findChild<QPushButton*>("btnMergeAllAiProposals")->click();
+        checkMerge(editedDuringConfirmation && published == 0 && bridge->document().trains.empty() &&
+                   server->service().pendingProposals().size() == 1);
+        checkMerge(bridge->undo().success);
         for (bool accept : {false,true}) {
             bool shown = false;
             QTimer::singleShot(0,dialog,[&] {
@@ -2423,13 +2855,15 @@ static void testAiAssistantWorkflow() {
             dialog->findChild<QPushButton*>(accept ? "btnMergeAllAiProposals" : "btnMergeAiProposal")->click();
             assert(shown && bridge->document().trains.size() == (accept ? 1u : 0u));
             assert(server->service().pendingProposals().size() == (accept ? 0u : 1u));
+            checkMerge(published == (accept ? 1 : 0));
         }
+        QObject::disconnect(watch);
         dialog->accept();
-    });
-    window.openAiProposalReviewDialog();
+    }
     assert(bridge->undo().success && bridge->document().trains.empty());
     propose();
     bridge->newProject();
+    assert(!canvas->hasAiDraftRuns() && server->service().diagnostics().empty());
     assert(server->service().pendingProposals().empty() && !window.aiProposalBanner()->isVisible());
     QTimer::singleShot(0,&window,[&] {
         auto* dialog = window.findChild<AiAssistantDialog*>("dlgAiAssistant");
@@ -2466,6 +2900,10 @@ static void testAiAssistantWorkflow() {
         assert(!preview->toPlainText().contains(config.authToken) && preview->toPlainText().contains("无需认证"));
         dialog->findChild<QPushButton*>("btnAiToggleServer")->click();
         assert(!autoCopy->isEnabled() && !server->isListening() && server->buildAutoInstallPrompt().isEmpty());
+        dialog->findChild<QPushButton*>("btnAiToggleServer")->click();
+        assert(server->isListening() && AppSettings::instance().aiServerEnabled());
+        dialog->findChild<QPushButton*>("btnAiToggleServer")->click();
+        assert(!server->isListening() && !AppSettings::instance().aiServerEnabled());
         dialog->accept();
     });
     window.openAiAssistantDialog();
@@ -2479,6 +2917,7 @@ int main(int argc, char* argv[]) {
     assert(settingsDir.isValid());
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
+    testAiServerPreference();
     testAiAssistantWorkflow();
     testStationTrackGeometryAndThroats();
     testStationTrackEditor();
@@ -4582,6 +5021,21 @@ int main(int argc, char* argv[]) {
         {
             const QFileInfo appIco(QString::fromUtf8(TOPODIA_APP_ICON_PATH));
             assert(appIco.isFile() && appIco.size() > 4096);
+            const QFileInfo freeAppIco(QString::fromUtf8(TOPODIA_FREE_APP_ICON_PATH));
+            assert(freeAppIco.isFile() && freeAppIco.size() > 4096);
+
+            QFile supportIcoFile(appIco.absoluteFilePath());
+            assert(supportIcoFile.open(QIODevice::ReadOnly));
+            const QByteArray supportIcoBytes = supportIcoFile.readAll();
+
+            QFile freeIcoFile(freeAppIco.absoluteFilePath());
+            assert(freeIcoFile.open(QIODevice::ReadOnly));
+            const QByteArray freeIcoBytes = freeIcoFile.readAll();
+            assert(freeIcoBytes.size() > 4096);
+            assert(freeIcoBytes[0] == 0 && freeIcoBytes[1] == 0 && freeIcoBytes[2] == 1 &&
+                   freeIcoBytes[3] == 0 && freeIcoBytes[4] == 7 && freeIcoBytes[5] == 0);
+            assert(freeIcoBytes != supportIcoBytes);
+
             const QString testIco = QtSessionBridge::toQString((tempDir / "topodia_test.ico").string());
             assert(IconFactory::writeAppIcoFile(testIco));
             QFile icoFile(testIco);
@@ -4589,6 +5043,44 @@ int main(int argc, char* argv[]) {
             const QByteArray hdr = icoFile.read(6);
             assert(hdr.size() == 6 && hdr[0] == 0 && hdr[1] == 0 && hdr[2] == 1 && hdr[3] == 0 &&
                    hdr[4] == 7 && hdr[5] == 0);
+
+            // 像素级验证 Free（黑底白图）、Support（白底彩标）与 Auto 变体
+            const QImage freeImg =
+                IconFactory::makeAppIcon(AppIconVariant::Free)
+                    .pixmap(QSize(128, 128), 1.0)
+                    .toImage()
+                    .convertToFormat(QImage::Format_ARGB32);
+            assert(freeImg.width() == 128 && freeImg.height() == 128);
+            const QColor freeBg = freeImg.pixelColor(24, 24);
+            assert(freeBg.red() < 45 && freeBg.green() < 45 && freeBg.blue() < 55 &&
+                   freeBg.alpha() > 240);
+            const QColor freeT = freeImg.pixelColor(64, 54);
+            assert(freeT.red() > 240 && freeT.green() > 240 && freeT.blue() > 240 &&
+                   freeT.alpha() > 240);
+
+            const QImage supportImg =
+                IconFactory::makeAppIcon(AppIconVariant::Support)
+                    .pixmap(QSize(128, 128), 1.0)
+                    .toImage()
+                    .convertToFormat(QImage::Format_ARGB32);
+            assert(supportImg.width() == 128 && supportImg.height() == 128);
+            const QColor supportBg = supportImg.pixelColor(24, 24);
+            assert(supportBg.red() > 235 && supportBg.green() > 235 && supportBg.blue() > 235 &&
+                   supportBg.alpha() > 240);
+            const QColor supportT = supportImg.pixelColor(64, 54);
+            assert(supportT.red() > 200 && supportT.green() < 40 && supportT.blue() < 80 &&
+                   supportT.alpha() > 240);
+
+            const QImage autoImg =
+                IconFactory::makeAppIcon(AppIconVariant::Auto)
+                    .pixmap(QSize(128, 128), 1.0)
+                    .toImage()
+                    .convertToFormat(QImage::Format_ARGB32);
+#ifdef TOPODIA_SUPPORT_ENABLED
+            assert(autoImg == supportImg);
+#else
+            assert(autoImg == freeImg);
+#endif
         }
 
         // 18.13 左侧“移动”与“选择”工具拆分 + WASD 四向平移 + 弹窗拖入文件加载验证
@@ -4714,6 +5206,7 @@ int main(int argc, char* argv[]) {
                 QDropEvent dropEv(QPointF(20.0, 20.0), Qt::CopyAction, &mime, Qt::LeftButton,
                                   Qt::NoModifier);
                 QApplication::sendEvent(&nimbyDlg, &dropEv);
+                assert(awaitNimbyTask(nimbyDlg));
                 assert(nimbyDlg.currentPlan().totalParsed == 1562);
                 const std::size_t builtPairs = nimbyDlg.currentPlan().plannedNewSectionPairCount;
                 const std::size_t sbCount = nimbyDlg.currentPlan().plannedSignalBoxCount;
@@ -4723,20 +5216,24 @@ int main(int argc, char* argv[]) {
 
                 // 模拟勾选与取消“自动识别野外分叉信号场并写入通行限制”
                 nimbyDlg.autoCreateSignalBoxesCheck()->setChecked(false);
+                assert(awaitNimbyTask(nimbyDlg));
                 QApplication::processEvents();
                 assert(nimbyDlg.currentPlan().plannedSignalBoxCount == 0);
                 nimbyDlg.autoCreateSignalBoxesCheck()->setChecked(true);
+                assert(awaitNimbyTask(nimbyDlg));
                 QApplication::processEvents();
                 assert(nimbyDlg.currentPlan().plannedSignalBoxCount == sbCount);
                 assert(nimbyDlg.currentTimetablePlan().routableLineCount >= 50);
 
                 // 模拟勾选与取消“包含蓝图规划轨道”，验证流畅刷新且不卡顿
                 nimbyDlg.includePlannedTracksCheck()->setChecked(true);
+                assert(awaitNimbyTask(nimbyDlg));
                 QApplication::processEvents();
                 assert(nimbyDlg.currentPlan().plannedNewSectionPairCount > builtPairs);
                 assert(nimbyDlg.currentPlan().plannedNewSectionPairCount > 1500);
 
                 nimbyDlg.includePlannedTracksCheck()->setChecked(false);
+                assert(awaitNimbyTask(nimbyDlg));
                 QApplication::processEvents();
                 assert(nimbyDlg.currentPlan().plannedNewSectionPairCount == builtPairs);
                 auto* table = nimbyDlg.numberingPreviewTable();
@@ -4755,6 +5252,7 @@ int main(int argc, char* argv[]) {
                     button->click();
                     break;
                 }
+                assert(awaitNimbyTask(nimbyDlg));
                 assert(nimbyDlg.currentNumberingPlan().pendingNewRanges.size() == 1);
                 assert(table->item(row, 8)->text().startsWith("1"));
                 nimbyDlg.reject();
@@ -4976,6 +5474,14 @@ int main(int argc, char* argv[]) {
             QFile::remove(targetSaveQ);
             assert(QFile::copy(QFileInfo(sampleNimby).absoluteFilePath(), tmpSaveQ));
             assert(QFile::rename(tmpSaveQ, targetSaveQ));
+            NimbySaveWatcher replaced;
+            int stale = 0;
+            QObject::connect(&replaced, &NimbySaveWatcher::saveChangedOnDisk,
+                             &replaced, [&] { ++stale; });
+            replaced.setTarget(targetSaveQ, {}, true);
+            replaced.triggerCheckNow();
+            replaced.setTarget(tmpSaveQ, {}, true);
+            assert(replaced.watchedSavePath() == tmpSaveQ);
 
             QElapsedTimer timer;
             timer.start();
@@ -4990,6 +5496,8 @@ int main(int argc, char* argv[]) {
             assert(bannerText.contains(QStringLiteral("站")));
             assert(bannerText.contains(QStringLiteral("区间")));
             assert(wSync.pendingNimbyParsedSave() != nullptr);
+            assert(stale == 0);
+            replaced.stopWatching();
 
             // 双工作台共用顶部横幅：切到运行图工作台与切回线路图工作台均保持可见
             wSync.setWorkspaceMode(WorkspaceMode::Scheduling);

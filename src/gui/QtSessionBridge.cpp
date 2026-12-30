@@ -1,6 +1,7 @@
 #include "gui/QtSessionBridge.h"
 
 #include <QStringList>
+#include <QScopedValueRollback>
 
 namespace topodia::gui {
 
@@ -9,6 +10,7 @@ QtSessionBridge::QtSessionBridge(QObject* parent) : QObject(parent) {
         emit dataChanged(events);
     });
     session_.setResetCallback([this]() {
+        if (!switchingActiveLayout_) emit projectReplaced();
         emit documentReset();
         emit activeLayoutChanged(toQString(session_.activeLayoutId()));
     });
@@ -92,6 +94,7 @@ core::OperationResult<void> QtSessionBridge::redo() {
 }
 
 core::OperationResult<void> QtSessionBridge::setActiveLayout(const QString& layoutId) {
+    QScopedValueRollback<bool> switching(switchingActiveLayout_, true);
     auto res = session_.setActiveLayout(fromQString(layoutId));
     if (!res.success) {
         emit statusMessage(toQString(res.errorMessage), true);

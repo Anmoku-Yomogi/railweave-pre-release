@@ -4,13 +4,51 @@
 #include "core/Data.h"
 #include "import/NimbySaveTimetableImporter.h"
 
+#include <atomic>
 #include <cstddef>
+#include <mutex>
 #include <functional>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 namespace topodia::import {
+
+// 每个后台任务独占进度和取消标记。同步调用不安装作用域，保持原接口和行为。
+struct NimbyImportProgress {
+    struct Cancelled {};
+    struct Status {
+        std::string stage;
+        std::size_t completed = 0, total = 0;
+    };
+    std::atomic<bool> cancelled{false};
+    std::mutex mutex;
+    Status status;
+
+    class Scope {
+    public:
+        explicit Scope(NimbyImportProgress& progress) : previous_(current_) {
+            current_ = &progress;
+        }
+        ~Scope() { current_ = previous_; }
+        Scope(const Scope&) = delete;
+        Scope& operator=(const Scope&) = delete;
+    private:
+        NimbyImportProgress* previous_;
+    };
+
+    static void checkpoint(const char* stage = nullptr, std::size_t done = 0,
+                           std::size_t total = 0) {
+        if (!current_) return;
+        if (current_->cancelled.load(std::memory_order_relaxed)) throw Cancelled{};
+        if (stage) {
+            std::lock_guard<std::mutex> lock(current_->mutex);
+            current_->status = {stage, done, total};
+        }
+    }
+private:
+    static inline thread_local NimbyImportProgress* current_ = nullptr;
+};
 
 /// 去除首尾 ASCII 空白字符（空格、制表符、回车、换行）。
 std::string trimAscii(const std::string& s);

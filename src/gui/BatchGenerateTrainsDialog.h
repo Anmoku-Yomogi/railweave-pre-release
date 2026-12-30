@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gui/PanelRefresh.h"
+
 #include "core/Data.h"
 
 #include <QDialog>
@@ -25,17 +27,20 @@ class BatchGeneratePanel : public QWidget {
 public:
     explicit BatchGeneratePanel(QtSessionBridge* bridge,
                                 const core::TrainID& initialBaseTrainId = {},
-                                bool embeddedMode = false, QWidget* parent = nullptr);
+                                bool embeddedMode = false, QWidget* parent = nullptr,
+                                PanelMode mode = PanelMode::Standalone);
+    void ensureCurrent() const { refreshState_.ensure(); }
+    void syncBaseTrain(const core::TrainID& trainId);
     void setBaseTrainId(const core::TrainID& trainId);
     core::TrainID currentBaseTrainId() const;
     void refreshFromDocument();
     bool executeGeneration();
-    QTableWidget* previewTable() const { return previewTable_; }
-    QLabel* previewSummaryLabel() const { return previewSummaryLabel_; }
-    QLabel* previewRiskLabel() const { return previewRiskLabel_; }
+    QTableWidget* previewTable() const { refreshState_.ensure(); return previewTable_; }
+    QLabel* previewSummaryLabel() const { refreshState_.ensure(); return previewSummaryLabel_; }
+    QLabel* previewRiskLabel() const { refreshState_.ensure(); return previewRiskLabel_; }
     QComboBox* rangeModeCombo() const { return rangeModeCombo_; }
     QSpinBox* countSpinBox() const { return countSpin_; }
-    QPushButton* generateButton() const { return generateBtn_; }
+    QPushButton* generateButton() const { refreshState_.ensure(); return generateBtn_; }
     QPushButton* renumberButton() const { return renumberBtn_; }
 
     const std::vector<core::TrainID>& generatedTrainIds() const { return generatedTrainIds_; }
@@ -70,8 +75,11 @@ private:
     void populateBaseTrains(const core::TrainID& preferredId);
     void populateNumberRanges();
 
+    PanelRefresh refreshState_;
     QtSessionBridge* bridge_ = nullptr;
     bool populating_ = false;
+    core::TrainID preferredBaseId_;
+    bool resetBase_ = true;
     bool timeManuallyEdited_ = false;
     std::vector<core::TrainID> generatedTrainIds_;
 

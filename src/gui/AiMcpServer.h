@@ -17,6 +17,7 @@ struct AiServerConfig {
     QString authToken;
     bool allowWriteProposals = false;
     bool allowDangerousOperations = false;
+    bool enabled = false;
     static AiServerConfig fromSettings();
     void save() const;
 };
@@ -35,14 +36,19 @@ public:
     ~AiMcpServer() override;
     void recordGuiDiagnostic(const QString& category, const QString& title, const QString& message);
     bool start(AiServerConfig config, QString* error = nullptr);
+    bool restoreAutoStartIfEnabled(QString* errorOut = nullptr);
     void stop();
     void applyPermissionConfig(bool allowWriteProposals, bool allowDangerousOperations);
     bool isListening() const;
     quint16 serverPort() const;
     QString serverAddress() const;
     const AiServerConfig& config() const { return config_; }
+    uint64_t documentRevision() const { return revision_; }
     app::AiBridgeAccessPolicy policy() const;
     app::AiBridgeService& service() { return service_; }
+    bool mergingProposals() const { return mergingProposals_; }
+    core::OperationResult<void> executeProposalMerge(std::unique_ptr<app::MacroCommand> command,
+                                                     std::string proposalId);
     const QList<AiCallLog>& logs() const { return logs_; }
     void clearLogs();
     QString buildAutoInstallPrompt() const;
@@ -63,5 +69,6 @@ private:
     app::AiBridgeService service_;
     QList<AiCallLog> logs_;
     uint64_t revision_ = 0;
+    bool mergingProposals_ = false;
 };
 }  // namespace topodia::gui

@@ -1,5 +1,7 @@
 #include "gui/IconFactory.h"
 
+#include "gui/SupportExtension.h"
+
 #include <QBuffer>
 #include <QByteArray>
 #include <QDir>
@@ -591,15 +593,31 @@ namespace {
 
 constexpr std::array<int, 7> kAppIconSizes = {16, 24, 32, 48, 64, 128, 256};
 
-void drawTopoDiaAppLogo(QPainter& p, int pixelSize) {
+AppIconVariant resolveAppIconVariant(AppIconVariant variant) {
+    if (variant == AppIconVariant::Auto) {
+        return isSupportEditionEnabled() ? AppIconVariant::Support : AppIconVariant::Free;
+    }
+    return variant;
+}
+
+void drawTopoDiaAppLogo(QPainter& p, int pixelSize, AppIconVariant resolvedVariant) {
     p.setRenderHint(QPainter::Antialiasing);
     p.scale(pixelSize / 200.0, pixelSize / 200.0);
-    QLinearGradient porcelain(8, 8, 192, 192);
-    porcelain.setColorAt(0, QColor("#FFFFFF"));
-    porcelain.setColorAt(1, QColor("#F4F8FD"));
-    p.setBrush(porcelain);
-    p.setPen(QPen(QColor("#CBD5E1"), 4));
-    p.drawRoundedRect(QRectF(8, 8, 184, 184), 42, 42);
+    if (resolvedVariant == AppIconVariant::Free) {
+        QLinearGradient darkBg(8, 8, 192, 192);
+        darkBg.setColorAt(0, QColor("#181E2A"));
+        darkBg.setColorAt(1, QColor("#0B0F17"));
+        p.setBrush(darkBg);
+        p.setPen(QPen(QColor("#334155"), 4));
+        p.drawRoundedRect(QRectF(8, 8, 184, 184), 42, 42);
+    } else {
+        QLinearGradient porcelain(8, 8, 192, 192);
+        porcelain.setColorAt(0, QColor("#FFFFFF"));
+        porcelain.setColorAt(1, QColor("#F4F8FD"));
+        p.setBrush(porcelain);
+        p.setPen(QPen(QColor("#CBD5E1"), 4));
+        p.drawRoundedRect(QRectF(8, 8, 184, 184), 42, 42);
+    }
 
     p.translate(100, 100);
     p.scale(0.73, 0.73);
@@ -607,7 +625,9 @@ void drawTopoDiaAppLogo(QPainter& p, int pixelSize) {
     constexpr double w = 15.6, hw = w / 2, radius = 84;
     constexpr int gap = 34;
     const double stemEnd = 100 + radius * std::cos(gap * M_PI / 180.0);
-    p.setPen(QPen(QColor("#0F4C81"), w, Qt::SolidLine, Qt::RoundCap));
+    const QColor ringColor =
+        (resolvedVariant == AppIconVariant::Free) ? QColor("#FFFFFF") : QColor("#0F4C81");
+    p.setPen(QPen(ringColor, w, Qt::SolidLine, Qt::RoundCap));
     p.drawArc(QRectF(100-radius, 100-radius, 2*radius, 2*radius),
               (-90 + gap) * 16, (360 - 2 * gap) * 16);
 
@@ -625,30 +645,34 @@ void drawTopoDiaAppLogo(QPainter& p, int pixelSize) {
     t.lineTo(56, bottom);
     t.arcTo(56-hw, top, w, w, -90, -180);
     t.closeSubpath();
-    p.fillPath(t, QColor("#E60033"));
+    const QColor tColor =
+        (resolvedVariant == AppIconVariant::Free) ? QColor("#FFFFFF") : QColor("#E60033");
+    p.fillPath(t, tColor);
 }
 
-QImage renderAppLogoImage(int pixelSize) {
+QImage renderAppLogoImage(int pixelSize, AppIconVariant resolvedVariant) {
     const int renderSize = std::max(pixelSize, 128);
     QImage img(renderSize, renderSize, QImage::Format_ARGB32_Premultiplied);
     img.fill(Qt::transparent);
     QPainter p(&img);
-    drawTopoDiaAppLogo(p, renderSize);
+    drawTopoDiaAppLogo(p, renderSize, resolvedVariant);
     p.end();
     return img.scaled(pixelSize, pixelSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
 
 }  // namespace
 
-QIcon IconFactory::makeAppIcon() {
+QIcon IconFactory::makeAppIcon(AppIconVariant variant) {
+    const AppIconVariant resolved = resolveAppIconVariant(variant);
     QIcon icon;
     for (int sz : kAppIconSizes) {
-        icon.addPixmap(QPixmap::fromImage(renderAppLogoImage(sz)));
+        icon.addPixmap(QPixmap::fromImage(renderAppLogoImage(sz, resolved)));
     }
     return icon;
 }
 
-bool IconFactory::writeAppIcoFile(const QString& filePath) {
+bool IconFactory::writeAppIcoFile(const QString& filePath, AppIconVariant variant) {
+    const AppIconVariant resolved = resolveAppIconVariant(variant);
     struct Frame {
         int size = 0;
         QByteArray pngBytes;
@@ -662,7 +686,7 @@ bool IconFactory::writeAppIcoFile(const QString& filePath) {
         if (!buf.open(QIODevice::WriteOnly)) {
             return false;
         }
-        const QImage img = renderAppLogoImage(sz);
+        const QImage img = renderAppLogoImage(sz, resolved);
         if (!img.save(&buf, "PNG")) {
             return false;
         }

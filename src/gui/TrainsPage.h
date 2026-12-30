@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gui/PanelRefresh.h"
+
 #include "core/Data.h"
 #include "gui/TrainPickerWidget.h"
 
@@ -29,10 +31,12 @@ class TrainsPage : public QWidget {
     Q_OBJECT
 
 public:
-    explicit TrainsPage(QtSessionBridge* bridge, QWidget* parent = nullptr);
+    explicit TrainsPage(QtSessionBridge* bridge, QWidget* parent = nullptr,
+        PanelMode mode = PanelMode::Standalone);
+    void ensureCurrent() const { refreshState_.ensure(); }
 
     core::TrainID selectedTrainId() const;
-    QTreeWidget* trainTree() const { return tree_; }
+    QTreeWidget* trainTree() const { refreshState_.ensure(); return tree_; }
     QCheckBox* groupByTypeCheck() const { return groupByTypeCheck_; }
     QCheckBox* foldDerivedCheck() const { return foldDerivedCheck_; }
     QToolButton* filterMenuButton() const { return filterMenuBtn_; }
@@ -42,6 +46,7 @@ public:
 
 public slots:
     void refresh();
+    void syncTrainSelection(const core::TrainID& trainId);
     void selectTrain(const core::TrainID& trainId);
 
 signals:
@@ -74,7 +79,9 @@ private:
     std::vector<core::TrainID> selectedTrainIds() const;
     void updateButtonStates();
 
+    PanelRefresh refreshState_;
     QtSessionBridge* bridge_ = nullptr;
+    core::TrainID pendingSelection_;
     bool populating_ = false;
     std::unordered_set<core::TrainID> knownParentIds_;
     std::unordered_set<core::TrainID> collapsedParentIds_;

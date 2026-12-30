@@ -1,19 +1,25 @@
+#include "app/AiBridgeService.h"
+#include "app/AiProposalProbe.h"
 #include "app/ProjectSession.h"
 #include "app/TrainCommands.h"
 #include "core/Data.h"
 #include "import/NimbySaveStationImporter.h"
+#include "import/NimbySaveTimetableImporter.h"
 #include "support/import/NimbySaveTimetableWriter.h"
 #include "import/NimbyZstdCodec.h"
 #include "support/logic/AssistScheduler.h"
+#include "support/logic/SupportAiTools.h"
 #include "logic/ConflictChecker.h"
 
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -786,12 +792,193 @@ void testMultiEntryGroupWriteBackAndAssistIntegration() {
     }
 }
 
+void testRealShikokuSaveAiConflictFixPerformance() {
+    using namespace topodia::app;
+    using namespace topodia::json;
+    using namespace topodia::logic;
+    using Clock = std::chrono::steady_clock;
+    using O = JsonObject;
+
+    const fs::path shikokuPath =
+        fs::path(getTestSavePath()).parent_path() / fs::u8path("JR四国.nimbyrails5");
+    if (!fs::exists(shikokuPath)) {
+        std::cout << "[SKIP] JR四国.nimbyrails5 not found at " << shikokuPath.u8string() << "\n";
+        return;
+    }
+    setNimbyZstdSearchHint(getZstdHint());
+
+    std::cout << "[Test 4] Real Shikoku save AI conflict fix & cache performance...\n";
+    const auto parsed = NimbySaveStationImporter::parseSaveFile(shikokuPath.u8string(), getZstdHint());
+    assert(parsed.success);
+
+    ProjectSession session;
+    NimbyStationImportOptions stOpts;
+    stOpts.importTrackSections = true;
+    stOpts.autoCreateSignalBoxes = true;
+    stOpts.importStationYards = true;
+    const auto stPlan = NimbySaveStationImporter::buildImportPlan(
+        session.document(), session.activeLayoutId(), parsed.value, stOpts);
+    const auto effNet = NimbySaveStationImporter::buildEffectiveNetworkPreview(
+        session.document(), session.activeLayoutId(), stPlan, stOpts);
+    NimbyTimetableImportOptions ttOpts;
+    ttOpts.importTimetables = true;
+    ttOpts.expandScheduledDispatches = true;
+    ttOpts.splitRoundTripsAtTurnback = true;
+    ttOpts.operatingDayBit = 0;
+    ttOpts.allowIgnoreDirectionFallback = true;
+    const auto ttPlan = NimbySaveTimetableImporter::buildTimetablePlan(
+        session.document(), effNet, parsed.value.timetables, ttOpts, {}, {}, &stPlan.corridorIndex);
+    auto cmd = NimbySaveStationImporter::buildImportCommand(
+        session.document(), session.activeLayoutId(), stPlan, stOpts);
+    NimbySaveTimetableImporter::appendImportCommands(
+        session.document(), ttPlan, ttOpts, *cmd);
+    assert(session.execute(std::move(cmd), false).success);
+
+    const auto& doc = session.document();
+    const auto layout = session.activeLayoutId();
+    assert(doc.trains.size() >= 3000);
+
+    AiBridgeService service;
+    service.setExternalToolProvider(createSupportAiToolProvider());
+    AiBridgeAccessPolicy policy;
+    policy.allowWriteProposals = true;
+    policy.allowDangerousOperations = true;
+    policy.conflictLevel = ConflictAnalysisLevel::Heavy;
+
+    auto rpcCall = [&](const std::string& name, O args, double* elapsedMsOut = nullptr) {
+        const auto t0 = Clock::now();
+        auto resp = service.handleJsonRpcRequest(
+            O{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+              {"params", O{{"name", name}, {"arguments", std::move(args)}}}},
+            doc, layout, policy, 1);
+        const auto t1 = Clock::now();
+        if (elapsedMsOut) {
+            *elapsedMsOut = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+        assert(resp.find("result") != nullptr);
+        return *resp.find("result");
+    };
+
+    const ConflictCheckOptions heavyOpts =
+        ConflictChecker::optionsForLevel(ConflictAnalysisLevel::Heavy, policy.safetyHeadwaySeconds);
+    const auto conflicts = ConflictChecker::checkAll(doc, heavyOpts);
+    assert(!conflicts.empty());
+
+    const std::string targetKey = "OVERTAKE|nimby_sec_310|nimby_tr_3037|nimby_tr_93|occ_11|occ_68";
+    double targetReproMs = -1.0;
+    std::vector<double> fixMs;
+    std::unordered_set<std::string> usedSections;
+    std::unordered_set<std::string> usedPrimaryTrains;
+    std::unordered_set<std::string> usedTrains;
+    std::unordered_set<std::string> testedKeys;
+
+    auto tryConflict = [&](const GlobalConflict& c, bool isTarget) {
+        double ms = 0.0;
+        static std::vector<std::pair<const char*,double>> phases;
+        phases.clear();
+        AiProposalProbe::sink = [](const char* label, double elapsed) { phases.emplace_back(label,elapsed); };
+        const auto res = rpcCall(
+            "propose_conflict_assist_fix",
+            O{{"conflictKey", c.conflictKey},
+              {"level", "heavy"},
+              {"candidateIndex", 0},
+              {"nimbyWriteBackCompatible", true}},
+            &ms);
+        AiProposalProbe::sink = nullptr;
+        std::cout << "[Shikoku fix] key=" << c.conflictKey << " pending=" << service.pendingProposals().size()
+                  << " total_ms=" << ms;
+        for (const auto& [label,elapsed] : phases) std::cout << " " << label << "=" << elapsed;
+        std::cout << std::endl;
+        testedKeys.insert(c.conflictKey);
+        if (isTarget) {
+            targetReproMs = ms;
+        }
+        assert(ms < 5000.0);
+        const bool ok = !res.find("isError")->asBool();
+        if (ok) {
+            fixMs.push_back(ms);
+            if (!c.sectionId.empty()) usedSections.insert(c.sectionId);
+            usedPrimaryTrains.insert(c.trainA);
+            usedTrains.insert(c.trainA);
+            usedTrains.insert(c.trainB);
+        }
+        return ok;
+    };
+
+    for (const auto& c : conflicts) {
+        if (c.conflictKey == targetKey) {
+            tryConflict(c, true);
+            break;
+        }
+    }
+
+    int attempts = 0;
+    auto scanPass = [&](bool preferMeetOrOvertake) {
+        for (const auto& c : conflicts) {
+            if (service.pendingProposals().size() >= 4) break;
+            if (attempts >= 60) break;
+            if (testedKeys.count(c.conflictKey)) continue;
+            const bool isMeetOrOvertake =
+                (c.type == GlobalConflictType::IllegalOvertake ||
+                 c.type == GlobalConflictType::SingleTrackHeadOn);
+            if (preferMeetOrOvertake && !isMeetOrOvertake) continue;
+            if (!c.sectionId.empty() && usedSections.count(c.sectionId)) continue;
+            if (usedPrimaryTrains.count(c.trainA)) continue;
+            if (usedTrains.count(c.trainA) || usedTrains.count(c.trainB)) continue;
+            ++attempts;
+            tryConflict(c, false);
+        }
+    };
+    scanPass(true);
+    if (service.pendingProposals().size() < 4) {
+        scanPass(false);
+    }
+    assert(service.pendingProposals().size() == 4);
+
+    const auto listRes = rpcCall("list_pending_proposals", O{});
+    assert(!listRes.find("isError")->asBool());
+
+    (void)service.buildDraftVisualOverlay(doc, layout, "", 1);
+    const auto ovT0 = Clock::now();
+    const auto overlay2 = service.buildDraftVisualOverlay(doc, layout, "", 1);
+    const double overlayHitMs = std::chrono::duration<double, std::milli>(Clock::now() - ovT0).count();
+    assert(overlay2.hasAny);
+    assert(overlayHitMs < 100.0);
+
+    service.revalidateAllProposals(doc, layout, policy, 1);
+    const auto rvT0 = Clock::now();
+    service.revalidateAllProposals(doc, layout, policy, 1);
+    const double revalidateHitMs = std::chrono::duration<double, std::milli>(Clock::now() - rvT0).count();
+    assert(revalidateHitMs < 100.0);
+
+    std::string mergeErr;
+    auto mergeCmd = service.buildMergeAllProposalsCommand(doc, layout, &mergeErr);
+    if (!mergeCmd) {
+        std::cerr << "Shikoku merge failed: " << mergeErr << "\n";
+    }
+    assert(mergeCmd && mergeErr.empty());
+    assert(session.execute(std::move(mergeCmd), false).success);
+    assert(session.undo().success);
+
+    std::cout << "[Perf Real Shikoku] trains=" << doc.trains.size()
+              << " conflicts=" << conflicts.size()
+              << " targetReproMs=" << targetReproMs
+              << " fixMs=[";
+    for (std::size_t i = 0; i < fixMs.size(); ++i) {
+        if (i > 0) std::cout << ",";
+        std::cout << fixMs[i];
+    }
+    std::cout << "] overlayHit=" << overlayHitMs << "ms"
+              << " revalidateHit=" << revalidateHitMs << "ms\n";
+}
+
 }  // namespace
 
 int main() {
     testRealKyushuSaveFiveTargetsWriteBack();
     testGuardrailsEndToEnd();
     testMultiEntryGroupWriteBackAndAssistIntegration();
+    testRealShikokuSaveAiConflictFixPerformance();
     std::cout << "\nALL NimbySaveWriteBackTests PASSED!\n";
     return 0;
 }

@@ -205,13 +205,13 @@ SecondaryManagerDrawer::SecondaryManagerDrawer(QtSessionBridge* bridge,
     buildValidationPage();
     buildHistoryPage();
 
-    routePanel_ = new RoutePanel(bridge_, scene_, stack_);
+    routePanel_ = new RoutePanel(bridge_, scene_, stack_, PanelMode::Managed);
     stack_->addWidget(routePanel_);
-    trainTypesPage_ = new TrainTypesPage(bridge_, stack_);
+    trainTypesPage_ = new TrainTypesPage(bridge_, stack_, PanelMode::Managed);
     stack_->addWidget(trainTypesPage_);
-    trainsPage_ = new TrainsPage(bridge_, stack_);
+    trainsPage_ = new TrainsPage(bridge_, stack_, PanelMode::Managed);
     stack_->addWidget(trainsPage_);
-    stationTimetablePage_ = new StationTimetablePage(bridge_, stack_);
+    stationTimetablePage_ = new StationTimetablePage(bridge_, stack_, PanelMode::Managed);
     stack_->addWidget(stationTimetablePage_);
 
     if (bridge_) {
@@ -794,6 +794,10 @@ void SecondaryManagerDrawer::refreshCurrentPageIfDirty() {
         case DrawerPage::History:
             if (historyDirty_) refreshHistory();
             break;
+        case DrawerPage::Routes: routePanel_->ensureCurrent(); break;
+        case DrawerPage::Trains: trainsPage_->ensureCurrent(); break;
+        case DrawerPage::TrainTypes: trainTypesPage_->ensureCurrent(); break;
+        case DrawerPage::StationTimetable: stationTimetablePage_->ensureCurrent(); break;
         default:
             break;
     }

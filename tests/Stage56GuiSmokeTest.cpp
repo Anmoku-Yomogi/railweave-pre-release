@@ -18,6 +18,10 @@
 #include "gui/DiagramCanvasWidget.h"
 #include "gui/LineTimetableWidget.h"
 #include "gui/MainWindow.h"
+#include "gui/NetworkView.h"
+#include "gui/NetworkScene.h"
+#include <QTreeWidget>
+#include <QLineF>
 #include "gui/QtSessionBridge.h"
 #include "gui/SchedulingWorkbench.h"
 #include "gui/TimetableEditorDialog.h"
@@ -43,6 +47,7 @@
 #include <QToolButton>
 #include <QWheelEvent>
 #include <cassert>
+#include <algorithm>
 #include <iostream>
 #include <memory>
 
@@ -213,6 +218,7 @@ static void testSupportAiHttp() {
     const auto prompt = server->buildAutoInstallPrompt();
     const auto url = QString("http://127.0.0.1:%1/mcp").arg(server->serverPort());
     assert(prompt.contains(url) && prompt.contains("get_project_summary") && prompt.contains("Support"));
+    assert(prompt.contains("get_project_summary(includeConflicts=false)"));
     assert(prompt.contains("Authorization: Bearer " + cfg.authToken) && prompt.contains("/health"));
     for (auto brand : {"DSH","DeepSeek","Claude","Cursor","Antigravity","Codex","Windsurf"})
         assert(!prompt.contains(brand,Qt::CaseInsensitive));
@@ -247,24 +253,29 @@ static void testSupportAiHttp() {
                       "propose_manage_train_template_link"}) assert(tools.contains(name));
     auto snapshot = [&] { return topodia::persistence::ProjectWriter::serializeToString(bridge->document(),0).value; };
     const auto before = snapshot();
+    const bool dirtyBefore = bridge->session().isDirty();
+    const bool undoBefore = bridge->session().canUndo();
     const QByteArray params = R"("method":"tools/call","params":{"name":"propose_create_station","arguments":{"name":"AI-Hub","templateId":"support_double_6_hub"}}})";
     assert(post("{\"jsonrpc\":\"2.0\"," + params).startsWith("HTTP/1.1 202 Accepted"));
     assert(server->service().pendingProposals().empty());
     const auto reply = post("{\"jsonrpc\":\"2.0\",\"id\":2," + params);
     assert(reply.contains("pending_review") && snapshot() == before);
+    assert(window.scene()->aiDraftOverlayItemCount() > 0);
+    assert(bridge->session().isDirty() == dirtyBefore && bridge->session().canUndo() == undoBefore);
     const auto& pending = server->service().pendingProposals();
     assert(pending.size() == 1 && pending.front().kind == AiProposalKind::CustomMacro);
-    QTimer::singleShot(0,&window,[&] {
+    window.openAiProposalReviewDialog();
+    {
         auto* dialog = window.findChild<AiProposalReviewDialog*>("dlgAiProposalReview");
-        assert(dialog);
+        assert(dialog && dialog->isVisible() && !dialog->isModal());
         auto* table = dialog->findChild<QTableWidget*>();
         assert(table && table->columnCount() == 3 && table->rowCount() == int(pending.front().diffRows.size()));
         assert(table->rowCount() >= 2 && table->item(0,2)->text().contains("AI-Hub"));
         dialog->findChild<QPushButton*>("btnMergeAiProposal")->click();
         dialog->accept();
-    });
-    window.openAiProposalReviewDialog();
+    }
     assert(pending.empty() && snapshot() != before);
+    assert(window.scene()->aiDraftOverlayItemCount() == 0);
     bool found = false;
     for (const auto& [id,s] : bridge->document().railwayNetwork.stations())
         if (s.name == "AI-Hub" && s.yard.tracks.size() == 6) found = true;
@@ -302,6 +313,11 @@ static void testSupportAiHttp() {
     Station station;
     station.id = station.name = "existing";
     assert(bridge->execute(std::make_unique<CreateStationCommand>(station,bridge->activeLayoutId(),Point2D{})).success);
+    const auto originalLayout = bridge->activeLayoutId();
+    auto secondLayout = *bridge->activeLayout();
+    secondLayout.id = secondLayout.name = "ai_other_layout";
+    secondLayout.stationLayouts.at(station.id).pos = {80, 90};
+    assert(bridge->execute(std::make_unique<CreateLayoutCommand>(secondLayout)).success);
     const auto initial = snapshot();
     auto created = call("propose_create_station",{{"name","AI endpoint"}});
     const auto end = created.find("createdStationId")->asString();
@@ -311,15 +327,22 @@ static void testSupportAiHttp() {
     auto line = call("propose_create_line",{{"name","AI line"},{"stationIds",JsonArray{station.id,end}},
                                             {"sectionIds",JsonArray{sectionIds[0]}}});
     assert(pending.size() == 3 && snapshot() == initial);
-    QTimer::singleShot(0,&window,[&] {
+    auto* scene = window.scene();
+    assert(scene->aiDraftOverlayItemCount() > 0);
+    const auto diagnosticsBefore = server->service().diagnostics().size();
+    assert(bridge->setActiveLayout(QString::fromStdString(secondLayout.id)).success);
+    assert(pending.size() == 3 && server->service().diagnostics().size() == diagnosticsBefore);
+    assert(bridge->setActiveLayout(QString::fromStdString(originalLayout)).success);
+    assert(pending.size() == 3 && scene->aiDraftOverlayItemCount() > 0 && snapshot() == initial);
+    window.openAiProposalReviewDialog();
+    {
         auto* dialog = window.findChild<AiProposalReviewDialog*>("dlgAiProposalReview");
-        assert(dialog && pending.back().dependsOnEarlierPending && !pending.back().hasBlockingErrors);
+        assert(dialog && dialog->isVisible() && pending.back().dependsOnEarlierPending && !pending.back().hasBlockingErrors);
         auto* button = dialog->findChild<QPushButton*>("btnMergeAllAiProposals");
         assert(button);
         button->click();
         dialog->accept();
-    });
-    window.openAiProposalReviewDialog();
+    }
     const auto& net = bridge->document().railwayNetwork;
     assert(pending.empty() && net.getStation(end) && net.getLine(line.find("createdLineId")->asString()));
     for (const auto& id : sectionIds) assert(net.getSection(id.asString()));
@@ -348,9 +371,11 @@ static void testSupportAiHttp() {
     assert(server->policy().allowDangerousOperations);
     auto risk = call("propose_manage_train_template_link",detach);
     assert(risk.find("isHighRisk")->asBool() && pending.size() == 1 && pending.front().isHighRisk);
-    QTimer::singleShot(0,&window,[&] {
+    window.openAiProposalReviewDialog();
+    {
         auto* dialog = window.findChild<AiProposalReviewDialog*>("dlgAiProposalReview");
-        assert(dialog && dialog->findChild<QListWidget*>()->item(0)->text().contains("[高危]"));
+        assert(dialog && dialog->isVisible() && dialog->findChild<QTreeWidget*>("aiProposalTree")
+               ->topLevelItem(0)->child(0)->text(0).contains("[高危]"));
         for (bool confirm : {false,true}) {
             bool shown = false;
             QTimer::singleShot(0,dialog,[&] {
@@ -371,11 +396,131 @@ static void testSupportAiHttp() {
             if (!confirm) assert(snapshot() == linked);
         }
         dialog->accept();
-    });
-    window.openAiProposalReviewDialog();
+    }
     assert(pending.empty() && bridge->undo().success && snapshot() == linked);
+    {
+        const auto removedId = generated.find("createdTrainIds")->asArray().at(1).asString();
+        const auto oldTime = bridge->document().trains.at(id).schedule.records.front().departureTime;
+        const auto extra = call("propose_create_station",{{"name","AI branch"},{"x",480},{"y",180}});
+        const auto extraId = extra.find("createdStationId")->asString();
+        call("propose_apply_yard_template",{{"stationIds",JsonArray{station.id}},{"templateId","support_double_6_hub"}});
+        const auto pair = call("propose_create_section",{{"fromStationId",end},{"toStationId",extraId},{"mode","double"}});
+        const auto& tracks = pair.find("createdSectionIds")->asArray();
+        const auto branch = call("propose_create_line",{{"name","AI branch line"},{"stationIds",JsonArray{end,extraId}},
+                                                        {"sectionIds",JsonArray{tracks.at(0)}}});
+        const auto shift = call("propose_batch_modify_or_delete_trains",
+                                {{"action","shift"},{"trainIds",JsonArray{id}},{"shiftSeconds",60}});
+        call("propose_batch_modify_or_delete_trains",{{"action","delete"},{"trainIds",JsonArray{removedId}}});
+        assert(pending.size() == 6 && snapshot() == linked && bridge->session().canRedo());
+        const auto overlay = server->service().buildDraftVisualOverlay(bridge->document(),originalLayout);
+        assert(overlay.hasAny && overlay.stations.size() == 2 && overlay.sections.size() == 2 &&
+               overlay.lines.size() == 1 && overlay.trains.size() == 2);
+        assert(std::any_of(overlay.stations.begin(),overlay.stations.end(),[&](const auto& s) {
+            return s.stationId == station.id && !s.isNew;
+        }));
+        const int itemCount = scene->aiDraftOverlayItemCount();
+        assert(itemCount > 0);
+        scene->setAiDraftOverlayVisible(false);
+        assert(scene->aiDraftOverlayItemCount() == 0);
+        scene->setAiDraftOverlayVisible(true);
+        assert(scene->aiDraftOverlayItemCount() == itemCount);
+        window.setWorkspaceMode(WorkspaceMode::Scheduling);
+        auto* workbench = window.schedulingWorkbench();
+        workbench->selectLineAxis(line.find("createdLineId")->asString());
+        auto* canvas = workbench->diagramCanvas();
+        assert(canvas->hasAiDraftRuns());
+        auto draftFor = [&](const TrainID& target) -> const AiDraftDiagramRun& {
+            const auto& runs = canvas->aiDraftRuns();
+            auto found = std::find_if(runs.begin(),runs.end(),[&](const auto& r) { return r.run.trainId == target; });
+            assert(found != runs.end());
+            return *found;
+        };
+        assert(draftFor(id).isModified && draftFor(removedId).isDeleted && draftFor(removedId).isHighRisk);
+        assert(draftFor(id).proposalId == shift.find("proposalId")->asString());
+        window.openAiProposalReviewDialog();
+        auto* review = window.findChild<AiProposalReviewDialog*>("dlgAiProposalReview");
+        auto* entries = review->findChild<QTreeWidget*>("aiProposalTree");
+        auto* group = entries->topLevelItem(entries->topLevelItemCount()-1);
+        assert(group && group->childCount() == 2 && group->child(0)->data(0,Qt::UserRole).toInt() == 4);
+        entries->setCurrentItem(group->child(0));
+        review->findChild<QPushButton*>("btnJumpAiProposal")->click();
+        assert(draftFor(id).isFocused && !draftFor(removedId).isFocused);
+        assert(!canvas->grab().isNull() && snapshot() == linked);
+        QTimer::singleShot(0,review,[] {
+            auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            assert(box && box->objectName() == "msgAiHighRiskConfirm");
+            for (auto* button : box->buttons()) {
+                if (box->buttonRole(button) == QMessageBox::AcceptRole) {
+                    button->click();
+                    return;
+                }
+            }
+            assert(false);
+        });
+        review->findChild<QPushButton*>("btnMergeAllAiProposals")->click();
+        assert(pending.empty() && scene->aiDraftOverlayItemCount() == 0 && !canvas->hasAiDraftRuns());
+        assert(net.getStation(extraId) && net.getStation(station.id)->yard.tracks.size() == 6);
+        assert(net.getLine(branch.find("createdLineId")->asString()));
+        for (const auto& track : tracks) assert(net.getSection(track.asString()));
+        assert(!bridge->document().trains.count(removedId));
+        assert(oldTime && bridge->document().trains.at(id).schedule.records.front().departureTime ==
+               *oldTime + Duration{60});
+        assert(bridge->undo().success && snapshot() == linked);
+        review->accept();
+    }
     danger->trigger();
+    window.setWorkspaceMode(WorkspaceMode::Scheduling);
+    const auto mixedBefore = snapshot();
+    const auto destination = call("propose_create_station",{{"name","AI focus"},{"x",620},{"y",-320}});
+    const auto focusId = destination.find("createdStationId")->asString();
+    call("propose_create_section",{{"fromStationId",end},{"toStationId",focusId},{"mode","double"}});
+    auto train = call("propose_create_train",{{"trainNumber","D970"},{"lineId",*line.find("createdLineId")},
+                                               {"departureTime","16:30"}});
+    const auto trainId = train.find("createdTrainId")->asString();
+    auto checkDot = [&](const char* name,const char* expected) {
+        auto* host = window.findChild<QWidget*>(name);
+        assert(host);
+        auto* dot = host->findChild<QWidget*>("aiBadgeDot",Qt::FindDirectChildrenOnly);
+        assert(dot && dot->property("aiDotState").toString() == expected);
+        assert(dot->isHidden() == (QString(expected) == "none"));
+    };
+    auto checkAll = [&](const char* expected) {
+        for (auto* name : {"btnModeNetwork","btnModeScheduling","btnOverviewStations","btnOverviewSections",
+                           "btnOverviewTrains","editorPage0Btn","editorPage1Btn","AiProposalBanner","BtnAiStatusPill"})
+            checkDot(name,expected);
+    };
+    assert(pending.size() == 3 && !net.getStation(focusId) && !bridge->document().trains.count(trainId));
+    checkAll("unread");
     server->stop();
+    assert(window.aiStatusPillButton()->isVisible() && window.aiProposalBanner()->isVisible());
+    window.openAiProposalReviewDialog();
+    auto* card = window.findChild<AiProposalReviewDialog*>("dlgAiProposalReview");
+    assert(card && card->isVisible() && !card->isModal());
+    auto* tree = card->findChild<QTreeWidget*>("aiProposalTree");
+    assert(tree && tree->topLevelItemCount() == 3);
+    assert(tree->topLevelItem(0)->text(0).contains("路网站点"));
+    assert(tree->topLevelItem(1)->text(0).contains("区间与平行线网"));
+    tree->setCurrentItem(tree->topLevelItem(1)->child(0));
+    checkDot("btnOverviewSections","reviewed");
+    checkDot("btnModeNetwork","unread");
+    tree->setCurrentItem(tree->topLevelItem(0)->child(0));
+    card->findChild<QPushButton*>("btnJumpAiProposal")->click();
+    QApplication::processEvents();
+    assert(window.workspaceMode() == WorkspaceMode::Network && card->isVisible());
+    const auto center = window.view()->mapToScene(window.view()->viewport()->rect().center());
+    assert(QLineF(center,QPointF(620,-320)).length() < 5.0);
+    checkDot("btnModeNetwork","reviewed");
+    checkDot("btnModeScheduling","unread");
+    assert(pending.size() == 3 && pending[0].reviewed && pending[1].reviewed && !pending[2].reviewed);
+    card->findChild<QPushButton*>("btnMarkAllAiReviewed")->click();
+    checkAll("reviewed");
+    assert(pending.size() == 3 && snapshot() == mixedBefore);
+    card->findChild<QPushButton*>("btnMergeAllAiProposals")->click();
+    assert(pending.empty() && net.getStation(focusId) && bridge->document().trains.count(trainId));
+    checkAll("none");
+    assert(bridge->undo().success && snapshot() == mixedBefore);
+    checkAll("none");
+    card->accept();
 }
 
 int main(int argc, char* argv[]) {

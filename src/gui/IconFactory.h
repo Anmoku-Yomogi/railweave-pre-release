@@ -70,6 +70,13 @@ enum class IconId {
     WorkspaceScheduling
 };
 
+/// 应用图标视觉变体（区分 Free 版黑底白图与 Support 版白底彩标）。
+enum class AppIconVariant {
+    Auto,     ///< 根据 isSupportEditionEnabled() 自动选择 Support（白底彩标）或 Free（黑底白图）
+    Support,  ///< 瓷白圆角底 + 深蓝开口圆环 + 绯红 T 形图形（原版）
+    Free      ///< 深炭黑圆角底 + 纯白开口圆环 + 纯白 T 形图形
+};
+
 /// 纯代码矢量图标工厂（高 DPI 抗锯齿 QPainter 绘制，无外部资源依赖）。
 class IconFactory {
 public:
@@ -78,10 +85,11 @@ public:
                       const QColor& onColor = QColor("#FFFFFF"));
 
     /// 生成 TopoDia 的 T 形路网与运行线图标（含多尺寸位图，用于主窗口/任务栏）。
-    static QIcon makeAppIcon();
+    static QIcon makeAppIcon(AppIconVariant variant = AppIconVariant::Auto);
 
     /// 将当前应用图标导出为 Windows 多分辨率 .ico 文件（16~256 px PNG 帧封装）。
-    static bool writeAppIcoFile(const QString& filePath);
+    static bool writeAppIcoFile(const QString& filePath,
+                                AppIconVariant variant = AppIconVariant::Auto);
 };
 
 }  // namespace topodia::gui

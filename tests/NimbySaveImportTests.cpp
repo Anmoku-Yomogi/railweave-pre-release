@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -1612,6 +1613,68 @@ void testTrackSignalParsingAndDirectionImport() {
     checkSignal(2, Kind::PathSignal, 0.375, -1);
     checkSignal(3, Kind::BlockBalise, 1, 1);
 
+    // 用完整信号记录作为小型解压载荷的锚点，单独检查轨道扫描器。
+    const auto anchor = std::vector<uint8_t>(bytes.begin(), bytes.begin() + 41);
+    const auto trackRecord = [&](uint64_t id, uint64_t neighbor, float speed,
+                                 const std::string& label, double t, uint8_t side) {
+        writeId(track + id);
+        bytes.insert(bytes.end(), {0, 84, 0, 1});
+        if (neighbor) writeId(track + neighbor);
+        else bytes.push_back(0);
+        bytes.insert(bytes.end(), {0, 0});  // connB、保留位
+        auto scalar = [&](auto v) {
+            const auto* p = reinterpret_cast<const uint8_t*>(&v);
+            bytes.insert(bytes.end(), p, p + sizeof(v));
+        };
+        scalar(speed);
+        scalar(14500000.0);
+        scalar(3900000.0);
+        scalar(0.5f);
+        scalar(1.0f);
+        if (label.empty()) bytes.push_back(0);
+        else writeId(0x2000000010001ULL);
+        bytes.insert(bytes.end(), {0, static_cast<uint8_t>(label.size())});
+        bytes.insert(bytes.end(), label.begin(), label.end());
+        bytes.insert(bytes.end(), 9, 0);  // 4 字节固定字段、2 组覆盖、3 组 ID
+        writeId(track + 10);
+        scalar(t);
+        bytes.insert(bytes.end(), {side, 0});
+    };
+    auto parseTracks = [&] {
+        auto result = NimbySaveStationImporter::parseDecompressedPayload(bytes.data(), bytes.size());
+        assert(result.success && result.value.builtTrackNodeCount == result.value.trackNodes.size());
+        return result.value.trackNodes;
+    };
+    bytes = anchor;
+    trackRecord(1, 2, 12.5f, "", 0.25, 1);
+    assert(parseTracks().empty());  // 缺失互指记录
+    trackRecord(2, 1, 0, "3", 0.75, 2);
+    auto tracks = parseTracks();
+    assert(tracks.size() == 2 && tracks[0].connA == tracks[1].trackId);
+    assert(tracks[0].branchT == 0.25 && tracks[1].branchT == 0.75);
+    assert(tracks[1].stationId == 0x2000000010001ULL);
+    bytes.pop_back();
+    assert(parseTracks().empty());  // 子分支列表被截断，前一条也不再有互指
+    for (float invalid : {-1.0f, 0.00001f, 12.34f, 1e20f,
+                          std::numeric_limits<float>::infinity(),
+                          std::numeric_limits<float>::quiet_NaN()}) {
+        bytes = anchor;
+        trackRecord(1, 2, invalid, "", 0.25, 1);
+        trackRecord(2, 1, 0, "", 0.75, 0);
+        tracks = parseTracks();
+        assert(tracks.size() == 1 && tracks.front().trackId == track + 2);
+        assert(tracks.front().branchSide == 0 && tracks.front().branchT < 0);
+    }
+    bytes = anchor;
+    trackRecord(1, 2, 12.5f, "", 0.25, 1);
+    bytes[anchor.size() + 21] = 1;  // 保留位
+    trackRecord(2, 1, 0, "", 0.75, 1);
+    trackRecord(3, 2, 0, "", 1.5, 2);
+    trackRecord(4, 2, 0, "", std::numeric_limits<double>::quiet_NaN(), 1);
+    trackRecord(5, 2, 0, "", 0.5, 3);
+    tracks = parseTracks();
+    assert(tracks.size() == 1 && tracks.front().trackId == track + 2);
+
     constexpr uint64_t a = 0x2000000010001ULL, b = 0x2000000020001ULL, c = 0x2000000030001ULL;
     NimbySaveParseResult save;
     save.stations = {
@@ -1683,6 +1746,21 @@ void testTrackSignalParsingAndDirectionImport() {
     checkSingle(Dir::ForwardOnly);
     save.signals = {{2, 3, Kind::BlockSignal, 0.5, -1}};
     checkSingle(Dir::BackwardOnly);
+    // 只有分支接入点以外的信号可以绕开。接入点本身、两股道共用的
+    // 主干以及另一股道也有同向限制时，均保留原单向判定。
+    save.trackNodes[8].branchT = 0.75;
+    save.trackNodes[9].branchT = 0.25;
+    checkSingle(Dir::Bidirectional);
+    save.signals.push_back({3, 9, Kind::BlockSignal, 0.5, -1});
+    checkSingle(Dir::BackwardOnly);
+    save.signals = {{2, 3, Kind::BlockSignal, 0.75, -1}};
+    checkSingle(Dir::BackwardOnly);
+    save.signals = {{2, 3, Kind::BlockSignal, 0.875, -1}};
+    checkSingle(Dir::BackwardOnly);
+    save.signals = {{1, 5, Kind::BlockSignal, 0.5, 1}};
+    checkSingle(Dir::Bidirectional);
+    save.signals = {{1, 5, Kind::BlockSignal, 0.125, 1}};
+    checkSingle(Dir::ForwardOnly);
 
     // 甲为双向主线，乙只能进场，丙只能出场。两条分支之间没有直接进路。
     save.trackNodes.resize(7);
@@ -2413,6 +2491,120 @@ void testNumberingPlan() {
     assert(build().legs.at("A#0").orderedPreviewNumbers.at(1) == "X003");
 }
 
+std::string importSnapshot(const ProjectDocument& doc) {
+    auto result = topodia::persistence::ProjectWriter::serializeToString(doc, -1);
+    assert(result.success);
+    return std::move(result.value);
+}
+
+void testImportTrainOwnershipAndRollback() {
+    using Event = DataChangedEvent;
+    auto train = [](const TrainID& id) {
+        Train tr;
+        tr.id = id;
+        tr.trainNumber = "number-" + id;
+        tr.schedule.records.resize(3);
+        tr.schedule.records[1].arrivalTime = ServiceTime{86419};
+        tr.schedule.records[1].trackId = "track";
+        tr.nimbySource.emplace();
+        tr.nimbySource->scheduleId = "source-" + id;
+        tr.nimbySource->importedStopBaselines.resize(2);
+        return tr;
+    };
+    ProjectDocument doc;
+    doc.trains.emplace("existing", train("existing"));
+    const auto original = importSnapshot(doc);
+    const TrainID first = "first-imported-long-id";
+    auto failBatch = [&](Train bad, const std::string& code) {
+        ImportTrainsCommand batch;
+        batch.addTrain(train(first));
+        batch.addTrain(std::move(bad));
+        batch.addTrain(train("last"));
+        auto result = batch.execute(doc);
+        assert(!result.success && result.errorCode == code);
+        assert(batch.events().empty() && batch.undoEvents().empty());
+        assert(importSnapshot(doc) == original);
+    };
+    failBatch(train(""), "INVALID_TRAIN_ID");
+    failBatch(train("existing"), "DUPLICATE_TRAIN_ID");
+    failBatch(train(first), "DUPLICATE_TRAIN_ID");
+    auto bad = train(first);
+    bad.trainNumber.clear();
+    failBatch(std::move(bad), "EMPTY_TRAIN_NUMBER");
+    bad = train("bad");
+    bad.trainTypeId = "missing";
+    failBatch(std::move(bad), "TRAIN_MISSING_TYPE");
+
+    ImportTrainsCommand batch;
+    auto a = train(first);
+    auto b = train("second");
+    b.schedule.id = "custom";
+    const auto* records = a.schedule.records.data();
+    const auto* baselines = b.nimbySource->importedStopBaselines.data();
+    batch.addTrain(std::move(a));
+    batch.addTrain(std::move(b));
+    assert(batch.execute(doc).success);
+    assert(doc.trains.at(first).schedule.id == "sched_" + first);
+    assert(doc.trains.at("second").schedule.id == "custom");
+    assert(doc.trains.at(first).schedule.records.data() == records);
+    assert(doc.trains.at("second").nimbySource->importedStopBaselines.data() == baselines);
+    assert(batch.events().size() == 2 && batch.undoEvents().size() == 2);
+    for (size_t i = 0; i < 2; ++i) {
+        const auto& ev = batch.events()[i];
+        const auto& rev = batch.undoEvents()[1 - i];
+        assert(ev.entity == Event::EntityType::Train && rev.entity == ev.entity);
+        assert(ev.change == Event::ChangeType::Created && rev.change == Event::ChangeType::Deleted);
+        assert(ev.entityId == (i ? "second" : first) && rev.entityId == ev.entityId);
+    }
+    const auto imported = importSnapshot(doc);
+    auto missing = doc.trains.extract("second");
+    const auto broken = importSnapshot(doc);
+    assert(batch.undo(doc).errorCode == "TRAIN_NOT_FOUND" && importSnapshot(doc) == broken);
+    doc.trains.insert(std::move(missing));
+    assert(batch.undo(doc).success && importSnapshot(doc) == original);
+    doc.trains.emplace("second", train("second"));
+    const auto occupied = importSnapshot(doc);
+    assert(batch.execute(doc).errorCode == "DUPLICATE_TRAIN_ID" && importSnapshot(doc) == occupied);
+    doc.trains.erase("second");
+    assert(batch.execute(doc).success && importSnapshot(doc) == imported);
+    assert(doc.trains.at(first).schedule.records.data() == records);
+    assert(doc.trains.at("second").nimbySource->importedStopBaselines.data() == baselines);
+    assert(batch.undo(doc).success && importSnapshot(doc) == original);
+
+    // A later command fails. The same outer macro must be executable again.
+    MacroCommand outer("atomic import");
+    outer.addCommand(std::make_unique<CreateTrainCommand>(train("earlier")));
+    auto middle = std::make_unique<ImportTrainsCommand>();
+    middle->addTrain(train(first));
+    outer.addCommand(std::move(middle));
+    auto later = train("later");
+    later.trainTypeId = "new-type";
+    outer.addCommand(std::make_unique<CreateTrainCommand>(std::move(later)));
+    assert(outer.execute(doc).errorCode == "TRAIN_MISSING_TYPE" && outer.events().empty());
+    assert(importSnapshot(doc) == original);
+    doc.trainTypes["new-type"].id = "new-type";
+    const auto retry = importSnapshot(doc);
+    assert(outer.execute(doc).success && doc.trains.size() == 4);
+    assert(outer.undo(doc).success && importSnapshot(doc) == retry);
+
+    // Reentrant observers can undo and discard the redo branch while the
+    // initial notification is still being delivered.
+    ProjectSession session;
+    int delivered = 0;
+    session.setEventCallback([&](const auto& events) {
+        if (++delivered != 1) return;
+        assert(session.undo().success && session.canRedo());
+        assert(session.execute(std::make_unique<CreateTrainCommand>(train("branch")), false).success);
+        assert(!session.canRedo());
+        assert(events.size() == 2 && events.front().entityId == first && events.back().entityId == "second");
+    });
+    auto branch = std::make_unique<ImportTrainsCommand>();
+    branch->addTrain(train(first));
+    branch->addTrain(train("second"));
+    assert(session.execute(std::move(branch), false).success);
+    assert(delivered == 3 && session.document().trains.size() == 1 && session.document().trains.count("branch"));
+}
+
 void testSyntheticTimetableTurnbackSplitAndDispatchExpansion() {
     ProjectSession session;
     const LayoutID layId = session.activeLayoutId();
@@ -2569,6 +2761,9 @@ void testSyntheticTimetableTurnbackSplitAndDispatchExpansion() {
         }
         assert(loops == 1);
         assert(!ProjectValidator::hasBlockingErrors(ProjectValidator::validateAll(session.document(), false)));
+        const auto independent = importSnapshot(session.document());
+        assert(session.undo().success && session.document().trains.empty());
+        assert(session.redo().success && importSnapshot(session.document()) == independent);
         assert(session.undo().success && session.document().trains.empty());
     }
 
@@ -2597,8 +2792,38 @@ void testSyntheticTimetableTurnbackSplitAndDispatchExpansion() {
     assert(!ProjectValidator::hasBlockingErrors(
         ProjectValidator::validateAll(session.document(), false)));
 
+    const auto firstImport = importSnapshot(session.document());
+    {
+        NimbyImportPlan delta;
+        auto& station = delta.items.emplace_back();
+        station.selectedForImport = true;
+        station.targetStationId = "preview-only";
+        station.mainName = "预演站";
+        delta.selectedImportCount = 1;
+        const auto preview = NimbySaveStationImporter::buildEffectiveNetworkPreview(
+            session.document(), layId, delta);
+        assert(preview.getStation("preview-only") && preview.stations().size() == 4);
+        assert(preview.sections().size() == session.document().railwayNetwork.sections().size());
+        assert(importSnapshot(session.document()) == firstImport);
+    }
     assert(session.undo().success);
     assert(session.document().trains.empty());
+    assert(session.document().trainTypes.size() == initTypes);
+    assert(session.redo().success && importSnapshot(session.document()) == firstImport);
+    auto second = std::make_unique<MacroCommand>("repeat timetable import");
+    NimbySaveTimetableImporter::appendImportCommands(session.document(), plan, opts, *second);
+    assert(session.execute(std::move(second), false).success && session.document().trains.size() == 22);
+    for (const auto& [id, tr] : session.document().trains) {
+        assert(id == tr.id && tr.nimbySource && !tr.schedule.records.empty());
+        if (!tr.isTemplateOnly) {
+            assert(tr.syncWithBase && tr.baseTrainId && session.document().trains.at(*tr.baseTrainId).isTemplateOnly);
+        }
+    }
+    const auto both = importSnapshot(session.document());
+    assert(session.undo().success && importSnapshot(session.document()) == firstImport);
+    assert(session.redo().success && importSnapshot(session.document()) == both);
+    assert(session.undo().success && importSnapshot(session.document()) == firstImport);
+    assert(session.undo().success && session.document().trains.empty());
     assert(session.document().trainTypes.size() == initTypes);
 
     {
@@ -4809,6 +5034,62 @@ void testShikokuCrossover() {
 #endif
 }
 
+void testJapanTrackRecordsAndDirectCorridors() {
+#ifdef TOPODIA_NIMBY_TEST_SAVE
+    using Importer = NimbySaveStationImporter;
+    const auto path = fs::u8path(TOPODIA_NIMBY_TEST_SAVE).parent_path() /
+                      fs::u8path("全日本.nimbyrails5");
+    if (!fs::exists(path)) return;
+    std::string hint;
+#ifdef TOPODIA_NIMBY_ZSTD_HINT
+    hint = TOPODIA_NIMBY_ZSTD_HINT;
+#endif
+    const auto parsed = Importer::parseSaveFile(path.u8string(), hint);
+    assert(parsed.success);
+    const auto& nodes = parsed.value.trackNodes;
+    auto track = [&](uint64_t id) -> const NimbyRawTrackNode& {
+        const auto it = std::find_if(nodes.begin(), nodes.end(),
+                                     [&](const auto& n) { return n.trackId == id; });
+        assert(it != nodes.end());
+        return *it;
+    };
+    const auto& turnout = track(0x1000244e60001ULL);
+    assert(turnout.branchParentId == 0x1000244e20001ULL && turnout.branchSide == 2);
+    assert(turnout.branchT > 0.024 && turnout.branchT < 0.025);
+    const auto& adjacent = track(0x1000244e50001ULL);
+    assert(turnout.connB == adjacent.trackId && adjacent.connA == turnout.trackId);
+    assert(track(0x10002b6580001ULL).stationId == 0x200000e640001ULL);
+
+    ProjectSession session;
+    const auto& doc = session.document();
+    const auto layout = session.activeLayoutId();
+    NimbyStationImportOptions options;
+    options.includePlannedTracks = true;
+    options.defaultStationLevel = 2;
+    const auto plan = Importer::buildImportPlan(doc, layout, parsed.value, options);
+    const auto net = Importer::buildEffectiveNetworkPreview(doc, layout, plan, options);
+    auto checkBoth = [&](const char* a, const char* b) {
+        const auto x = Importer::makeStableStationId(a);
+        const auto y = Importer::makeStableStationId(b);
+        const auto between = net.getSectionsBetween(x, y);
+        for (const auto& from : {x, y}) {
+            const auto& to = from == x ? y : x;
+            assert(std::any_of(between.begin(), between.end(), [&](const auto* section) {
+                return net.canSectionLeaveStation(*section, from) &&
+                       net.canSectionEnterStation(*section, to);
+            }));
+        }
+    };
+    checkBoth("0x200000b810001", "0x200000b830001");  // 岸里玉出—西天下茶屋，限速轨
+    checkBoth("0x200000e640001", "0x200000e630001");  // 滋野—田中，带站台名
+    checkBoth("0x2000009780001", "0x2000009790001");  // 亀戸水神—亀戸，平行正线
+    checkBoth("0x200000b840001", "0x200000b860001");  // 津守—木津川，平行正线
+    checkBoth("0x2000008150001", "0x2000008140002");  // 今市—下野大沢，父轨前侧
+    checkBoth("0x2000008e40001", "0x2000008e30001");  // 東新川—新川，父轨后侧
+    std::cout << "[Japan] tracks=" << nodes.size() << " direct corridors=6\n";
+#endif
+}
+
 void testStationTagParsingAndReadOnlySave() {
 #ifdef TOPODIA_NIMBY_TEST_SAVE
     const fs::path kyushuPath = fs::u8path(TOPODIA_NIMBY_TEST_SAVE);
@@ -4894,6 +5175,7 @@ int main() {
     testTrackSignalParsingAndDirectionImport();
     testSyntheticCrossovers();
     testShikokuCrossover();
+    testJapanTrackRecordsAndDirectCorridors();
     testSingleSideBranchOnDoubleTrackMergesThroughLine();
     testTopoDiaTagRules();
 #ifdef TOPODIA_SUPPORT_ENABLED
@@ -4913,6 +5195,7 @@ int main() {
     testMultiSwitchSignalBoxNoTruncation();
     testLongExpressPassingTrackEdgeAbsorbed();
     testStaggeredShinkansenFlyingJunctionMergesToDoubleTrack();
+    testImportTrainOwnershipAndRollback();
     testSyntheticTimetableTurnbackSplitAndDispatchExpansion();
 #ifdef TOPODIA_SUPPORT_ENABLED
     testSyncPreservesNumbersAndResolvesTies();

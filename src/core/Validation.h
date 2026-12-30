@@ -21,6 +21,11 @@ public:
     /// 业务警告：同区间单线相向/同向追踪间隔冲突、时刻倒流或异常停站等。
     static std::vector<core::ValidationResult> validateBusinessWarnings(const core::ProjectDocument& doc);
 
+    /// Reuse the per-train parts of the project rules, without scanning other trains.
+    static std::vector<core::ValidationResult> validateTrain(const core::ProjectDocument& doc,
+                                                              const core::Train& train);
+    static bool isBlockingError(const core::ValidationResult& issue);
+
     /// 执行全量分级校验。
     static std::vector<core::ValidationResult> validateAll(const core::ProjectDocument& doc,
                                                            bool includeBusinessWarnings = true);
