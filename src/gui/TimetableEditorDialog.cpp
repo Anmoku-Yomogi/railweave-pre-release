@@ -45,7 +45,7 @@
 #include <set>
 #include <unordered_map>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -2281,4 +2281,4 @@ void TimetableEditorDialog::onExportCsv() {
     setStatusWarning(QStringLiteral("已导出 CSV 至: %1").arg(path), false);
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

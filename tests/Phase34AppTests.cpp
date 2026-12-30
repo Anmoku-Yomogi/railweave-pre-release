@@ -16,11 +16,11 @@
 #include <string>
 #include <vector>
 
-using namespace railweave::app;
-using namespace railweave::core;
-using namespace railweave::logic;
-using namespace railweave::persistence;
-using namespace railweave::validation;
+using namespace topodia::app;
+using namespace topodia::core;
+using namespace topodia::logic;
+using namespace topodia::persistence;
+using namespace topodia::validation;
 
 namespace {
 
@@ -769,7 +769,7 @@ void testDepotTrainCommandsAndAnchorMaintenance() {
 }
 
 void testAiBridgeProposals() {
-    using namespace railweave::json;
+    using namespace topodia::json;
     ProjectSession session;
     buildSampleNetwork(session);
     const auto& doc = session.document();

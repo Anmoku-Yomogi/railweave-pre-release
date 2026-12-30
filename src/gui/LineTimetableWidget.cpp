@@ -28,7 +28,7 @@
 #include <functional>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 using M = LineTimetableModel;
 using P = LinePreferences;
 namespace {
@@ -1218,4 +1218,4 @@ void LineTimetableWidget::updateView(bool save, bool sourceChanged) {
     if (save)
         AppSettings::instance().setLinePreferences(state.prefs);
 }
-} // namespace railweave::gui
+} // namespace topodia::gui

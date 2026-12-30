@@ -26,7 +26,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -274,7 +274,7 @@ bool TrainPickerWidget::foldDerivedTrains() const {
 
 QString TrainPickerWidget::formatTrainLabel(const core::ProjectDocument& doc,
                                             const core::Train& tr) const {
-    return railweave::gui::formatTrainLabel(doc, tr, requireValidRoute_);
+    return topodia::gui::formatTrainLabel(doc, tr, requireValidRoute_);
 }
 
 void TrainPickerWidget::updateBarDisplay() {
@@ -679,4 +679,4 @@ void TrainPickerWidget::showPopup() {
     if (searchEdit_) searchEdit_->setFocus();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

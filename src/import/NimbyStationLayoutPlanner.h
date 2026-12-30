@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-namespace railweave::import {
+namespace topodia::import {
 
 /// 纯 C++17 NIMBY 车站布局规划器：负责站名别名拆分/规范化、墨卡托投影、既有锚点对齐与防重叠排斥。
 class NimbyStationLayoutPlanner {
@@ -27,4 +27,4 @@ public:
         const NimbyStationImportOptions& options = {});
 };
 
-}  // namespace railweave::import
+}  // namespace topodia::import

@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
-namespace railweave::logic {
+namespace topodia::logic {
 using namespace core;
 using namespace json;
 namespace {
@@ -251,4 +251,4 @@ OperationResult<Templates> parseCustomYardTemplatesJson(const std::string& jsonT
     return Result::ok(std::move(templates));
 }
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

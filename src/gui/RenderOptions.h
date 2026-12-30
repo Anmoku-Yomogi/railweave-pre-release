@@ -12,7 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 inline int stationReachHighlightMaxHops(const core::Station& station) {
     if (!station.isPassengerStation()) return 2;
@@ -198,4 +198,4 @@ RenderFilterCache buildRenderFilterCache(const core::ProjectDocument& doc,
                                          const RenderOptions& opts,
                                          const core::NetworkLayout* layout = nullptr);
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

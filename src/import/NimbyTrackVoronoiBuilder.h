@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-namespace railweave::import {
+namespace topodia::import {
 
 /// 纯 C++17 轨道拓扑 Voronoi 归约构建器：负责 2-Port CSR 建图、信号场聚类、进路禁用推导与折线抽稀。
 class NimbyTrackVoronoiBuilder {
@@ -39,4 +39,4 @@ public:
         const std::vector<NimbyRawTrackSignal>* trackSignals = nullptr);
 };
 
-}  // namespace railweave::import
+}  // namespace topodia::import

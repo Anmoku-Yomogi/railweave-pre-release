@@ -28,10 +28,10 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using namespace railweave::core;
-using namespace railweave::app;
-using namespace railweave::import;
-using namespace railweave::validation;
+using namespace topodia::core;
+using namespace topodia::app;
+using namespace topodia::import;
+using namespace topodia::validation;
 
 namespace {
 
@@ -331,7 +331,7 @@ void checkDepotImport(NimbySaveParseResult save, bool bypass, uint64_t rawPlatfo
     NimbySaveTimetableImporter::appendImportCommands(doc, tt, opts, *cmd, nullptr, nullptr, nullptr);
     assert(session.execute(std::move(cmd), false).success && doc.trains.size() == 1);
     assert(ProjectValidator::validateAll(doc, false).empty());
-    assert(railweave::logic::TimetableService::validateTrainTimetable(
+    assert(topodia::logic::TimetableService::validateTrainTimetable(
         doc, doc.trains.begin()->second).empty());
     const auto allStops = line.stops;
     for (int start : {0, 1}) {
@@ -707,18 +707,18 @@ void reportSignalDirections(const char* sample, const NimbySaveParseResult& pars
 }
 
 void testRealNimbySaveFileIfPresent() {
-#ifdef RAILWEAVE_NIMBY_TEST_SAVE
-    const fs::path savePath = fs::u8path(RAILWEAVE_NIMBY_TEST_SAVE);
+#ifdef TOPODIA_NIMBY_TEST_SAVE
+    const fs::path savePath = fs::u8path(TOPODIA_NIMBY_TEST_SAVE);
     if (!fs::exists(savePath)) {
         std::cout << "[Skip] Test NIMBY save not found: " << savePath.string() << "\n";
         return;
     }
 
     std::string hint;
-#ifdef RAILWEAVE_NIMBY_ZSTD_HINT
-    hint = RAILWEAVE_NIMBY_ZSTD_HINT;
+#ifdef TOPODIA_NIMBY_ZSTD_HINT
+    hint = TOPODIA_NIMBY_ZSTD_HINT;
 #endif
-    const auto parsed = NimbySaveStationImporter::parseSaveFile(RAILWEAVE_NIMBY_TEST_SAVE, hint);
+    const auto parsed = NimbySaveStationImporter::parseSaveFile(TOPODIA_NIMBY_TEST_SAVE, hint);
     assert(parsed.success);
     assert(parsed.value.verifiedRegistry);
     assert(parsed.value.saveRelease == "1.19.10" || parsed.value.saveRelease == "1.20.5");
@@ -1719,7 +1719,7 @@ void testTrackSignalParsingAndDirectionImport() {
 }
 
 void testSyntheticPlanATrackGraphAndWaypoints() {
-    using namespace railweave::persistence;
+    using namespace topodia::persistence;
 
     NimbySaveParseResult parsed;
     parsed.saveRelease = "1.19.10";
@@ -3057,7 +3057,7 @@ void testBatchRenumberOnlyChangesNumber() {
     auto shortage = buildBatchRenumberPlan(doc, filter, opts);
     assert(shortage.shortageCount == 1 && !buildBatchRenumberCommand(doc, shortage).success);
     auto serialize = [](const ProjectDocument& project) {
-        auto result = railweave::persistence::ProjectWriter::serializeToString(project);
+        auto result = topodia::persistence::ProjectWriter::serializeToString(project);
         assert(result.success);
         return result.value;
     };
@@ -3625,7 +3625,7 @@ void testM2ZstdCodecRoundTripHeaderAndFingerprint() {
     assert(findZstdFrameOffset(fakeSaveBytes) == validHeader.size());
 
     const fs::path tmpDir = fs::exists("build") ? fs::path("build") : fs::current_path();
-    const fs::path tmpSavePath = tmpDir / "railweave_m2_zstd_fingerprint_test.nimbyrails5";
+    const fs::path tmpSavePath = tmpDir / "topodia_m2_zstd_fingerprint_test.nimbyrails5";
     {
         std::ofstream ofs(tmpSavePath, std::ios::binary | std::ios::trunc);
         assert(ofs.is_open());
@@ -3654,8 +3654,8 @@ void testM2ZstdCodecRoundTripHeaderAndFingerprint() {
     fs::remove(tmpSavePath, rmEc);
 
     // 若真实测试存档存在，也验证指纹计算成功且可复现
-#ifdef RAILWEAVE_NIMBY_TEST_SAVE
-    const fs::path realSave = fs::u8path(RAILWEAVE_NIMBY_TEST_SAVE);
+#ifdef TOPODIA_NIMBY_TEST_SAVE
+    const fs::path realSave = fs::u8path(TOPODIA_NIMBY_TEST_SAVE);
     if (fs::exists(realSave)) {
         std::string realFp1;
         std::string realFp2;
@@ -3690,7 +3690,7 @@ void testSyntheticMultiTrackMaxFlowAndGuardrails() {
 
     // 中间站 ID 最大，后一跳的字典序方向与几何方向相反。两跳都带弯道。
     {
-        using namespace railweave::persistence;
+        using namespace topodia::persistence;
         NimbySaveParseResult parsed;
         parsed.stations = {
             {"0x2000000010001", "甲站", "甲站", "", false, 14500000, 3900000, 130.2557, 32.9999, 8, 4, 3},
@@ -4731,13 +4731,13 @@ void testSingleSideBranchOnDoubleTrackMergesThroughLine() {
 }
 
 void testShikokuCrossover() {
-#ifdef RAILWEAVE_NIMBY_TEST_SAVE
-    const auto path = fs::u8path(RAILWEAVE_NIMBY_TEST_SAVE).parent_path() /
+#ifdef TOPODIA_NIMBY_TEST_SAVE
+    const auto path = fs::u8path(TOPODIA_NIMBY_TEST_SAVE).parent_path() /
                       fs::u8path("JR四国.nimbyrails5");
     if (!fs::exists(path)) return;
     std::string hint;
-#ifdef RAILWEAVE_NIMBY_ZSTD_HINT
-    hint = RAILWEAVE_NIMBY_ZSTD_HINT;
+#ifdef TOPODIA_NIMBY_ZSTD_HINT
+    hint = TOPODIA_NIMBY_ZSTD_HINT;
 #endif
     const auto parsed = NimbySaveStationImporter::parseSaveFile(path.u8string(), hint);
     assert(parsed.success);
@@ -4810,18 +4810,18 @@ void testShikokuCrossover() {
 }
 
 void testStationTagParsingAndReadOnlySave() {
-#ifdef RAILWEAVE_NIMBY_TEST_SAVE
-    const fs::path kyushuPath = fs::u8path(RAILWEAVE_NIMBY_TEST_SAVE);
+#ifdef TOPODIA_NIMBY_TEST_SAVE
+    const fs::path kyushuPath = fs::u8path(TOPODIA_NIMBY_TEST_SAVE);
     std::string hint;
-#ifdef RAILWEAVE_NIMBY_ZSTD_HINT
-    hint = RAILWEAVE_NIMBY_ZSTD_HINT;
+#ifdef TOPODIA_NIMBY_ZSTD_HINT
+    hint = TOPODIA_NIMBY_ZSTD_HINT;
 #endif
     if (fs::exists(kyushuPath)) {
         std::string fpBefore, fpAfter, fpErr;
-        assert(computeSaveFileFingerprint(RAILWEAVE_NIMBY_TEST_SAVE, fpBefore, fpErr));
-        const auto parsed = NimbySaveStationImporter::parseSaveFile(RAILWEAVE_NIMBY_TEST_SAVE, hint);
+        assert(computeSaveFileFingerprint(TOPODIA_NIMBY_TEST_SAVE, fpBefore, fpErr));
+        const auto parsed = NimbySaveStationImporter::parseSaveFile(TOPODIA_NIMBY_TEST_SAVE, hint);
         assert(parsed.success);
-        assert(computeSaveFileFingerprint(RAILWEAVE_NIMBY_TEST_SAVE, fpAfter, fpErr));
+        assert(computeSaveFileFingerprint(TOPODIA_NIMBY_TEST_SAVE, fpAfter, fpErr));
         assert(fpBefore == fpAfter);
 
         assert(!parsed.value.tags.empty());

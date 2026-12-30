@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::import {
+namespace topodia::import {
 namespace {
 
 using binary::kTypeLine;
@@ -658,4 +658,4 @@ void NimbyTimetableBinaryParser::parseTimetablePayload(
               });
 }
 
-}  // namespace railweave::import
+}  // namespace topodia::import

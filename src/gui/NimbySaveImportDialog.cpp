@@ -39,7 +39,7 @@
 #include <QVBoxLayout>
 #include <algorithm>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -1424,4 +1424,4 @@ bool NimbySaveImportDialog::acceptImportNow() {
     return true;
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

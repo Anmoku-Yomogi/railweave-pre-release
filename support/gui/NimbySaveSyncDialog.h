@@ -9,7 +9,7 @@ class QListWidget;
 class QListWidgetItem;
 class QTableWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 /// Support Edition 专属：NIMBY Rails 存档四态差异同步、保号续编与多义确认向导。
 /// 继承纯 Free 单向导入基类，复用四步框架、标签筛选、高级设置与确认/结果页骨架。
@@ -83,4 +83,4 @@ private:
     QTableWidget* ambiguities_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

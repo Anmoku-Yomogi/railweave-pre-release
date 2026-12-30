@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 /// 单线/走廊会车与越行分析事件类型。
 enum class MeetingEventKind {
@@ -53,4 +53,4 @@ public:
         int minStationLevel = 0);
 };
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

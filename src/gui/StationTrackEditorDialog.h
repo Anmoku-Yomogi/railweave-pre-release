@@ -10,7 +10,7 @@ class QLabel;
 class QLineEdit;
 class QListWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 class StationTrackCanvasWidget;
@@ -105,4 +105,4 @@ private:
     QLabel* hint_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

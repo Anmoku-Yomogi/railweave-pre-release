@@ -4,7 +4,7 @@
 #include <cstdio>
 #include <vector>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 namespace {
 
@@ -347,4 +347,4 @@ std::string TimeFormatter::formatDuration(core::Duration dur, bool includeHoursI
     return prefix + std::string(buf);
 }
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

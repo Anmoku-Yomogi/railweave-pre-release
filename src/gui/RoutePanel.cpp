@@ -34,7 +34,7 @@
 #include <algorithm>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -1936,4 +1936,4 @@ void RoutePanel::onClearDraft() {
     emit clearPreviewRequested();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

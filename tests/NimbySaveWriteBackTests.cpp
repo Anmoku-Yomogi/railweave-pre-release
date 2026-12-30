@@ -17,8 +17,8 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using namespace railweave::core;
-using namespace railweave::import;
+using namespace topodia::core;
+using namespace topodia::import;
 
 namespace {
 
@@ -43,16 +43,16 @@ struct TempDirGuard {
 };
 
 std::string getTestSavePath() {
-#ifdef RAILWEAVE_NIMBY_TEST_SAVE
-    return RAILWEAVE_NIMBY_TEST_SAVE;
+#ifdef TOPODIA_NIMBY_TEST_SAVE
+    return TOPODIA_NIMBY_TEST_SAVE;
 #else
     return {};
 #endif
 }
 
 std::string getZstdHint() {
-#ifdef RAILWEAVE_NIMBY_ZSTD_HINT
-    return RAILWEAVE_NIMBY_ZSTD_HINT;
+#ifdef TOPODIA_NIMBY_ZSTD_HINT
+    return TOPODIA_NIMBY_ZSTD_HINT;
 #else
     return {};
 #endif
@@ -334,7 +334,7 @@ void testRealKyushuSaveFiveTargetsWriteBack() {
         plan.operatingPatches.push_back(std::move(p));
     }
 
-    TempDirGuard tmp("railweave_stage8b_writeback_test");
+    TempDirGuard tmp("topodia_stage8b_writeback_test");
     const std::string outSave = (tmp.dir / fs::u8path("九州写回测试副本.nimbyrails5")).u8string();
 
     const auto res = NimbySaveTimetableWriter::writeTimetableToNewSave(plan, outSave, true);
@@ -458,7 +458,7 @@ void testGuardrailsEndToEnd() {
     assert(!srcSave.empty() && fs::exists(fs::u8path(srcSave)));
     setNimbyZstdSearchHint(getZstdHint());
 
-    TempDirGuard tmp("railweave_stage8b_guardrails_test");
+    TempDirGuard tmp("topodia_stage8b_guardrails_test");
 
     std::cout << "[Test 2] End-to-end ProjectDocument guardrails...\n";
 
@@ -610,7 +610,7 @@ void testMultiEntryGroupWriteBackAndAssistIntegration() {
     assert(!srcSave.empty() && fs::exists(fs::u8path(srcSave)));
     setNimbyZstdSearchHint(getZstdHint());
 
-    TempDirGuard tmp("railweave_stage8b_multi_entry_assist_test");
+    TempDirGuard tmp("topodia_stage8b_multi_entry_assist_test");
     std::cout << "[Test 3] Multi-entry OperatingGroup write-back + AssistScheduler compat integration...\n";
 
     // 3.1 查找真实九州存档中含 entries.size() >= 2 的唯一 scheduleId 排班组（验证 operatingEntryIndex == 1 且非 dispatchIndex == 0）
@@ -736,11 +736,11 @@ void testMultiEntryGroupWriteBackAndAssistIntegration() {
         };
         doc.trains.emplace(opp.id, opp);
 
-        railweave::logic::ConflictCheckOptions opts;
+        topodia::logic::ConflictCheckOptions opts;
         opts.defaultMinHeadwaySeconds = 180;
-        const auto conflicts = railweave::logic::ConflictChecker::checkAll(doc, opts);
+        const auto conflicts = topodia::logic::ConflictChecker::checkAll(doc, opts);
         assert(!conflicts.empty());
-        const railweave::logic::GlobalConflict* targetConflict = nullptr;
+        const topodia::logic::GlobalConflict* targetConflict = nullptr;
         for (const auto& c : conflicts) {
             if (c.sectionId == "sec_1" &&
                 ((c.trainA == "tr_1" && c.trainB == "tr_opp") ||
@@ -751,9 +751,9 @@ void testMultiEntryGroupWriteBackAndAssistIntegration() {
         }
         assert(targetConflict != nullptr);
 
-        const auto fixes = railweave::logic::AssistScheduler::generateConflictFixes(
+        const auto fixes = topodia::logic::AssistScheduler::generateConflictFixes(
             doc, *targetConflict, {"tr_opp"}, opts, true);
-        const railweave::logic::FixProposal* tplFix = nullptr;
+        const topodia::logic::FixProposal* tplFix = nullptr;
         for (const auto& f : fixes) {
             if (f.edits.size() == 1 && f.edits[0].trainId == "tpl_1") {
                 tplFix = &f;
@@ -762,9 +762,9 @@ void testMultiEntryGroupWriteBackAndAssistIntegration() {
         }
         assert(tplFix != nullptr);
 
-        railweave::app::ProjectSession session;
+        topodia::app::ProjectSession session;
         session.loadDocument(doc, false);
-        auto cmd = std::make_unique<railweave::app::ModifyScheduleCommand>(
+        auto cmd = std::make_unique<topodia::app::ModifyScheduleCommand>(
             tplFix->edits[0].trainId, tplFix->edits[0].updatedSchedule, tplFix->edits[0].summary);
         assert(session.execute(std::move(cmd), false).success);
 

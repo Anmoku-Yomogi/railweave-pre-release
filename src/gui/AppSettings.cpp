@@ -6,7 +6,7 @@
 
 #include <algorithm>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -567,4 +567,4 @@ void AppSettings::resetShortcutsToDefaults() {
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

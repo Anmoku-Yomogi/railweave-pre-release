@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <string>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 /// 跨午夜时刻显示风格。
 enum class CrossMidnightStyle {
@@ -38,4 +38,4 @@ public:
     static std::string formatDuration(core::Duration dur, bool includeHoursIfNeeded = true);
 };
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

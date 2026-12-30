@@ -6,18 +6,18 @@
 
 ## 一、总体分层架构
 
-系统采用 **`src/`（Free 核心）+ `support/`（Support 扩展）** 单向物理隔离与严格分层设计（见 [CMakeLists.txt](file:///d:/CODE/Project/RailWeave/CMakeLists.txt) 与 [support/CMakeLists.txt](file:///d:/CODE/Project/RailWeave/support/CMakeLists.txt)）。核心数据、业务逻辑、会话命令与 NIMBY 存档导入/同步/写回层（含 `support/logic` 与 `support/import`）均为零 Qt 依赖的纯 C++17 静态库；`src/` 严禁反向依赖 `support/`，删掉 `support/` 或关闭 `-DTOPODIA_ENABLE_SUPPORT=OFF` 仍可独立编译完整 Free 版：
+系统采用 **`src/`（Free 核心）+ `support/`（Support 扩展）** 单向物理隔离与严格分层设计（见 [CMakeLists.txt](../CMakeLists.txt) 与 [support/CMakeLists.txt](../support/CMakeLists.txt)）。核心数据、业务逻辑、会话命令与 NIMBY 存档导入/同步/写回层（含 `support/logic` 与 `support/import`）均为零 Qt 依赖的纯 C++17 静态库；`src/` 严禁反向依赖 `support/`，删掉 `support/` 或关闭 `-DTOPODIA_ENABLE_SUPPORT=OFF` 仍可独立编译完整 Free 版：
 
 ```text
 +-----------------------------------------------------------------------------+
-|  Free GUI Layer (railweave_gui)          |  Support GUI (topodia_support_gui)|
+|  Free GUI Layer (topodia_gui)          |  Support GUI (topodia_support_gui)|
 |  Qt6 Widgets · 双工作台 · 站内股道平面图  |  单向注册 SupportExtension 插槽   |
 |  股道选择器 · 信号场编辑器 · 四步导入向导  |  站台外观 · 交会/消解/改号/同步写回|
 +-----------------------------------------------------------------------------+
       |  触发 EditorCommand / MacroCommand                |
       v                                                   v
 +-----------------------------------------+   +-------------------------------+
-|   Application Layer (railweave_app)     |   | Support Import (零 Qt)        |
+|   Application Layer (topodia_app)     |   | Support Import (零 Qt)        |
 |  纯 C++17（零 Qt）：                     |   | NimbySaveSyncDiff             |
 |  ProjectSession · Commands              |   | NimbySaveTimetableWriter      |
 |  TrainCommands · LayoutFormatter        |   +-------------------------------+
@@ -25,7 +25,7 @@
       |                       |                           |
       |                       v                           v
       |         +---------------------------------------------+
-      |         |    Free Import Layer (railweave_import)     |
+      |         |    Free Import Layer (topodia_import)     |
       |         |  纯 C++17（零 Qt，动态加载 libzstd.dll）：    |
       |         |  NimbyZstdCodec · NimbyTopoDiaTagRules      |
       |         |  NimbySaveStationImporter (含真实站场构建)   |
@@ -33,7 +33,7 @@
       |         +---------------------------------------------+
       v                       |
 +-----------------------------------------------------------------------------+
-|  Free Logic (railweave_logic, 零 Qt)     |  Support Logic (零 Qt)           |
+|  Free Logic (topodia_logic, 零 Qt)     |  Support Logic (零 Qt)           |
 |  PathFinder · RouteService · TimeUtils   |  MeetingAnalyzer                 |
 |  TimetableService · StationTrackQuery    |  AssistScheduler                 |
 |  DiagramService · RunTimeCalibrator      |                                  |
@@ -42,18 +42,18 @@
                                        |
                                        v
 +-----------------------------------------------------------------------------+
-|                  Core Data / Validation / Persistence (railweave_core)      |
+|                  Core Data / Validation / Persistence (topodia_core)      |
 |  纯 C++17（零 Qt，无外部三方库）：                                           |
 |  Data (RailwayNetwork, Station::yard, platformAppearances, Train, ...)      |
-|  Validation (ProjectValidator 四级校验) · Json (railweave::json::JsonValue)  |
+|  Validation (ProjectValidator 四级校验) · Json (topodia::json::JsonValue)  |
 |  Persistence (ProjectParser, ProjectWriter, 原子保存与双版本无损透传)        |
 +-----------------------------------------------------------------------------+
 ```
 
 ### 核心架构边界约束
-1. **双线物理隔离与零 Qt 红线**：整个 `src/` 严禁 `#include "support/..."`，且 `src/{core,logic,app,import}` 与 `support/{logic,import}` 严禁 `#include <Q...>`；`railweave_core` 不依赖任何外部库，使用自研轻量 [Json.h](file:///d:/CODE/Project/RailWeave/src/core/Json.h)（`railweave::json::JsonValue`，区分 `int64_t` 与 `double`），使纯核心与导入测试脱离 Qt 独立运行。
+1. **双线物理隔离与零 Qt 红线**：整个 `src/` 严禁 `#include "support/..."`，且 `src/{core,logic,app,import}` 与 `support/{logic,import}` 严禁 `#include <Q...>`；`topodia_core` 不依赖任何外部库，使用自研轻量 [Json.h](../src/core/Json.h)（`topodia::json::JsonValue`，区分 `int64_t` 与 `double`），使纯核心与导入测试脱离 Qt 独立运行。
 2. **双版本无损互通**：Free 版与 Support 版共享 `.tdproj` 格式，Support 扩展字段（如 `Station::platformAppearances`）由 `src/core/Persistence.cpp` 在 Free 版中无损透传写回；双模式构建支持 `TopoDia.exe` 与 `TopoDiaFree.exe` 并行产出。
-3. **NIMBY 存档直读运行时隔离**：`railweave_import` 通过 `LoadLibraryW` / `dlopen` 按需动态加载 `libzstd.dll` 解压 `.nimbyrails5`，不引入构建期三方二进制库链接；`support/import/` 同步与写回模块复用此零 Qt 边界。
+3. **NIMBY 存档直读运行时隔离**：`topodia_import` 通过 `LoadLibraryW` / `dlopen` 按需动态加载 `libzstd.dll` 解压 `.nimbyrails5`，不引入构建期三方二进制库链接；`support/import/` 同步与写回模块复用此零 Qt 边界。
 4. **拓扑与布局严格分离**：坐标、路径锚点（`waypoints`）、颜色、标签偏移与锁定状态等视觉信息保存在独立的多套 `NetworkLayout` 中，不写入 `Station` 或 `Section`。
 5. **单一权威来源**：
    - `RailwayNetwork` 是拓扑连接关系的唯一权威（运行时邻接表仅为派生缓存）；配置了 `Station::yard` 的普通车站以站内股道与咽喉连线作为进路唯一权威。
@@ -70,7 +70,7 @@
 
 ## 二、Core Data：通用基础约定
 
-所有基础类型定义于 [Data.h](file:///d:/CODE/Project/RailWeave/src/core/Data.h)（`namespace railweave::core`）：
+所有基础类型定义于 [Data.h](../src/core/Data.h)（`namespace topodia::core`）：
 
 | 约定项 | 设计方案 | 作用与原因 |
 | :--- | :--- | :--- |
@@ -225,7 +225,7 @@
 | `platform` | `std::string` | 停靠站台/股道文本（可选，如 `"1"`、`"3B"`，兼容旧工程与纯文本展示）。 |
 | `trackId` | `std::optional<StationTrackID>` | 可选精确站内股道引用（绑定 `Station::yard.tracks`，与推算规则 `StationStopRule::trackId` 及 `UpdateStationYardCommand` 删除改派联动）。 |
 
-> **`StopType` 与到发时刻的明确语义约定**（已在 [Validation.cpp](file:///d:/CODE/Project/RailWeave/src/core/Validation.cpp) 与 [DiagramService.cpp](file:///d:/CODE/Project/RailWeave/src/logic/DiagramService.cpp) 中实现）：
+> **`StopType` 与到发时刻的明确语义约定**（已在 [Validation.cpp](../src/core/Validation.cpp) 与 [DiagramService.cpp](../src/logic/DiagramService.cpp) 中实现）：
 > - **始发站 (`Stop`)**：`arrivalTime` 为空，`departureTime` 有值。
 > - **中间停车站 (`Stop`)**：`arrivalTime` 有值，`departureTime` 有值（允许相等表示零秒技术停车，要求 `arrivalTime <= departureTime`）。
 > - **通过站 (`Pass`)**（同时兼容以下两种状态）：
@@ -295,7 +295,7 @@
   1. **Scene Coordinates（场景坐标）**：`StationLayout.pos` 持久化在场景坐标系中。
   2. **View Coordinates（视图坐标）**：用户缩放、平移仅改变 `QGraphicsView`（`NetworkView`）的变换矩阵，绝不修改布局数据。
   3. **Local Coordinates（局部坐标）**：图元内部绘制使用局部坐标；区间平滑路径点 `waypoints` 与车站坐标均持久化在场景坐标系中。
-- **实际图形图元映射（[GraphicsItems.h](file:///d:/CODE/Project/RailWeave/src/gui/GraphicsItems.h) 与 [RouteOverlay.h](file:///d:/CODE/Project/RailWeave/src/gui/RouteOverlay.h)）**：
+- **实际图形图元映射（[GraphicsItems.h](../src/gui/GraphicsItems.h) 与 [RouteOverlay.h](../src/gui/RouteOverlay.h)）**：
   - `NetworkScene`（继承 `QGraphicsScene`）中的核心交互图元包括：**`StationGraphicsItem`**（含子图元 **`StationLabelItem`**，分离模型显隐 `modelVisible_` 与 LOD 休眠 `lodHidden_`，支持阻尼逆缩放自适应分级 LOD 并直接联动 `LodDisplayConfig` 在 `< midMaxZoom` / `< min(midMaxZoom, signalBoxMinZoom)` 时令普通小站 `T3_Regular` 与信号场 `T4_SignalBox` 彻底退出绘制、换乘聚类与标牌避让、且在选中/悬停/高亮时自动唤醒；横跨多条平行区间自动切换为垂直于通道方向的圆角长条矩形并在极小全览态回退圆点；近距普通车站与锚定圆角长条枢纽站采用纯视图层站外换乘无缝外切与浅灰白连体胶囊外框 `TransferClusterOverlayItem`（不篡改真实坐标）；含站名 Halo 描边、字体/度量缓存、偏移超阈值辅助引导线 `showLabelLeaderLines` 与屏幕空间网格防碰撞剔除）、**`SectionGraphicsItem`**（含底层白边伴生图元 `SectionCasingGraphicsItem`，通过 `RenderFilterCache::sectionRenderMeta` 自动将同网对向复线合为无中缝无箭头的单根大粗线、双向单线绘为细线、单向单线绘为细线并保留方向箭头，支持多条逻辑线路共线紧贴平行彩带、同站对多线网紧凑并排、跨不同站对长段重叠区间的纯视图层一致侧向自动平行避让与中途车站绕行 `avoidedVisualPoints`（大角度交叉不误推、不篡改原始路径点），以及底层白边与非连接立体交叉局部立交补丁层 `CrossingOverpassOverlayItem` 同步继承主/次区间选中与悬停光晕，复线选中不显示单向箭头）、**`ControlPointHandleItem`**（选中区间后显示的路径点 `Waypoint` 拖拽手柄）、**`LineBadgeGraphicsItem`**（按线路着色时的路旁线路名称标志牌，含视口裁剪、按倍率缓存 `positionedLineBadgeZoom_` 与紧包围盒屏幕空间网格避让），以及纯视觉路径叠加层 **`RouteOverlay`**（绘制列车运行路径、方向箭头与站序徽标，不修改模型）。
   - 渲染性能优化与多线网构筑机制：`NetworkScene::setRenderOptions` 与 `Layout` 修改均采用 `RenderFilterCache` 就地增量同步（避免全图销毁重建）；`SectionGraphicsItem` 通过单调 `geometryVersion_` 缓存自适应偏移路径（与 `SectionCasingGraphicsItem` 共享）与共线多色彩带路径，`CrossingOverpassOverlayItem` 开启 `ItemUsesExtendedStyleOption` 视口 `exposedRect` 裁剪、按补丁缓存裁剪子路径（`SnippetCache`）并按 `patchesBySection_` 执行区间级局部脏区刷新；`refreshTransfers` 与区间自适应边界检查分别按脏标记及 `lastTransferZoom_` / `lastSectionBoundsZoom_` 跳过无变化重算（`zoom >= 1.0` 时换乘簇与缩放无关、零重建）；`NetworkView` 采用 `SmartViewportUpdate` + `DontSavePainterState`、滚动条信号合并去重（`suppressScrollSignals_`），并在连续滚轮缩放期间启用 **100ms 交互防抖**（`interactiveZooming_` 期间暂缓全图重算、多色彩带重建与立交路径重裁，停稳后一次性精准补齐）及 **32ms 平移节流**。单选单个节点（且无主动线路/路网高亮）时，`NetworkScene` 按车站等级（`Lv.0–10` 对应 `2–8` 跳，独立信号场 `2` 跳且不耗普通站跳数）双向追踪合法方向与联锁可达区间，按跳数平滑衰减光晕高亮并温和柔化非可达区间。线路构筑（`BuildLine`）与延伸（`ExtendLine`）支持顶栏「线网」偏好切换（透传至 `PathFinder::RouteConstraints::preferredNets`，默认沿用前段/端点线网）、画布直接点选相邻平行轨段、沿 `SectionGraphicsItem::renderedPath()` 贴轨预览以及在 `FloatingPropertyDrawer` 中对已建线路单跳快速切换平行线网。
   - 配合可折叠离屏缓存 **`MinimapWidget`**（现代纯彩色线缩略图，支持 `waypoints` 折线投影与点击/拖拽视口定位）与独立 **`SignalBoxEditorDialog`**（TM:PE 风格咽喉进路编辑器）。
@@ -310,7 +310,7 @@
   - `diagramRoute`：运行图展示路径（有序 `occurrences` 列表与 `sectionIds` 列表）
   - `timeStart` / `timeEnd`（`ServiceTime`）：展示时间窗起止范围（默认 `0` ~ `86400`）
   - `viewState`（`DiagramViewState`）：保存 `zoomX`、`zoomY`、`scrollX`、`scrollY`
-- **工作台实际坐标映射（[DiagramCanvasWidget.h](file:///d:/CODE/Project/RailWeave/src/gui/DiagramCanvasWidget.h) 与 [DiagramService.h](file:///d:/CODE/Project/RailWeave/src/logic/DiagramService.h)）**：
+- **工作台实际坐标映射（[DiagramCanvasWidget.h](../src/gui/DiagramCanvasWidget.h) 与 [DiagramService.h](../src/logic/DiagramService.h)）**：
   - 运行图工作台采用 **横轴 X = 运营日时间（`ServiceTime`）、纵轴 Y = 站序路径（`diagramRoute` / `DiagramAxis`）**。
   - `DiagramViewState`（以及画布运行时缩放/平移、`DiagramRenderOptions`）仅表示视图展示状态，绝不污染路网拓扑与时刻数据。
 - **运行时派生数据结构（非持久化运行时数据）**：
@@ -366,7 +366,7 @@ ProjectDocument (src/core/Data.h)
 ## 六、Application Layer：命令系统与变更通知
 
 ### 1. 纯 C++17 会话管理与统一命令系统（`ProjectSession` + `EditorCommand`）
-所有对核心数据或布局数据的修改统一封装为纯 C++17 命令对象 `EditorCommand`（定义于 [Commands.h](file:///d:/CODE/Project/RailWeave/src/app/Commands.h) 与 [TrainCommands.h](file:///d:/CODE/Project/RailWeave/src/app/TrainCommands.h)），由纯 C++ 会话容器 **`app::ProjectSession`**（[ProjectSession.h](file:///d:/CODE/Project/RailWeave/src/app/ProjectSession.h)，**不使用 `QUndoStack`**）直接管理撤销/重做栈（`stack_` 与 `cursor_`）、保存点游标（`savedCursor_` 与 `isDirty()`）、稳定 ID 生成器（`generateId`）、命令合并与批量更新守卫：
+所有对核心数据或布局数据的修改统一封装为纯 C++17 命令对象 `EditorCommand`（定义于 [Commands.h](../src/app/Commands.h) 与 [TrainCommands.h](../src/app/TrainCommands.h)），由纯 C++ 会话容器 **`app::ProjectSession`**（[ProjectSession.h](../src/app/ProjectSession.h)，**不使用 `QUndoStack`**）直接管理撤销/重做栈（`stack_` 与 `cursor_`）、保存点游标（`savedCursor_` 与 `isDirty()`）、稳定 ID 生成器（`generateId`）、命令合并与批量更新守卫：
 
 - **代表性命令与复合命令构造器（均已实现）**：
   - 车站与布局：`CreateStationCommand`、`ModifyStationCommand`、`MoveStationCommand`、`MoveStationLabelCommand`、`BatchMoveStationLabelsCommand`、`AutoLayoutStationLabelsCommand`、`SetStationVisibleCommand`、`ModifyStationLevelConfigCommand`、`ModifyProjectEditorDefaultsCommand`、`ModifyNimbySyncBindingCommand`、`CreateLayoutCommand`、`ModifyLayoutCommand`、`DeleteLayoutCommand`、`AddStationToLayoutCommand`、`RemoveStationFromLayoutCommand`、`AddSectionToLayoutCommand`、`RemoveSectionFromLayoutCommand`
@@ -379,7 +379,7 @@ ProjectDocument (src/core/Data.h)
 - **`BatchUpdateGuard`（RAII 嵌套批量更新守卫）**：在作用域内通过 `beginBatchUpdate()` / `endBatchUpdate()` 暂存所有 `DataChangedEvent`，最外层守卫析构时去重合并为单次批量通知，避免多步命令引发视图反复重绘。
 
 ### 2. 数据变更通知机制（`DataChangedEvent`）与 `QtSessionBridge`
-命令执行或撤销后，由 `ProjectSession` 触发结构化的变更事件回调（核心层不依赖 Qt 信号槽），再由 GUI 层的 **`QtSessionBridge`**（[QtSessionBridge.h](file:///d:/CODE/Project/RailWeave/src/gui/QtSessionBridge.h)）桥接为 Qt Signal（`dataChanged`、`documentReset`、`activeLayoutChanged`、`sessionStateChanged`、`statusMessage`），驱动各独立视图按需局部刷新：
+命令执行或撤销后，由 `ProjectSession` 触发结构化的变更事件回调（核心层不依赖 Qt 信号槽），再由 GUI 层的 **`QtSessionBridge`**（[QtSessionBridge.h](../src/gui/QtSessionBridge.h)）桥接为 Qt Signal（`dataChanged`、`documentReset`、`activeLayoutChanged`、`sessionStateChanged`、`statusMessage`），驱动各独立视图按需局部刷新：
 
 ```cpp
 struct DataChangedEvent {
@@ -405,7 +405,7 @@ struct DataChangedEvent {
 };
 ```
 
-### 3. 绘图数据准备与业务分析服务（`railweave_logic`）
+### 3. 绘图数据准备与业务分析服务（`topodia_logic`）
 在 `Logic` 与 `GUI` 之间，画布与表格不直接拼接 `Train`、`TrainRoute`、`Schedule` 原始数据，而是由纯 C++17 服务预先整理派生投影后交由 Qt 视图渲染：
 - **`DiagramService` & `DiagramDisplayData`**：构建 `DiagramAxis`、运行线分段（自动完成未填时刻 `Pass` 站线性插值）、纵轴对齐时刻矩阵 `AxisTimetableColumn` 与区间冲突高亮，并自动过滤 `Train::isTemplateOnly == true` 的基底模板车次；提供 `buildPreviewTrainRuns` 与 `expandPreviewWithSyncedChildren` 免深拷贝全工程直接投影单车/多车（含模板同步派生班次）候选虚线运行线；配合 `TrainSchedulePlan` 与 `StationStopRule` 支持单站定制排图推算。视图层 `DiagramCanvasWidget` 支持在普通与冲突分析视图下叠加多车虚线预览（不写入 PNG 导出、不干扰真实线命中与拖拽）、可选「站序对齐」纵坐标投影（直接映射 `LineTimetableWidget` 各站实际行中心 Y 并对隐藏站插值，不篡改原始 `yNormalized` 或区间运行时分；导出图像始终保持完整比例纵轴与完整站名栏）、路线外驶入（实线横）/驶出（虚线横）T 型端帽，并通过运行线时间/站序包围盒裁剪、同视口几何命中复用、小幅平移标签槽位复用及被避让车次顶层临时悬停标牌（零干扰正在编辑的车次）保证密集运行图交互流畅稳定。
 - **`StationTimetableService`**：按车站查询停靠/通过列车列表，自动过滤 `isTemplateOnly` 车次，并沿列车径路解析各次经停的入站/出站相邻站（`prevStationId`/`nextStationId`，自动跳过中间独立信号场），支撑单站时刻表按实际相邻进路多选筛选与「不显示终着」过滤。
@@ -434,7 +434,7 @@ struct OperationResult {
 
 ## 七、Validation：分级校验与结果结构
 
-校验模块（[Validation.cpp](file:///d:/CODE/Project/RailWeave/src/core/Validation.cpp)）返回结构化的 **`ValidationResult`**（包含 `severity`、`errorCode`、`message` 与 `relatedEntityIds`），以便 GUI 直接定位高亮出错对象。`ProjectValidator` 将校验分为四个级别：
+校验模块（[Validation.cpp](../src/core/Validation.cpp)）返回结构化的 **`ValidationResult`**（包含 `severity`、`errorCode`、`message` 与 `relatedEntityIds`），以便 GUI 直接定位高亮出错对象。`ProjectValidator` 将校验分为四个级别：
 
 | 校验级别 | 触发时机 | 已实现典型校验规则与错误码 |
 | :--- | :--- | :--- |
@@ -447,9 +447,9 @@ struct OperationResult {
 
 ## 八、Data Persistence：文件读写与事务规范
 
-当前持久化实现位于 [Persistence.cpp](file:///d:/CODE/Project/RailWeave/src/core/Persistence.cpp)：
+当前持久化实现位于 [Persistence.cpp](../src/core/Persistence.cpp)：
 
-1. **纯 C++17 JSON 序列化与规范**：使用基于自研 `railweave::json::JsonValue` 的 `ProjectParser` 与 `ProjectWriter` 处理 `ProjectDocument`（统一 `.tdproj` / `.json` 格式），包含 `schemaVersion` 字段（当前 `kCurrentSchemaVersion = 1`）与版本护栏 `ProjectParser::migrateJsonIfNeeded`。针对可选扩展字段（如 `Station.{kind, forbiddenTransitions}`、`StationLayout.locked`、`SectionLayout.waypoints`、`LineLayout.useParentColor`、`TrainRoute.anchorOccurrenceIds`、`Train.{isTemplateOnly, baseTrainId, syncWithBase, baseTimeOffsetSeconds, nimbySource}`、`trainNumberRanges`、`editorDefaults` 及 `nimbySyncBinding`）在全空/`nullopt` 时省略写出，缺省读取安全回退默认值。
+1. **纯 C++17 JSON 序列化与规范**：使用基于自研 `topodia::json::JsonValue` 的 `ProjectParser` 与 `ProjectWriter` 处理 `ProjectDocument`（统一 `.tdproj` / `.json` 格式），包含 `schemaVersion` 字段（当前 `kCurrentSchemaVersion = 1`）与版本护栏 `ProjectParser::migrateJsonIfNeeded`。针对可选扩展字段（如 `Station.{kind, forbiddenTransitions}`、`StationLayout.locked`、`SectionLayout.waypoints`、`LineLayout.useParentColor`、`TrainRoute.anchorOccurrenceIds`、`Train.{isTemplateOnly, baseTrainId, syncWithBase, baseTimeOffsetSeconds, nimbySource}`、`trainNumberRanges`、`editorDefaults` 及 `nimbySyncBinding`）在全空/`nullopt` 时省略写出，缺省读取安全回退默认值。
 2. **Windows UTF-8 路径支持**：`ProjectParser` 与 `ProjectWriter` 统一使用 `std::filesystem::u8path`（`pathFromUtf8`）构造文件系统路径（`loadFromFile` 在打开失败时保留 `fs::path` 回退），原生兼容 Windows 中文及多语种目录与文件名。
 3. **原子保存与二进制流 `.bak` 覆盖写入**：`writeAtomicFile` 写入时先创建父目录并写 `<目标>.tmp` 临时文件且 `flush` 校验完整；若启用备份且目标文件已存在，通过二进制流覆盖工具 **`copyFileOverwrite`**（先移除旧 `.bak` 再以 `std::ios::binary | std::ios::trunc` 拷贝）生成 `<目标>.bak`，随后以 `fs::rename` 原子替换目标文件（跨文件系统或占用场景下移除旧目标后重试 `rename`）。
 4. **加载时平行区间重叠兼容修复**：`ProjectParser::parseFromString` 反序列化完成后自动调用 `rebalanceOverlappingParallelSectionsOnLoad`，对各 `NetworkLayout` 中可见平行区间的 `parallelOffset` 做重叠检测并自动均匀重排，防止历史工程打开后多线视觉重合。

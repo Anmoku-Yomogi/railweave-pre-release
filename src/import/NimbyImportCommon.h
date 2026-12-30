@@ -10,7 +10,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace railweave::import {
+namespace topodia::import {
 
 /// 去除首尾 ASCII 空白字符（空格、制表符、回车、换行）。
 std::string trimAscii(const std::string& s);
@@ -66,4 +66,4 @@ void appendPlannedLineTrainCommands(
     const std::function<void(core::TrainRoute&)>& routeTransform = {},
     const NimbyNumberingAssignmentPlan* numberingPlan = nullptr);
 
-}  // namespace railweave::import
+}  // namespace topodia::import

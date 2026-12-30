@@ -4,7 +4,7 @@
 
 #include <vector>
 
-namespace railweave::validation {
+namespace topodia::validation {
 
 /// 分级校验服务：按 Basic / Structural / Global / BusinessWarning 四级返回结构化结果。
 class ProjectValidator {
@@ -29,4 +29,4 @@ public:
     static bool hasBlockingErrors(const std::vector<core::ValidationResult>& results);
 };
 
-}  // namespace railweave::validation
+}  // namespace topodia::validation

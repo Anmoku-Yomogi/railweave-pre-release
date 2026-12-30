@@ -5,7 +5,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 std::vector<SectionCalibrationEntry> RunTimeCalibrator::previewCalibration(
     const core::ProjectDocument& doc,
@@ -112,4 +112,4 @@ std::vector<SectionCalibrationEntry> RunTimeCalibrator::previewCalibration(
     return entries;
 }
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

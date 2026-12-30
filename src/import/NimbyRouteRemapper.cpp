@@ -12,11 +12,11 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::import {
+namespace topodia::import {
 namespace {
 
-using namespace railweave::core;
-using namespace railweave::logic;
+using namespace topodia::core;
+using namespace topodia::logic;
 
 SectionNetID normalizeSectionNetId(const SectionNetID& netId) {
     return netId.empty() ? SectionNetID(RailwayNetwork::kDefaultNetId) : netId;
@@ -800,4 +800,4 @@ bool NimbyRouteRemapper::buildLegRouteAndSchedule(const RailwayNetwork& net,
     return true;
 }
 
-}  // namespace railweave::import
+}  // namespace topodia::import

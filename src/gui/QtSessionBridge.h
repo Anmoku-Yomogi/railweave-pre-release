@@ -10,7 +10,7 @@
 #include <optional>
 #include <vector>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 /// 将纯 C++ ProjectSession 桥接为 Qt 信号槽接口，并托管周期性自动恢复快照。
 class QtSessionBridge : public QObject {
@@ -42,7 +42,7 @@ public:
     static std::optional<core::Duration> parseDuration(const QString& text);
 
 signals:
-    void dataChanged(const std::vector<railweave::core::DataChangedEvent>& events);
+    void dataChanged(const std::vector<topodia::core::DataChangedEvent>& events);
     void documentReset();
     void activeLayoutChanged(const QString& layoutId);
     void sessionStateChanged();
@@ -56,4 +56,4 @@ private:
     QTimer recoveryTimer_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

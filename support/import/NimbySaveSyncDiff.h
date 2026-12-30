@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace railweave::import {
+namespace topodia::import {
 
 /// 增量同步四态差异分类。
 enum class SyncDiffCategory {
@@ -159,4 +159,4 @@ public:
         std::vector<std::string>* issues = nullptr);
 };
 
-}  // namespace railweave::import
+}  // namespace topodia::import

@@ -3,7 +3,7 @@
 #include "gui/SupportExtension.h"
 #include <QPointer>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class AssistFixDialog;
 class SupportExtensionImpl final : public SupportExtension {
@@ -65,4 +65,4 @@ public:
 /// 获取进程内单例 SupportExtension 实现（由 SupportExtensionBootstrap 自动注册）。
 SupportExtensionImpl& supportExtensionSingleton();
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

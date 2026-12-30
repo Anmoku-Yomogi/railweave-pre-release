@@ -13,7 +13,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace railweave::app {
+namespace topodia::app {
 
 // ============================================================================
 // 列车种别（TrainType）命令
@@ -498,4 +498,4 @@ core::OperationResult<std::unique_ptr<EditorCommand>> buildReverseDuplicateTrain
     const std::string& newTrainNumber,
     bool mirrorClearedSchedule = true);
 
-}  // namespace railweave::app
+}  // namespace topodia::app

@@ -20,7 +20,7 @@
 
 #include <algorithm>
 
-namespace railweave::gui {
+namespace topodia::gui {
 namespace {
 
 using Mode = import::CustomStationTagMatchMode;
@@ -291,4 +291,4 @@ CustomTagMappingDialog::CustomTagMappingDialog(
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

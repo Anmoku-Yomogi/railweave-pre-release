@@ -12,7 +12,7 @@
 #include <map>
 #include <vector>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -299,4 +299,4 @@ void populateTrainFilterMenu(QMenu* menu,
     });
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

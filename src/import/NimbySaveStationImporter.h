@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace railweave::import {
+namespace topodia::import {
 
 /// NIMBY Rails 全局标签定义（支持父子层级）。
 struct NimbyRawTag {
@@ -392,4 +392,4 @@ public:
         const NimbyStationImportOptions& options = {});
 };
 
-}  // namespace railweave::import
+}  // namespace topodia::import

@@ -12,10 +12,10 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::import {
+namespace topodia::import {
 namespace {
 
-using namespace railweave::core;
+using namespace topodia::core;
 using binary::kTypeStation;
 using binary::kTypeTrack;
 using binary::readF32LE;
@@ -936,4 +936,4 @@ OperationResult<NimbySaveParseResult> NimbySaveRawParser::parseSaveFile(
     return parseSaveBytes(bytes.data(), bytes.size(), extraLibHint);
 }
 
-}  // namespace railweave::import
+}  // namespace topodia::import

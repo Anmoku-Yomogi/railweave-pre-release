@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace railweave::app {
+namespace topodia::app {
 
 enum class AlignMode {
     Left,
@@ -98,4 +98,4 @@ public:
         const std::unordered_map<core::StationID, std::pair<double, double>>& exactLabelSizes = {});
 };
 
-}  // namespace railweave::app
+}  // namespace topodia::app

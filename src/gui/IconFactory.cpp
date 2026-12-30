@@ -17,7 +17,7 @@
 #include <cmath>
 #include <vector>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -714,4 +714,4 @@ bool IconFactory::writeAppIcoFile(const QString& filePath) {
     return f.flush();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

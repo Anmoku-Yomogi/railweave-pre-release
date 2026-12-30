@@ -20,7 +20,7 @@ class QTableWidget;
 class QTimer;
 class QTreeWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class NetworkScene;
 class NetworkView;
@@ -178,4 +178,4 @@ private:
     StationTimetablePage* stationTimetablePage_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

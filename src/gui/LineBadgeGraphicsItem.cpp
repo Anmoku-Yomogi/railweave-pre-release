@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 // ============================================================================
 // LineBadgeGraphicsItem
@@ -190,4 +190,4 @@ void LineBadgeGraphicsItem::paint(QPainter* painter,
     painter->restore();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

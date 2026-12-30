@@ -4,7 +4,7 @@ namespace {
 
 struct SupportExtensionAutoRegistrar {
     SupportExtensionAutoRegistrar() {
-        railweave::gui::registerSupportExtension(&railweave::gui::supportExtensionSingleton());
+        topodia::gui::registerSupportExtension(&topodia::gui::supportExtensionSingleton());
     }
 };
 

@@ -20,7 +20,7 @@
 #include <algorithm>
 #include <unordered_map>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 QString NimbySaveImportDialog::formatClockSeconds(int64_t seconds) {
     return QStringLiteral("%1:%2:%3")
@@ -752,4 +752,4 @@ void NimbySaveImportDialog::refreshResultPage() {
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

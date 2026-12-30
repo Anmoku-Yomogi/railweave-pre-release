@@ -21,7 +21,7 @@
 #include <algorithm>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -455,4 +455,4 @@ void RunTimeCalibrationDialog::onApplyClicked() {
 }
 
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

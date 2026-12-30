@@ -23,7 +23,7 @@
 #include <dlfcn.h>
 #endif
 
-namespace railweave::import {
+namespace topodia::import {
 
 namespace {
 
@@ -472,4 +472,4 @@ bool computeSaveFileFingerprint(const std::string& utf8Path,
     return true;
 }
 
-}  // namespace railweave::import
+}  // namespace topodia::import

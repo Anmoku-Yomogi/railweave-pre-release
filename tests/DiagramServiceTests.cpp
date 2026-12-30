@@ -7,8 +7,8 @@
 #include <cassert>
 #include <iostream>
 
-using namespace railweave::core;
-using namespace railweave::logic;
+using namespace topodia::core;
+using namespace topodia::logic;
 
 namespace {
 

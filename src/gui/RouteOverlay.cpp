@@ -20,7 +20,7 @@
 #include <cmath>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -507,4 +507,4 @@ void RouteOverlay::setRoute(const core::ProjectDocument& doc,
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

@@ -16,7 +16,7 @@ class QMouseEvent;
 class QPaintEvent;
 class QPainter;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 /// TM:PE 路口画线风格交互画布：用于信号场/站内进路联锁编辑。
 class SignalBoxCanvasWidget : public QWidget {
@@ -76,4 +76,4 @@ private:
     QPointF dragCursorPos_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

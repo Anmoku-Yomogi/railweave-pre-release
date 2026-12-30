@@ -6,12 +6,12 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::app {
+namespace topodia::app {
 
 namespace {
 
-using namespace railweave::core;
-using namespace railweave::logic;
+using namespace topodia::core;
+using namespace topodia::logic;
 
 OperationResult<void> validateTrainTypeCandidate(const ProjectDocument& doc,
                                                  const TrainType& tt) {
@@ -1956,4 +1956,4 @@ OperationResult<std::unique_ptr<EditorCommand>> buildReverseDuplicateTrainComman
     return OperationResult<std::unique_ptr<EditorCommand>>::ok(std::move(cmd));
 }
 
-}  // namespace railweave::app
+}  // namespace topodia::app

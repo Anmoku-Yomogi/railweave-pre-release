@@ -7,11 +7,11 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 namespace {
 
-using namespace railweave::core;
+using namespace topodia::core;
 
 std::string trainLabel(const ProjectDocument& doc, const TrainID& tid) {
     auto it = doc.trains.find(tid);
@@ -429,4 +429,4 @@ std::vector<MeetingAnalysisRow> MeetingAnalyzer::analyzeCorridor(
     return rows;
 }
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

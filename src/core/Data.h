@@ -8,7 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace railweave::core {
+namespace topodia::core {
 
 // ============================================================================
 // 二、通用基础约定：ID、时间类型与统一返回结果
@@ -831,4 +831,4 @@ struct ValidationResult {
     std::vector<std::string> relatedEntityIds;
 };
 
-}  // namespace railweave::core
+}  // namespace topodia::core

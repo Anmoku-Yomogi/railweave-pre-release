@@ -16,7 +16,7 @@
 #include <cstdint>
 #include <unordered_map>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -953,4 +953,4 @@ void NetworkScene::drawBackground(QPainter* painter, const QRectF& rect) {
     painter->restore();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

@@ -19,7 +19,7 @@
 class QKeySequence;
 class QTimer;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class CrossingOverpassOverlayItem;
 
@@ -264,7 +264,7 @@ public:
 
 public slots:
     void rebuildFromActiveLayout();
-    void applyEvents(const std::vector<railweave::core::DataChangedEvent>& events);
+    void applyEvents(const std::vector<topodia::core::DataChangedEvent>& events);
     void onSceneSelectionChanged();
 
 signals:
@@ -463,4 +463,4 @@ private:
     std::unordered_set<core::StationID> lastSelectedStationIds_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

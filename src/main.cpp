@@ -9,14 +9,14 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("TopoDia"));
     app.setOrganizationName(QStringLiteral("TopoDia"));
-    app.setWindowIcon(railweave::gui::IconFactory::makeAppIcon());
+    app.setWindowIcon(topodia::gui::IconFactory::makeAppIcon());
     app.setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
 
     QFont font = app.font();
     font.setPointSize(9);
     app.setFont(font);
 
-    railweave::gui::MainWindow window;
+    topodia::gui::MainWindow window;
     window.show();
 
     if (argc > 1) {

@@ -13,7 +13,7 @@ class QPushButton;
 class QSpinBox;
 class QTableWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 
@@ -40,7 +40,7 @@ private slots:
     void onCellDoubleClicked(int row, int col);
     void onSelectionChanged();
     void onAssistFixClicked();
-    void onDataChanged(const std::vector<railweave::core::DataChangedEvent>& events);
+    void onDataChanged(const std::vector<topodia::core::DataChangedEvent>& events);
     void onDocumentReset();
 
 private:
@@ -62,4 +62,4 @@ private:
     QPushButton* assistFixBtn_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

@@ -42,7 +42,7 @@
 #include <QVBoxLayout>
 #include <algorithm>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -1444,4 +1444,4 @@ void MainWindow::openSignalBoxEditor(const core::StationID& stationId) {
         StationTrackEditorDialog(bridge_, stationId, this).exec();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

@@ -8,7 +8,7 @@
 #include <cmath>
 #include <limits>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 void NetworkScene::onWaypointPreviewMoved(const core::SectionID& sectionId,
                                           std::size_t wpIndex,
@@ -274,4 +274,4 @@ void NetworkScene::resetSectionCurve(const core::SectionID& sectionId) {
     if (cmd) bridge_->execute(std::move(cmd), false);
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

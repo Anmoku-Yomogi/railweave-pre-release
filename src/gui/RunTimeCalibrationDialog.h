@@ -15,7 +15,7 @@ class QRadioButton;
 class QTableWidget;
 class QTableWidgetItem;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 
@@ -65,4 +65,4 @@ private:
     QPushButton* applyBtn_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

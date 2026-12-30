@@ -5,7 +5,7 @@
 #include <QPalette>
 #include <algorithm>
 #include <unordered_set>
-namespace railweave::gui {
+namespace topodia::gui {
 using P = LinePreferences;
 static QString q(const std::string& s) { return QString::fromStdString(s); }
 static QString timeText(const std::optional<core::ServiceTime>& t) {
@@ -469,4 +469,4 @@ QString LineTimetableModel::tsv(const QModelIndexList& list) const {
     }
     return lines.join('\n');
 }
-} // namespace railweave::gui
+} // namespace topodia::gui

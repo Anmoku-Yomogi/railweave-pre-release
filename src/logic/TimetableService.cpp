@@ -7,7 +7,7 @@
 #include <sstream>
 #include <unordered_map>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 namespace {
 
@@ -1466,4 +1466,4 @@ std::vector<StationTimetableEntry> StationTimetableService::queryStation(
     return entries;
 }
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

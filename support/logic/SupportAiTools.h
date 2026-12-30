@@ -2,7 +2,7 @@
 
 #include "app/AiBridgeService.h"
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 struct SupportAiToolDeps {
     std::function<std::vector<StationYardTemplate>()> extraYardTemplates;
@@ -11,4 +11,4 @@ struct SupportAiToolDeps {
 
 app::AiExternalToolProvider createSupportAiToolProvider(SupportAiToolDeps deps = {});
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

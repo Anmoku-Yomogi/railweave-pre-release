@@ -16,13 +16,13 @@
 #include <unordered_set>
 #include <utility>
 
-namespace railweave::import {
+namespace topodia::import {
 
 namespace {
 
-using namespace railweave::core;
-using namespace railweave::app;
-using namespace railweave::logic;
+using namespace topodia::core;
+using namespace topodia::app;
+using namespace topodia::logic;
 
 std::pair<StationID, StationID> makeUndirectedPair(const StationID& a, const StationID& b) {
     return (a < b) ? std::make_pair(a, b) : std::make_pair(b, a);
@@ -1707,4 +1707,4 @@ std::unique_ptr<MacroCommand> NimbySaveSyncDiff::buildIncrementalSyncCommand(
     return macro;
 }
 
-}  // namespace railweave::import
+}  // namespace topodia::import

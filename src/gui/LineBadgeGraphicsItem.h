@@ -9,7 +9,7 @@
 #include <QRectF>
 #include <QString>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 /// 现代铁路图风格线路名称路旁标志牌（白底圆角方框 + 边缘线路标志色）。
 class LineBadgeGraphicsItem : public QGraphicsItem {
@@ -59,4 +59,4 @@ private:
     QRectF badgeRect_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

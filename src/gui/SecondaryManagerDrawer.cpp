@@ -39,7 +39,7 @@
 #include <functional>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -1206,4 +1206,4 @@ void SecondaryManagerDrawer::refreshHistory() {
 }
 
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

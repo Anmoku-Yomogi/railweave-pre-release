@@ -32,7 +32,7 @@
 #include <map>
 #include <set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -977,4 +977,4 @@ void StationTimetablePage::onEntryDoubleClicked(const QString& trainId, const QS
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

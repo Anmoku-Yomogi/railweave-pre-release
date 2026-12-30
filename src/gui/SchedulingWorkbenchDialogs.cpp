@@ -34,7 +34,7 @@
 #include <memory>
 #include <vector>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -1107,4 +1107,4 @@ void SchedulingWorkbench::openCustomStationPicker(QComboBox* targetCombo, const 
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

@@ -15,10 +15,10 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::import {
+namespace topodia::import {
 namespace {
 
-using namespace railweave::core;
+using namespace topodia::core;
 using binary::toHexId;
 
 constexpr double kPi = 3.14159265358979323846;
@@ -3565,4 +3565,4 @@ void NimbyTrackVoronoiBuilder::rebuildPlannedSections(
         timetables, plan);
 }
 
-}  // namespace railweave::import
+}  // namespace topodia::import

@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 /// 辅助排图建议中的单列车时刻调整增量。
 struct ScheduleEditDelta {
@@ -57,4 +57,4 @@ public:
         const ConflictCheckOptions& opts = {});
 };
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

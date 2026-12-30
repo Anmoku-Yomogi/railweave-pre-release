@@ -10,11 +10,11 @@
 #include <unordered_map>
 #include <utility>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 namespace {
 
-using namespace railweave::core;
+using namespace topodia::core;
 
 std::string conflictTypeTag(GlobalConflictType t) {
     switch (t) {
@@ -627,4 +627,4 @@ ScheduleConflictDiff ConflictChecker::compareSchedulePreview(
     return diff;
 }
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

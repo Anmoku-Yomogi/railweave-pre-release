@@ -49,7 +49,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -2404,4 +2404,4 @@ void SchedulingWorkbench::populateAxisTimetableTable() {
                         !showSignalBoxesCheck_ || showSignalBoxesCheck_->isChecked(), showDepotsAction_->isChecked());
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

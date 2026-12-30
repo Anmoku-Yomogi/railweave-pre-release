@@ -48,7 +48,7 @@
 #include <utility>
 #include <vector>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -1298,4 +1298,4 @@ void MainWindow::rebuildLineFilterMenu() {
     connect(actHideAll, &QAction::triggered, this, [setAllVisible]() { setAllVisible(false); });
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

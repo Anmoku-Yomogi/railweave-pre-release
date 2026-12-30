@@ -2,7 +2,7 @@
 #include "core/Data.h"
 #include <utility>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 struct TrackOccupancySnapshot {
     core::TrainID trainId;
@@ -41,4 +41,4 @@ public:
         bool includeCapabilityIncompatible = false);
     static std::string resolveTrackDisplayLabel(const core::Station*, const core::ScheduleRecord&);
 };
-}  // namespace railweave::logic
+}  // namespace topodia::logic

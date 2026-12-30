@@ -13,7 +13,7 @@ class QKeyEvent;
 class QMouseEvent;
 class QTableWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 /// RAII 布尔防重入守卫（离开作用域自动恢复原值）。
 class ScopedBoolGuard {
@@ -86,4 +86,4 @@ QColor deterministicNetColor(const std::string& netId);
 /// 为常用只读行选表格应用统一基础配置（禁编辑、整行单选、斑马纹、隐藏行号头）。
 void configureStandardTable(QTableWidget* table);
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

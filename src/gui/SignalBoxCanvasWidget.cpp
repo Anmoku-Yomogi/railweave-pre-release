@@ -11,7 +11,7 @@
 #include <cmath>
 #include <map>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 SignalBoxCanvasWidget::SignalBoxCanvasWidget(SignalBoxEditorDialog* owner, QWidget* parent)
     : QWidget(parent), owner_(owner) {
@@ -492,4 +492,4 @@ QString SignalBoxCanvasWidget::portShortText(const core::SectionID& secId) const
     return QtSessionBridge::toQString(secId);
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

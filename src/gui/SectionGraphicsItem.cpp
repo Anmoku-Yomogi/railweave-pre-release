@@ -16,7 +16,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 // ============================================================================
 // SectionGraphicsItem
@@ -649,4 +649,4 @@ void ControlPointHandleItem::contextMenuEvent(QGraphicsSceneContextMenuEvent* ev
     event->accept();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

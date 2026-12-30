@@ -70,10 +70,10 @@
 #include <memory>
 #include <queue>
 
-using namespace railweave::app;
-using namespace railweave::core;
-using namespace railweave::gui;
-using namespace railweave::logic;
+using namespace topodia::app;
+using namespace topodia::core;
+using namespace topodia::gui;
+using namespace topodia::logic;
 
 using LM = LineTimetableModel;
 using LP = LinePreferences;
@@ -351,7 +351,7 @@ static void testStage44DenseLabels() {
 }
 
 static void testStage44Kyushu() {
-    using namespace railweave::import;
+    using namespace topodia::import;
     const QDir folder(QFileInfo(QString::fromUtf8(__FILE__)).absoluteDir().absoluteFilePath(
         QStringLiteral("../src/import/nimbySavesParser")));
     const QString path = folder.filePath(QStringLiteral("testSave/九州聯合客運鉄道.nimbyrails5"));
@@ -3991,7 +3991,7 @@ int main(int argc, char* argv[]) {
         DiagramAxis axis;
         axis.sectionIds = mainLine.sectionIds;
         LM sample;
-        railweave::gui::LineLayout layout;
+        topodia::gui::LineLayout layout;
         layout.prefs = prefs.linePreferences();
         sample.setSource(doc, axis, wb->diagramCanvas()->displayData(), layout);
         const int stBRow = lineRow(&sample, LM::Arrival, "st_B");
@@ -4592,7 +4592,7 @@ int main(int argc, char* argv[]) {
                                   std::max(1, botAnchor.y() - topAnchor.y() - 40));
             const ContinuityStats midStats = checkGroup(withLbl, noLbl, midRegion, midRegion, midAnchor);
 
-            const QString previewDir = qEnvironmentVariable("RAILWEAVE_LEADER_PREVIEW");
+            const QString previewDir = qEnvironmentVariable("TOPODIA_LEADER_PREVIEW");
             if (!previewDir.isEmpty() && QDir(previewDir).exists()) {
                 withLbl.save(QDir(previewDir).filePath(
                     QStringLiteral("dense_leaders_%1rows.png").arg(rows)));
@@ -5604,7 +5604,7 @@ int main(int argc, char* argv[]) {
 
             ProjectDocument emptyDoc;
             DiagramAxis emptyAxis;
-            railweave::gui::LineLayout detourLayout;
+            topodia::gui::LineLayout detourLayout;
             detourLayout.prefs.japanese = true;
             detourLayout.prefs.mode = LinePreferences::ArrivalOnly;
             detourLayout.expanded = false;

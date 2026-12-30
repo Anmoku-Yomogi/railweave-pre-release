@@ -20,7 +20,7 @@
 
 #include <algorithm>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 // ============================================================================
 // MeetingTableDialog
@@ -408,4 +408,4 @@ void MeetingTableDialog::onDocumentReset() {
     refresh();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

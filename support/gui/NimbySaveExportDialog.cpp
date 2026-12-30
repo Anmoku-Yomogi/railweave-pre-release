@@ -26,7 +26,7 @@
 #include <QVBoxLayout>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -561,4 +561,4 @@ void NimbySaveExportDialog::onExportClicked() {
     executeExportNow();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

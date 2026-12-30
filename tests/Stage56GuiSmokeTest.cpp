@@ -46,13 +46,13 @@
 #include <iostream>
 #include <memory>
 
-using namespace railweave::app;
-using namespace railweave::core;
-using namespace railweave::gui;
-using namespace railweave::logic;
+using namespace topodia::app;
+using namespace topodia::core;
+using namespace topodia::gui;
+using namespace topodia::logic;
 
 static void testPlatformAppearanceEditor() {
-    using namespace railweave::persistence;
+    using namespace topodia::persistence;
     QtSessionBridge bridge;
     Station station{"H", "枢纽", "", 3, ""};
     station.yard.layers = {{"G", "地面", 0, ""}, {"U", "高架", 1, ""}};
@@ -245,7 +245,7 @@ static void testSupportAiHttp() {
            tools.contains("propose_create_station") && tools.contains("propose_conflict_assist_fix"));
     for (auto name : {"list_template_trains","get_template_train_detail","propose_update_template_train",
                       "propose_manage_train_template_link"}) assert(tools.contains(name));
-    auto snapshot = [&] { return railweave::persistence::ProjectWriter::serializeToString(bridge->document(),0).value; };
+    auto snapshot = [&] { return topodia::persistence::ProjectWriter::serializeToString(bridge->document(),0).value; };
     const auto before = snapshot();
     const QByteArray params = R"("method":"tools/call","params":{"name":"propose_create_station","arguments":{"name":"AI-Hub","templateId":"support_double_6_hub"}}})";
     assert(post("{\"jsonrpc\":\"2.0\"," + params).startsWith("HTTP/1.1 202 Accepted"));
@@ -269,7 +269,7 @@ static void testSupportAiHttp() {
     for (const auto& [id,s] : bridge->document().railwayNetwork.stations())
         if (s.name == "AI-Hub" && s.yard.tracks.size() == 6) found = true;
     assert(found && bridge->undo().success && snapshot() == before);
-    using namespace railweave::json;
+    using namespace topodia::json;
     auto call = [&](const std::string& name, JsonObject args, bool expectError = false) {
         JsonValue request = JsonObject{{"jsonrpc","2.0"},{"id",3},{"method","tools/call"},
             {"params",JsonObject{{"name",name},{"arguments",args}}}};

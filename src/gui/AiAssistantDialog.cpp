@@ -21,7 +21,7 @@
 #include <QTableWidget>
 #include <QVBoxLayout>
 
-namespace railweave::gui {
+namespace topodia::gui {
 AiAssistantDialog::AiAssistantDialog(AiMcpServer* server, QWidget* parent) : QDialog(parent) {
     setObjectName("dlgAiAssistant");
     setWindowTitle(tr("AI 服务设置与连接指南"));
@@ -204,4 +204,4 @@ AiAssistantDialog::AiAssistantDialog(AiMcpServer* server, QWidget* parent) : QDi
     showLogs();
     update();
 }
-}  // namespace railweave::gui
+}  // namespace topodia::gui

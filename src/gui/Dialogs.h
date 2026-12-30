@@ -12,7 +12,7 @@ class QComboBox;
 class QLineEdit;
 class QRadioButton;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 /// 车站 0–10 级规模名称配置对话框。
 class StationLevelConfigDialog : public QDialog {
@@ -89,4 +89,4 @@ private:
     QCheckBox* deleteLinesCheck_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

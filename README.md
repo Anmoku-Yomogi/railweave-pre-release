@@ -43,11 +43,11 @@ TopoDia 是一款基于 **C++17 + Qt6 Widgets** 开发的桌面端铁路网络�
 
 项目遵循严格的分层隔离原则（核心与业务逻辑层零 Qt 依赖）：
 
-- `src/core/` (`railweave_core`)：核心数据模型、四级工程校验、纯 C++17 JSON 解析与原子持久化。
-- `src/logic/` (`railweave_logic`)：BFS/Yen 寻路、径路服务、时间工具、时刻表与可达股道占用查询、运行图计算、独立股道冲突扫描。
-- `src/app/` (`railweave_app`)：撤销/重做命令栈（`EditorCommand` / `MacroCommand` / 股道改派与区间拆分迁移）、`ProjectSession` 会话管理与排版格式化。
-- `src/import/` (`railweave_import`)：`.nimbyrails5` 存档车站、标签、轨道拓扑、真实站内股道、内置 `topodia` 标签规则与时刻表直读导入及首次导入分号规划。
-- `src/gui/` (`railweave_gui` & `TopoDiaFree`)：Qt6 Widgets 图形视图、信号场编辑器、多层次站内股道工程平面图编辑器、股道选择器、纯彩色线缩略图、双悬浮抽屉/属性卡片、无底栏排图工作台、四步单向导入向导、「帮助 → 关于 TopoDia…」弹窗与 Free/Support 公共扩展插槽（`SupportExtension`）。
+- `src/core/` (`topodia_core`)：核心数据模型、四级工程校验、纯 C++17 JSON 解析与原子持久化。
+- `src/logic/` (`topodia_logic`)：BFS/Yen 寻路、径路服务、时间工具、时刻表与可达股道占用查询、运行图计算、独立股道冲突扫描。
+- `src/app/` (`topodia_app`)：撤销/重做命令栈（`EditorCommand` / `MacroCommand` / 股道改派与区间拆分迁移）、`ProjectSession` 会话管理与排版格式化。
+- `src/import/` (`topodia_import`)：`.nimbyrails5` 存档车站、标签、轨道拓扑、真实站内股道、内置 `topodia` 标签规则与时刻表直读导入及首次导入分号规划。
+- `src/gui/` (`topodia_gui` & `TopoDiaFree`)：Qt6 Widgets 图形视图、信号场编辑器、多层次站内股道工程平面图编辑器、股道选择器、纯彩色线缩略图、双悬浮抽屉/属性卡片、无底栏排图工作台、四步单向导入向导、「帮助 → 关于 TopoDia…」弹窗与 Free/Support 公共扩展插槽（`SupportExtension`）。
 - `support/` (`topodia_support_logic` / `topodia_support_import` / `topodia_support_gui` & `TopoDia`)：Support 扩展版模块，包含站台外观设定、单线交会与冲突智能消解引擎、NIMBY 实时监听与保号差异同步、受限安全写回副本、旧工程批量重新分配号段及对应界面；通过 `-DTOPODIA_ENABLE_SUPPORT=ON/OFF` 控制双目标构建。
 - `version/`：版本发布与变更记录（[version/version.md](version/version.md)）。
 - `tests/`：覆盖全部 13 个 CTest 自动化测试套件。

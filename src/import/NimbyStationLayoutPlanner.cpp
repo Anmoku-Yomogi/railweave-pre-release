@@ -11,10 +11,10 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::import {
+namespace topodia::import {
 namespace {
 
-using namespace railweave::core;
+using namespace topodia::core;
 
 constexpr double kPi = 3.14159265358979323846;
 
@@ -600,4 +600,4 @@ NimbyImportPlan NimbyStationLayoutPlanner::buildStationImportPlan(
     return plan;
 }
 
-}  // namespace railweave::import
+}  // namespace topodia::import

@@ -17,7 +17,7 @@ class QPushButton;
 class QStackedWidget;
 class QTextEdit;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class NetworkScene;
 class QtSessionBridge;
@@ -146,4 +146,4 @@ private:
     QLabel* netCountLabel_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

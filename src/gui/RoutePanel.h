@@ -21,7 +21,7 @@ class QTableWidget;
 class QTimer;
 class QToolButton;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class NetworkScene;
 class QtSessionBridge;
@@ -52,7 +52,7 @@ public slots:
 signals:
     void pickRouteModeToggled(bool enabled);
     void pickAnchorStationChanged(const QString& stationId);
-    void previewRouteChanged(const railweave::core::TrainRoute& route,
+    void previewRouteChanged(const topodia::core::TrainRoute& route,
                              const QColor& color,
                              const std::vector<bool>& autoFilled,
                              const std::vector<std::size_t>& turnbacks);
@@ -178,4 +178,4 @@ private:
     QPushButton* clearDraftBtn_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

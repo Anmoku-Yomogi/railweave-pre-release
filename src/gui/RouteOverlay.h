@@ -17,7 +17,7 @@
 class QGraphicsObject;
 class QGraphicsScene;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 /// 纯视觉路径叠加层：在 QGraphicsScene 上沿真实轨道绘制列车运行路径与精简端点徽标，不修改任何模型或布局数据。
 class RouteOverlay {
@@ -73,4 +73,4 @@ private:
     QRectF bounds_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

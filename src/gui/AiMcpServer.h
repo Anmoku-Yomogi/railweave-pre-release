@@ -8,7 +8,7 @@
 class QTcpServer;
 class QTcpSocket;
 
-namespace railweave::gui {
+namespace topodia::gui {
 class QtSessionBridge;
 
 struct AiServerConfig {
@@ -64,4 +64,4 @@ private:
     QList<AiCallLog> logs_;
     uint64_t revision_ = 0;
 };
-}  // namespace railweave::gui
+}  // namespace topodia::gui

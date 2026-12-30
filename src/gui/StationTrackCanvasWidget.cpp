@@ -19,7 +19,7 @@
 #include <tuple>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 using namespace core;
 using Side = StationThroatSide;
 
@@ -974,4 +974,4 @@ void StationTrackCanvasWidget::paintEvent(QPaintEvent*) {
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

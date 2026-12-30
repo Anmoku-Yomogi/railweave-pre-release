@@ -20,7 +20,7 @@
 #include <cmath>
 #include <map>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -742,4 +742,4 @@ void SignalBoxEditorDialog::refreshUiState() {
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

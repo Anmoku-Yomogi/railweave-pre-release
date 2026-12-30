@@ -10,7 +10,7 @@
 
 class QMenu;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 /// 列车筛选条件（供车次选择器与列车总览列表共用）。
 struct TrainFilterCriteria {
@@ -61,4 +61,4 @@ void populateTrainFilterMenu(QMenu* menu,
                              const TrainFilterCriteria& current,
                              const std::function<void(TrainFilterCriteria)>& onChanged);
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

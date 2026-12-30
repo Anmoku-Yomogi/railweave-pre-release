@@ -4,10 +4,10 @@
 
 #include <algorithm>
 
-namespace railweave::app {
+namespace topodia::app {
 
-using namespace railweave::core;
-using namespace railweave::persistence;
+using namespace topodia::core;
+using namespace topodia::persistence;
 
 ProjectSession::ProjectSession() {
     newProject();
@@ -343,4 +343,4 @@ void ProjectSession::notifyStateChanged() {
     }
 }
 
-}  // namespace railweave::app
+}  // namespace topodia::app

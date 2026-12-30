@@ -8,11 +8,11 @@
 #include <QMetaObject>
 #include <algorithm>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 NimbySaveWatcher::NimbySaveWatcher(QObject* parent) : QObject(parent) {
-    qRegisterMetaType<std::shared_ptr<railweave::import::NimbySaveParseResult>>(
-        "std::shared_ptr<railweave::import::NimbySaveParseResult>");
+    qRegisterMetaType<std::shared_ptr<topodia::import::NimbySaveParseResult>>(
+        "std::shared_ptr<topodia::import::NimbySaveParseResult>");
 
     debounceTimer_.setSingleShot(true);
     connect(&fsWatcher_, &QFileSystemWatcher::directoryChanged, this,
@@ -223,4 +223,4 @@ void NimbySaveWatcher::startBackgroundParse(const QString& resolvedPath,
     });
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

@@ -11,7 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 enum class TrainRelationKind { Conflict, NormalMeeting, Overtake };
 
@@ -280,4 +280,4 @@ public:
         const TrainSchedulePlan& plan);
 };
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

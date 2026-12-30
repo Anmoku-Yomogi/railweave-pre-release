@@ -11,7 +11,7 @@
 #include <QString>
 #include <optional>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class NetworkScene;
 class StationGraphicsItem;
@@ -182,4 +182,4 @@ private:
     QPointF dragStartPos_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

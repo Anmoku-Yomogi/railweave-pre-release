@@ -3,7 +3,7 @@
 #include <QTableView>
 class QComboBox;
 class QCheckBox;
-namespace railweave::gui {
+namespace topodia::gui {
 class DiagramCanvasWidget;
 class LineTimetableWidget final : public QWidget {
     Q_OBJECT
@@ -44,14 +44,14 @@ public:
 signals:
     void addEmptyTrainRequested(bool oppositeDirection);
     void stationAlignToggled(bool enabled);
-    void cellLocationSelected(const railweave::core::TrainID&, const railweave::core::OccurrenceID&,
-                              const railweave::core::StationID&, int preferredField);
+    void cellLocationSelected(const topodia::core::TrainID&, const topodia::core::OccurrenceID&,
+                              const topodia::core::StationID&, int preferredField);
     void syncWithDiagramToggled(bool enabled);
     void clearPinnedRequested();
-    void trainSelectedInTable(const railweave::core::TrainID& trainId);
-    void copyTrainRequested(const railweave::core::TrainID& trainId);
+    void trainSelectedInTable(const topodia::core::TrainID& trainId);
+    void copyTrainRequested(const topodia::core::TrainID& trainId);
     void pasteTrainRequested();
-    void trainHeaderMenuRequested(const railweave::core::TrainID& trainId, const QPoint& globalPos);
+    void trainHeaderMenuRequested(const topodia::core::TrainID& trainId, const QPoint& globalPos);
     void hint(const QString&, bool);
     void editRequested(int, int, bool);
 
@@ -89,4 +89,4 @@ private:
     void capture();
     void restore();
 };
-} // namespace railweave::gui
+} // namespace topodia::gui

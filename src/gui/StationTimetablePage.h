@@ -24,7 +24,7 @@ class QPushButton;
 class QScrollArea;
 class QToolButton;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 
@@ -143,7 +143,7 @@ protected:
     void resizeEvent(QResizeEvent* event) override;
 
 private slots:
-    void onDataChanged(const std::vector<railweave::core::DataChangedEvent>& events);
+    void onDataChanged(const std::vector<topodia::core::DataChangedEvent>& events);
     void onFilterChanged();
     void onEntryDoubleClicked(const QString& trainId, const QString& occurrenceId);
 
@@ -182,4 +182,4 @@ private:
     JapaneseStationTimetableWidget* timetableWidget_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

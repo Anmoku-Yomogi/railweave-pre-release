@@ -15,7 +15,7 @@
 #include <map>
 #include <set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 namespace {
 const auto q = QtSessionBridge::toQString;
 const auto str = QtSessionBridge::fromQString;
@@ -203,4 +203,4 @@ void BatchRenumberTrainsDialog::submit() {
     accept();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

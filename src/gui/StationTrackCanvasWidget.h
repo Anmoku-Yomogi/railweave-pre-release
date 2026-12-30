@@ -8,7 +8,7 @@
 #include <map>
 #include <vector>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class StationTrackEditorDialog;
 
@@ -83,4 +83,4 @@ private:
     Hit hover_, selected_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

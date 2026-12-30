@@ -6,7 +6,7 @@ class QLineEdit;
 class QListWidget;
 class QTableWidgetItem;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class TrackPickerDialog : public QDialog {
 public:
@@ -31,4 +31,4 @@ private:
     QLineEdit* text_ = nullptr;
     std::vector<logic::ReachableTrackOption> options_;
 };
-}  // namespace railweave::gui
+}  // namespace topodia::gui

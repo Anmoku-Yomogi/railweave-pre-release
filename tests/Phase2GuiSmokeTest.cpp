@@ -91,9 +91,9 @@
 #include <iostream>
 
 namespace fs = std::filesystem;
-using namespace railweave::core;
-using namespace railweave::app;
-using namespace railweave::gui;
+using namespace topodia::core;
+using namespace topodia::app;
+using namespace topodia::gui;
 
 static void testAboutTopoDia(MainWindow& window) {
     auto* help = window.menuBar()->actions().last()->menu();
@@ -135,9 +135,9 @@ static void testAboutTopoDia(MainWindow& window) {
 }
 
 static void testNimbyImportWizardStage13(const fs::path& tempDir) {
-    using namespace railweave::core;
-    using namespace railweave::app;
-    using namespace railweave::import;
+    using namespace topodia::core;
+    using namespace topodia::app;
+    using namespace topodia::import;
 
 #ifdef TOPODIA_SUPPORT_ENABLED
     auto collectTreeText = [](QTreeWidget* tree) {
@@ -490,7 +490,7 @@ static void testNimbyImportWizardStage13(const fs::path& tempDir) {
     const QString kyushuSave = QStringLiteral(
         "src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5");
     if (QFileInfo::exists(kyushuSave)) {
-        railweave::import::setNimbyZstdSearchHint("src/import/nimbySavesParser/src/libzstd.dll");
+        topodia::import::setNimbyZstdSearchHint("src/import/nimbySavesParser/src/libzstd.dll");
         QtSessionBridge bridge;
         NimbySaveImportDialog dlg(&bridge, 2, QPointF(0, 0));
         dlg.show();
@@ -531,8 +531,8 @@ static void testNimbyImportWizardStage13(const fs::path& tempDir) {
     }
 }
 
-static std::shared_ptr<railweave::import::NimbySaveParseResult> makeNumberingSave(QtSessionBridge& bridge) {
-    using namespace railweave::import;
+static std::shared_ptr<topodia::import::NimbySaveParseResult> makeNumberingSave(QtSessionBridge& bridge) {
+    using namespace topodia::import;
     const auto layout = bridge.activeLayoutId();
     for (const auto& id : {"nimby_a", "nimby_b"}) {
         Station station;
@@ -570,7 +570,7 @@ static void testTimetableImportEdition() {
     class TestImportDialog : public NimbySaveImportDialog {
     public:
         using NimbySaveImportDialog::NimbySaveImportDialog;
-        void loadSample(const railweave::import::NimbySaveParseResult& save) {
+        void loadSample(const topodia::import::NimbySaveParseResult& save) {
             parseResult_ = save;
             hasLoadedSave_ = true;
             rebuildPlan();
@@ -585,7 +585,7 @@ static void testTimetableImportEdition() {
         assert(settings.customTagRulesSection() == nullptr);
         assert(wizard.customTagRulesButton() == nullptr);
 #else
-        using namespace railweave::import;
+        using namespace topodia::import;
         QSettings store(QSettings::defaultFormat(), QSettings::UserScope,
                         QStringLiteral("TopoDia"), QStringLiteral("TopoDia"));
         const auto key = QStringLiteral("support/nimbyCustomTagRulesJson");
@@ -655,7 +655,7 @@ static void testTimetableImportEdition() {
     {
         QtSessionBridge depotBridge;
         TestImportDialog wizard(&depotBridge, 2, QPointF());
-        railweave::import::NimbySaveParseResult save;
+        topodia::import::NimbySaveParseResult save;
         save.tags = {{1, 0, "topodia"}, {2, 1, "station"}, {3, 2, "depot"}};
         save.stations = {{"0x2000000010001", "东侧", "东侧", "", false, 0, 0, 0, 0, 2, 1, 0, {3}}};
         wizard.loadSample(save);
@@ -664,7 +664,7 @@ static void testTimetableImportEdition() {
         assert(wizard.previewTable()->item(0, 1)->text().contains(QStringLiteral("存车/折返")));
         assert(!wizard.diffConfirmTree()->findItems(QStringLiteral("[库] 东侧"),
                                                      Qt::MatchExactly | Qt::MatchRecursive).empty());
-        const auto id = railweave::import::NimbySaveStationImporter::makeStableStationId(
+        const auto id = topodia::import::NimbySaveStationImporter::makeStableStationId(
             save.stations.front().nimbyId);
         assert(wizard.acceptImportNow());
         const auto* depot = depotBridge.document().railwayNetwork.getStation(id);
@@ -707,7 +707,7 @@ static void testTimetableImportEdition() {
 
 #ifdef TOPODIA_SUPPORT_ENABLED
 static void testBatchAndSyncNumberingDialogs() {
-    using namespace railweave::import;
+    using namespace topodia::import;
     QtSessionBridge bridge;
     auto save = makeNumberingSave(bridge);
     NimbySaveSyncDialog initial(&bridge, 2, QPointF());
@@ -1823,7 +1823,7 @@ static void testDemoProjectGuide() {
         assert(train.route.sectionIds.size() == 3 && train.schedule.records.size() == 4);
         assert(train.schedule.records.front().departureTime && train.schedule.records.back().arrivalTime);
     }
-    using railweave::validation::ProjectValidator;
+    using topodia::validation::ProjectValidator;
     assert(!ProjectValidator::hasBlockingErrors(ProjectValidator::validateAll(doc)));
 }
 
@@ -2196,7 +2196,7 @@ static void testDefaultYardTemplates() {
         train.schedule = {"K1", {{"occ", "S", {}, {}, StopType::Stop, "旧文本", "old"}}};
         StationTrackEditorDialog editor(&bridge, "S");
         assert(!editor.findChild<QWidget*>("bannerDefaultYardTemplate"));
-        const auto* tpl = railweave::logic::findBuiltInFreeStationYardTemplate("free_single_2_passing");
+        const auto* tpl = topodia::logic::findBuiltInFreeStationYardTemplate("free_single_2_passing");
         assert(tpl && editor.applyTemplate(*tpl, true));
         const auto applied = editor.draftStation().yard;
         assert(applied.tracks.size() == 2 && !applied.findTrack("old"));
@@ -2384,11 +2384,11 @@ static void testAiAssistantWorkflow() {
     risk.highRiskReason = "测试高危原因";
     AiExternalToolProvider provider;
     provider.callExtraTool = [risk](const auto&,const auto&,const auto&,const auto&,const auto&,auto stage) {
-        return railweave::json::JsonValue(railweave::json::JsonObject{{"proposalId",stage(risk)}});
+        return topodia::json::JsonValue(topodia::json::JsonObject{{"proposalId",stage(risk)}});
     };
     server->service().setExternalToolProvider(std::move(provider));
     auto stageRisk = [&](bool allowed) {
-        using railweave::json::JsonObject;
+        using topodia::json::JsonObject;
         auto policy = server->policy();
         policy.allowDangerousOperations = allowed;
         auto response = server->service().handleJsonRpcRequest(JsonObject{{"jsonrpc","2.0"},{"id",11},
@@ -2569,7 +2569,7 @@ int main(int argc, char* argv[]) {
     assert(bridge->activeLayout()->stationLayouts.at("A").pos.y == yAfterAlign);
 
     // 6. 保存并在新 MainWindow 中重新打开，校验图元恢复一致
-    const fs::path tempDir = fs::temp_directory_path() / "railweave_phase2_gui_smoke";
+    const fs::path tempDir = fs::temp_directory_path() / "topodia_phase2_gui_smoke";
     testNimbyImportWizardStage13(tempDir);
 
     fs::remove_all(tempDir);
@@ -2590,7 +2590,7 @@ int main(int argc, char* argv[]) {
     // 7. 打开 174 站大型样例工程，验证动态画布活动范围、自适应缩放与超界移动扩展
     MainWindow winSample;
     winSample.show();
-    const QString kyushuPath = QString::fromUtf8(RAILWEAVE_KYUSHU_SAMPLE_PATH);
+    const QString kyushuPath = QString::fromUtf8(TOPODIA_KYUSHU_SAMPLE_PATH);
     assert(winSample.openProjectFile(kyushuPath));
     assert(winSample.scene()->findStationItem("st_150") != nullptr);
     assert(winSample.scene()->sceneRect().right() >= 15070.0);
@@ -2643,7 +2643,7 @@ int main(int argc, char* argv[]) {
         hkLay.sectionLayouts["sec_27"] = SectionLayout{"sec_27", {}, 0.0, "#000000", true};
         hkLay.sectionLayouts["sec_28"] = SectionLayout{"sec_28", {}, 0.0, "#000000", true};
         hkDoc.networkLayouts["lay_main"] = std::move(hkLay);
-        assert(railweave::persistence::ProjectWriter::saveToFile(
+        assert(topodia::persistence::ProjectWriter::saveToFile(
                    hkDoc, QtSessionBridge::fromQString(hkTestPath), false)
                    .success);
 
@@ -3224,7 +3224,7 @@ int main(int argc, char* argv[]) {
         assert(rules->editTriggers() == QAbstractItemView::NoEditTriggers);
         auto* root = rules->topLevelItem(0);
         assert(root->text(0) == "topodia" && root->isExpanded());
-        const auto& docs = railweave::import::builtInTopoDiaTagRuleDocs();
+        const auto& docs = topodia::import::builtInTopoDiaTagRuleDocs();
         assert(docs.size() >= 5);
         for (const auto& doc : docs) {
             auto* node = rules->invisibleRootItem();
@@ -5053,7 +5053,7 @@ int main(int argc, char* argv[]) {
         const QString sampleNimby = QStringLiteral(
             "src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5");
         if (QFileInfo::exists(sampleNimby)) {
-            railweave::import::setNimbyZstdSearchHint(
+            topodia::import::setNimbyZstdSearchHint(
                 "src/import/nimbySavesParser/src/libzstd.dll");
 
             ProjectDocument doc;

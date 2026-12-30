@@ -22,7 +22,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 QString formatStationSearchLabel(const core::Station& st,
                                  const core::StationLevelConfig* levelConfig) {
@@ -397,4 +397,4 @@ bool pickStationIntoCombo(const core::RailwayNetwork& net,
     return true;
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

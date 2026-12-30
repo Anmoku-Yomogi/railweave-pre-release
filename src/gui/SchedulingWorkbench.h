@@ -39,7 +39,7 @@ class QTableWidget;
 class QTableWidgetItem;
 class QToolButton;
 
-namespace railweave::gui {
+namespace topodia::gui {
 class BatchGeneratePanel;
 class LineTimetableWidget;
 
@@ -201,12 +201,12 @@ protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private slots:
-    void onDataChanged(const std::vector<railweave::core::DataChangedEvent>& events);
+    void onDataChanged(const std::vector<topodia::core::DataChangedEvent>& events);
     void onDocumentReset();
 
     void onAxisModeComboChanged(int index);
     void onLineComboChanged(int index);
-    void onAxisTrainChanged(const railweave::core::TrainID& trainId);
+    void onAxisTrainChanged(const topodia::core::TrainID& trainId);
     void onFindCustomAxis();
     void onCustomCandidateChanged(int index);
     void onOppositeTrackToggled(bool checked);
@@ -223,7 +223,7 @@ private slots:
     void onRenameDiagramConfig();
     void onDeleteDiagramConfig();
 
-    void onSchedTrainChanged(const railweave::core::TrainID& trainId);
+    void onSchedTrainChanged(const topodia::core::TrainID& trainId);
     void onQuickNewTrain();
     void onDuplicateCurrentTrain();
     void onTemplateOnlyToggled(bool checked);
@@ -540,4 +540,4 @@ private:
     void syncConflictAnalysis();
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

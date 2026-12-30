@@ -22,7 +22,7 @@
 #include <QSettings>
 #include <QStatusBar>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 bool MainWindow::confirmDiscardIfDirty() {
     if (!bridge_->session().isDirty()) return true;
@@ -265,4 +265,4 @@ void MainWindow::updateRecentFilesMenu() {
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

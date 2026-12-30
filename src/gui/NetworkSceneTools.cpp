@@ -27,7 +27,7 @@
 #include <limits>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -2214,4 +2214,4 @@ core::StationID NetworkScene::splitSectionsWithSignalBox(
     return sbId;
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

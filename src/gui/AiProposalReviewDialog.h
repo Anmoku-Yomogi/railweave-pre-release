@@ -9,7 +9,7 @@ class QComboBox;
 class QLabel;
 class QTextEdit;
 
-namespace railweave::gui {
+namespace topodia::gui {
 class QtSessionBridge;
 class AiMcpServer;
 class AiProposalReviewDialog : public QDialog {
@@ -36,4 +36,4 @@ private:
     bool publishingEdit_ = false;
     bool invalidTime_ = false;
 };
-}  // namespace railweave::gui
+}  // namespace topodia::gui

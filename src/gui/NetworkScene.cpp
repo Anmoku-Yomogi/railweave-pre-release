@@ -12,7 +12,7 @@
 #include <deque>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class CrossingOverpassOverlayItem final : public QGraphicsItem {
 public:
@@ -957,4 +957,4 @@ bool NetworkScene::hasInteractiveItemAt(const QPointF& pos) const {
     return false;
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

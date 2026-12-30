@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace railweave::import {
+namespace topodia::import {
 
 struct NimbyRawTag;
 
@@ -39,4 +39,4 @@ TopoDiaStationTagResult evaluateStationTopoDiaTags(
 TopoDiaTrainTagResult evaluateTrainTopoDiaTags(
     const std::vector<NimbyRawTag>& allTags, const std::vector<uint64_t>& tagIds);
 
-}  // namespace railweave::import
+}  // namespace topodia::import

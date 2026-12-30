@@ -25,7 +25,7 @@
 #include <QTextEdit>
 #include <QVBoxLayout>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 // ============================================================================
 // AssistFixDialog
@@ -496,4 +496,4 @@ void AssistFixDialog::onApplyClicked() {
 }
 
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

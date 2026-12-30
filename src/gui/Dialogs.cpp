@@ -16,7 +16,7 @@
 #include <QVBoxLayout>
 #include <algorithm>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 // ============================================================================
 // StationLevelConfigDialog
@@ -242,4 +242,4 @@ bool DeleteConfirmDialog::deleteAffectedLines() const {
     return deleteLinesCheck_ && deleteLinesCheck_->isChecked();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

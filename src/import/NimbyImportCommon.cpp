@@ -8,11 +8,11 @@
 #include <memory>
 #include <unordered_map>
 
-namespace railweave::import {
+namespace topodia::import {
 
-using namespace railweave::core;
-using namespace railweave::app;
-using namespace railweave::logic;
+using namespace topodia::core;
+using namespace topodia::app;
+using namespace topodia::logic;
 
 std::string trimAscii(const std::string& s) {
     std::size_t b = 0;
@@ -319,4 +319,4 @@ void appendPlannedLineTrainCommands(const NimbyPlannedTimetableLine& item,
     }
 }
 
-}  // namespace railweave::import
+}  // namespace topodia::import

@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 struct LineSpan {
     core::LineID lineId;
@@ -37,9 +37,9 @@ struct RouteDescription {
 /// 纯 C++17 路径构造、对齐、校验与线路辅助服务。
 class RouteService {
 public:
-    using LineSpan = railweave::logic::LineSpan;
-    using RouteDiff = railweave::logic::RouteDiff;
-    using RouteDescription = railweave::logic::RouteDescription;
+    using LineSpan = topodia::logic::LineSpan;
+    using RouteDiff = topodia::logic::RouteDiff;
+    using RouteDescription = topodia::logic::RouteDescription;
 
     /// 沿指定线路生成子段路径（支持逆向自动映射到对向可用区间，可选回退到 PathFinder）。
     static core::OperationResult<PathFinder::RouteCandidate> buildFromLineSpan(
@@ -113,4 +113,4 @@ public:
         const core::LineID& lineId);
 };
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

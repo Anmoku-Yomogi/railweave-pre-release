@@ -29,7 +29,7 @@
 #include <cmath>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -1553,4 +1553,4 @@ void FloatingPropertyDrawer::populateSectionNetPage(const core::SectionNetID& id
     openWithTitle(QStringLiteral("平行线网属性"), 4);
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

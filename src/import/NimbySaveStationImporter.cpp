@@ -15,10 +15,10 @@
 #include <tuple>
 #include <unordered_set>
 
-namespace railweave::import {
+namespace topodia::import {
 
-using namespace railweave::core;
-using namespace railweave::app;
+using namespace topodia::core;
+using namespace topodia::app;
 
 void NimbyTransitionIndex::record(const Section& sec) {
     const auto& net = sec.sectionNetId.empty() ? defaultNet_ : sec.sectionNetId;
@@ -278,7 +278,7 @@ bool NimbySaveStationImporter::isPlaceholderStationName(const std::string& name)
 }
 
 StationID NimbySaveStationImporter::makeStableStationId(const std::string& nimbyHexId) {
-    return railweave::import::makeStableStationId(nimbyHexId);
+    return topodia::import::makeStableStationId(nimbyHexId);
 }
 
 OperationResult<std::vector<uint8_t>> NimbySaveStationImporter::decompressZstdFrame(
@@ -290,7 +290,7 @@ OperationResult<std::vector<uint8_t>> NimbySaveStationImporter::decompressZstdFr
     }
     std::vector<uint8_t> out;
     std::string errMsg;
-    if (!railweave::import::decompressZstdFrame(data, size, out, errMsg)) {
+    if (!topodia::import::decompressZstdFrame(data, size, out, errMsg)) {
         return OperationResult<std::vector<uint8_t>>::fail("ZSTD_DECOMPRESS_FAILED", errMsg);
     }
     return OperationResult<std::vector<uint8_t>>::ok(std::move(out));
@@ -658,4 +658,4 @@ RailwayNetwork NimbySaveStationImporter::buildEffectiveNetworkPreview(
     return tmpDoc.railwayNetwork;
 }
 
-}  // namespace railweave::import
+}  // namespace topodia::import

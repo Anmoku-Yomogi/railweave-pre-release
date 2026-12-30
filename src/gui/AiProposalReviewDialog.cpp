@@ -18,7 +18,7 @@
 #include <QTextEdit>
 #include <QVBoxLayout>
 
-namespace railweave::gui {
+namespace topodia::gui {
 namespace {
 using core::StopType;
 QString q(const std::string& text) { return QString::fromStdString(text); }
@@ -340,4 +340,4 @@ void AiProposalReviewDialog::merge(bool all) {
     refreshList();
     QMessageBox::warning(this,tr("无法合并"),q(error));
 }
-}  // namespace railweave::gui
+}  // namespace topodia::gui

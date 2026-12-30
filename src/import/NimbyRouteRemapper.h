@@ -9,7 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace railweave::import {
+namespace topodia::import {
 
 struct NimbyTrackCorridorIndex;
 
@@ -55,4 +55,4 @@ public:
                                          const NimbyTrackCorridorIndex* corridorIndex = nullptr);
 };
 
-}  // namespace railweave::import
+}  // namespace topodia::import

@@ -14,7 +14,7 @@ class QListWidget;
 class QPushButton;
 class QToolButton;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 class SignalBoxCanvasWidget;
@@ -108,4 +108,4 @@ private:
     QListWidget* summaryList_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

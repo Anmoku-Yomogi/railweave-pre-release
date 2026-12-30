@@ -52,7 +52,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -2958,4 +2958,4 @@ QString SchedulingWorkbench::stationDisplayName(const core::StationID& id) const
     return formatStationLabel(bridge_->document().railwayNetwork, id, true);
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

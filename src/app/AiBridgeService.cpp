@@ -18,7 +18,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
-namespace railweave::app {
+namespace topodia::app {
 namespace {
 using namespace core;
 using namespace logic;
@@ -1227,4 +1227,4 @@ J AiBridgeService::handleJsonRpcRequest(const J& request, const Doc& doc, const 
     return response;
 }
 
-}  // namespace railweave::app
+}  // namespace topodia::app

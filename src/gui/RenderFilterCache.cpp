@@ -6,7 +6,7 @@
 #include <array>
 #include <cstring>
 
-namespace railweave::gui {
+namespace topodia::gui {
 namespace {
 // Stable byte passes keep large corridors linear even for many parallel tracks.
 // Short runs use bounded comparison sorting to avoid bucket setup.
@@ -690,4 +690,4 @@ RenderFilterCache buildRenderFilterCache(const core::ProjectDocument& doc,
     return cache;
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

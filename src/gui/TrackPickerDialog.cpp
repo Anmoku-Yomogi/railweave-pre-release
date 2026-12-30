@@ -8,7 +8,7 @@
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
 
-namespace railweave::gui {
+namespace topodia::gui {
 using Query = logic::StationTrackQuery;
 
 TrackPickerDialog::TrackPickerDialog(
@@ -143,4 +143,4 @@ void TrackPickerDialog::formatItem(QTableWidgetItem* item, const core::Station* 
         item->setToolTip(QStringLiteral("旧文本记录，可双击选择精确股道"));
     }
 }
-}  // namespace railweave::gui
+}  // namespace topodia::gui

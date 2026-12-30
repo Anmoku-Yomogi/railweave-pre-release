@@ -8,7 +8,7 @@
 
 class QTableWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 std::vector<import::CustomStationTagRule> loadSavedCustomTagRules();
 bool saveCustomTagRules(const std::vector<import::CustomStationTagRule>& rules);
@@ -39,4 +39,4 @@ public:
     CustomTagMappingDialog(QWidget* parent, const std::vector<import::NimbyRawTag>& availableTags);
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

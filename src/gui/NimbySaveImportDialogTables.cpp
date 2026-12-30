@@ -32,7 +32,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 bool NimbySaveImportDialog::isDepotLikeStationName(const QString& text) {
     static const QStringList kDepotKeywords = {
@@ -1043,4 +1043,4 @@ void NimbySaveImportDialog::updateSummaryLabels() {
     updateStepHeaderAndFooter();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

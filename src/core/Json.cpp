@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <sstream>
 
-namespace railweave::json {
+namespace topodia::json {
 
 namespace {
 
@@ -567,4 +567,4 @@ bool JsonValue::parse(const std::string& text, JsonValue& out, std::string& erro
     return parser.parseRoot(out, errorOut);
 }
 
-}  // namespace railweave::json
+}  // namespace topodia::json

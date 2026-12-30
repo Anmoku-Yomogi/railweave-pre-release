@@ -15,9 +15,9 @@
 #include <unordered_set>
 
 namespace fs = std::filesystem;
-using namespace railweave::core;
-using namespace railweave::app;
-using namespace railweave::validation;
+using namespace topodia::core;
+using namespace topodia::app;
+using namespace topodia::validation;
 
 namespace {
 
@@ -284,7 +284,7 @@ void testLargeScaleAndRoundTrip() {
                false)
                .success);
 
-    const fs::path tempDir = fs::temp_directory_path() / "railweave_phase2_app_test";
+    const fs::path tempDir = fs::temp_directory_path() / "topodia_phase2_app_test";
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
     const std::string projPath = (tempDir / "scale_test.tdproj").string();
@@ -383,7 +383,7 @@ void testUtf8FilePathPersistence() {
                false)
                .success);
 
-    const fs::path tempDir = fs::temp_directory_path() / "railweave_utf8_path_test";
+    const fs::path tempDir = fs::temp_directory_path() / "topodia_utf8_path_test";
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
 
@@ -410,12 +410,12 @@ void testUtf8FilePathPersistence() {
     assert(fs::exists(fs::u8path(utf8FilePath + ".bak")));
 
     // 恢复快照保存、检测与清理
-    assert(railweave::persistence::ProjectWriter::saveRecoverySnapshot(session.document(),
+    assert(topodia::persistence::ProjectWriter::saveRecoverySnapshot(session.document(),
                                                                        utf8FilePath)
                .success);
-    assert(railweave::persistence::ProjectWriter::hasRecoverySnapshot(utf8FilePath));
-    assert(railweave::persistence::ProjectWriter::removeRecoverySnapshot(utf8FilePath).success);
-    assert(!railweave::persistence::ProjectWriter::hasRecoverySnapshot(utf8FilePath));
+    assert(topodia::persistence::ProjectWriter::hasRecoverySnapshot(utf8FilePath));
+    assert(topodia::persistence::ProjectWriter::removeRecoverySnapshot(utf8FilePath).success);
+    assert(!topodia::persistence::ProjectWriter::hasRecoverySnapshot(utf8FilePath));
 
     ProjectSession reopened;
     auto loadRes = reopened.loadFromFile(utf8FilePath);
@@ -489,8 +489,8 @@ void testSignalBoxSplitAndTransitionSyncCommands() {
     // 未拆的普线 ab_loc_f / ab_loc_b 保留原状
     assert(session.document().railwayNetwork.getSection("ab_loc_f") != nullptr);
     assert(session.document().railwayNetwork.getSection("ab_fast_f") == nullptr);
-    assert(!railweave::validation::ProjectValidator::hasBlockingErrors(
-        railweave::validation::ProjectValidator::validateAll(session.document(), false)));
+    assert(!topodia::validation::ProjectValidator::hasBlockingErrors(
+        topodia::validation::ProjectValidator::validateAll(session.document(), false)));
 
     // 单步 Undo 完整撤回拆分与重映射
     assert(session.undo().success);
@@ -563,7 +563,7 @@ void testSignalBoxSplitAndTransitionSyncCommands() {
     // 原来两条都引用了未被选中的 ca_bi，复制后不得残留悬空 NODE_STALE_TRANSITION
     assert(aCopy->forbiddenTransitions.empty());
     const auto allVal =
-        railweave::validation::ProjectValidator::validateAll(session.document(), false);
+        topodia::validation::ProjectValidator::validateAll(session.document(), false);
     for (const auto& r : allVal) {
         assert(r.errorCode != "NODE_STALE_TRANSITION");
     }
@@ -1524,7 +1524,7 @@ void testSixDirectionStationKindConversion() {
 }
 
 static void testFreeYardTemplates() {
-    using namespace railweave::logic;
+    using namespace topodia::logic;
     const auto& templates = builtInFreeStationYardTemplates();
     assert(templates.size() == 9);
     int passenger = 0, depots = 0;
@@ -1589,7 +1589,7 @@ static void testFreeYardTemplates() {
 }
 
 static void testYardTemplateCommands() {
-    using namespace railweave::logic;
+    using namespace topodia::logic;
     ProjectSession session;
     auto& doc = session.mutableDocumentUnchecked();
     auto& net = doc.railwayNetwork;

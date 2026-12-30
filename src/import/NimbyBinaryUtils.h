@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace railweave::import::binary {
+namespace topodia::import::binary {
 
 inline constexpr uint64_t kTypeTrack = 0x1ULL;
 inline constexpr uint64_t kTypeStation = 0x2ULL;
@@ -171,4 +171,4 @@ NimbyRawOperatingEntry toPublicOperatingEntry(const ParsedOperatingEntry& e);
 /// 将内部带 Span 的 ParsedOperatingGroup 转换为对外公开的 NimbyRawOperatingGroup。
 NimbyRawOperatingGroup toPublicOperatingGroup(const ParsedOperatingGroup& g);
 
-}  // namespace railweave::import::binary
+}  // namespace topodia::import::binary

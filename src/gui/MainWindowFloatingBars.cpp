@@ -29,7 +29,7 @@
 #include <algorithm>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 void syncLineNets(QComboBox* combo, const core::RailwayNetwork& net,
@@ -931,4 +931,4 @@ void MainWindow::refreshExtendLineBar() {
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

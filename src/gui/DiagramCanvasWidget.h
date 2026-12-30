@@ -13,7 +13,7 @@
 #include <QWidget>
 #include <memory>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 /// 交互式时间—站序列车运行图画布：支持自适应纵向站距与滚动条、自适应时间刻度、车次运行线、停站标注、双向单线提示与冲突高亮。
 class DiagramCanvasWidget : public QWidget {
@@ -213,4 +213,4 @@ private:
     std::unique_ptr<State> state_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

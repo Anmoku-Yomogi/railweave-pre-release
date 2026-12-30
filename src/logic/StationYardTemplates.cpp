@@ -6,7 +6,7 @@
 #include <tuple>
 #include <unordered_set>
 
-namespace railweave::logic {
+namespace topodia::logic {
 using namespace core;
 namespace {
 using Role = StationYardTemplateWiringRole;
@@ -276,4 +276,4 @@ StationYardTemplateApplyResult applyStationYardTemplate(
     return result;
 }
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

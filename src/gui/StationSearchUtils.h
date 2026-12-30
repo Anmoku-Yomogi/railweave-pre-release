@@ -13,7 +13,7 @@ class QSpinBox;
 class QTableWidget;
 class QTimer;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 /// 生成带站名、副站名与规模等级标签的车站展示文本（便于子串模糊搜索）。
 QString formatStationSearchLabel(const core::Station& st,
@@ -68,4 +68,4 @@ bool pickStationIntoCombo(const core::RailwayNetwork& net,
                           QWidget* parent = nullptr,
                           bool includeSignalBoxes = true);
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

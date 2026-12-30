@@ -2,7 +2,7 @@
 
 #include "import/NimbySaveStationImporter.h"
 
-namespace railweave::import {
+namespace topodia::import {
 
 enum class CustomStationTagMatchMode { FullPath = 0, LeafName = 1 };
 enum class CustomStationTagAction { SetSignalBox = 0, SetDepot = 1, SetLevel = 2, DefaultIgnore = 3 };
@@ -33,4 +33,4 @@ bool parseCustomTagRulesJson(const std::string& jsonText,
                              std::vector<CustomStationTagRule>& outRules,
                              std::string* outError = nullptr);
 
-}  // namespace railweave::import
+}  // namespace topodia::import

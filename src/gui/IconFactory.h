@@ -4,7 +4,7 @@
 #include <QIcon>
 #include <QString>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 enum class IconId {
     // 编辑工具
@@ -84,4 +84,4 @@ public:
     static bool writeAppIcoFile(const QString& filePath);
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

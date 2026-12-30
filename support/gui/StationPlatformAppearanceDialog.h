@@ -7,7 +7,7 @@ class QListWidget;
 class QComboBox;
 class QLineEdit;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class StationPlatformAppearanceDialog final : public QDialog {
     Q_OBJECT
@@ -36,4 +36,4 @@ private:
     bool loading_ = false;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

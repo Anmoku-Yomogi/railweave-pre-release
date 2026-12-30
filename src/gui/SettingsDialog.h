@@ -14,7 +14,7 @@ class QSpinBox;
 class QTableWidget;
 class QTreeWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 /// 偏好设置与可自定义快捷键配置对话框。
 class SettingsDialog : public QDialog {
@@ -96,4 +96,4 @@ private:
     QTableWidget* shortcutTable_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

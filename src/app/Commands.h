@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-namespace railweave::app {
+namespace topodia::app {
 
 /// 统一命令基类（纯 C++17，不依赖 Qt）。
 class EditorCommand {
@@ -843,4 +843,4 @@ std::unique_ptr<MacroCommand> buildPasteSelectionCommand(
     const std::unordered_map<core::SectionID, core::SectionID>& newSectionIds,
     const core::Offset2D& pasteOffset = {40.0, 40.0});
 
-}  // namespace railweave::app
+}  // namespace topodia::app

@@ -9,10 +9,10 @@
 #include <string>
 
 namespace fs = std::filesystem;
-using namespace railweave::core;
-using namespace railweave::json;
-using namespace railweave::validation;
-using namespace railweave::persistence;
+using namespace topodia::core;
+using namespace topodia::json;
+using namespace topodia::validation;
+using namespace topodia::persistence;
 
 namespace {
 
@@ -257,7 +257,7 @@ void testJsonAndPersistenceRoundTrip() {
                     {"o2", "B", ServiceTime(86940), std::nullopt, StopType::Stop, "2"}}};
     doc.trains[tr.id] = tr;
 
-    const fs::path tempDir = fs::temp_directory_path() / "railweave_phase1_test";
+    const fs::path tempDir = fs::temp_directory_path() / "topodia_phase1_test";
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
     const std::string projPath = (tempDir / "demo.tdproj").string();
@@ -552,7 +552,7 @@ void testLineReverseSectionsAndStationLockPersistence() {
     lay.stationLayouts["C"] = StationLayout{"C", {200.0, 0.0}, {10.0, -24.0}, true, false};
     doc.networkLayouts["lay_1"] = lay;
 
-    const fs::path tempDir = fs::temp_directory_path() / "railweave_phase1_rev_lock_test";
+    const fs::path tempDir = fs::temp_directory_path() / "topodia_phase1_rev_lock_test";
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
     const std::string projPath = (tempDir / "mix.tdproj").string();
@@ -903,8 +903,8 @@ static void testStationYard() {
 
 void testDepotCorePersistenceAndValidation() {
     using Side = StationThroatSide;
-    using namespace railweave::persistence;
-    using namespace railweave::validation;
+    using namespace topodia::persistence;
+    using namespace topodia::validation;
 
     // 1. Default capabilities & compatibility helper
     const auto depotCaps = defaultTrackCapabilitiesForKind(StationKind::Depot);

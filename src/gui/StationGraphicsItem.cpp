@@ -18,7 +18,7 @@
 #include <map>
 #include <set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -976,4 +976,4 @@ void StationGraphicsItem::mouseDoubleClickEvent(QGraphicsSceneMouseEvent* event)
     QGraphicsItem::mouseDoubleClickEvent(event);
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

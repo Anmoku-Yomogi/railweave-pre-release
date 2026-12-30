@@ -23,7 +23,7 @@
 #include <algorithm>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -1014,4 +1014,4 @@ void GlobalConflictPanel::onClearIgnoredClicked() {
     AppSettings::instance().clearIgnoredConflictKeys();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

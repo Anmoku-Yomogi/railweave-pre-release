@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace railweave::app {
+namespace topodia::app {
 
 /// 纯 C++ 编辑器会话管理：持有工程文档、撤销重做栈、脏状态、活动布局及事件分发。
 class ProjectSession {
@@ -120,4 +120,4 @@ private:
 
 using BatchUpdateGuard = ProjectSession::BatchUpdateGuard;
 
-}  // namespace railweave::app
+}  // namespace topodia::app

@@ -8,7 +8,7 @@
 class QPushButton;
 class QTreeWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 
@@ -27,7 +27,7 @@ public slots:
     void refresh();
 
 private slots:
-    void onDataChanged(const std::vector<railweave::core::DataChangedEvent>& events);
+    void onDataChanged(const std::vector<topodia::core::DataChangedEvent>& events);
     void onAddRange();
     void onAddChildRange();
     void onEditRange();
@@ -50,4 +50,4 @@ private:
     QPushButton* defaultsBtn_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

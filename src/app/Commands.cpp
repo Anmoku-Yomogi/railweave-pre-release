@@ -12,11 +12,11 @@
 #include <unordered_set>
 #include <utility>
 
-namespace railweave::app {
+namespace topodia::app {
 
 namespace {
 
-using namespace railweave::core;
+using namespace topodia::core;
 
 bool canTraverseSection(const Section& sec,
                         const StationID& fromStation,
@@ -3649,4 +3649,4 @@ std::unique_ptr<MacroCommand> buildPasteSelectionCommand(
     return macro;
 }
 
-}  // namespace railweave::app
+}  // namespace topodia::app

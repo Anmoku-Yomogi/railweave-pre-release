@@ -11,7 +11,7 @@
 #include <memory>
 #include <thread>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 /// 后台监听已绑定 .nimbyrails5 存档所在父目录，防抖并异步只读解析变更的服务。
 class NimbySaveWatcher : public QObject {
@@ -43,7 +43,7 @@ public:
 signals:
     void saveChangedOnDisk(const QString& savePath,
                            const QString& fingerprint,
-                           std::shared_ptr<railweave::import::NimbySaveParseResult> parsed);
+                           std::shared_ptr<topodia::import::NimbySaveParseResult> parsed);
 
 private slots:
     void onDirectoryChanged(const QString& dirPath);
@@ -72,4 +72,4 @@ private:
     std::thread workerThread_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

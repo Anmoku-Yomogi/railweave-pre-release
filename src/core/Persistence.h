@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace railweave::persistence {
+namespace topodia::persistence {
 
 inline constexpr int kCurrentSchemaVersion = 1;
 inline constexpr int kMinSupportedSchemaVersion = 1;
@@ -55,4 +55,4 @@ public:
     static core::OperationResult<int> migrateJsonIfNeeded(json::JsonValue& root);
 };
 
-}  // namespace railweave::persistence
+}  // namespace topodia::persistence

@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace railweave::import {
+namespace topodia::import {
 
 /// 设置 libzstd 动态库的优先搜索路径提示（线程安全）。
 void setNimbyZstdSearchHint(const std::string& extraLibHint);
@@ -41,4 +41,4 @@ bool computeSaveFileFingerprint(const std::string& utf8Path,
                                 std::string& outFingerprint,
                                 std::string& errorMessage);
 
-}  // namespace railweave::import
+}  // namespace topodia::import

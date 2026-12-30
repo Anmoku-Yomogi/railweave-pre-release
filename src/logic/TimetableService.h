@@ -10,7 +10,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 /// 时刻表骨架初始化模式。
 enum class ScheduleInitMode {
@@ -191,4 +191,4 @@ public:
                                                            const core::StationID& stationId);
 };
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

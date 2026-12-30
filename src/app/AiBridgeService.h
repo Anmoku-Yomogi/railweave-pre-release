@@ -9,7 +9,7 @@
 #include <memory>
 #include <optional>
 
-namespace railweave::app {
+namespace topodia::app {
 
 enum class AiProposalKind {
     CreateTrain = 0,
@@ -121,4 +121,4 @@ private:
     AiExternalToolProvider provider_;
 };
 
-}  // namespace railweave::app
+}  // namespace topodia::app

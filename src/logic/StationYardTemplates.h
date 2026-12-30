@@ -2,7 +2,7 @@
 
 #include "core/Data.h"
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 enum class StationYardTemplateTargetKind {
     Station = 0,
@@ -72,4 +72,4 @@ StationYardTemplateApplyResult applyStationYardTemplate(
     const core::Station& station, const StationYardTemplate& tpl,
     const std::vector<core::StationThroatAttachment>* existingAttachmentsOverride = nullptr);
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

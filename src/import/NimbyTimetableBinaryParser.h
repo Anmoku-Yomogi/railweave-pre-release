@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace railweave::import {
+namespace topodia::import {
 
 /// 纯 C++17 NIMBY Rails 二进制时刻表解析器：负责 0x6 停站时刻、排班指令组与配车分配解码。
 class NimbyTimetableBinaryParser {
@@ -16,4 +16,4 @@ public:
                                       NimbyRawTimetableBundle& outBundle);
 };
 
-}  // namespace railweave::import
+}  // namespace topodia::import

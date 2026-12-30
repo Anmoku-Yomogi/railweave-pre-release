@@ -24,7 +24,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -687,4 +687,4 @@ void NetworkView::hideCursorHint() {
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

@@ -37,7 +37,7 @@
 #include <algorithm>
 #include <unordered_map>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -979,4 +979,4 @@ void TrainTypesPage::onDeleteSelected() {
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

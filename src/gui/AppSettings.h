@@ -14,7 +14,7 @@
 #include <array>
 #include <vector>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 struct LinePreferences {
     enum Density { Compact, Standard, Detailed };
@@ -211,6 +211,6 @@ private:
     QStringList ignoredConflictKeys_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui
 
 #include "gui/SettingsDialog.h"

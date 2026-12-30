@@ -17,7 +17,7 @@ class QTableWidget;
 class QTableWidgetItem;
 class QToolButton;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 
@@ -60,7 +60,7 @@ signals:
     void stationFocusRequested(const QString& stationId);
 
 private slots:
-    void onDataChanged(const std::vector<railweave::core::DataChangedEvent>& events);
+    void onDataChanged(const std::vector<topodia::core::DataChangedEvent>& events);
     void onDocumentReset();
     void onCrossMidnightStyleChanged();
     void onTableItemChanged(QTableWidgetItem* item);
@@ -130,4 +130,4 @@ private:
     QPushButton* closeBtn_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

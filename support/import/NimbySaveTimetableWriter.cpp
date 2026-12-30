@@ -21,10 +21,10 @@
 
 namespace fs = std::filesystem;
 
-namespace railweave::import {
+namespace topodia::import {
 namespace {
 
-using namespace railweave::core;
+using namespace topodia::core;
 using binary::IntFieldSpan;
 using binary::ScheduleHeadRecord;
 using binary::encodeUvarint;
@@ -1743,4 +1743,4 @@ NimbyWriteBackResult NimbySaveTimetableWriter::writeTimetableToNewSave(
     return result;
 }
 
-}  // namespace railweave::import
+}  // namespace topodia::import

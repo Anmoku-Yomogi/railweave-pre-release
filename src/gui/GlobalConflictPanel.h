@@ -16,7 +16,7 @@ class QLabel;
 class QPushButton;
 class QTableWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 
@@ -67,7 +67,7 @@ signals:
                                  const QString& occurrenceId);
 
 private slots:
-    void onDataChanged(const std::vector<railweave::core::DataChangedEvent>& events);
+    void onDataChanged(const std::vector<topodia::core::DataChangedEvent>& events);
     void onDocumentReset();
     void onSettingsChanged();
     void onFilterChanged();
@@ -125,4 +125,4 @@ private:
     QPushButton* clearIgnoredBtn_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

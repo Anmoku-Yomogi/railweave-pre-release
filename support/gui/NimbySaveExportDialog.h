@@ -14,7 +14,7 @@ class QTableWidget;
 class QTableWidgetItem;
 class QTextEdit;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 
@@ -84,4 +84,4 @@ private:
     QPushButton* btnClose_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

@@ -1,6 +1,6 @@
 #include "gui/SupportExtension.h"
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -25,4 +25,4 @@ bool isTemplateTrainManualUiEnabled() {
            g_activeSupportExtension->enableTemplateTrainManualUi();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

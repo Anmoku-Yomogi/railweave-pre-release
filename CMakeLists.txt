@@ -12,7 +12,7 @@ else()
     set(TOPODIA_SUPPORT_ACTIVE OFF)
 endif()
 
-function(railweave_apply_warnings target_name)
+function(topodia_apply_warnings target_name)
     if(MSVC)
         target_compile_options(${target_name} PRIVATE /W4 /utf-8)
     else()
@@ -23,7 +23,7 @@ function(railweave_apply_warnings target_name)
 endfunction()
 
 # 1. Core Data / Validation / Persistence（纯 C++17，零 Qt 依赖）
-add_library(railweave_core STATIC
+add_library(topodia_core STATIC
     src/core/Data.cpp
     src/core/Data.h
     src/core/Json.cpp
@@ -34,14 +34,14 @@ add_library(railweave_core STATIC
     src/core/Persistence.h
 )
 
-target_include_directories(railweave_core PUBLIC
+target_include_directories(topodia_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
 )
-railweave_apply_warnings(railweave_core)
+topodia_apply_warnings(topodia_core)
 
 # 1b. Logic Layer（纯 C++17：PathFinder 寻路、RouteService、时间解析、TimetableService、DiagramService，零 Qt 依赖）
-add_library(railweave_logic STATIC
+add_library(topodia_logic STATIC
     src/logic/StationYardTemplates.cpp
     src/logic/StationYardTemplates.h
     src/logic/StationTrackQuery.cpp
@@ -62,11 +62,11 @@ add_library(railweave_logic STATIC
     src/logic/TimetableService.h
 )
 
-target_link_libraries(railweave_logic PUBLIC railweave_core)
-railweave_apply_warnings(railweave_logic)
+target_link_libraries(topodia_logic PUBLIC topodia_core)
+topodia_apply_warnings(topodia_logic)
 
 # 2. Application Layer（纯 C++17：命令系统、布局排版工具、会话管理，零 Qt 依赖）
-add_library(railweave_app STATIC
+add_library(topodia_app STATIC
     src/app/AiBridgeService.cpp
     src/app/AiBridgeService.h
     src/app/Commands.cpp
@@ -79,11 +79,11 @@ add_library(railweave_app STATIC
     src/app/TrainCommands.h
 )
 
-target_link_libraries(railweave_app PUBLIC railweave_core railweave_logic)
-railweave_apply_warnings(railweave_app)
+target_link_libraries(topodia_app PUBLIC topodia_core topodia_logic)
+topodia_apply_warnings(topodia_app)
 
 # 2b. Import 模块（纯 C++17：.nimbyrails5 存档路网与时刻表直读导入，零 Qt 依赖）
-add_library(railweave_import STATIC
+add_library(topodia_import STATIC
     src/import/NimbyBinaryUtils.cpp
     src/import/NimbyBinaryUtils.h
     src/import/NimbyImportCommon.cpp
@@ -108,16 +108,16 @@ add_library(railweave_import STATIC
     src/import/NimbyZstdCodec.h
 )
 
-target_link_libraries(railweave_import PUBLIC railweave_app)
+target_link_libraries(topodia_import PUBLIC topodia_app)
 if(UNIX)
-    target_link_libraries(railweave_import PUBLIC ${CMAKE_DL_LIBS})
+    target_link_libraries(topodia_import PUBLIC ${CMAKE_DL_LIBS})
 endif()
-railweave_apply_warnings(railweave_import)
+topodia_apply_warnings(topodia_import)
 
 # 3. Qt 6 纯 Free GUI 库（零 support/ 依赖，Free 与 Support 双模式共用）
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
 
-add_library(railweave_gui STATIC
+add_library(topodia_gui STATIC
     src/gui/AiMcpServer.cpp
     src/gui/AiMcpServer.h
     src/gui/AiAssistantDialog.cpp
@@ -223,7 +223,7 @@ add_library(railweave_gui STATIC
     src/gui/TrainsPage.h
 )
 
-set_target_properties(railweave_gui PROPERTIES AUTOMOC ON)
+set_target_properties(topodia_gui PROPERTIES AUTOMOC ON)
 if(NOT DEFINED TOPODIA_APP_VERSION OR TOPODIA_APP_VERSION STREQUAL "")
     set(_topodia_default_version "beta-1.1.0-pre12")
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/version/version.md")
@@ -239,16 +239,16 @@ if(NOT DEFINED TOPODIA_APP_VERSION OR TOPODIA_APP_VERSION STREQUAL "")
 else()
     set(TOPODIA_APP_VERSION "${TOPODIA_APP_VERSION}" CACHE STRING "TopoDia application version string")
 endif()
-target_compile_definitions(railweave_gui PUBLIC TOPODIA_APP_VERSION="${TOPODIA_APP_VERSION}")
-target_link_libraries(railweave_gui PUBLIC
-    railweave_app
-    railweave_import
+target_compile_definitions(topodia_gui PUBLIC TOPODIA_APP_VERSION="${TOPODIA_APP_VERSION}")
+target_link_libraries(topodia_gui PUBLIC
+    topodia_app
+    topodia_import
     Qt6::Widgets
     Qt6::Network
 )
-railweave_apply_warnings(railweave_gui)
+topodia_apply_warnings(topodia_gui)
 
-# 3b. Support Edition 扩展模块（按开关与目录存在性条件加载，单向依赖 railweave_*）
+# 3b. Support Edition 扩展模块（按开关与目录存在性条件加载，单向依赖 topodia_*）
 if(TOPODIA_SUPPORT_ACTIVE)
     message(STATUS "TopoDia build mode: Support Edition (TOPODIA_ENABLE_SUPPORT=ON)")
     add_subdirectory(support)
@@ -269,7 +269,7 @@ endif()
 add_executable(TopoDia WIN32
     ${TOPODIA_EXE_SOURCES}
 )
-target_link_libraries(TopoDia PRIVATE railweave_gui)
+target_link_libraries(TopoDia PRIVATE topodia_gui)
 if(TOPODIA_SUPPORT_ACTIVE)
     target_sources(TopoDia PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
     target_link_libraries(TopoDia PRIVATE topodia_support_gui)
@@ -279,117 +279,117 @@ if(TOPODIA_SUPPORT_ACTIVE)
     add_executable(TopoDiaFree WIN32
         ${TOPODIA_EXE_SOURCES}
     )
-    target_link_libraries(TopoDiaFree PRIVATE railweave_gui)
-    railweave_apply_warnings(TopoDiaFree)
+    target_link_libraries(TopoDiaFree PRIVATE topodia_gui)
+    topodia_apply_warnings(TopoDiaFree)
 endif()
-railweave_apply_warnings(TopoDia)
+topodia_apply_warnings(TopoDia)
 
 # 4. 单元测试与 GUI 冒烟测试
 enable_testing()
 
 # 4a. Free 核心单元测试（不依赖 support/）
 add_executable(phase1_tests tests/Phase1Tests.cpp)
-target_link_libraries(phase1_tests PRIVATE railweave_core)
-railweave_apply_warnings(phase1_tests)
+target_link_libraries(phase1_tests PRIVATE topodia_core)
+topodia_apply_warnings(phase1_tests)
 add_test(NAME Phase1Tests COMMAND phase1_tests)
 
 add_executable(phase2_app_tests tests/Phase2AppTests.cpp)
-target_link_libraries(phase2_app_tests PRIVATE railweave_app)
-railweave_apply_warnings(phase2_app_tests)
+target_link_libraries(phase2_app_tests PRIVATE topodia_app)
+topodia_apply_warnings(phase2_app_tests)
 add_test(NAME Phase2AppTests COMMAND phase2_app_tests)
 
 add_executable(phase3_logic_tests tests/Phase3LogicTests.cpp)
-target_link_libraries(phase3_logic_tests PRIVATE railweave_logic)
-railweave_apply_warnings(phase3_logic_tests)
+target_link_libraries(phase3_logic_tests PRIVATE topodia_logic)
+topodia_apply_warnings(phase3_logic_tests)
 add_test(NAME Phase3LogicTests COMMAND phase3_logic_tests)
 
 add_executable(phase4_logic_tests tests/Phase4LogicTests.cpp)
-target_link_libraries(phase4_logic_tests PRIVATE railweave_logic)
-railweave_apply_warnings(phase4_logic_tests)
+target_link_libraries(phase4_logic_tests PRIVATE topodia_logic)
+topodia_apply_warnings(phase4_logic_tests)
 add_test(NAME Phase4LogicTests COMMAND phase4_logic_tests)
 
 add_executable(phase34_app_tests tests/Phase34AppTests.cpp)
-target_link_libraries(phase34_app_tests PRIVATE railweave_app)
-railweave_apply_warnings(phase34_app_tests)
+target_link_libraries(phase34_app_tests PRIVATE topodia_app)
+topodia_apply_warnings(phase34_app_tests)
 add_test(NAME Phase34AppTests COMMAND phase34_app_tests)
 
 add_executable(diagram_service_tests tests/DiagramServiceTests.cpp)
-target_link_libraries(diagram_service_tests PRIVATE railweave_logic)
-railweave_apply_warnings(diagram_service_tests)
+target_link_libraries(diagram_service_tests PRIVATE topodia_logic)
+topodia_apply_warnings(diagram_service_tests)
 add_test(NAME DiagramServiceTests COMMAND diagram_service_tests)
 
 add_executable(nimby_save_import_tests tests/NimbySaveImportTests.cpp)
-target_link_libraries(nimby_save_import_tests PRIVATE railweave_import)
+target_link_libraries(nimby_save_import_tests PRIVATE topodia_import)
 if(TOPODIA_SUPPORT_ACTIVE)
     target_link_libraries(nimby_save_import_tests PRIVATE topodia_support_import)
     target_compile_definitions(nimby_save_import_tests PRIVATE TOPODIA_SUPPORT_ENABLED=1)
 endif()
 target_compile_definitions(nimby_save_import_tests PRIVATE
-    RAILWEAVE_NIMBY_TEST_SAVE="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5"
-    RAILWEAVE_NIMBY_ZSTD_HINT="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/src/libzstd.dll"
+    TOPODIA_NIMBY_TEST_SAVE="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5"
+    TOPODIA_NIMBY_ZSTD_HINT="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/src/libzstd.dll"
 )
-railweave_apply_warnings(nimby_save_import_tests)
+topodia_apply_warnings(nimby_save_import_tests)
 add_test(NAME NimbySaveImportTests COMMAND nimby_save_import_tests)
 
 # 4b. GUI 冒烟测试（Free 与 Support 双模式均运行；Support 下额外挂载 SupportExtension 并执行 Support 断言）
 add_executable(phase2_gui_smoke_test tests/Phase2GuiSmokeTest.cpp)
-target_link_libraries(phase2_gui_smoke_test PRIVATE railweave_gui)
+target_link_libraries(phase2_gui_smoke_test PRIVATE topodia_gui)
 if(TOPODIA_SUPPORT_ACTIVE)
     target_sources(phase2_gui_smoke_test PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
     target_link_libraries(phase2_gui_smoke_test PRIVATE topodia_support_gui)
     target_compile_definitions(phase2_gui_smoke_test PRIVATE TOPODIA_SUPPORT_ENABLED=1)
 endif()
 target_compile_definitions(phase2_gui_smoke_test PRIVATE
-    RAILWEAVE_KYUSHU_SAMPLE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/samples/kyushu_station_lines.tdproj"
+    TOPODIA_KYUSHU_SAMPLE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/samples/kyushu_station_lines.tdproj"
     TOPODIA_APP_ICON_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/topodia.ico"
 )
-railweave_apply_warnings(phase2_gui_smoke_test)
+topodia_apply_warnings(phase2_gui_smoke_test)
 add_test(NAME Phase2GuiSmokeTest COMMAND phase2_gui_smoke_test)
 set_tests_properties(Phase2GuiSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(phase34_gui_smoke_test tests/Phase34GuiSmokeTest.cpp)
-target_link_libraries(phase34_gui_smoke_test PRIVATE railweave_gui)
+target_link_libraries(phase34_gui_smoke_test PRIVATE topodia_gui)
 if(TOPODIA_SUPPORT_ACTIVE)
     target_sources(phase34_gui_smoke_test PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
     target_link_libraries(phase34_gui_smoke_test PRIVATE topodia_support_gui)
     target_compile_definitions(phase34_gui_smoke_test PRIVATE TOPODIA_SUPPORT_ENABLED=1)
 endif()
-railweave_apply_warnings(phase34_gui_smoke_test)
+topodia_apply_warnings(phase34_gui_smoke_test)
 add_test(NAME Phase34GuiSmokeTest COMMAND phase34_gui_smoke_test)
 set_tests_properties(Phase34GuiSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(phase5_workbench_smoke_test tests/Phase5WorkbenchSmokeTest.cpp)
-target_link_libraries(phase5_workbench_smoke_test PRIVATE railweave_gui)
+target_link_libraries(phase5_workbench_smoke_test PRIVATE topodia_gui)
 if(TOPODIA_SUPPORT_ACTIVE)
     target_sources(phase5_workbench_smoke_test PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
     target_link_libraries(phase5_workbench_smoke_test PRIVATE topodia_support_gui)
     target_compile_definitions(phase5_workbench_smoke_test PRIVATE TOPODIA_SUPPORT_ENABLED=1)
 endif()
-railweave_apply_warnings(phase5_workbench_smoke_test)
+topodia_apply_warnings(phase5_workbench_smoke_test)
 add_test(NAME Phase5WorkbenchSmokeTest COMMAND phase5_workbench_smoke_test)
 set_tests_properties(Phase5WorkbenchSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 # 4c. Support 专项测试
 if(TOPODIA_SUPPORT_ACTIVE)
 add_executable(stage6_assist_logic_tests tests/Stage6AssistLogicTests.cpp)
-target_link_libraries(stage6_assist_logic_tests PRIVATE railweave_logic topodia_support_logic)
-railweave_apply_warnings(stage6_assist_logic_tests)
+target_link_libraries(stage6_assist_logic_tests PRIVATE topodia_logic topodia_support_logic)
+topodia_apply_warnings(stage6_assist_logic_tests)
 add_test(NAME Stage6AssistLogicTests COMMAND stage6_assist_logic_tests)
 
 add_executable(stage56_gui_smoke_test tests/Stage56GuiSmokeTest.cpp)
 target_sources(stage56_gui_smoke_test PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
-target_link_libraries(stage56_gui_smoke_test PRIVATE railweave_gui topodia_support_gui)
+target_link_libraries(stage56_gui_smoke_test PRIVATE topodia_gui topodia_support_gui)
 target_compile_definitions(stage56_gui_smoke_test PRIVATE TOPODIA_SUPPORT_ENABLED=1)
-railweave_apply_warnings(stage56_gui_smoke_test)
+topodia_apply_warnings(stage56_gui_smoke_test)
 add_test(NAME Stage56GuiSmokeTest COMMAND stage56_gui_smoke_test)
 set_tests_properties(Stage56GuiSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(nimby_save_writeback_tests tests/NimbySaveWriteBackTests.cpp)
-target_link_libraries(nimby_save_writeback_tests PRIVATE railweave_import topodia_support_import topodia_support_logic)
+target_link_libraries(nimby_save_writeback_tests PRIVATE topodia_import topodia_support_import topodia_support_logic)
 target_compile_definitions(nimby_save_writeback_tests PRIVATE
-    RAILWEAVE_NIMBY_TEST_SAVE="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5"
-    RAILWEAVE_NIMBY_ZSTD_HINT="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/src/libzstd.dll"
+    TOPODIA_NIMBY_TEST_SAVE="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5"
+    TOPODIA_NIMBY_ZSTD_HINT="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/src/libzstd.dll"
 )
-railweave_apply_warnings(nimby_save_writeback_tests)
+topodia_apply_warnings(nimby_save_writeback_tests)
 add_test(NAME NimbySaveWriteBackTests COMMAND nimby_save_writeback_tests)
 endif()

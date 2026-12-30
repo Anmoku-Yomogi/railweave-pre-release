@@ -9,11 +9,11 @@
 #include <tuple>
 #include <unordered_map>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 namespace {
 
-using namespace railweave::core;
+using namespace topodia::core;
 
 bool canSectionTraverse(const Section& sec,
                         const StationID& fromId,
@@ -1551,4 +1551,4 @@ std::vector<TrainRelationSummary> DiagramService::analyzeRelatedTrains(
     return result;
 }
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

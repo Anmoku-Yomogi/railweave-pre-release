@@ -11,11 +11,11 @@
 #include <sstream>
 #include <unordered_map>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 namespace {
 
-using namespace railweave::core;
+using namespace topodia::core;
 
 int64_t roundUpStep30(int64_t seconds) {
     if (seconds <= 0) {
@@ -860,4 +860,4 @@ std::vector<TimeWindowCandidate> AssistScheduler::findConflictFreeSlots(
     return candidates;
 }
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

@@ -16,7 +16,7 @@ class QPushButton;
 class QTableWidget;
 class QTextEdit;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 
@@ -85,4 +85,4 @@ private:
     QPushButton* applyBtn_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

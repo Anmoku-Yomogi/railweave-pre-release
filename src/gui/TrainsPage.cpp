@@ -46,7 +46,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 // ============================================================================
 // TrainsPage
@@ -1672,4 +1672,4 @@ void TrainsPage::onDeleteTrains() {
 }
 
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

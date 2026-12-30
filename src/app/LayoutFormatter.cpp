@@ -9,11 +9,11 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::app {
+namespace topodia::app {
 
 namespace {
 
-using namespace railweave::core;
+using namespace topodia::core;
 
 constexpr double kPi = 3.14159265358979323846;
 
@@ -1122,4 +1122,4 @@ std::unique_ptr<EditorCommand> LayoutFormatter::buildAutoLayoutLabelsCommand(
         layoutId, std::move(moves), "自动排版站名标签");
 }
 
-}  // namespace railweave::app
+}  // namespace topodia::app

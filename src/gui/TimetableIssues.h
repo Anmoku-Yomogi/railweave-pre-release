@@ -8,7 +8,7 @@
 #include <map>
 #include <set>
 
-namespace railweave::gui::timetable {
+namespace topodia::gui::timetable {
 
 inline QString validationText(const core::ValidationResult& issue) {
     if (issue.errorCode == "MISSING_REQUIRED_TIME") return QStringLiteral("缺少到达或出发时刻");
@@ -80,4 +80,4 @@ inline void populate(QTreeWidget* tree, const core::ProjectDocument& doc, const 
     warnings->setText(0, QString("警告 (%1)").arg(warnings->childCount()));
     tree->expandAll();
 }
-} // namespace railweave::gui::timetable
+} // namespace topodia::gui::timetable

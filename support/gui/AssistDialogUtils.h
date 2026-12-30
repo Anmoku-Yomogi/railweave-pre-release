@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 inline QString conflictTypeDisplay(logic::GlobalConflictType type) {
     switch (type) {
@@ -113,4 +113,4 @@ inline void sortConflictsDeterministically(std::vector<logic::GlobalConflict>& c
               });
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

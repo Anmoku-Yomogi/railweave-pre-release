@@ -7,7 +7,7 @@ class QLabel;
 class QListWidget;
 class QTableWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 std::vector<logic::StationYardTemplate> loadCustomStationYardTemplates();
 bool saveCustomStationYardTemplates(const std::vector<logic::StationYardTemplate>& templates,
@@ -44,4 +44,4 @@ private:
     QPushButton* export_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

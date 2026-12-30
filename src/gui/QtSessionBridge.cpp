@@ -2,7 +2,7 @@
 
 #include <QStringList>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 QtSessionBridge::QtSessionBridge(QObject* parent) : QObject(parent) {
     session_.setEventCallback([this](const std::vector<core::DataChangedEvent>& events) {
@@ -149,4 +149,4 @@ void QtSessionBridge::onAutoRecoveryTimeout() {
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

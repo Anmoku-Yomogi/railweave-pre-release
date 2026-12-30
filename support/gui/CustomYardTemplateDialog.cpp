@@ -21,7 +21,7 @@
 #include <algorithm>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 namespace {
 using Template = logic::StationYardTemplate;
 using Templates = std::vector<Template>;
@@ -380,4 +380,4 @@ void ManageCustomYardTemplatesDialog::exportJson() {
         QMessageBox::warning(this, windowTitle(), file.errorString());
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

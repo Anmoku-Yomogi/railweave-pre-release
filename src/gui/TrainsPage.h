@@ -20,7 +20,7 @@ class QToolButton;
 class QTreeWidget;
 class QTreeWidgetItem;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 
@@ -51,7 +51,7 @@ signals:
     void showOnNetworkMapRequested(const QString& trainId);
 
 private slots:
-    void onDataChanged(const std::vector<railweave::core::DataChangedEvent>& events);
+    void onDataChanged(const std::vector<topodia::core::DataChangedEvent>& events);
     void onSelectionChanged();
     void onTreeDoubleClicked(QTreeWidgetItem* item, int col);
     void onNewTrain();
@@ -109,4 +109,4 @@ private:
     QPushButton* deleteBtn_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

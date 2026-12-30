@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <unordered_map>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 StationTrackQuery::Sections StationTrackQuery::findAdjacentSectionsForOccurrence(
     const core::TrainRoute& route, const core::OccurrenceID& occ) {
@@ -90,4 +90,4 @@ std::string StationTrackQuery::resolveTrackDisplayLabel(
     }
     return rec.platform;
 }
-}  // namespace railweave::logic
+}  // namespace topodia::logic

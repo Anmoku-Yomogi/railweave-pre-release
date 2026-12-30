@@ -28,7 +28,7 @@
 #include <QLabel>
 #include <QMessageBox>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 app::AiExternalToolProvider SupportExtensionImpl::createAiExternalToolProvider() const {
     return logic::createSupportAiToolProvider({
@@ -95,7 +95,7 @@ public:
         connect(watcher_, &NimbySaveWatcher::saveChangedOnDisk, this,
                 [this](const QString& savePath,
                        const QString& fingerprint,
-                       std::shared_ptr<railweave::import::NimbySaveParseResult> parsed) {
+                       std::shared_ptr<topodia::import::NimbySaveParseResult> parsed) {
                     onSaveChangedOnDisk(savePath, fingerprint, std::move(parsed));
                 });
     }
@@ -475,4 +475,4 @@ SupportExtensionImpl& supportExtensionSingleton() {
     return instance;
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

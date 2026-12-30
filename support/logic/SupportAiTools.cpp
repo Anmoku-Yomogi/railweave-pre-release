@@ -18,7 +18,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
-namespace railweave::logic {
+namespace topodia::logic {
 namespace {
 using namespace core;
 using namespace app;
@@ -1286,4 +1286,4 @@ app::AiExternalToolProvider createSupportAiToolProvider(SupportAiToolDeps deps) 
     };
     return provider;
 }
-}  // namespace railweave::logic
+}  // namespace topodia::logic

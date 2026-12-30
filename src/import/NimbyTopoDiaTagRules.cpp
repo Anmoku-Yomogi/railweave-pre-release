@@ -6,7 +6,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::import {
+namespace topodia::import {
 namespace {
 
 std::string trim(const std::string& text) {
@@ -110,4 +110,4 @@ TopoDiaTrainTagResult evaluateTrainTopoDiaTags(
     return result;
 }
 
-}  // namespace railweave::import
+}  // namespace topodia::import

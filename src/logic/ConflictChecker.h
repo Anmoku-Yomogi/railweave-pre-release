@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 /// 全局路网冲突类型。
 enum class GlobalConflictType {
@@ -108,4 +108,4 @@ public:
         const ConflictCheckOptions& opts = {});
 };
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

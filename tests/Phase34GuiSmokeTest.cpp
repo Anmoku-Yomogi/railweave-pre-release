@@ -40,10 +40,10 @@
 #include <iostream>
 #include <memory>
 
-using namespace railweave::app;
-using namespace railweave::core;
-using namespace railweave::gui;
-using namespace railweave::logic;
+using namespace topodia::app;
+using namespace topodia::core;
+using namespace topodia::gui;
+using namespace topodia::logic;
 
 int main(int argc, char* argv[]) {
     qputenv("QT_QPA_PLATFORM", QByteArray("offscreen"));

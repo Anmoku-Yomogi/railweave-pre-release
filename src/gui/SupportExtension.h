@@ -22,7 +22,7 @@ class QFrame;
 class QLabel;
 class QWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 
@@ -172,4 +172,4 @@ inline QString yardTemplateLabel(const logic::StationYardTemplate& tpl) {
     return (tpl.isBuiltIn ? QStringLiteral("[Support] ") : QStringLiteral("[自定义] ")) + name;
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

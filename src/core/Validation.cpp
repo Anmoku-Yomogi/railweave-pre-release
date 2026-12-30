@@ -4,11 +4,11 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::validation {
+namespace topodia::validation {
 
 namespace {
 
-using namespace railweave::core;
+using namespace topodia::core;
 
 bool canTraverseSection(const Section& sec,
                         const StationID& fromStation,
@@ -953,4 +953,4 @@ bool ProjectValidator::hasBlockingErrors(const std::vector<ValidationResult>& re
     return false;
 }
 
-}  // namespace railweave::validation
+}  // namespace topodia::validation

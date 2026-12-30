@@ -16,8 +16,8 @@
 #include <unordered_set>
 #include <vector>
 
-using namespace railweave::core;
-using namespace railweave::logic;
+using namespace topodia::core;
+using namespace topodia::logic;
 
 namespace {
 
@@ -451,8 +451,8 @@ void testSlotIndex() {
 }
 
 void testSupportAiTools(ProjectDocument sample) {
-    using namespace railweave::app;
-    using namespace railweave::json;
+    using namespace topodia::app;
+    using namespace topodia::json;
     using O = JsonObject;
     using A = JsonArray;
     std::cout << "[Test] Support AI tools and atomic proposal review...\n";
@@ -472,7 +472,7 @@ void testSupportAiTools(ProjectDocument sample) {
     session.loadDocument(std::move(sample),false);
     const auto& live = session.document();
     const auto layout = session.activeLayoutId();
-    auto snapshot = [&] { return railweave::persistence::ProjectWriter::serializeToString(live,0).value; };
+    auto snapshot = [&] { return topodia::persistence::ProjectWriter::serializeToString(live,0).value; };
     const auto original = snapshot();
     AiBridgeService service;
     AiBridgeAccessPolicy policy;
@@ -830,8 +830,8 @@ void testAssistSchedulerFixesAndSlots() {
 }
 
 void testTemplateTools(ProjectDocument doc) {
-    using namespace railweave::app;
-    using namespace railweave::json;
+    using namespace topodia::app;
+    using namespace topodia::json;
     using O = JsonObject;
     using A = JsonArray;
     auto section = *doc.railwayNetwork.getSection("sec_CD");
@@ -841,7 +841,7 @@ void testTemplateTools(ProjectDocument doc) {
     session.loadDocument(std::move(doc),false);
     const auto& live = session.document();
     const auto layout = session.activeLayoutId();
-    auto snapshot = [&] { return railweave::persistence::ProjectWriter::serializeToString(live,0).value; };
+    auto snapshot = [&] { return topodia::persistence::ProjectWriter::serializeToString(live,0).value; };
     const auto original = snapshot();
     AiBridgeService service;
     service.setExternalToolProvider(createSupportAiToolProvider({}));
@@ -1212,7 +1212,7 @@ void testDepotExcludedFromMeetingAndAssistHold() {
 }
 
 void testSupportYardTemplates() {
-    using railweave::validation::ProjectValidator;
+    using topodia::validation::ProjectValidator;
     using Role = StationYardTemplateWiringRole;
     const auto& templates = builtInSupportStationYardTemplates();
     assert(templates.size() == 5);

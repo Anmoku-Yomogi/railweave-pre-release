@@ -39,7 +39,7 @@
 #include <utility>
 #include <vector>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -5296,4 +5296,4 @@ void DiagramCanvasWidget::leaveEvent(QEvent* event) {
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

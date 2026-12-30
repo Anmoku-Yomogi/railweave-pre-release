@@ -9,11 +9,11 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 namespace {
 
-using namespace railweave::core;
+using namespace topodia::core;
 
 constexpr std::size_t kMaxVias = 50;
 constexpr std::size_t kMaxUnorderedVias = 6;
@@ -1563,4 +1563,4 @@ std::optional<std::size_t> PathFinder::findOptimalViaInsertIndex(
     return bestIdx;
 }
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

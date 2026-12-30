@@ -36,7 +36,7 @@
 #include <tuple>
 #include <vector>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -1469,4 +1469,4 @@ void SchedulingWorkbench::cacheCurrentPlan() {
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

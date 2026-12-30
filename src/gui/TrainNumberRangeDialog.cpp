@@ -24,7 +24,7 @@
 #include <functional>
 #include <unordered_map>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 // ============================================================================
 // TrainNumberRangeDialog
@@ -565,4 +565,4 @@ void TrainNumberRangeDialog::onLoadDefaults() {
 }
 
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

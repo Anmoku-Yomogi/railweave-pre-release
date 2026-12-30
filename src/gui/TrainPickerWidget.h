@@ -14,7 +14,7 @@ class QToolButton;
 class QTreeWidget;
 class QTreeWidgetItem;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 
@@ -85,4 +85,4 @@ private:
     QTreeWidget* tree_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

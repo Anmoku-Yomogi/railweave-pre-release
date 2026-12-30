@@ -17,7 +17,7 @@
 #include <QTimer>
 #include <QUrl>
 
-namespace railweave::gui {
+namespace topodia::gui {
 namespace {
 constexpr int maxHeaders = 16 * 1024;
 constexpr int maxBody = 4 * 1024 * 1024;
@@ -293,4 +293,4 @@ void AiMcpServer::acceptClient(QTcpSocket* socket) {
     connect(socket,&QTcpSocket::readyRead,this,receive);
     if (socket->bytesAvailable()) receive();
 }
-}  // namespace railweave::gui
+}  // namespace topodia::gui

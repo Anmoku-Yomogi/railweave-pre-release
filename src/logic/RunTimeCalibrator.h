@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 /// 区间基准运行时间标定聚合策略。
 enum class CalibrationAggregate {
@@ -37,4 +37,4 @@ public:
         CalibrationAggregate mode = CalibrationAggregate::Median);
 };
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

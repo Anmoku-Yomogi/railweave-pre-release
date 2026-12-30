@@ -16,7 +16,7 @@
 #include <cmath>
 #include <cstdio>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 void StayOpenMenu::mouseReleaseEvent(QMouseEvent* event) {
     QAction* act = activeAction();
@@ -196,4 +196,4 @@ void configureStandardTable(QTableWidget* table) {
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

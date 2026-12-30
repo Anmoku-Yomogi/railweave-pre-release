@@ -12,7 +12,7 @@
 #include <QUuid>
 #include <algorithm>
 
-namespace railweave::gui {
+namespace topodia::gui {
 using namespace core;
 
 StationPlatformAppearanceDialog::StationPlatformAppearanceDialog(
@@ -197,4 +197,4 @@ void StationPlatformAppearanceDialog::accept() {
     QDialog::accept();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

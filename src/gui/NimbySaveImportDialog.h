@@ -39,7 +39,7 @@ class QTreeWidgetItem;
 class QVBoxLayout;
 class QWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 
@@ -372,4 +372,4 @@ private:
     void setDropHighlight(bool active);
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

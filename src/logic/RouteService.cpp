@@ -7,11 +7,11 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 namespace {
 
-using namespace railweave::core;
+using namespace topodia::core;
 
 bool isSectionDirectionAllowed(const Section& sec,
                                const StationID& from,
@@ -1504,4 +1504,4 @@ std::string RouteService::deriveDirectionLabel(
     return "";
 }
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

@@ -11,7 +11,7 @@
 #include <limits>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -808,4 +808,4 @@ QPointF NetworkScene::snapBranchPositionSmart(const core::StationID& fromStation
     return finishWithAngle(constrainStationDragPosition(rawScenePos));
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

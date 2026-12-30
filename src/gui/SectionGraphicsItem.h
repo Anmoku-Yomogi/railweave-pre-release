@@ -16,7 +16,7 @@
 #include <optional>
 #include <vector>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class NetworkScene;
 class SectionGraphicsItem;
@@ -189,4 +189,4 @@ private:
     QPointF dragStartPos_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

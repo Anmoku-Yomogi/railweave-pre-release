@@ -7,7 +7,7 @@
 #include <sstream>
 #include <unordered_set>
 
-namespace railweave::import::binary {
+namespace topodia::import::binary {
 
 namespace {
 
@@ -526,4 +526,4 @@ NimbyRawOperatingGroup toPublicOperatingGroup(const ParsedOperatingGroup& g) {
     return out;
 }
 
-}  // namespace railweave::import::binary
+}  // namespace topodia::import::binary

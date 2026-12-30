@@ -29,7 +29,7 @@
 #include <optional>
 #include <unordered_map>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -1759,4 +1759,4 @@ bool NimbySaveSyncDialog::acceptImportNow() {
     return true;
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

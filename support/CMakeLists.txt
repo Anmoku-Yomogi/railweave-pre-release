@@ -13,8 +13,8 @@ add_library(topodia_support_logic STATIC
 target_include_directories(topodia_support_logic PUBLIC
     ${CMAKE_SOURCE_DIR}
 )
-target_link_libraries(topodia_support_logic PUBLIC railweave_logic railweave_app)
-railweave_apply_warnings(topodia_support_logic)
+target_link_libraries(topodia_support_logic PUBLIC topodia_logic topodia_app)
+topodia_apply_warnings(topodia_support_logic)
 
 # Support Edition 纯 C++17 NIMBY 增量同步与写回库（零 Qt 依赖）
 add_library(topodia_support_import STATIC
@@ -29,8 +29,8 @@ add_library(topodia_support_import STATIC
 target_include_directories(topodia_support_import PUBLIC
     ${CMAKE_SOURCE_DIR}
 )
-target_link_libraries(topodia_support_import PUBLIC railweave_import topodia_support_logic)
-railweave_apply_warnings(topodia_support_import)
+target_link_libraries(topodia_support_import PUBLIC topodia_import topodia_support_logic)
+topodia_apply_warnings(topodia_support_import)
 
 # Support Edition Qt 6 GUI 扩展库
 add_library(topodia_support_gui STATIC
@@ -63,16 +63,16 @@ target_include_directories(topodia_support_gui PUBLIC
     ${CMAKE_SOURCE_DIR}
 )
 target_link_libraries(topodia_support_gui PUBLIC
-    railweave_gui
+    topodia_gui
     topodia_support_logic
     topodia_support_import
     Qt6::Widgets
 )
-railweave_apply_warnings(topodia_support_gui)
+topodia_apply_warnings(topodia_support_gui)
 
 # Support Edition 自动注册启动对象库（OBJECT 库防止 MinGW 静态库裁剪无显式引用的静态注册器）
 add_library(topodia_support_bootstrap OBJECT
     gui/SupportExtensionBootstrap.cpp
 )
 target_link_libraries(topodia_support_bootstrap PRIVATE topodia_support_gui)
-railweave_apply_warnings(topodia_support_bootstrap)
+topodia_apply_warnings(topodia_support_bootstrap)

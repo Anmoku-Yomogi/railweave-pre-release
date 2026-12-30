@@ -24,7 +24,7 @@
 #include <algorithm>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 void NetworkScene::requestInlineRenameStation(const core::StationID& stationId) {
     if (!bridge_) return;
@@ -625,4 +625,4 @@ void NetworkScene::duplicatePasteFromClipboard() {
     }
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

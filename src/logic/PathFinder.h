@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 enum class ViaKind {
     Mandatory,
@@ -59,12 +59,12 @@ struct ReachabilityInfo {
 /// 纯 C++17 路径搜索器：基于无权 BFS 与 Yen K 短路径，支持方向规则、平行区间决策、约束与途经点。
 class PathFinder {
 public:
-    using ViaKind = railweave::logic::ViaKind;
-    using WaypointItem = railweave::logic::WaypointItem;
-    using RouteConstraints = railweave::logic::RouteConstraints;
-    using RouteRequest = railweave::logic::RouteRequest;
-    using RouteCandidate = railweave::logic::RouteCandidate;
-    using ReachabilityInfo = railweave::logic::ReachabilityInfo;
+    using ViaKind = topodia::logic::ViaKind;
+    using WaypointItem = topodia::logic::WaypointItem;
+    using RouteConstraints = topodia::logic::RouteConstraints;
+    using RouteRequest = topodia::logic::RouteRequest;
+    using RouteCandidate = topodia::logic::RouteCandidate;
+    using ReachabilityInfo = topodia::logic::ReachabilityInfo;
 
     /// 搜索候选路径（按总区间数升序，先按站序去重）。
     static core::OperationResult<std::vector<RouteCandidate>> findRoutes(
@@ -85,4 +85,4 @@ public:
         const core::StationID& newVia);
 };
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

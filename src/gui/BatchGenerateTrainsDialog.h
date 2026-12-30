@@ -15,7 +15,7 @@ class QRadioButton;
 class QSpinBox;
 class QTableWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 
@@ -43,10 +43,10 @@ public:
     QCheckBox* markBaseTemplateCheckBox() const { return markBaseTemplateCheck_; }
 
 signals:
-    void trainsGenerated(const std::vector<railweave::core::TrainID>& ids);
+    void trainsGenerated(const std::vector<topodia::core::TrainID>& ids);
     void reverseReturnRequested();
     void batchRenumberRequested();
-    void baseTrainSelected(const railweave::core::TrainID& id);
+    void baseTrainSelected(const topodia::core::TrainID& id);
     void validityChanged(bool valid);
 
 private slots:
@@ -117,4 +117,4 @@ private:
     std::vector<core::TrainID> generatedTrainIds_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

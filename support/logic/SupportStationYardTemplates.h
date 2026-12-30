@@ -2,7 +2,7 @@
 
 #include "logic/StationYardTemplates.h"
 
-namespace railweave::logic {
+namespace topodia::logic {
 
 const std::vector<StationYardTemplate>& builtInSupportStationYardTemplates();
 
@@ -13,4 +13,4 @@ StationYardTemplate extractStationYardTemplateFromStation(
 std::string serializeCustomYardTemplatesJson(const std::vector<StationYardTemplate>& templates);
 core::OperationResult<std::vector<StationYardTemplate>> parseCustomYardTemplatesJson(const std::string& jsonText);
 
-}  // namespace railweave::logic
+}  // namespace topodia::logic

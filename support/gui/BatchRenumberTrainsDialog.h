@@ -9,7 +9,7 @@ class QPushButton;
 class QSpinBox;
 class QTableWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 
@@ -33,4 +33,4 @@ private:
     app::BatchRenumberPlan plan_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

@@ -6,7 +6,7 @@
 #include <tuple>
 #include <unordered_set>
 
-namespace railweave::core {
+namespace topodia::core {
 
 namespace {
 
@@ -1048,4 +1048,4 @@ std::string ProjectDocument::getEffectiveLineColor(const LayoutID& layoutId,
     return getEffectiveLineColor(it->second, lineId);
 }
 
-}  // namespace railweave::core
+}  // namespace topodia::core

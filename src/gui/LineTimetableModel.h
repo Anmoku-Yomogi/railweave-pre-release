@@ -6,7 +6,7 @@
 #include <map>
 #include <unordered_map>
 
-namespace railweave::gui {
+namespace topodia::gui {
 struct LineFilter {
     int direction = 0;
     QString type, via, from, to;
@@ -116,4 +116,4 @@ private:
     std::vector<int> columns;
     std::vector<Row> rows;
 };
-} // namespace railweave::gui
+} // namespace topodia::gui

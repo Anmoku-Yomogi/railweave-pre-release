@@ -12,11 +12,11 @@
 #include <limits>
 #include <unordered_set>
 
-namespace railweave::import {
+namespace topodia::import {
 namespace {
 
-using namespace railweave::core;
-using namespace railweave::app;
+using namespace topodia::core;
+using namespace topodia::app;
 using binary::kMaxTimeSeconds;
 
 std::string defaultPaletteColor(std::size_t idx) {
@@ -725,4 +725,4 @@ void NimbySaveTimetableImporter::appendImportCommands(
     if (outDispatchedCreated) *outDispatchedCreated = createdDispatched;
 }
 
-}  // namespace railweave::import
+}  // namespace topodia::import

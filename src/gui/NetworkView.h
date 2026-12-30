@@ -11,7 +11,7 @@ class QFocusEvent;
 class QLabel;
 class QTimer;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class QtSessionBridge;
 class NetworkScene;
@@ -86,4 +86,4 @@ private:
     QPointF panStartCenter_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

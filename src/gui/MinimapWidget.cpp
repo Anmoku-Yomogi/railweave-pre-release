@@ -18,7 +18,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 MinimapWidget::MinimapWidget(QtSessionBridge* bridge, NetworkView* view, QWidget* parent)
     : QFrame(parent), bridge_(bridge), view_(view) {
@@ -346,4 +346,4 @@ bool MinimapWidget::eventFilter(QObject* watched, QEvent* event) {
     return QFrame::eventFilter(watched, event);
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

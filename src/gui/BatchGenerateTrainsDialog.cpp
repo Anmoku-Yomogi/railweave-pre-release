@@ -35,7 +35,7 @@
 #include <QScrollArea>
 #include <limits>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -721,4 +721,4 @@ void BatchGenerateTrainsDialog::onAcceptClicked() {
 }
 
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

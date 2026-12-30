@@ -27,7 +27,7 @@
 #include <tuple>
 #include <unordered_set>
 
-namespace railweave::gui {
+namespace topodia::gui {
 using namespace core;
 using Side = StationThroatSide;
 
@@ -1024,4 +1024,4 @@ void StationTrackEditorDialog::requestDeletion() {
     removeTrack(track_, replacement);
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

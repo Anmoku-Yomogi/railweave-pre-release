@@ -9,7 +9,7 @@ class QLabel;
 class QPushButton;
 class QWidget;
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class NetworkView;
 class QtSessionBridge;
@@ -73,4 +73,4 @@ private:
     QRectF currentSceneViewportRect_;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

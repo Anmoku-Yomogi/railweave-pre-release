@@ -26,15 +26,15 @@ class QToolBar;
 class QToolButton;
 class QWidget;
 
-namespace railweave::app {
+namespace topodia::app {
 class EditorCommand;
 }
 
-namespace railweave::import {
+namespace topodia::import {
 struct NimbySaveParseResult;
 }
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 class MinimapWidget;
 class AiMcpServer;
@@ -366,4 +366,4 @@ private:
     QLabel* lblMessage_ = nullptr;
 };
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui

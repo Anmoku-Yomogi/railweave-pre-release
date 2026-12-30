@@ -27,7 +27,7 @@
 #include <cmath>
 #include <unordered_map>
 
-namespace railweave::gui {
+namespace topodia::gui {
 
 namespace {
 
@@ -679,4 +679,4 @@ void SettingsDialog::onSaveClicked() {
     accept();
 }
 
-}  // namespace railweave::gui
+}  // namespace topodia::gui
