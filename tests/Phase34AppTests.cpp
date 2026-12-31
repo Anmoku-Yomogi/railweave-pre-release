@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -131,6 +133,77 @@ void testTrainTypePresetsInheritanceAndDelete() {
     assert(session.document().trains.at("tr_m").trainTypeId == "tt_rapid");
     assert(session.document().trainTypes.at("tt_sub_rapid").parentTypeId ==
            std::optional<TrainTypeID>("tt_rapid"));
+}
+
+void testTrainScheduleAndSectionSavePoints() {
+    namespace fs = std::filesystem;
+    ProjectSession session;
+    const auto execute = [&](std::unique_ptr<EditorCommand> command) {
+        const auto result = session.execute(std::move(command));
+        assert(result.success);
+    };
+    execute(std::make_unique<CreateStationCommand>(makeStation("A", "A站"), kLayoutId,
+                                                   Point2D{0.0, 0.0}));
+    execute(std::make_unique<CreateStationCommand>(makeStation("B", "B站"), kLayoutId,
+                                                   Point2D{100.0, 0.0}));
+    execute(std::make_unique<CreateSectionCommand>(
+        makeSection("AB", RailwayNetwork::kDefaultNetId, "A", "B"), kLayoutId));
+    PathFinder::RouteRequest request;
+    request.origin = "A";
+    request.destination = "B";
+    const auto route = RouteService::buildFromWaypoints(session.document().railwayNetwork, request);
+    assert(route.success);
+    Train train;
+    train.id = "tr_1";
+    train.trainNumber = "D100";
+    train.trainTypeId = "tt_express";
+    train.route = route.value.route;
+    execute(std::make_unique<CreateTrainCommand>(train));
+    execute(std::make_unique<InitializeScheduleCommand>(train.id, ScheduleInitMode::AllStop));
+
+    const auto tempDir = fs::temp_directory_path() /
+        ("topodia_train_savepoint_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!fs::create_directory(tempDir)) throw std::runtime_error("Cannot create test directory");
+    const auto path = (tempDir / "edits.tdproj").u8string();
+    const auto checkSavePoint = [&](auto commandFor, auto readValue, auto before, auto next, auto last) {
+        execute(commandFor(before));
+        const auto savedIndex = session.currentHistoryIndex();
+        const auto saved = session.saveAs(path);
+        assert(saved.success && !session.isDirty() && readValue() == before);
+        execute(commandFor(next));
+        assert(session.isDirty() && session.currentHistoryIndex() == savedIndex + 1);
+        execute(commandFor(last));
+        assert(session.currentHistoryIndex() == savedIndex + 1 && readValue() == last);
+        const auto undone = session.undo();
+        assert(undone.success && !session.isDirty() && readValue() == before);
+        const auto redone = session.redo();
+        assert(redone.success && session.isDirty() && readValue() == last);
+    };
+    const auto& doc = session.document();
+    checkSavePoint(
+        [&](const std::string& number) {
+            return std::make_unique<ModifyTrainCommand>(train.id, number, "", train.trainTypeId, "", "");
+        },
+        [&] { return doc.trains.at(train.id).trainNumber; }, "D101", "D102", "D103");
+    checkSavePoint(
+        [&](int seconds) {
+            auto schedule = doc.trains.at(train.id).schedule;
+            schedule.records.at(0).departureTime = ServiceTime{seconds};
+            return std::make_unique<ModifyScheduleCommand>(train.id, schedule, "修改始发时刻");
+        },
+        [&] { return doc.trains.at(train.id).schedule.records.at(0).departureTime.value().seconds; },
+        28800, 28860, 28920);
+    checkSavePoint(
+        [&](int seconds) {
+            auto section = *doc.railwayNetwork.getSection("AB");
+            section.baseRunTime = Duration{seconds};
+            return std::make_unique<ModifySectionCommand>(section);
+        },
+        [&] { return doc.railwayNetwork.getSection("AB")->baseRunTime.value().seconds; },
+        200, 220, 240);
+    fs::remove_all(tempDir);
+    std::cout << "Train, schedule and section save points passed!\n";
 }
 
 void testRouteScheduleValidationAndRoundTrip() {
@@ -1358,6 +1431,7 @@ int main() {
     testAiBridgeProposals();
     testDepotTrainCommandsAndAnchorMaintenance();
     testTrainTypePresetsInheritanceAndDelete();
+    testTrainScheduleAndSectionSavePoints();
     testRouteScheduleValidationAndRoundTrip();
     testCascadeDeletionClearsTrainRoutesAtomically();
     testNumberRangeValidationAllocationAndBatchGenerateSyncUndo();

@@ -2110,6 +2110,52 @@ static void testQuickSectionMenusAndNets() {
     assert(net.getSectionsInNet(scene.quickSectionNetId()).size() == 1);
 }
 
+static void testCloseAfterSavedStationMove() {
+    QTemporaryDir projectDir;
+    assert(projectDir.isValid());
+    MainWindow window;
+    window.show();
+    QApplication::processEvents();
+    auto* bridge = window.bridge();
+    const auto layoutId = bridge->activeLayoutId();
+    const auto created = bridge->execute(std::make_unique<CreateStationCommand>(
+        Station{"A", "A站", "", 5, ""}, layoutId, Point2D{0.0, 0.0}));
+    assert(created.success);
+    const auto moveStation = [&](double x) {
+        const auto moved = bridge->execute(std::make_unique<MoveStationCommand>(
+            layoutId, std::unordered_map<StationID, Point2D>{{"A", {x, 0.0}}}));
+        assert(moved.success);
+    };
+    moveStation(100.0);
+    const auto saved = bridge->saveAs(projectDir.filePath(QStringLiteral("station.tdproj")));
+    assert(saved.success && !bridge->session().isDirty());
+    moveStation(200.0);
+
+    // 两次关闭均守候模态框，避免误弹窗时阻塞后续冒烟测试。
+    int promptCount = 0;
+    QTimer cancelPrompt;
+    QObject::connect(&cancelPrompt, &QTimer::timeout, &window, [&] {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (!box) return;
+        assert(box->parentWidget() == &window);
+        assert(box->windowTitle() == QStringLiteral("未保存的修改"));
+        assert(box->standardButtons() == (QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel));
+        ++promptCount;
+        box->button(QMessageBox::Cancel)->click();
+    });
+    cancelPrompt.start(10);
+    const bool closedWithEdits = window.close();
+    assert(!closedWithEdits && window.isVisible() && promptCount == 1);
+    assert(bridge->session().isDirty() && bridge->activeLayout()->stationLayouts.at("A").pos.x == 200.0);
+    const auto undone = bridge->undo();
+    assert(undone.success && !bridge->session().isDirty());
+    assert(bridge->activeLayout()->stationLayouts.at("A").pos.x == 100.0);
+    const bool closedAfterUndo = window.close();
+    cancelPrompt.stop();
+    assert(closedAfterUndo && !window.isVisible() && promptCount == 1);
+    std::cout << "Saved station move close prompt passed!\n";
+}
+
 static void testDemoProjectGuide() {
     MainWindow window;
     window.show();
@@ -2941,6 +2987,7 @@ int main(int argc, char* argv[]) {
     testStationTrackEditor();
     testDefaultYardTemplates();
     testQuickSectionMenusAndNets();
+    testCloseAfterSavedStationMove();
     testDemoProjectGuide();
     testParallelLineSelection();
     testCrossingOverpassCasing();

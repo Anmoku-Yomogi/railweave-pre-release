@@ -166,17 +166,18 @@ OperationResult<void> ProjectSession::execute(std::unique_ptr<EditorCommand> cmd
     const auto emittedEvents = cmd->events();
     phase.next("session.history");
 
-    // 若之前在撤销位置上执行新命令，丢弃 redo 分支；如果已保存点在 redo 分支，则文档必然永久脏
+    // 丢弃含保存点的 redo 分支时，保持脏状态直到重新保存，旧索引不再限制合并。
     if (cursor_ < stack_.size()) {
         if (savedCursor_ > cursor_) {
             dirtyOverride_ = true;
+            savedCursor_ = 0;
         }
         stack_.erase(stack_.begin() + static_cast<std::ptrdiff_t>(cursor_), stack_.end());
     }
 
-    if (allowMerge && cursor_ > 0 && stack_[cursor_ - 1]->mergeWith(cmd.get())) {
-        // 已合并入前一条命令
-    } else {
+    // 即使手工标脏，也必须能撤销到保存点对应的内容。
+    const bool canMerge = allowMerge && cursor_ > 0 && cursor_ != savedCursor_;
+    if (!canMerge || !stack_[cursor_ - 1]->mergeWith(cmd.get())) {
         stack_.push_back(std::move(cmd));
         ++cursor_;
     }

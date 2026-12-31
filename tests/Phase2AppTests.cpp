@@ -77,6 +77,69 @@ void testStationAndMergeCommands() {
     assert(session.activeLayout()->stationLayouts.at("st_a").visible);
 }
 
+void testStationMoveSavePoint() {
+    ProjectSession session;
+    const auto layoutId = session.activeLayoutId();
+    const auto created = session.execute(std::make_unique<CreateStationCommand>(
+        Station{"A", "A站", "", 5, ""}, layoutId, Point2D{0.0, 0.0}));
+    assert(created.success);
+    const auto moveStation = [&](double x) {
+        const auto moved = session.execute(std::make_unique<MoveStationCommand>(
+            layoutId, std::unordered_map<StationID, Point2D>{{"A", {x, 0.0}}}));
+        assert(moved.success);
+    };
+    const auto stationX = [&] { return session.activeLayout()->stationLayouts.at("A").pos.x; };
+    moveStation(10.0);
+    moveStation(20.0);
+    const auto savedIndex = session.currentHistoryIndex();
+    assert(savedIndex == 2);
+    const auto tempDir = fs::temp_directory_path() /
+        ("topodia_station_savepoint_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const bool madeDir = fs::create_directory(tempDir);
+    assert(madeDir);
+    const auto saved = session.saveAs((tempDir / "station.tdproj").u8string());
+    assert(saved.success && !session.isDirty());
+
+    moveStation(30.0);
+    assert(session.isDirty());
+    assert(session.currentHistoryIndex() == savedIndex + 1);
+    moveStation(40.0);
+    assert(session.currentHistoryIndex() == savedIndex + 1);
+    const auto undoMove = session.undo();
+    assert(undoMove.success && !session.isDirty() && stationX() == 20.0);
+    const auto redoMove = session.redo();
+    assert(redoMove.success && session.isDirty() && stationX() == 40.0);
+
+    // 在保存点上重开分支，仍可撤销到保存内容。
+    const auto backToSave = session.undo();
+    assert(backToSave.success);
+    moveStation(50.0);
+    assert(!session.canRedo() && session.isDirty());
+    const auto undoBranch = session.undo();
+    assert(undoBranch.success && !session.isDirty() && stationX() == 20.0);
+
+    // 丢弃含保存点的分支后，同一索引不再代表保存点。
+    const auto beforeSave = session.undo();
+    assert(beforeSave.success && session.isDirty() && stationX() == 0.0);
+    moveStation(60.0);
+    assert(!session.canRedo() && session.isDirty());
+    assert(session.currentHistoryIndex() == savedIndex);
+    moveStation(70.0);
+    assert(session.currentHistoryIndex() == savedIndex && session.isDirty());
+    const auto resaved = session.save();
+    assert(resaved.success && !session.isDirty());
+
+    // 手工标脏不应使仍有效的保存点丧失保护。
+    session.markDirty();
+    moveStation(80.0);
+    assert(session.currentHistoryIndex() == savedIndex + 1);
+    const auto undoMarked = session.undo();
+    assert(undoMarked.success && stationX() == 70.0 && session.isDirty());
+    fs::remove_all(tempDir);
+    std::cout << "Station move save point passed!\n";
+}
+
 void testDoubleTrackSplitAndCascadeDelete() {
     ProjectSession session;
     const LayoutID layId = session.activeLayoutId();
@@ -1652,6 +1715,7 @@ int main() {
     testStationYardSplitRemapping();
     testStationYardCommand();
     testStationAndMergeCommands();
+    testStationMoveSavePoint();
     testDoubleTrackSplitAndCascadeDelete();
     testMultiLayoutIndependence();
     testLayoutFormatters();
