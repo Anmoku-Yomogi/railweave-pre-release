@@ -1,5 +1,6 @@
 #include "gui/LineTimetableWidget.h"
 #include "import/NimbySaveStationImporter.h"
+#include "NimbyTestSamples.h"
 #include <QFileInfo>
 #include <QBuffer>
 #include <map>
@@ -350,14 +351,20 @@ static void testStage44DenseLabels() {
     assert(!restored.hitCacheReused && restored.placedLabels == 1);
 }
 
-static void testStage44Kyushu() {
+static void testStage44Kyushu(const topodia::test_support::RealSaveConfig& realSaveConfig,
+                              topodia::test_support::RealSaveRunSummary& realSaveSummary) {
     using namespace topodia::import;
-    const QDir folder(QFileInfo(QString::fromUtf8(__FILE__)).absoluteDir().absoluteFilePath(
-        QStringLiteral("../src/import/nimbySavesParser")));
-    const QString path = folder.filePath(QStringLiteral("testSave/九州聯合客運鉄道.nimbyrails5"));
-    if (!QFileInfo::exists(path)) return;
+    using namespace topodia::test_support;
+    ResolvedRealSave kyushuResolved;
+    if (beginRealSaveBranch("phase5_gui.stage44_kyushu_diagram", realSaveConfig,
+                            RealSaveSample::Kyushu, false, realSaveSummary,
+                            kyushuResolved) != RealSaveBranchDecision::Run) {
+        return;
+    }
+    const QString kyushuPathQ = QString::fromUtf8(kyushuResolved.pathUtf8.c_str());
+    assert(QFileInfo::exists(kyushuPathQ));
     const auto parsed = NimbySaveStationImporter::parseSaveFile(
-        path.toUtf8().toStdString(), folder.filePath(QStringLiteral("src/libzstd.dll")).toUtf8().toStdString());
+        kyushuResolved.pathUtf8, zstdSearchHintUtf8());
     assert(parsed.success);
     ProjectSession session;
     const auto& doc = session.document();
@@ -463,6 +470,8 @@ static void testStage44Kyushu() {
     const auto local = measure("hub", 27000, 30600, true);
     assert(local.first * 2 < day.first);
     assert(day.second > 0 && peak.second > 0 && local.second > 0);
+    finishRealSaveBranchPass("phase5_gui.stage44_kyushu_diagram", realSaveConfig,
+                             kyushuResolved, realSaveSummary);
 }
 
 static void testStage51ConflictProjection() {
@@ -1982,12 +1991,20 @@ static void testTrainInfoCardAndTimetableDivision() {
 }
 
 int main(int argc, char* argv[]) {
+    topodia::test_support::RealSaveConfig realSaveConfig;
+    const int preflightCode = topodia::test_support::preflightRealSaveSuite(
+        "phase5_gui", {topodia::test_support::RealSaveSample::Kyushu}, realSaveConfig);
+    if (preflightCode != 0) {
+        return preflightCode;
+    }
+    topodia::test_support::RealSaveRunSummary realSaveSummary;
+
     qputenv("QT_QPA_PLATFORM", QByteArray("offscreen"));
     QApplication app(argc, argv);
 
     testStage51ConflictProjection();
     testStage44DenseLabels();
-    testStage44Kyushu();
+    testStage44Kyushu(realSaveConfig, realSaveSummary);
     testStationCorridors();
     QTemporaryDir settingsDir;
     assert(settingsDir.isValid());
@@ -6676,6 +6693,17 @@ int main(int argc, char* argv[]) {
         assert(!wb->customOriginCombo()->count() && !wb->hasUnsavedPlanChanges());
         assert(networkTrains->selectedTrainId().empty() && editorTrains->selectedTrainId().empty());
         assert(conflicts->trainFilterCombo()->count() == 1 && scans == 2);
+    }
+
+    if (realSaveSummary.blockedCount > 0) {
+        return topodia::test_support::kRealSaveBlockedExitCode;
+    }
+    if (realSaveSummary.skippedCount > 0) {
+        std::cout << "[REAL_SAVE][SUMMARY] suite=phase5_gui passed="
+                  << realSaveSummary.passedCount
+                  << " skipped=" << realSaveSummary.skippedCount
+                  << " (real-save coverage incomplete)\n";
+        return 0;
     }
 
     std::cout << "Phase5WorkbenchSmokeTest: ALL PASSED\n";

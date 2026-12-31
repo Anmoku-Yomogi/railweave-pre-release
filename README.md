@@ -1,11 +1,11 @@
-# TopoDia (`beta-1.1.0-pre14`)
+# TopoDia (`beta-1.1.0-pre15`)
 
 TopoDia 是一款基于 **C++17 + Qt6 Widgets** 开发的桌面端铁路网络拓扑规划、列车时刻表编辑与列车运行图（排图）综合编辑器。
 
 > **架构设计文档**：详见 [design/ArchitectureDesign.md](design/ArchitectureDesign.md)  
-> **版本更新记录**：详见 [version/version.md](version/version.md)（当前版本：`beta-1.1.0-pre14`）
+> 当前版本为 `beta-1.1.0-pre15`，详见[版本更新记录](version/version.md)。
 
-本版新增 AI 草稿审阅卡片和双画布预览，Support 版支持批量修改车站、种别与号段。大存档导入可查看分阶段进度并在准备期间取消。排图工作台按需刷新，连续提案、撤回和合并减少了重复计算。
+本版改进了源码构建和自动化测试。优化构建也会执行测试断言。没有个人存档时，可先运行不依赖存档的测试。有本地样本时，可指定样本目录并检查每个存档用例的执行结果。
 
 ---
 
@@ -66,14 +66,30 @@ TopoDia 是一款基于 **C++17 + Qt6 Widgets** 开发的桌面端铁路网络�
 ### 编译与测试（Windows PowerShell 示例）
 
 ```powershell
-# 使用 Ninja 和 MinGW 构建保留断言的优化测试版本
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE=-O3 -DTOPODIA_ENABLE_SUPPORT=ON
+# 使用 Ninja 和 MinGW 构建 Release 版
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTOPODIA_ENABLE_SUPPORT=ON
 
 # 编译全部目标与测试
 cmake --build build -j 8
 
-# 运行全部自动化测试
+# 没有个人存档时，允许跳过缺少样本的分支
+$env:TOPODIA_REAL_SAVE_MODE = "optional"
 ctest --test-dir build -j 1 --output-on-failure --no-tests=error
 ```
 
-独立 Free 版请使用新构建目录并设置 `-DTOPODIA_ENABLE_SUPPORT=OFF`。完整真档测试依赖本地九州、JR 四国等存档及 Zstd 运行库。个人存档不随仓库分发，缺少样本时不能据此确认真档回归通过。
+独立 Free 版请使用新构建目录并设置 `-DTOPODIA_ENABLE_SUPPORT=OFF`。使用 Ninja 等单配置生成器时，构建类型留空默认采用 `RelWithDebInfo`。测试和基准目标会保留断言，无需覆盖 Release 编译参数。
+
+### 使用本地存档测试
+
+完整回归需要 Zstd 运行库和个人存档。个人存档不随仓库分发。将 `九州聯合客運鉄道.nimbyrails5`、`JR四国.nimbyrails5` 和 `全日本.nimbyrails5` 放在同一目录，按实际位置替换示例中的绝对路径。
+
+```powershell
+$env:TOPODIA_TEST_SAVE_DIR = "D:\NimbySamples"
+$env:TOPODIA_REAL_SAVE_MODE = "required"
+ctest --test-dir build -j 1 -V --output-on-failure --no-tests=error
+```
+
+- 设置 `TOPODIA_TEST_SAVE_DIR` 后只在该目录查找。未设置时使用源码下的 `src/import/nimbySavesParser/testSave/`。
+- `required` 模式下，每个测试程序缺少所需样本时会报告 `BLOCKED` 并失败。核对详细日志中的 `[REAL_SAVE][PASS]` 可确认实际执行的分支。
+- `optional` 模式下，缺少样本的分支记录 `SKIP`，其他检查继续执行。写回测试没有可用样本时，CTest 显示 `Skipped`。此模式通过不能证明全部存档用例通过。
+- 两项设置仅影响当前 PowerShell 会话及其子进程。将它们设为 `$null` 可恢复默认行为，默认情况下 Support 写回测试仍要求九州存档。

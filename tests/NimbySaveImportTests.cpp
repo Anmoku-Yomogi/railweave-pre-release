@@ -13,6 +13,7 @@
 #include "support/import/NimbySaveSyncDiff.h"
 #endif
 #include "import/NimbyZstdCodec.h"
+#include "NimbyTestSamples.h"
 
 #include <algorithm>
 #include <cassert>
@@ -35,6 +36,9 @@ using namespace topodia::import;
 using namespace topodia::validation;
 
 namespace {
+
+topodia::test_support::RealSaveConfig gRealSaveConfig;
+topodia::test_support::RealSaveRunSummary gRealSaveSummary;
 
 void testTopoDiaTagRules() {
     NimbySaveParseResult save;
@@ -708,18 +712,16 @@ void reportSignalDirections(const char* sample, const NimbySaveParseResult& pars
 }
 
 void testRealNimbySaveFileIfPresent() {
-#ifdef TOPODIA_NIMBY_TEST_SAVE
-    const fs::path savePath = fs::u8path(TOPODIA_NIMBY_TEST_SAVE);
-    if (!fs::exists(savePath)) {
-        std::cout << "[Skip] Test NIMBY save not found: " << savePath.string() << "\n";
+    using namespace topodia::test_support;
+    ResolvedRealSave kyushuResolved;
+    if (beginRealSaveBranch("import.kyushu_full_import", gRealSaveConfig,
+                            RealSaveSample::Kyushu, false, gRealSaveSummary,
+                            kyushuResolved) != RealSaveBranchDecision::Run) {
         return;
     }
 
-    std::string hint;
-#ifdef TOPODIA_NIMBY_ZSTD_HINT
-    hint = TOPODIA_NIMBY_ZSTD_HINT;
-#endif
-    const auto parsed = NimbySaveStationImporter::parseSaveFile(TOPODIA_NIMBY_TEST_SAVE, hint);
+    const std::string hint = zstdSearchHintUtf8();
+    const auto parsed = NimbySaveStationImporter::parseSaveFile(kyushuResolved.pathUtf8, hint);
     assert(parsed.success);
     assert(parsed.value.verifiedRegistry);
     assert(parsed.value.saveRelease == "1.19.10" || parsed.value.saveRelease == "1.20.5");
@@ -1568,7 +1570,8 @@ void testRealNimbySaveFileIfPresent() {
         assert(trackSession.document().trains.empty());
         assert(trackSession.document().trainTypes.size() == initTypeCount);
     }
-#endif
+    finishRealSaveBranchPass("import.kyushu_full_import", gRealSaveConfig,
+                             kyushuResolved, gRealSaveSummary);
 }
 
 void testTrackSignalParsingAndDirectionImport() {
@@ -3879,16 +3882,21 @@ void testM2ZstdCodecRoundTripHeaderAndFingerprint() {
     fs::remove(tmpSavePath, rmEc);
 
     // 若真实测试存档存在，也验证指纹计算成功且可复现
-#ifdef TOPODIA_NIMBY_TEST_SAVE
-    const fs::path realSave = fs::u8path(TOPODIA_NIMBY_TEST_SAVE);
-    if (fs::exists(realSave)) {
-        std::string realFp1;
-        std::string realFp2;
-        assert(computeSaveFileFingerprint(realSave.u8string(), realFp1, err));
-        assert(computeSaveFileFingerprint(realSave.u8string(), realFp2, err));
-        assert(!realFp1.empty() && realFp1 == realFp2);
+    {
+        using namespace topodia::test_support;
+        ResolvedRealSave kyushuResolved;
+        if (beginRealSaveBranch("import.kyushu_fingerprint", gRealSaveConfig,
+                                RealSaveSample::Kyushu, false, gRealSaveSummary,
+                                kyushuResolved) == RealSaveBranchDecision::Run) {
+            std::string realFp1;
+            std::string realFp2;
+            assert(computeSaveFileFingerprint(kyushuResolved.pathUtf8, realFp1, err));
+            assert(computeSaveFileFingerprint(kyushuResolved.pathUtf8, realFp2, err));
+            assert(!realFp1.empty() && realFp1 == realFp2);
+            finishRealSaveBranchPass("import.kyushu_fingerprint", gRealSaveConfig,
+                                     kyushuResolved, gRealSaveSummary);
+        }
     }
-#endif
 }
 
 NimbyRawTrackNode makeTrack(uint64_t tid, double mx, double my, uint64_t cA, uint64_t cB,
@@ -4956,15 +4964,15 @@ void testSingleSideBranchOnDoubleTrackMergesThroughLine() {
 }
 
 void testShikokuCrossover() {
-#ifdef TOPODIA_NIMBY_TEST_SAVE
-    const auto path = fs::u8path(TOPODIA_NIMBY_TEST_SAVE).parent_path() /
-                      fs::u8path("JR四国.nimbyrails5");
-    if (!fs::exists(path)) return;
-    std::string hint;
-#ifdef TOPODIA_NIMBY_ZSTD_HINT
-    hint = TOPODIA_NIMBY_ZSTD_HINT;
-#endif
-    const auto parsed = NimbySaveStationImporter::parseSaveFile(path.u8string(), hint);
+    using namespace topodia::test_support;
+    ResolvedRealSave shikokuResolved;
+    if (beginRealSaveBranch("import.shikoku_crossover", gRealSaveConfig,
+                            RealSaveSample::Shikoku, false, gRealSaveSummary,
+                            shikokuResolved) != RealSaveBranchDecision::Run) {
+        return;
+    }
+    const std::string hint = zstdSearchHintUtf8();
+    const auto parsed = NimbySaveStationImporter::parseSaveFile(shikokuResolved.pathUtf8, hint);
     assert(parsed.success);
     assert(parsed.value.saveRelease == "1.19.10" || parsed.value.saveRelease == "1.20.5");
     assert(parsed.value.signals.size() > 8000);
@@ -5031,20 +5039,21 @@ void testShikokuCrossover() {
     checkOneWay(okayamaId, depotId);
     checkOneWay(depotId, okayamaSbId);
     std::cout << "[Shikoku Kurashiki-Okayama] direct=0 KS=2 SO=2 doubleTrack=OK\n";
-#endif
+    finishRealSaveBranchPass("import.shikoku_crossover", gRealSaveConfig,
+                             shikokuResolved, gRealSaveSummary);
 }
 
 void testJapanTrackRecordsAndDirectCorridors() {
-#ifdef TOPODIA_NIMBY_TEST_SAVE
     using Importer = NimbySaveStationImporter;
-    const auto path = fs::u8path(TOPODIA_NIMBY_TEST_SAVE).parent_path() /
-                      fs::u8path("全日本.nimbyrails5");
-    if (!fs::exists(path)) return;
-    std::string hint;
-#ifdef TOPODIA_NIMBY_ZSTD_HINT
-    hint = TOPODIA_NIMBY_ZSTD_HINT;
-#endif
-    const auto parsed = Importer::parseSaveFile(path.u8string(), hint);
+    using namespace topodia::test_support;
+    ResolvedRealSave japanResolved;
+    if (beginRealSaveBranch("import.japan_track_corridors", gRealSaveConfig,
+                            RealSaveSample::Japan, false, gRealSaveSummary,
+                            japanResolved) != RealSaveBranchDecision::Run) {
+        return;
+    }
+    const std::string hint = zstdSearchHintUtf8();
+    const auto parsed = Importer::parseSaveFile(japanResolved.pathUtf8, hint);
     assert(parsed.success);
     const auto& nodes = parsed.value.trackNodes;
     auto track = [&](uint64_t id) -> const NimbyRawTrackNode& {
@@ -5087,22 +5096,23 @@ void testJapanTrackRecordsAndDirectCorridors() {
     checkBoth("0x2000008150001", "0x2000008140002");  // 今市—下野大沢，父轨前侧
     checkBoth("0x2000008e40001", "0x2000008e30001");  // 東新川—新川，父轨后侧
     std::cout << "[Japan] tracks=" << nodes.size() << " direct corridors=6\n";
-#endif
+    finishRealSaveBranchPass("import.japan_track_corridors", gRealSaveConfig,
+                             japanResolved, gRealSaveSummary);
 }
 
 void testStationTagParsingAndReadOnlySave() {
-#ifdef TOPODIA_NIMBY_TEST_SAVE
-    const fs::path kyushuPath = fs::u8path(TOPODIA_NIMBY_TEST_SAVE);
-    std::string hint;
-#ifdef TOPODIA_NIMBY_ZSTD_HINT
-    hint = TOPODIA_NIMBY_ZSTD_HINT;
-#endif
-    if (fs::exists(kyushuPath)) {
+    using namespace topodia::test_support;
+    const std::string hint = zstdSearchHintUtf8();
+    ResolvedRealSave kyushuResolved;
+    if (beginRealSaveBranch("import.kyushu_station_tags", gRealSaveConfig,
+                            RealSaveSample::Kyushu, false, gRealSaveSummary,
+                            kyushuResolved) == RealSaveBranchDecision::Run) {
+        const std::string& kyushuUtf8 = kyushuResolved.pathUtf8;
         std::string fpBefore, fpAfter, fpErr;
-        assert(computeSaveFileFingerprint(TOPODIA_NIMBY_TEST_SAVE, fpBefore, fpErr));
-        const auto parsed = NimbySaveStationImporter::parseSaveFile(TOPODIA_NIMBY_TEST_SAVE, hint);
+        assert(computeSaveFileFingerprint(kyushuUtf8, fpBefore, fpErr));
+        const auto parsed = NimbySaveStationImporter::parseSaveFile(kyushuUtf8, hint);
         assert(parsed.success);
-        assert(computeSaveFileFingerprint(TOPODIA_NIMBY_TEST_SAVE, fpAfter, fpErr));
+        assert(computeSaveFileFingerprint(kyushuUtf8, fpAfter, fpErr));
         assert(fpBefore == fpAfter);
 
         assert(!parsed.value.tags.empty());
@@ -5147,11 +5157,15 @@ void testStationTagParsingAndReadOnlySave() {
         std::cout << "[Tags Kyushu] tags=" << parsed.value.tags.size()
                   << " stations=" << parsed.value.stations.size()
                   << " missingRefs=" << missingTagRefs << "\n";
+        finishRealSaveBranchPass("import.kyushu_station_tags", gRealSaveConfig,
+                                 kyushuResolved, gRealSaveSummary);
     }
 
-    const fs::path shikokuPath = kyushuPath.parent_path() / fs::u8path("JR四国.nimbyrails5");
-    if (fs::exists(shikokuPath)) {
-        const std::string shikokuUtf8 = shikokuPath.u8string();
+    ResolvedRealSave shikokuResolved;
+    if (beginRealSaveBranch("import.shikoku_station_tags", gRealSaveConfig,
+                            RealSaveSample::Shikoku, false, gRealSaveSummary,
+                            shikokuResolved) == RealSaveBranchDecision::Run) {
+        const std::string& shikokuUtf8 = shikokuResolved.pathUtf8;
         std::string fpBefore, fpAfter, fpErr;
         assert(computeSaveFileFingerprint(shikokuUtf8, fpBefore, fpErr));
         const auto parsed = NimbySaveStationImporter::parseSaveFile(shikokuUtf8, hint);
@@ -5165,13 +5179,24 @@ void testStationTagParsingAndReadOnlySave() {
         std::cout << "[Tags Shikoku] tags=" << parsed.value.tags.size()
                   << " stations=" << parsed.value.stations.size()
                   << " allStationTagsEmpty=true\n";
+        finishRealSaveBranchPass("import.shikoku_station_tags", gRealSaveConfig,
+                                 shikokuResolved, gRealSaveSummary);
     }
-#endif
 }
 
 }  // namespace
 
 int main() {
+    const int preflightCode = topodia::test_support::preflightRealSaveSuite(
+        "nimby_save_import",
+        {topodia::test_support::RealSaveSample::Kyushu,
+         topodia::test_support::RealSaveSample::Shikoku,
+         topodia::test_support::RealSaveSample::Japan},
+        gRealSaveConfig);
+    if (preflightCode != 0) {
+        return preflightCode;
+    }
+
     testTrackSignalParsingAndDirectionImport();
     testSyntheticCrossovers();
     testShikokuCrossover();
@@ -5214,6 +5239,16 @@ int main() {
     testM2ZstdCodecRoundTripHeaderAndFingerprint();
     testStationTagParsingAndReadOnlySave();
     testRealNimbySaveFileIfPresent();
+    if (gRealSaveSummary.blockedCount > 0) {
+        return topodia::test_support::kRealSaveBlockedExitCode;
+    }
+    if (gRealSaveSummary.skippedCount > 0) {
+        std::cout << "[REAL_SAVE][SUMMARY] suite=nimby_save_import passed="
+                  << gRealSaveSummary.passedCount
+                  << " skipped=" << gRealSaveSummary.skippedCount
+                  << " (real-save coverage incomplete)\n";
+        return 0;
+    }
     std::cout << "All NIMBY save station & section import tests passed!\n";
     return 0;
 }

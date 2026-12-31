@@ -10,6 +10,7 @@
 #include "support/logic/AssistScheduler.h"
 #include "support/logic/SupportAiTools.h"
 #include "logic/ConflictChecker.h"
+#include "NimbyTestSamples.h"
 
 #include <cassert>
 #include <chrono>
@@ -48,20 +49,11 @@ struct TempDirGuard {
     }
 };
 
-std::string getTestSavePath() {
-#ifdef TOPODIA_NIMBY_TEST_SAVE
-    return TOPODIA_NIMBY_TEST_SAVE;
-#else
-    return {};
-#endif
-}
+topodia::test_support::RealSaveConfig gRealSaveConfig;
+topodia::test_support::RealSaveRunSummary gRealSaveSummary;
 
 std::string getZstdHint() {
-#ifdef TOPODIA_NIMBY_ZSTD_HINT
-    return TOPODIA_NIMBY_ZSTD_HINT;
-#else
-    return {};
-#endif
+    return topodia::test_support::zstdSearchHintUtf8();
 }
 
 bool hasDiagnosticCode(const NimbyWriteBackPlan& plan,
@@ -195,7 +187,14 @@ ProjectDocument buildSyntheticDocBoundToSchedule(const std::string& scheduleId,
 }
 
 void testRealKyushuSaveFiveTargetsWriteBack() {
-    const std::string srcSave = getTestSavePath();
+    using namespace topodia::test_support;
+    ResolvedRealSave kyushuResolved;
+    if (beginRealSaveBranch("writeback.kyushu_five_targets", gRealSaveConfig,
+                            RealSaveSample::Kyushu, true, gRealSaveSummary,
+                            kyushuResolved) != RealSaveBranchDecision::Run) {
+        return;
+    }
+    const std::string srcSave = kyushuResolved.pathUtf8;
     assert(!srcSave.empty() && fs::exists(fs::u8path(srcSave)));
     setNimbyZstdSearchHint(getZstdHint());
 
@@ -457,10 +456,19 @@ void testRealKyushuSaveFiveTargetsWriteBack() {
     }
 
     std::cout << "  [PASS] All 5 real Kyushu targets + mode=2 relaxation + 0 collateral verified.\n";
+    finishRealSaveBranchPass("writeback.kyushu_five_targets", gRealSaveConfig,
+                             kyushuResolved, gRealSaveSummary);
 }
 
 void testGuardrailsEndToEnd() {
-    const std::string srcSave = getTestSavePath();
+    using namespace topodia::test_support;
+    ResolvedRealSave kyushuResolved;
+    if (beginRealSaveBranch("writeback.kyushu_guardrails", gRealSaveConfig,
+                            RealSaveSample::Kyushu, true, gRealSaveSummary,
+                            kyushuResolved) != RealSaveBranchDecision::Run) {
+        return;
+    }
+    const std::string srcSave = kyushuResolved.pathUtf8;
     assert(!srcSave.empty() && fs::exists(fs::u8path(srcSave)));
     setNimbyZstdSearchHint(getZstdHint());
 
@@ -609,10 +617,19 @@ void testGuardrailsEndToEnd() {
         assert(!fs::exists(fs::u8path(outConc)));
         std::cout << "  [PASS] SAVE_MODIFIED_CONCURRENTLY aborted cleanly without writing.\n";
     }
+    finishRealSaveBranchPass("writeback.kyushu_guardrails", gRealSaveConfig,
+                             kyushuResolved, gRealSaveSummary);
 }
 
 void testMultiEntryGroupWriteBackAndAssistIntegration() {
-    const std::string srcSave = getTestSavePath();
+    using namespace topodia::test_support;
+    ResolvedRealSave kyushuResolved;
+    if (beginRealSaveBranch("writeback.kyushu_multi_entry_assist", gRealSaveConfig,
+                            RealSaveSample::Kyushu, true, gRealSaveSummary,
+                            kyushuResolved) != RealSaveBranchDecision::Run) {
+        return;
+    }
+    const std::string srcSave = kyushuResolved.pathUtf8;
     assert(!srcSave.empty() && fs::exists(fs::u8path(srcSave)));
     setNimbyZstdSearchHint(getZstdHint());
 
@@ -790,25 +807,29 @@ void testMultiEntryGroupWriteBackAndAssistIntegration() {
         assert(res.collateralDriftCount == 0);
         std::cout << "  [PASS] AssistScheduler compat template dwell fix -> zero SINGLE_RUN_DWELL_DIVERGENCE + clean write-back.\n";
     }
+    finishRealSaveBranchPass("writeback.kyushu_multi_entry_assist", gRealSaveConfig,
+                             kyushuResolved, gRealSaveSummary);
 }
 
 void testRealShikokuSaveAiConflictFixPerformance() {
     using namespace topodia::app;
     using namespace topodia::json;
     using namespace topodia::logic;
+    using namespace topodia::test_support;
     using Clock = std::chrono::steady_clock;
     using O = JsonObject;
 
-    const fs::path shikokuPath =
-        fs::path(getTestSavePath()).parent_path() / fs::u8path("JR四国.nimbyrails5");
-    if (!fs::exists(shikokuPath)) {
-        std::cout << "[SKIP] JR四国.nimbyrails5 not found at " << shikokuPath.u8string() << "\n";
+    ResolvedRealSave shikokuResolved;
+    if (beginRealSaveBranch("writeback.shikoku_ai_conflict_perf", gRealSaveConfig,
+                            RealSaveSample::Shikoku, false, gRealSaveSummary,
+                            shikokuResolved) != RealSaveBranchDecision::Run) {
         return;
     }
     setNimbyZstdSearchHint(getZstdHint());
 
     std::cout << "[Test 4] Real Shikoku save AI conflict fix & cache performance...\n";
-    const auto parsed = NimbySaveStationImporter::parseSaveFile(shikokuPath.u8string(), getZstdHint());
+    const auto parsed =
+        NimbySaveStationImporter::parseSaveFile(shikokuResolved.pathUtf8, getZstdHint());
     assert(parsed.success);
 
     ProjectSession session;
@@ -970,15 +991,53 @@ void testRealShikokuSaveAiConflictFixPerformance() {
     }
     std::cout << "] overlayHit=" << overlayHitMs << "ms"
               << " revalidateHit=" << revalidateHitMs << "ms\n";
+    finishRealSaveBranchPass("writeback.shikoku_ai_conflict_perf", gRealSaveConfig,
+                             shikokuResolved, gRealSaveSummary);
 }
 
 }  // namespace
 
 int main() {
+    const int preflightCode = topodia::test_support::preflightRealSaveSuite(
+        "nimby_save_writeback",
+        {topodia::test_support::RealSaveSample::Kyushu,
+         topodia::test_support::RealSaveSample::Shikoku},
+        gRealSaveConfig);
+    if (preflightCode != 0) {
+        return preflightCode;
+    }
+
     testRealKyushuSaveFiveTargetsWriteBack();
+    if (gRealSaveSummary.blockedCount > 0) {
+        return topodia::test_support::kRealSaveBlockedExitCode;
+    }
     testGuardrailsEndToEnd();
+    if (gRealSaveSummary.blockedCount > 0) {
+        return topodia::test_support::kRealSaveBlockedExitCode;
+    }
     testMultiEntryGroupWriteBackAndAssistIntegration();
+    if (gRealSaveSummary.blockedCount > 0) {
+        return topodia::test_support::kRealSaveBlockedExitCode;
+    }
     testRealShikokuSaveAiConflictFixPerformance();
+    if (gRealSaveSummary.blockedCount > 0) {
+        return topodia::test_support::kRealSaveBlockedExitCode;
+    }
+
+    if (gRealSaveSummary.passedCount == 0 && gRealSaveSummary.skippedCount > 0) {
+        std::cout << "[REAL_SAVE][SUMMARY] suite=nimby_save_writeback passed=0 skipped="
+                  << gRealSaveSummary.skippedCount
+                  << " status=ALL_SKIPPED_NO_SAMPLES\n";
+        return topodia::test_support::kRealSaveOptionalAllSkippedExitCode;
+    }
+    if (gRealSaveSummary.skippedCount > 0) {
+        std::cout << "[REAL_SAVE][SUMMARY] suite=nimby_save_writeback passed="
+                  << gRealSaveSummary.passedCount
+                  << " skipped=" << gRealSaveSummary.skippedCount
+                  << " (real-save coverage incomplete)\n";
+        return 0;
+    }
+
     std::cout << "\nALL NimbySaveWriteBackTests PASSED!\n";
     return 0;
 }

@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
 project(TopoDia VERSION 0.4.0 LANGUAGES CXX)
 
+get_property(topodia_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT topodia_multi_config AND "${CMAKE_BUILD_TYPE}" STREQUAL "")
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type for single-config generators" FORCE)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -299,38 +304,43 @@ topodia_apply_warnings(TopoDia)
 # 4. 单元测试与 GUI 冒烟测试
 enable_testing()
 
+# 测试和基准统一从这里创建，确保优化构建也执行标准 assert。
+function(topodia_add_test_executable target_name)
+    add_executable(${target_name} ${ARGN})
+    topodia_apply_warnings(${target_name})
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(${target_name} PRIVATE -UNDEBUG)
+    endif()
+endfunction()
+
 # 4a. Free 核心单元测试（不依赖 support/）
-add_executable(phase1_tests tests/Phase1Tests.cpp)
+topodia_add_test_executable(phase1_tests tests/Phase1Tests.cpp)
 target_link_libraries(phase1_tests PRIVATE topodia_core)
-topodia_apply_warnings(phase1_tests)
 add_test(NAME Phase1Tests COMMAND phase1_tests)
 
-add_executable(phase2_app_tests tests/Phase2AppTests.cpp)
+topodia_add_test_executable(phase2_app_tests tests/Phase2AppTests.cpp)
 target_link_libraries(phase2_app_tests PRIVATE topodia_app)
-topodia_apply_warnings(phase2_app_tests)
 add_test(NAME Phase2AppTests COMMAND phase2_app_tests)
 
-add_executable(phase3_logic_tests tests/Phase3LogicTests.cpp)
+topodia_add_test_executable(phase3_logic_tests tests/Phase3LogicTests.cpp)
 target_link_libraries(phase3_logic_tests PRIVATE topodia_logic)
-topodia_apply_warnings(phase3_logic_tests)
 add_test(NAME Phase3LogicTests COMMAND phase3_logic_tests)
 
-add_executable(phase4_logic_tests tests/Phase4LogicTests.cpp)
+topodia_add_test_executable(phase4_logic_tests tests/Phase4LogicTests.cpp)
 target_link_libraries(phase4_logic_tests PRIVATE topodia_logic)
-topodia_apply_warnings(phase4_logic_tests)
 add_test(NAME Phase4LogicTests COMMAND phase4_logic_tests)
 
-add_executable(phase34_app_tests tests/Phase34AppTests.cpp)
+topodia_add_test_executable(phase34_app_tests tests/Phase34AppTests.cpp)
 target_link_libraries(phase34_app_tests PRIVATE topodia_app)
-topodia_apply_warnings(phase34_app_tests)
 add_test(NAME Phase34AppTests COMMAND phase34_app_tests)
 
-add_executable(diagram_service_tests tests/DiagramServiceTests.cpp)
+topodia_add_test_executable(diagram_service_tests tests/DiagramServiceTests.cpp)
 target_link_libraries(diagram_service_tests PRIVATE topodia_logic)
-topodia_apply_warnings(diagram_service_tests)
 add_test(NAME DiagramServiceTests COMMAND diagram_service_tests)
 
-add_executable(nimby_save_import_tests tests/NimbySaveImportTests.cpp)
+topodia_add_test_executable(nimby_save_import_tests tests/NimbySaveImportTests.cpp)
 target_link_libraries(nimby_save_import_tests PRIVATE topodia_import)
 if(TOPODIA_SUPPORT_ACTIVE)
     target_link_libraries(nimby_save_import_tests PRIVATE topodia_support_import)
@@ -340,11 +350,10 @@ target_compile_definitions(nimby_save_import_tests PRIVATE
     TOPODIA_NIMBY_TEST_SAVE="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5"
     TOPODIA_NIMBY_ZSTD_HINT="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/src/libzstd.dll"
 )
-topodia_apply_warnings(nimby_save_import_tests)
 add_test(NAME NimbySaveImportTests COMMAND nimby_save_import_tests)
 
 # 4b. GUI 冒烟测试（Free 与 Support 双模式均运行；Support 下额外挂载 SupportExtension 并执行 Support 断言）
-add_executable(phase2_gui_smoke_test tests/Phase2GuiSmokeTest.cpp)
+topodia_add_test_executable(phase2_gui_smoke_test tests/Phase2GuiSmokeTest.cpp)
 target_link_libraries(phase2_gui_smoke_test PRIVATE topodia_gui)
 if(TOPODIA_SUPPORT_ACTIVE)
     target_sources(phase2_gui_smoke_test PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
@@ -355,12 +364,13 @@ target_compile_definitions(phase2_gui_smoke_test PRIVATE
     TOPODIA_KYUSHU_SAMPLE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/samples/kyushu_station_lines.tdproj"
     TOPODIA_APP_ICON_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/topodia.ico"
     TOPODIA_FREE_APP_ICON_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/topodia-free.ico"
+    TOPODIA_NIMBY_TEST_SAVE="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5"
+    TOPODIA_NIMBY_ZSTD_HINT="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/src/libzstd.dll"
 )
-topodia_apply_warnings(phase2_gui_smoke_test)
 add_test(NAME Phase2GuiSmokeTest COMMAND phase2_gui_smoke_test)
 set_tests_properties(Phase2GuiSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
-add_executable(large_project_benchmark EXCLUDE_FROM_ALL tests/LargeProjectBenchmark.cpp)
+topodia_add_test_executable(large_project_benchmark EXCLUDE_FROM_ALL tests/LargeProjectBenchmark.cpp)
 target_link_libraries(large_project_benchmark PRIVATE topodia_gui)
 if(WIN32)
     target_link_libraries(large_project_benchmark PRIVATE psapi)
@@ -370,51 +380,50 @@ if(TOPODIA_SUPPORT_ACTIVE)
     target_link_libraries(large_project_benchmark PRIVATE topodia_support_gui)
     target_compile_definitions(large_project_benchmark PRIVATE TOPODIA_SUPPORT_ENABLED=1)
 endif()
-topodia_apply_warnings(large_project_benchmark)
 
-add_executable(phase34_gui_smoke_test tests/Phase34GuiSmokeTest.cpp)
+topodia_add_test_executable(phase34_gui_smoke_test tests/Phase34GuiSmokeTest.cpp)
 target_link_libraries(phase34_gui_smoke_test PRIVATE topodia_gui)
 if(TOPODIA_SUPPORT_ACTIVE)
     target_sources(phase34_gui_smoke_test PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
     target_link_libraries(phase34_gui_smoke_test PRIVATE topodia_support_gui)
     target_compile_definitions(phase34_gui_smoke_test PRIVATE TOPODIA_SUPPORT_ENABLED=1)
 endif()
-topodia_apply_warnings(phase34_gui_smoke_test)
 add_test(NAME Phase34GuiSmokeTest COMMAND phase34_gui_smoke_test)
 set_tests_properties(Phase34GuiSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
-add_executable(phase5_workbench_smoke_test tests/Phase5WorkbenchSmokeTest.cpp)
+topodia_add_test_executable(phase5_workbench_smoke_test tests/Phase5WorkbenchSmokeTest.cpp)
 target_link_libraries(phase5_workbench_smoke_test PRIVATE topodia_gui)
 if(TOPODIA_SUPPORT_ACTIVE)
     target_sources(phase5_workbench_smoke_test PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
     target_link_libraries(phase5_workbench_smoke_test PRIVATE topodia_support_gui)
     target_compile_definitions(phase5_workbench_smoke_test PRIVATE TOPODIA_SUPPORT_ENABLED=1)
 endif()
-topodia_apply_warnings(phase5_workbench_smoke_test)
+target_compile_definitions(phase5_workbench_smoke_test PRIVATE
+    TOPODIA_NIMBY_TEST_SAVE="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5"
+    TOPODIA_NIMBY_ZSTD_HINT="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/src/libzstd.dll"
+)
 add_test(NAME Phase5WorkbenchSmokeTest COMMAND phase5_workbench_smoke_test)
 set_tests_properties(Phase5WorkbenchSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 # 4c. Support 专项测试
 if(TOPODIA_SUPPORT_ACTIVE)
-add_executable(stage6_assist_logic_tests tests/Stage6AssistLogicTests.cpp)
+topodia_add_test_executable(stage6_assist_logic_tests tests/Stage6AssistLogicTests.cpp)
 target_link_libraries(stage6_assist_logic_tests PRIVATE topodia_logic topodia_support_logic)
-topodia_apply_warnings(stage6_assist_logic_tests)
 add_test(NAME Stage6AssistLogicTests COMMAND stage6_assist_logic_tests)
 
-add_executable(stage56_gui_smoke_test tests/Stage56GuiSmokeTest.cpp)
+topodia_add_test_executable(stage56_gui_smoke_test tests/Stage56GuiSmokeTest.cpp)
 target_sources(stage56_gui_smoke_test PRIVATE $<TARGET_OBJECTS:topodia_support_bootstrap>)
 target_link_libraries(stage56_gui_smoke_test PRIVATE topodia_gui topodia_support_gui)
 target_compile_definitions(stage56_gui_smoke_test PRIVATE TOPODIA_SUPPORT_ENABLED=1)
-topodia_apply_warnings(stage56_gui_smoke_test)
 add_test(NAME Stage56GuiSmokeTest COMMAND stage56_gui_smoke_test)
 set_tests_properties(Stage56GuiSmokeTest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
-add_executable(nimby_save_writeback_tests tests/NimbySaveWriteBackTests.cpp)
+topodia_add_test_executable(nimby_save_writeback_tests tests/NimbySaveWriteBackTests.cpp)
 target_link_libraries(nimby_save_writeback_tests PRIVATE topodia_import topodia_support_import topodia_support_logic)
 target_compile_definitions(nimby_save_writeback_tests PRIVATE
     TOPODIA_NIMBY_TEST_SAVE="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5"
     TOPODIA_NIMBY_ZSTD_HINT="${CMAKE_CURRENT_SOURCE_DIR}/src/import/nimbySavesParser/src/libzstd.dll"
 )
-topodia_apply_warnings(nimby_save_writeback_tests)
 add_test(NAME NimbySaveWriteBackTests COMMAND nimby_save_writeback_tests)
+set_tests_properties(NimbySaveWriteBackTests PROPERTIES SKIP_RETURN_CODE 77)
 endif()

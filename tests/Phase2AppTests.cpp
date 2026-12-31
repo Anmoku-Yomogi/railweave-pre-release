@@ -28,49 +28,52 @@ void testStationAndMergeCommands() {
 
     // 创建车站
     Station stA{"st_a", "北京南", "BJP", 10, ""};
-    assert(session.execute(
-               std::make_unique<CreateStationCommand>(stA, session.activeLayoutId(), Point2D{0.0, 0.0}))
-               .success);
+    const auto createResult = session.execute(
+        std::make_unique<CreateStationCommand>(stA, session.activeLayoutId(), Point2D{0.0, 0.0}));
+    assert(createResult.success);
     assert(session.isDirty());
     assert(session.document().railwayNetwork.getStation("st_a") != nullptr);
     assert(session.activeLayout()->stationLayouts.at("st_a").pos.x == 0.0);
 
     // 连续 MoveStationCommand 合并为单步撤销
-    assert(session.execute(
-               std::make_unique<MoveStationCommand>(
-                   session.activeLayoutId(),
-                   std::unordered_map<StationID, Point2D>{{"st_a", {10.0, 20.0}}}),
-               true)
-               .success);
-    assert(session.execute(
-               std::make_unique<MoveStationCommand>(
-                   session.activeLayoutId(),
-                   std::unordered_map<StationID, Point2D>{{"st_a", {120.0, 80.0}}}),
-               true)
-               .success);
+    const auto firstMove = session.execute(
+        std::make_unique<MoveStationCommand>(
+            session.activeLayoutId(),
+            std::unordered_map<StationID, Point2D>{{"st_a", {10.0, 20.0}}}),
+        true);
+    assert(firstMove.success);
+    const auto secondMove = session.execute(
+        std::make_unique<MoveStationCommand>(
+            session.activeLayoutId(),
+            std::unordered_map<StationID, Point2D>{{"st_a", {120.0, 80.0}}}),
+        true);
+    assert(secondMove.success);
 
     // 栈顶合并后应只有 2 步：Create + Move
     assert(session.currentHistoryIndex() == 2);
     assert(session.activeLayout()->stationLayouts.at("st_a").pos.x == 120.0);
 
-    assert(session.undo().success);
+    const auto undoMove = session.undo();
+    assert(undoMove.success);
     assert(session.activeLayout()->stationLayouts.at("st_a").pos.x == 0.0);
-    assert(session.redo().success);
+    const auto redoMove = session.redo();
+    assert(redoMove.success);
     assert(session.activeLayout()->stationLayouts.at("st_a").pos.x == 120.0);
 
     // 标签调整与隐藏均不修改拓扑
-    assert(session.execute(
-               std::make_unique<MoveStationLabelCommand>(session.activeLayoutId(), "st_a",
-                                                         Offset2D{15.0, -25.0}),
-               false)
-               .success);
-    assert(session.execute(
-               std::make_unique<SetStationVisibleCommand>(session.activeLayoutId(), "st_a", false),
-               false)
-               .success);
+    const auto moveLabel = session.execute(
+        std::make_unique<MoveStationLabelCommand>(session.activeLayoutId(), "st_a",
+                                                  Offset2D{15.0, -25.0}),
+        false);
+    assert(moveLabel.success);
+    const auto hideStation = session.execute(
+        std::make_unique<SetStationVisibleCommand>(session.activeLayoutId(), "st_a", false),
+        false);
+    assert(hideStation.success);
     assert(!session.activeLayout()->stationLayouts.at("st_a").visible);
     assert(session.document().railwayNetwork.getStation("st_a") != nullptr);
-    assert(session.undo().success);
+    const auto undoHide = session.undo();
+    assert(undoHide.success);
     assert(session.activeLayout()->stationLayouts.at("st_a").visible);
 }
 
@@ -289,7 +292,8 @@ void testLargeScaleAndRoundTrip() {
     fs::create_directories(tempDir);
     const std::string projPath = (tempDir / "scale_test.tdproj").string();
 
-    assert(session.saveAs(projPath).success);
+    const auto saveResult = session.saveAs(projPath);
+    assert(saveResult.success);
     assert(!session.isDirty());
 
     ProjectSession reopened;
@@ -377,44 +381,49 @@ void testParallelSectionAutoOffsetRebalance() {
 void testUtf8FilePathPersistence() {
     ProjectSession session;
     const LayoutID layId = session.activeLayoutId();
-    assert(session.execute(
-               std::make_unique<CreateStationCommand>(Station{"st_hk", "函館", "HKD", 5, ""}, layId,
-                                                      Point2D{10.0, 20.0}),
-               false)
-               .success);
+    const auto createHakodate = session.execute(
+        std::make_unique<CreateStationCommand>(Station{"st_hk", "函館", "HKD", 5, ""}, layId,
+                                               Point2D{10.0, 20.0}),
+        false);
+    assert(createHakodate.success);
 
     const fs::path tempDir = fs::temp_directory_path() / "topodia_utf8_path_test";
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
 
     const std::string utf8FilePath = tempDir.u8string() + "/北海道鉄道_测试.tdproj";
-    assert(session.saveAs(utf8FilePath).success);
+    const auto initialSave = session.saveAs(utf8FilePath);
+    assert(initialSave.success);
     assert(fs::exists(fs::u8path(utf8FilePath)));
 
     // 再次保存以触发 .bak 备份创建
-    assert(session.execute(
-               std::make_unique<CreateStationCommand>(Station{"st_sp", "札幌", "SPR", 8, ""}, layId,
-                                                      Point2D{100.0, 200.0}),
-               false)
-               .success);
-    assert(session.save().success);
+    const auto createSapporo = session.execute(
+        std::make_unique<CreateStationCommand>(Station{"st_sp", "札幌", "SPR", 8, ""}, layId,
+                                               Point2D{100.0, 200.0}),
+        false);
+    assert(createSapporo.success);
+    const auto secondSave = session.save();
+    assert(secondSave.success);
     assert(fs::exists(fs::u8path(utf8FilePath + ".bak")));
 
     // 第三次保存（已有 .bak 时覆写备份不能报错）
-    assert(session.execute(
-               std::make_unique<CreateStationCommand>(Station{"st_as", "旭川", "ASK", 6, ""}, layId,
-                                                      Point2D{200.0, 300.0}),
-               false)
-               .success);
-    assert(session.save().success);
+    const auto createAsahikawa = session.execute(
+        std::make_unique<CreateStationCommand>(Station{"st_as", "旭川", "ASK", 6, ""}, layId,
+                                               Point2D{200.0, 300.0}),
+        false);
+    assert(createAsahikawa.success);
+    const auto thirdSave = session.save();
+    assert(thirdSave.success);
     assert(fs::exists(fs::u8path(utf8FilePath + ".bak")));
 
     // 恢复快照保存、检测与清理
-    assert(topodia::persistence::ProjectWriter::saveRecoverySnapshot(session.document(),
-                                                                       utf8FilePath)
-               .success);
+    const auto saveSnapshot = topodia::persistence::ProjectWriter::saveRecoverySnapshot(
+        session.document(), utf8FilePath);
+    assert(saveSnapshot.success);
     assert(topodia::persistence::ProjectWriter::hasRecoverySnapshot(utf8FilePath));
-    assert(topodia::persistence::ProjectWriter::removeRecoverySnapshot(utf8FilePath).success);
+    const auto removeSnapshot = topodia::persistence::ProjectWriter::removeRecoverySnapshot(
+        utf8FilePath);
+    assert(removeSnapshot.success);
     assert(!topodia::persistence::ProjectWriter::hasRecoverySnapshot(utf8FilePath));
 
     ProjectSession reopened;
@@ -1123,7 +1132,8 @@ void testDistinctLineColorsParentInheritanceAndPersistence() {
     const fs::path tempDir = fs::temp_directory_path() / "topodia_line_inherit_test";
     fs::create_directories(tempDir);
     const std::string projPath = (tempDir / "inherit.tdproj").string();
-    assert(session.saveAs(projPath).success);
+    const auto saveResult = session.saveAs(projPath);
+    assert(saveResult.success);
     ProjectSession reloaded;
     assert(reloaded.loadFromFile(projPath).success);
     fs::remove_all(tempDir);

@@ -17,3 +17,5 @@ Changes.txt
 *.tdrecovery
 samples/saves/
 src/import/nimbySavesParser/test_output/
+/src/topodia.aps
+/src/import/nimbySavesParser/testSave/*.nimbyrails5

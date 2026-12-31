@@ -25,6 +25,7 @@
 #include "gui/SettingsDialog.h"
 #include "gui/SupportExtension.h"
 #include "import/NimbyZstdCodec.h"
+#include "NimbyTestSamples.h"
 #include "gui/Panels.h"
 #include "gui/QtSessionBridge.h"
 #include "gui/SignalBoxEditorDialog.h"
@@ -183,7 +184,10 @@ static void clickNimbySelection(NimbySaveImportDialog& dialog, int tab, bool sel
     qFatal("Missing batch selection button");
 }
 
-static void testNimbyImportWizardStage13(const fs::path& tempDir) {
+static void testNimbyImportWizardStage13(
+    const fs::path& tempDir,
+    const topodia::test_support::RealSaveConfig& realSaveConfig,
+    topodia::test_support::RealSaveRunSummary& realSaveSummary) {
     using namespace topodia::core;
     using namespace topodia::app;
     using namespace topodia::import;
@@ -596,10 +600,13 @@ static void testNimbyImportWizardStage13(const fs::path& tempDir) {
 #endif
 
     // 5. 若实测九州/四国样本存在，额外冒烟验证真实标签筛选行为与首次分号预览（Free 与 Support 双模式均验证）
-    const QString kyushuSave = QStringLiteral(
-        "src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5");
-    if (QFileInfo::exists(kyushuSave)) {
-        topodia::import::setNimbyZstdSearchHint("src/import/nimbySavesParser/src/libzstd.dll");
+    topodia::test_support::ResolvedRealSave kyushuResolved;
+    if (topodia::test_support::beginRealSaveBranch(
+            "phase2_gui.tag_filter_preview", realSaveConfig,
+            topodia::test_support::RealSaveSample::Kyushu, false, realSaveSummary,
+            kyushuResolved) == topodia::test_support::RealSaveBranchDecision::Run) {
+        const QString kyushuSave = QString::fromUtf8(kyushuResolved.pathUtf8.c_str());
+        topodia::import::setNimbyZstdSearchHint(topodia::test_support::zstdSearchHintUtf8());
         QtSessionBridge bridge;
         NimbySaveImportDialog dlg(&bridge, 2, QPointF(0, 0));
         dlg.show();
@@ -637,6 +644,8 @@ static void testNimbyImportWizardStage13(const fs::path& tempDir) {
         assert(dlg.bindAndWatchCheckBox() != nullptr);
         assert(!dlg.bindAndWatchCheckBox()->isVisible());
 #endif
+        topodia::test_support::finishRealSaveBranchPass(
+            "phase2_gui.tag_filter_preview", realSaveConfig, kyushuResolved, realSaveSummary);
     }
 }
 
@@ -2912,6 +2921,15 @@ static void testAiAssistantWorkflow() {
 }
 
 int main(int argc, char* argv[]) {
+    topodia::test_support::RealSaveConfig realSaveConfig;
+    const int preflightCode = topodia::test_support::preflightRealSaveSuite(
+        "phase2_gui", {topodia::test_support::RealSaveSample::Kyushu}, realSaveConfig);
+    if (preflightCode != 0) {
+        return preflightCode;
+    }
+    topodia::test_support::RealSaveRunSummary realSaveSummary;
+    topodia::import::setNimbyZstdSearchHint(topodia::test_support::zstdSearchHintUtf8());
+
     QApplication app(argc, argv);
     QTemporaryDir settingsDir;
     assert(settingsDir.isValid());
@@ -3009,7 +3027,7 @@ int main(int argc, char* argv[]) {
 
     // 6. 保存并在新 MainWindow 中重新打开，校验图元恢复一致
     const fs::path tempDir = fs::temp_directory_path() / "topodia_phase2_gui_smoke";
-    testNimbyImportWizardStage13(tempDir);
+    testNimbyImportWizardStage13(tempDir, realSaveConfig, realSaveSummary);
 
     fs::remove_all(tempDir);
     fs::create_directories(tempDir);
@@ -5191,9 +5209,14 @@ int main(int argc, char* argv[]) {
             assert(nimbyDlg.timetablePreviewTable()->columnCount() == 8);
 
             // 模拟有效 .nimbyrails5 存档拖放加载（非合法测试环境有文件则验证完整加载）
-            const QString sampleNimby = QStringLiteral(
-                "src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5");
-            if (QFileInfo::exists(sampleNimby)) {
+            topodia::test_support::ResolvedRealSave dragDropResolved;
+            if (topodia::test_support::beginRealSaveBranch(
+                    "phase2_gui.drag_drop_import", realSaveConfig,
+                    topodia::test_support::RealSaveSample::Kyushu, false, realSaveSummary,
+                    dragDropResolved) == topodia::test_support::RealSaveBranchDecision::Run) {
+                const QString sampleNimby = QString::fromUtf8(dragDropResolved.pathUtf8.c_str());
+                topodia::import::setNimbyZstdSearchHint(
+                    topodia::test_support::zstdSearchHintUtf8());
                 // 先获取仅已建轨道的基线，再比较纳入规划轨道后的区间数。
                 nimbyDlg.includePlannedTracksCheck()->setChecked(false);
                 QMimeData mime;
@@ -5258,6 +5281,9 @@ int main(int argc, char* argv[]) {
                 nimbyDlg.reject();
                 assert(bu->document().trainNumberRanges.size() == oldRanges);
                 assert(bu->document().trains.size() == oldTrains);
+                topodia::test_support::finishRealSaveBranchPass(
+                    "phase2_gui.drag_drop_import", realSaveConfig, dragDropResolved,
+                    realSaveSummary);
             }
         }
 
@@ -5448,9 +5474,13 @@ int main(int argc, char* argv[]) {
         assert(wSync.importNimbyStationsAction()->text() ==
                QStringLiteral("导入NimbyRails存档..."));
 
-        const QString sampleNimby = QStringLiteral(
-            "src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5");
-        if (QFileInfo::exists(sampleNimby)) {
+        topodia::test_support::ResolvedRealSave watcherResolved;
+        if (topodia::test_support::beginRealSaveBranch(
+                "phase2_gui.support_watcher_sync", realSaveConfig,
+                topodia::test_support::RealSaveSample::Kyushu, false, realSaveSummary,
+                watcherResolved) == topodia::test_support::RealSaveBranchDecision::Run) {
+            const QString sampleNimby = QString::fromUtf8(watcherResolved.pathUtf8.c_str());
+            topodia::import::setNimbyZstdSearchHint(topodia::test_support::zstdSearchHintUtf8());
             const fs::path watchDir = tempDir / "nimby_watch_m3";
             fs::create_directories(watchDir);
             const QString watchDirQ = QString::fromStdString(watchDir.string());
@@ -5544,6 +5574,9 @@ int main(int argc, char* argv[]) {
 
             watcher->stopWatching();
             fs::remove_all(watchDir);
+            topodia::test_support::finishRealSaveBranchPass(
+                "phase2_gui.support_watcher_sync", realSaveConfig, watcherResolved,
+                realSaveSummary);
         }
     }
 
@@ -5558,11 +5591,13 @@ int main(int argc, char* argv[]) {
         assert(wExp.exportNimbySaveAction()->text() ==
                QStringLiteral("导出时刻表至 NIMBY 存档副本..."));
 
-        const QString sampleNimby = QStringLiteral(
-            "src/import/nimbySavesParser/testSave/九州聯合客運鉄道.nimbyrails5");
-        if (QFileInfo::exists(sampleNimby)) {
-            topodia::import::setNimbyZstdSearchHint(
-                "src/import/nimbySavesParser/src/libzstd.dll");
+        topodia::test_support::ResolvedRealSave exportResolved;
+        if (topodia::test_support::beginRealSaveBranch(
+                "phase2_gui.support_export_dialog", realSaveConfig,
+                topodia::test_support::RealSaveSample::Kyushu, false, realSaveSummary,
+                exportResolved) == topodia::test_support::RealSaveBranchDecision::Run) {
+            const QString sampleNimby = QString::fromUtf8(exportResolved.pathUtf8.c_str());
+            topodia::import::setNimbyZstdSearchHint(topodia::test_support::zstdSearchHintUtf8());
 
             ProjectDocument doc;
             const std::vector<std::pair<std::string, std::string>> stations = {
@@ -5761,6 +5796,9 @@ int main(int argc, char* argv[]) {
             assert(!expDlg.verificationReportEdit()->toPlainText().isEmpty());
 
             fs::remove_all(exportDir);
+            topodia::test_support::finishRealSaveBranchPass(
+                "phase2_gui.support_export_dialog", realSaveConfig, exportResolved,
+                realSaveSummary);
         }
     }
 #else
@@ -6132,9 +6170,19 @@ int main(int argc, char* argv[]) {
         assert(avgRefreshMs < 100.0);
     }
 
-    testNimbyImportWizardStage13(tempDir);
+    testNimbyImportWizardStage13(tempDir, realSaveConfig, realSaveSummary);
 
     fs::remove_all(tempDir);
+    if (realSaveSummary.blockedCount > 0) {
+        return topodia::test_support::kRealSaveBlockedExitCode;
+    }
+    if (realSaveSummary.skippedCount > 0) {
+        std::cout << "[REAL_SAVE][SUMMARY] suite=phase2_gui passed="
+                  << realSaveSummary.passedCount
+                  << " skipped=" << realSaveSummary.skippedCount
+                  << " (real-save coverage incomplete)\n";
+        return 0;
+    }
     std::cout << "Phase 2 GUI smoke test passed!\n";
     return 0;
 }
