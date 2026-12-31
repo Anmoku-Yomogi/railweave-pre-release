@@ -1,11 +1,11 @@
-# TopoDia (`beta-1.1.0-pre16`)
+# TopoDia (`beta-1.1.0-pre17`)
 
 TopoDia 是一款基于 **C++17 + Qt6 Widgets** 开发的桌面端铁路网络拓扑规划、列车时刻表编辑与列车运行图（排图）综合编辑器。
 
 > **架构设计文档**：详见 [design/ArchitectureDesign.md](design/ArchitectureDesign.md)  
-> 当前版本为 `beta-1.1.0-pre16`，详见[版本更新记录](version/version.md)。
+> 当前版本为 `beta-1.1.0-pre17`，详见[版本更新记录](version/version.md)。
 
-本版修复了保存后继续编辑可能漏掉保存提示的问题。例如，移动一座车站并保存后，再次移动它，关闭窗口时会提示保存。此时撤销一步即可回到保存时的位置。
+批量编辑、撤销或重做中途失败时，TopoDia 会尝试将工程恢复到操作前的状态。若无法完整恢复，程序会暂停编辑和保存，保留已有的自动恢复快照，并提示重新打开或新建工程。
 
 ---
 

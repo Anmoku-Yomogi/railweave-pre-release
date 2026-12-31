@@ -1349,7 +1349,12 @@ void MainWindow::updateWindowTitleAndActions() {
             ? QStringLiteral("未命名工程")
             : QFileInfo(QtSessionBridge::toQString(sess.filePath())).fileName();
     const QString dirtyMark = sess.isDirty() ? QStringLiteral("*") : QString();
-    setWindowTitle(QStringLiteral("TopoDia - %1%2").arg(fileTitle, dirtyMark));
+    const bool writable = !sess.recoveryRequired();
+    const auto warning = writable ? QString() : QStringLiteral("（已停止编辑，请重新打开或新建工程）");
+    setWindowTitle(QStringLiteral("TopoDia - %1%2%3").arg(fileTitle, dirtyMark, warning));
+    if (auto* save = shortcutAction(QStringLiteral("file.save"))) save->setEnabled(writable);
+    if (auto* saveAs = shortcutAction(QStringLiteral("file.saveAs"))) saveAs->setEnabled(writable);
+    if (actExportNimbySave_) actExportNimbySave_->setEnabled(writable);
 
     actUndo_->setEnabled(sess.canUndo());
     actUndo_->setToolTip(sess.canUndo()
@@ -1384,8 +1389,10 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         event->ignore();
         return;
     }
-    view_->saveViewStateToLayout();
-    bridge_->session().removeRecoverySnapshot();
+    if (!bridge_->session().recoveryRequired()) {
+        view_->saveViewStateToLayout();
+        bridge_->session().removeRecoverySnapshot();
+    }
     event->accept();
 }
 

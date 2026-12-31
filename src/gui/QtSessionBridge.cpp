@@ -147,7 +147,7 @@ std::optional<core::Duration> QtSessionBridge::parseDuration(const QString& text
 }
 
 void QtSessionBridge::onAutoRecoveryTimeout() {
-    if (session_.isDirty() && !session_.filePath().empty()) {
+    if (!session_.recoveryRequired() && session_.isDirty() && !session_.filePath().empty()) {
         session_.saveRecoverySnapshot();
     }
 }

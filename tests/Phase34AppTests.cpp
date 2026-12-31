@@ -1,4 +1,5 @@
 #include "app/Commands.h"
+#include "MacroCommandRecoveryTests.h"
 #include "app/AiBridgeService.h"
 #include "app/ProjectSession.h"
 #include "app/TrainCommands.h"
@@ -1292,6 +1293,7 @@ void testAiBridgeProposals() {
     assert(call("get_train_timetable",{{"trainId",trainId}}).find("stops")->asArray().size() == 4);
     auto liveOnly = call("list_trains",{{"includePendingDraft",false}});
     assert(liveOnly.find("total")->asInt() == 0 && liveOnly.find("includingPendingProposals")->asInt() == 0);
+    topodia::test_support::macro::checkBatch(doc, service.buildMergeAllProposalsCommand(doc, kLayoutId));
     auto all = service.buildMergeAllProposalsCommand(doc,kLayoutId);
     assert(all && doc.trains.empty() && session.execute(std::move(all),false).success);
     assert(doc.trains.size() == 2 && doc.trains.count(trainId) && doc.trains.count(otherId));

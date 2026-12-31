@@ -1,4 +1,5 @@
 #include "app/Commands.h"
+#include "MacroCommandRecoveryTests.h"
 #include "app/ProjectSession.h"
 #include "app/TrainCommands.h"
 #include "core/Persistence.h"
@@ -2771,6 +2772,9 @@ void testSyntheticTimetableTurnbackSplitAndDispatchExpansion() {
     }
 
     const std::size_t initTypes = session.document().trainTypes.size();
+    auto recoveryBatch = std::make_unique<MacroCommand>("时刻表导入回滚");
+    NimbySaveTimetableImporter::appendImportCommands(session.document(), plan, opts, *recoveryBatch);
+    topodia::test_support::macro::checkBatch(session.document(), std::move(recoveryBatch));
     auto cmd = std::make_unique<MacroCommand>("test timetable import");
     int tTypes = 0, tTpls = 0, tRuns = 0;
     NimbySaveTimetableImporter::appendImportCommands(
@@ -3448,6 +3452,8 @@ void testM2StationAttributeUpdatePreservesCanvasCoordinates() {
     }
     assert(foundModifiedB);
 
+    topodia::test_support::macro::checkBatch(session.document(),
+        NimbySaveSyncDiff::buildIncrementalSyncCommand(session.document(), layId, diff, stOpts, ttOpts));
     auto cmd = NimbySaveSyncDiff::buildIncrementalSyncCommand(
         session.document(), layId, diff, stOpts, ttOpts);
     assert(session.execute(std::move(cmd), false).success);

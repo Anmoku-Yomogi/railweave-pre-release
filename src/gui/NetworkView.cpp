@@ -290,7 +290,7 @@ void NetworkView::centerOnEntity(const core::StationID& stationId) {
 }
 
 void NetworkView::saveViewStateToLayout() {
-    if (!bridge_) return;
+    if (!bridge_ || bridge_->session().recoveryRequired()) return;
     auto& layouts = bridge_->session().mutableDocumentUnchecked().networkLayouts;
     auto it = layouts.find(bridge_->activeLayoutId());
     if (it == layouts.end()) return;

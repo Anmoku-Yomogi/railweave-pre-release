@@ -26,6 +26,14 @@
 namespace topodia::gui {
 
 bool MainWindow::confirmDiscardIfDirty() {
+    if (bridge_->session().recoveryRequired()) {
+        const auto choice = QMessageBox::warning(
+            this, QStringLiteral("工程需要恢复"),
+            QtSessionBridge::toQString(app::ProjectSession::kRecoveryMessage) +
+                QStringLiteral("\n继续将放弃当前内存中的修改，是否继续？"),
+            QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Cancel);
+        return choice == QMessageBox::Discard;
+    }
     if (!bridge_->session().isDirty()) return true;
     const auto ret = QMessageBox::question(
         this, QStringLiteral("未保存的修改"),
@@ -91,6 +99,7 @@ bool MainWindow::openProjectFile(const QString& filePath, bool promptForRecovery
 }
 
 bool MainWindow::onSaveProject() {
+    if (bridge_->session().recoveryRequired()) return false;
     view_->saveViewStateToLayout();
     if (bridge_->session().filePath().empty()) {
         return onSaveProjectAs();
@@ -105,6 +114,7 @@ bool MainWindow::onSaveProject() {
 }
 
 bool MainWindow::onSaveProjectAs() {
+    if (bridge_->session().recoveryRequired()) return false;
     const QString path = QFileDialog::getSaveFileName(
         this, QStringLiteral("另存为 TopoDia 工程"), QStringLiteral("project.tdproj"),
         GuiFileFilters::kProjectSave());
@@ -223,7 +233,7 @@ void MainWindow::onCheckNimbySyncDiff() {
 }
 
 void MainWindow::onExportNimbySave() {
-    if (auto* ext = activeSupportExtension(); ext && bridge_) {
+    if (auto* ext = activeSupportExtension(); ext && bridge_ && !bridge_->session().recoveryRequired()) {
         ext->openNimbyExportDialog(bridge_, this);
     }
 }

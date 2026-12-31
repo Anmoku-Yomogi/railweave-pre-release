@@ -17,6 +17,9 @@ namespace topodia::app {
 /// 统一命令基类（纯 C++17，不依赖 Qt）。
 class EditorCommand {
 public:
+    /// 普通失败必须保持文档不变且允许重试。若无法保证，返回此错误并停止后续写入。
+    static constexpr const char* kRecoveryFailed = "COMMAND_RECOVERY_FAILED";
+
     virtual ~EditorCommand() = default;
 
     virtual std::string description() const = 0;
@@ -53,6 +56,8 @@ public:
     core::OperationResult<void> undo(core::ProjectDocument& doc) override;
 
 private:
+    core::OperationResult<void> compensate(core::ProjectDocument& doc, std::size_t failedIndex,
+                                           bool undoing, core::OperationResult<void> failure);
     std::string description_;
     std::vector<std::unique_ptr<EditorCommand>> children_;
 };
@@ -611,6 +616,7 @@ public:
 private:
     core::LayoutID layoutId_;
     core::StationLayout stationLayout_;
+    std::optional<core::StationLayout> previous_;
 };
 
 class RemoveStationFromLayoutCommand : public EditorCommand {
@@ -638,6 +644,7 @@ public:
 private:
     core::LayoutID layoutId_;
     core::SectionLayout sectionLayout_;
+    std::optional<core::SectionLayout> previous_;
 };
 
 class RemoveSectionFromLayoutCommand : public EditorCommand {

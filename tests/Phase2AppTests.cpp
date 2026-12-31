@@ -1,4 +1,5 @@
 #include "app/Commands.h"
+#include "MacroCommandRecoveryTests.h"
 #include "app/LayoutFormatter.h"
 #include "app/ProjectSession.h"
 #include "app/TrainCommands.h"
@@ -1709,6 +1710,8 @@ static void testYardTemplateCommands() {
 }
 
 int main() {
+    topodia::test_support::macro::run();
+    std::cout << "Macro execute/undo/redo recovery and file protection passed!\n";
     testFreeYardTemplates();
     testYardTemplateCommands();
     testSixDirectionStationKindConversion();

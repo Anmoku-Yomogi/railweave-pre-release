@@ -629,7 +629,6 @@ OperationResult<void> MacroCommand::execute(ProjectDocument& doc) {
     ImportCommitProbe phase;
     events_.clear();
     undoEvents_.clear();
-    std::size_t executedCount = 0;
 
     for (std::size_t i = 0; i < children_.size(); ++i) {
         if (phase.enabled()) {
@@ -643,14 +642,9 @@ OperationResult<void> MacroCommand::execute(ProjectDocument& doc) {
         }
         auto res = children_[i]->execute(doc);
         if (!res.success) {
-            // 失败时逆序回滚已经成功的子命令
-            for (std::size_t j = executedCount; j > 0; --j) {
-                children_[j - 1]->undo(doc);
-            }
             events_.clear();
-            return res;
+            return compensate(doc, i, false, std::move(res));
         }
-        ++executedCount;
         const auto& evs = children_[i]->events();
         events_.insert(events_.end(), evs.begin(), evs.end());
     }
@@ -667,10 +661,32 @@ OperationResult<void> MacroCommand::undo(ProjectDocument& doc) {
     for (std::size_t i = children_.size(); i > 0; --i) {
         auto res = children_[i - 1]->undo(doc);
         if (!res.success) {
-            return res;
+            return compensate(doc, i - 1, true, std::move(res));
         }
     }
     return OperationResult<void>::ok();
+}
+
+OperationResult<void> MacroCommand::compensate(ProjectDocument& doc, std::size_t failedIndex,
+                                                bool undoing, OperationResult<void> failure) {
+    // 内层已无法恢复时，外层再操作可能破坏依赖它的实体。
+    if (failure.errorCode == kRecoveryFailed) return failure;
+
+    // 执行失败逆序撤回前缀，撤销失败正序重放后缀，均跳过失败项本身。
+    const auto count = undoing ? children_.size() - failedIndex - 1 : failedIndex;
+    for (std::size_t step = 1; step <= count; ++step) {
+        const auto index = undoing ? failedIndex + step : failedIndex - step;
+        auto& child = *children_[index];
+        auto result = undoing ? child.execute(doc) : child.undo(doc);
+        if (!result.success) {
+            return OperationResult<void>::fail(
+                kRecoveryFailed, "“" + description_ + "”第 " + std::to_string(failedIndex + 1) +
+                " 项" + (undoing ? "撤销" : "执行") + "失败（" + failure.errorCode + "，" +
+                failure.errorMessage + "），恢复第 " + std::to_string(index + 1) + " 项时失败（" +
+                result.errorCode + "，" + result.errorMessage + "）。");
+        }
+    }
+    return failure;
 }
 
 // ============================================================================
@@ -724,13 +740,15 @@ OperationResult<void> CreateStationCommand::execute(ProjectDocument& doc) {
 }
 
 OperationResult<void> CreateStationCommand::undo(ProjectDocument& doc) {
+    auto result = doc.railwayNetwork.removeStation(station_.id);
+    if (!result.success) return result;
     for (const auto& lid : modifiedLayoutIds_) {
         auto it = doc.networkLayouts.find(lid);
         if (it != doc.networkLayouts.end()) {
             it->second.stationLayouts.erase(station_.id);
         }
     }
-    return doc.railwayNetwork.removeStation(station_.id);
+    return result;
 }
 
 std::vector<StationTrackUsageRef> collectStationTrackUsages(
@@ -1301,6 +1319,8 @@ OperationResult<void> CreateSectionCommand::execute(ProjectDocument& doc) {
 }
 
 OperationResult<void> CreateSectionCommand::undo(ProjectDocument& doc) {
+    auto result = doc.railwayNetwork.removeSection(section_.id);
+    if (!result.success) return result;
     for (const auto& [lid, peerId, oldOff] : previousPeerOffsets_) {
         auto it = doc.networkLayouts.find(lid);
         if (it != doc.networkLayouts.end()) {
@@ -1316,7 +1336,7 @@ OperationResult<void> CreateSectionCommand::undo(ProjectDocument& doc) {
             it->second.sectionLayouts.erase(section_.id);
         }
     }
-    return doc.railwayNetwork.removeSection(section_.id);
+    return result;
 }
 
 RebalanceParallelSectionsCommand::RebalanceParallelSectionsCommand(StationID stationA,
@@ -1844,13 +1864,15 @@ OperationResult<void> CreateLineCommand::execute(ProjectDocument& doc) {
 }
 
 OperationResult<void> CreateLineCommand::undo(ProjectDocument& doc) {
+    auto result = doc.railwayNetwork.removeLine(line_.id);
+    if (!result.success) return result;
     for (const auto& lid : modifiedLayoutIds_) {
         auto it = doc.networkLayouts.find(lid);
         if (it != doc.networkLayouts.end()) {
             it->second.lineLayouts.erase(line_.id);
         }
     }
-    return doc.railwayNetwork.removeLine(line_.id);
+    return result;
 }
 
 EditLineCommand::EditLineCommand(Line updated) : updated_(std::move(updated)) {}
@@ -1898,11 +1920,13 @@ OperationResult<void> DeleteLineCommand::execute(ProjectDocument& doc) {
         }
     }
     for (const auto& [otherId, otherLine] : doc.railwayNetwork.lines()) {
-        if (otherLine.parentLineId && *otherLine.parentLineId == lineId_) {
+        if (otherId != lineId_ && otherLine.parentLineId && *otherLine.parentLineId == lineId_) {
             clearedChildParents_[otherId] = otherLine.parentLineId;
         }
     }
 
+    auto res = doc.railwayNetwork.removeLine(lineId_);
+    if (!res.success) return res;
     for (const auto& [childId, _] : clearedChildParents_) {
         Line copy = *doc.railwayNetwork.getLine(childId);
         copy.parentLineId = std::nullopt;
@@ -1911,9 +1935,6 @@ OperationResult<void> DeleteLineCommand::execute(ProjectDocument& doc) {
     for (const auto& [lid, _] : previousLayouts_) {
         doc.networkLayouts[lid].lineLayouts.erase(lineId_);
     }
-    auto res = doc.railwayNetwork.removeLine(lineId_);
-    if (!res.success) return res;
-
     events_ = {{DataChangedEvent::EntityType::Line,
                 DataChangedEvent::ChangeType::Deleted, lineId_}};
     for (const auto& [lid, _] : previousLayouts_) {
@@ -2106,7 +2127,12 @@ OperationResult<void> AddStationToLayoutCommand::execute(ProjectDocument& doc) {
         return OperationResult<void>::fail("STATION_NOT_FOUND",
                                            "Station not found: " + stationLayout_.stationId);
     }
-    lit->second.stationLayouts[stationLayout_.stationId] = stationLayout_;
+    previous_.reset();
+    auto [entry, inserted] = lit->second.stationLayouts.try_emplace(stationLayout_.stationId, stationLayout_);
+    if (!inserted) {
+        previous_ = std::move(entry->second);
+        entry->second = stationLayout_;
+    }
     events_ = {{DataChangedEvent::EntityType::Layout,
                 DataChangedEvent::ChangeType::Modified, layoutId_}};
     undoEvents_ = events_;
@@ -2116,7 +2142,8 @@ OperationResult<void> AddStationToLayoutCommand::execute(ProjectDocument& doc) {
 OperationResult<void> AddStationToLayoutCommand::undo(ProjectDocument& doc) {
     auto lit = doc.networkLayouts.find(layoutId_);
     if (lit != doc.networkLayouts.end()) {
-        lit->second.stationLayouts.erase(stationLayout_.stationId);
+        if (previous_) lit->second.stationLayouts[stationLayout_.stationId] = *previous_;
+        else lit->second.stationLayouts.erase(stationLayout_.stationId);
     }
     return OperationResult<void>::ok();
 }
@@ -2167,7 +2194,12 @@ OperationResult<void> AddSectionToLayoutCommand::execute(ProjectDocument& doc) {
         return OperationResult<void>::fail("SECTION_NOT_FOUND",
                                            "Section not found: " + sectionLayout_.sectionId);
     }
-    lit->second.sectionLayouts[sectionLayout_.sectionId] = sectionLayout_;
+    previous_.reset();
+    auto [entry, inserted] = lit->second.sectionLayouts.try_emplace(sectionLayout_.sectionId, sectionLayout_);
+    if (!inserted) {
+        previous_ = std::move(entry->second);
+        entry->second = sectionLayout_;
+    }
     events_ = {{DataChangedEvent::EntityType::Layout,
                 DataChangedEvent::ChangeType::Modified, layoutId_}};
     undoEvents_ = events_;
@@ -2177,7 +2209,8 @@ OperationResult<void> AddSectionToLayoutCommand::execute(ProjectDocument& doc) {
 OperationResult<void> AddSectionToLayoutCommand::undo(ProjectDocument& doc) {
     auto lit = doc.networkLayouts.find(layoutId_);
     if (lit != doc.networkLayouts.end()) {
-        lit->second.sectionLayouts.erase(sectionLayout_.sectionId);
+        if (previous_) lit->second.sectionLayouts[sectionLayout_.sectionId] = *previous_;
+        else lit->second.sectionLayouts.erase(sectionLayout_.sectionId);
     }
     return OperationResult<void>::ok();
 }

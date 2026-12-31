@@ -1,4 +1,5 @@
 #include "app/Commands.h"
+#include "MacroCommandRecoveryTests.h"
 #include "gui/AiMcpServer.h"
 #include "gui/AiAssistantDialog.h"
 #include "gui/AiProposalReviewDialog.h"
@@ -2110,6 +2111,63 @@ static void testQuickSectionMenusAndNets() {
     assert(net.getSectionsInNet(scene.quickSectionNetId()).size() == 1);
 }
 
+static void testCloseAfterFailedRecovery() {
+    namespace recovery = topodia::test_support::macro;
+    QTemporaryDir projectDir;
+    assert(projectDir.isValid());
+    recovery::FailurePlan plan{3, 2, {}};
+    MainWindow window;
+    window.show();
+    QApplication::processEvents();
+    auto* bridge = window.bridge();
+    auto& session = bridge->session();
+    const auto path = projectDir.filePath(QStringLiteral("protected.tdproj"));
+    const auto saved = bridge->saveAs(path);
+    const auto snapshot = session.saveRecoverySnapshot();
+    assert(saved.success && snapshot.success);
+    const auto file = session.filePath();
+    const auto recoveryPath = topodia::persistence::ProjectWriter::recoveryFilePath(file);
+    const auto original = recovery::bytes(file);
+    const auto backup = recovery::bytes(recoveryPath);
+    auto* save = window.shortcutAction(QStringLiteral("file.save"));
+    auto* saveAs = window.shortcutAction(QStringLiteral("file.saveAs"));
+    auto* exportCopy = window.exportNimbySaveAction();
+    const auto failed = bridge->execute(recovery::threeSteps(plan));
+    assert(!failed.success && session.recoveryRequired());
+    assert(window.windowTitle().contains(QStringLiteral("重新打开")));
+    assert(!save->isEnabled() && !saveAs->isEnabled() && !exportCopy->isEnabled());
+    const auto frozen = recovery::snapshot(session.document());
+    window.view()->saveViewStateToLayout();
+    const bool invoked = QMetaObject::invokeMethod(bridge, "onAutoRecoveryTimeout", Qt::DirectConnection);
+    assert(invoked && recovery::snapshot(session.document()) == frozen);
+
+    int prompts = 0;
+    QTimer answer;
+    QObject::connect(&answer, &QTimer::timeout, &window, [&] {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (!box) return;
+        assert(box->standardButtons() == (QMessageBox::Discard | QMessageBox::Cancel));
+        assert(box->defaultButton() == box->button(QMessageBox::Cancel));
+        assert(box->text().contains(QStringLiteral("快照")));
+        ++prompts;
+        box->button(prompts == 1 ? QMessageBox::Cancel : QMessageBox::Discard)->click();
+    });
+    answer.start(10);
+    const bool cancelled = !window.close();
+    assert(cancelled && prompts == 1 && session.recoveryRequired());
+    const bool closed = window.close();
+    answer.stop();
+    assert(closed && prompts == 2 && recovery::snapshot(session.document()) == frozen);
+    assert(recovery::bytes(file) == original && recovery::bytes(recoveryPath) == backup);
+    const bool opened = window.openProjectFile(path, false);
+    assert(opened && !session.recoveryRequired() && !session.isDirty());
+    assert(save->isEnabled() && saveAs->isEnabled() && !window.windowTitle().contains(QStringLiteral("重新打开")));
+#ifdef TOPODIA_SUPPORT_ENABLED
+    assert(exportCopy->isEnabled());
+#endif
+    std::cout << "Protected close and reopen after failed rollback passed!\n";
+}
+
 static void testCloseAfterSavedStationMove() {
     QTemporaryDir projectDir;
     assert(projectDir.isValid());
@@ -2988,6 +3046,7 @@ int main(int argc, char* argv[]) {
     testDefaultYardTemplates();
     testQuickSectionMenusAndNets();
     testCloseAfterSavedStationMove();
+    testCloseAfterFailedRecovery();
     testDemoProjectGuide();
     testParallelLineSelection();
     testCrossingOverpassCasing();

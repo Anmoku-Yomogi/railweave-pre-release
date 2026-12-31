@@ -60,21 +60,25 @@ public:
     core::OperationResult<void> undo();
     core::OperationResult<void> redo();
 
-    bool canUndo() const { return cursor_ > 0; }
-    bool canRedo() const { return cursor_ < stack_.size(); }
+    bool canUndo() const { return !recoveryRequired_ && cursor_ > 0; }
+    bool canRedo() const { return !recoveryRequired_ && cursor_ < stack_.size(); }
     std::string undoText() const;
     std::string redoText() const;
     std::vector<std::string> historyDescriptions() const;
     std::size_t currentHistoryIndex() const { return cursor_; }
 
     // --- 状态与访问 ---
+    /// 补偿失败后文档可能不完整。只允许通过新建或成功替换文档解除保护。
+    bool recoveryRequired() const { return recoveryRequired_; }
+    static constexpr const char* kRecoveryMessage =
+        "操作未能完整回滚，已停止编辑和保存。请重新打开工程或新建工程，已有自动恢复快照将保留。";
     bool isDirty() const { return dirtyOverride_ || (cursor_ != savedCursor_); }
     void markDirty();
 
     const std::string& filePath() const { return filePath_; }
-    void setFilePath(std::string path) { filePath_ = std::move(path); notifyStateChanged(); }
+    void setFilePath(std::string path);
     const core::ProjectDocument& document() const { return doc_; }
-    core::ProjectDocument& mutableDocumentUnchecked() { return doc_; }
+    core::ProjectDocument& mutableDocumentUnchecked();
 
     const core::LayoutID& activeLayoutId() const { return activeLayoutId_; }
     const core::NetworkLayout* activeLayout() const;
@@ -97,6 +101,7 @@ private:
     void beginBatchUpdate();
     void endBatchUpdate();
     void ensureValidActiveLayout();
+    core::OperationResult<void> handleCommandFailure(core::OperationResult<void> failure);
     void notifyEvents(const std::vector<core::DataChangedEvent>& events);
     void notifyReset();
     void notifyStateChanged();
@@ -109,6 +114,7 @@ private:
     std::size_t cursor_ = 0;
     std::size_t savedCursor_ = 0;
     bool dirtyOverride_ = false;
+    bool recoveryRequired_ = false;
     uint64_t nextIdCounter_ = 1;
     std::size_t batchDepth_ = 0;
     std::vector<core::DataChangedEvent> pendingBatchEvents_;

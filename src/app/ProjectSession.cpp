@@ -4,11 +4,27 @@
 #include "core/Validation.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace topodia::app {
 
 using namespace topodia::core;
 using namespace topodia::persistence;
+
+static OperationResult<void> recoveryError() {
+    return OperationResult<void>::fail(EditorCommand::kRecoveryFailed, ProjectSession::kRecoveryMessage);
+}
+
+OperationResult<void> ProjectSession::handleCommandFailure(OperationResult<void> failure) {
+    if (failure.errorCode == EditorCommand::kRecoveryFailed) {
+        recoveryRequired_ = true;
+        dirtyOverride_ = true;
+        pendingBatchEvents_.clear();
+        failure.errorMessage = std::string(kRecoveryMessage) + failure.errorMessage;
+        notifyStateChanged();
+    }
+    return failure;
+}
 
 ProjectSession::ProjectSession() {
     newProject();
@@ -36,6 +52,7 @@ void ProjectSession::newProject() {
     cursor_ = 0;
     savedCursor_ = 0;
     dirtyOverride_ = false;
+    recoveryRequired_ = false;
     nextIdCounter_ = 1;
     pendingBatchEvents_.clear();
 
@@ -70,6 +87,7 @@ void ProjectSession::loadDocument(ProjectDocument doc, bool markAsDirty) {
     cursor_ = 0;
     savedCursor_ = 0;
     dirtyOverride_ = markAsDirty;
+    recoveryRequired_ = false;
     nextIdCounter_ = 1;
     pendingBatchEvents_.clear();
 
@@ -110,6 +128,7 @@ OperationResult<LoadResult> ProjectSession::loadFromFile(const std::string& file
     cursor_ = 0;
     savedCursor_ = 0;
     dirtyOverride_ = false;
+    recoveryRequired_ = false;
     pendingBatchEvents_.clear();
 
     notifyReset();
@@ -118,6 +137,7 @@ OperationResult<LoadResult> ProjectSession::loadFromFile(const std::string& file
 }
 
 OperationResult<void> ProjectSession::save() {
+    if (recoveryRequired_) return recoveryError();
     if (filePath_.empty()) {
         return OperationResult<void>::fail("NO_FILE_PATH", "No file path specified; use Save As.");
     }
@@ -125,6 +145,7 @@ OperationResult<void> ProjectSession::save() {
 }
 
 OperationResult<void> ProjectSession::saveAs(const std::string& filePath) {
+    if (recoveryRequired_) return recoveryError();
     auto res = ProjectWriter::saveToFile(doc_, filePath, true);
     if (!res.success) {
         return res;
@@ -138,6 +159,7 @@ OperationResult<void> ProjectSession::saveAs(const std::string& filePath) {
 }
 
 OperationResult<void> ProjectSession::saveRecoverySnapshot() const {
+    if (recoveryRequired_) return recoveryError();
     if (filePath_.empty()) {
         return OperationResult<void>::ok();
     }
@@ -149,17 +171,19 @@ bool ProjectSession::hasRecoverySnapshot() const {
 }
 
 OperationResult<void> ProjectSession::removeRecoverySnapshot() const {
+    if (recoveryRequired_) return recoveryError();
     return ProjectWriter::removeRecoverySnapshot(filePath_);
 }
 
 OperationResult<void> ProjectSession::execute(std::unique_ptr<EditorCommand> cmd, bool allowMerge) {
+    if (recoveryRequired_) return recoveryError();
     if (!cmd) {
         return OperationResult<void>::fail("NULL_COMMAND", "Command cannot be null.");
     }
     ImportCommitProbe phase("session.execute");
     auto res = cmd->execute(doc_);
     if (!res.success) {
-        return res;
+        return handleCommandFailure(std::move(res));
     }
 
     phase.next("session.copy_events");
@@ -192,6 +216,7 @@ OperationResult<void> ProjectSession::execute(std::unique_ptr<EditorCommand> cmd
 }
 
 OperationResult<void> ProjectSession::undo() {
+    if (recoveryRequired_) return recoveryError();
     if (!canUndo()) {
         return OperationResult<void>::fail("CANNOT_UNDO", "Nothing to undo.");
     }
@@ -199,7 +224,7 @@ OperationResult<void> ProjectSession::undo() {
     ImportCommitProbe phase("session.undo");
     auto res = cmd->undo(doc_);
     if (!res.success) {
-        return res;
+        return handleCommandFailure(std::move(res));
     }
     --cursor_;
     ensureValidActiveLayout();
@@ -210,6 +235,7 @@ OperationResult<void> ProjectSession::undo() {
 }
 
 OperationResult<void> ProjectSession::redo() {
+    if (recoveryRequired_) return recoveryError();
     if (!canRedo()) {
         return OperationResult<void>::fail("CANNOT_REDO", "Nothing to redo.");
     }
@@ -217,7 +243,7 @@ OperationResult<void> ProjectSession::redo() {
     ImportCommitProbe phase("session.redo");
     auto res = cmd->execute(doc_);
     if (!res.success) {
-        return res;
+        return handleCommandFailure(std::move(res));
     }
     ++cursor_;
     ensureValidActiveLayout();
@@ -245,8 +271,20 @@ std::vector<std::string> ProjectSession::historyDescriptions() const {
 }
 
 void ProjectSession::markDirty() {
+    if (recoveryRequired_) return;
     dirtyOverride_ = true;
     notifyStateChanged();
+}
+
+void ProjectSession::setFilePath(std::string path) {
+    if (recoveryRequired_) return;
+    filePath_ = std::move(path);
+    notifyStateChanged();
+}
+
+ProjectDocument& ProjectSession::mutableDocumentUnchecked() {
+    if (recoveryRequired_) throw std::logic_error(kRecoveryMessage);
+    return doc_;
 }
 
 const NetworkLayout* ProjectSession::activeLayout() const {
@@ -255,6 +293,7 @@ const NetworkLayout* ProjectSession::activeLayout() const {
 }
 
 OperationResult<void> ProjectSession::setActiveLayout(const LayoutID& layoutId) {
+    if (recoveryRequired_) return recoveryError();
     if (doc_.networkLayouts.find(layoutId) == doc_.networkLayouts.end()) {
         return OperationResult<void>::fail("LAYOUT_NOT_FOUND",
                                            "NetworkLayout not found: " + layoutId);
