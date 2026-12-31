@@ -1,0 +1,16 @@
+/CMakeLists.txt text eol=lf
+/support/CMakeLists.txt text eol=lf
+/*.cmake text eol=lf
+/cmake/**/*.cmake text eol=lf
+/src/*.cpp text eol=lf
+/src/*/*.cpp text eol=lf
+/src/*.h text eol=lf
+/src/*/*.h text eol=lf
+/support/*.cpp text eol=lf
+/support/*/*.cpp text eol=lf
+/support/*.h text eol=lf
+/support/*/*.h text eol=lf
+/tests/*.cpp text eol=lf
+/tests/*/*.cpp text eol=lf
+/tests/*.h text eol=lf
+/tests/*/*.h text eol=lf

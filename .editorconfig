@@ -1,0 +1,13 @@
+root = true
+
+[{src,support,tests,src/*,support/*,tests/*}/*.{cpp,h}]
+charset = utf-8
+end_of_line = lf
+indent_style = space
+indent_size = 4
+
+[{CMakeLists.txt,support/CMakeLists.txt,*.cmake,cmake/*.cmake,cmake/**/*.cmake}]
+charset = utf-8
+end_of_line = lf
+indent_style = space
+indent_size = 4
