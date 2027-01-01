@@ -96,6 +96,7 @@ struct NimbyWriteBackPlan {
 
 /// 五步原子写出与内存双复核结果。
 struct NimbyWriteBackResult {
+    /// success 表示副本已经写入。可选清单失败时仅设置 summaryWarning。
     bool success = false;
     std::string errorCode;
     std::string errorMessage;
@@ -108,6 +109,7 @@ struct NimbyWriteBackResult {
     std::size_t verifiedOperatingGroupCount = 0;
     int collateralDriftCount = 0;
     std::string verificationReport;
+    std::string summaryWarning;
 };
 
 /// 二进制检测得到的单个停站时间字段快照（用于测试与自检）。
@@ -139,7 +141,7 @@ public:
         const core::ProjectDocument& doc,
         const std::string& sourceSavePath);
 
-    /// 按勾选后的写回计划执行五步原子写出（内存反向解压全量复读 + 0 collateral 校验 + .partial 原子重命名）。
+    /// 按勾选的计划反向解压全量复读、校验零漂移，再分别原子写入副本和可选清单。
     static NimbyWriteBackResult writeTimetableToNewSave(
         const NimbyWriteBackPlan& plan,
         const std::string& targetSavePath,

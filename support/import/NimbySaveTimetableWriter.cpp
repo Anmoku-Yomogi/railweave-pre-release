@@ -1,4 +1,5 @@
 #include "support/import/NimbySaveTimetableWriter.h"
+#include "support/import/NimbyWriteBackFiles.h"
 
 #include "import/NimbyBinaryUtils.h"
 #include "import/NimbySaveStationImporter.h"
@@ -10,7 +11,6 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -1092,6 +1092,14 @@ NimbyWriteBackResult NimbySaveTimetableWriter::writeTimetableToNewSave(
     const NimbyWriteBackPlan& plan,
     const std::string& targetSavePath,
     bool writeSummaryTxt) {
+    return writeback::writeWithFileCheck(plan, targetSavePath, writeSummaryTxt, {});
+}
+
+NimbyWriteBackResult writeback::writeWithFileCheck(
+    const NimbyWriteBackPlan& plan,
+    const std::string& targetSavePath,
+    bool writeSummaryTxt,
+    const persistence::detail::FileCheck& check) {
     NimbyWriteBackResult result;
     result.targetSavePath = targetSavePath;
 
@@ -1104,6 +1112,10 @@ NimbyWriteBackResult NimbySaveTimetableWriter::writeTimetableToNewSave(
 
     if (plan.sourceSavePath.empty() || targetSavePath.empty()) {
         return failResult("INVALID_PATH", "源存档路径或目标存档路径为空。");
+    }
+    if (plan.sourceSavePath.find('\0') != std::string::npos ||
+        targetSavePath.find('\0') != std::string::npos) {
+        return failResult("INVALID_PATH", "存档路径包含无效字符。");
     }
     if (pathsReferToSameFile(plan.sourceSavePath, targetSavePath)) {
         return failResult("CANNOT_OVERWRITE_SOURCE_SAVE",
@@ -1661,51 +1673,18 @@ NimbyWriteBackResult NimbySaveTimetableWriter::writeTimetableToNewSave(
                               " 项): " + driftDetail.str());
     }
 
-    // 第 5 步：.partial 写入 + flush 校验体积 + 原子重命名至 targetSavePath
-    const fs::path targetPath = fs::u8path(targetSavePath);
-    const fs::path parentDir = targetPath.parent_path();
-    std::error_code ec;
-    if (!parentDir.empty() && !fs::exists(parentDir, ec)) {
-        ec.clear();
-        fs::create_directories(parentDir, ec);
-        if (ec && !fs::is_directory(parentDir)) {
-            return failResult("CREATE_DIR_FAILED",
-                              "无法创建目标目录: " + parentDir.u8string() + " (" + ec.message() + ")");
-        }
-    }
-
-    const fs::path partialPath = fs::u8path(targetSavePath + ".partial");
-    {
-        std::ofstream ofs(partialPath, std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) {
-            return failResult("WRITE_PARTIAL_FAILED",
-                              "无法创建临时写出文件: " + partialPath.u8string());
-        }
-        ofs.write(reinterpret_cast<const char*>(newSaveBytes.data()),
-                  static_cast<std::streamsize>(newSaveBytes.size()));
-        ofs.flush();
-        if (!ofs.good()) {
-            ofs.close();
-            fs::remove(partialPath, ec);
-            return failResult("WRITE_PARTIAL_IO_ERROR", "写入临时文件时发生 I/O 错误。");
-        }
-    }
-
-    const auto writtenSize = fs::file_size(partialPath, ec);
-    if (ec || writtenSize != newSaveBytes.size()) {
-        fs::remove(partialPath, ec);
-        return failResult("WRITE_SIZE_MISMATCH", "临时文件写入体积校验失败。");
-    }
-
-    if (fs::exists(targetPath, ec) && !ec) {
-        fs::remove(targetPath, ec);
-    }
-    fs::rename(partialPath, targetPath, ec);
-    if (ec) {
-        fs::remove(partialPath, ec);
-        return failResult("ATOMIC_RENAME_FAILED",
-                          "原子重命名至目标存档失败: " + ec.message());
-    }
+    // 第 5 步：先记录清单与旧副本的别名关系，替换后原有硬链接可能已分离。
+    const auto target = fs::u8path(targetSavePath);
+    const auto summaryPath = writeSummaryTxt
+        ? (target.parent_path() / target.stem()).u8string() + ".writeback_summary.txt"
+        : std::string{};
+    const auto summaryConflicts = [&] {
+        return pathsReferToSameFile(plan.sourceSavePath, summaryPath) ||
+               pathsReferToSameFile(targetSavePath, summaryPath);
+    };
+    const bool priorConflict = writeSummaryTxt && summaryConflicts();
+    const auto saved = publishCopy(targetSavePath, newSaveBytes, check);
+    if (!saved.success) return failResult(saved.errorCode, saved.errorMessage);
 
     result.success = true;
     result.appliedStopPatchCount = appliedStopCount;
@@ -1725,17 +1704,17 @@ NimbyWriteBackResult NimbySaveTimetableWriter::writeTimetableToNewSave(
     result.verificationReport = rep.str();
 
     if (writeSummaryTxt) {
-        const std::string summaryName = targetPath.stem().u8string() + ".writeback_summary.txt";
-        const fs::path summaryPath = parentDir.empty()
-                                         ? fs::u8path(summaryName)
-                                         : (parentDir / fs::u8path(summaryName));
-        const std::string summaryText = formatSummaryTxt(plan, result, detectedRelease);
-        std::ofstream sfs(summaryPath, std::ios::binary | std::ios::trunc);
-        if (sfs.is_open()) {
-            sfs.write(summaryText.data(), static_cast<std::streamsize>(summaryText.size()));
-            sfs.flush();
-            if (sfs.good()) {
-                result.summaryFilePath = summaryPath.u8string();
+        // 清单单独提交，失败时保留已验证的副本，绝不把旧清单当成本次结果。
+        if (priorConflict || summaryConflicts()) {
+            result.summaryWarning = "清单路径与源存档或副本冲突，已跳过清单：" + summaryPath;
+        } else {
+            const auto summary = persistence::detail::writeAtomicFile(
+                summaryPath, formatSummaryTxt(plan, result, detectedRelease), false, check);
+            if (summary.success) {
+                result.summaryFilePath = summaryPath;
+            } else {
+                result.summaryWarning = "本次清单未生成，已有清单不会更新。请检查文件占用、权限和磁盘空间：" +
+                                        summaryPath;
             }
         }
     }

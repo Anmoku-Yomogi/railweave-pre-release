@@ -11,6 +11,7 @@
 #include "support/logic/SupportAiTools.h"
 #include "logic/ConflictChecker.h"
 #include "NimbyTestSamples.h"
+#include "NimbyWriteBackFileTests.h"
 
 #include <cassert>
 #include <chrono>
@@ -356,6 +357,7 @@ void testRealKyushuSaveFiveTargetsWriteBack() {
     assert(!res.summaryFilePath.empty());
     assert(fs::exists(fs::u8path(res.summaryFilePath)));
     assert(fs::file_size(fs::u8path(res.summaryFilePath)) > 100);
+    assert(res.summaryWarning.empty());
     std::cout << "  Write-back OK: " << res.verificationReport << "\n";
 
     // 使用 NimbySaveStationImporter::parseSaveFile 全量重新解析新存档
@@ -601,6 +603,9 @@ void testGuardrailsEndToEnd() {
         assert(!overwriteRes.success);
         assert(overwriteRes.errorCode == "CANNOT_OVERWRITE_SOURCE_SAVE");
         std::cout << "  [PASS] CANNOT_OVERWRITE_SOURCE_SAVE rejected.\n";
+
+        writeback_files::checkPublication(plan, writeback_files::readBytes(fs::u8path(srcSave)),
+                                          getZstdHint());
 
         // 2.5b 篡改临时源副本文件，触发 SAVE_MODIFIED_CONCURRENTLY
         {

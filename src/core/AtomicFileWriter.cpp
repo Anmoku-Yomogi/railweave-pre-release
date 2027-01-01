@@ -275,7 +275,7 @@ bool copyBackup(const fs::path& source, const FileState& original,
 }  // namespace
 
 OperationResult<void> writeAtomicFile(const std::string& targetPath,
-                                      const std::string& content,
+                                      std::string_view content,
                                       bool createBackup,
                                       const FileCheck& check) {
     if (targetPath.empty() || targetPath.find('\0') != std::string::npos)

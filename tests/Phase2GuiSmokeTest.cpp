@@ -5892,6 +5892,25 @@ int main(int argc, char* argv[]) {
             assert(!expDlg.targetWarningLabel()->isVisible());
             assert(expDlg.exportButton()->isEnabled());
 
+            // 取消全部勾选后不能导出。恢复勾选后直接关闭也不能写任何文件。
+            QList<QTableWidgetItem*> selectedChanges;
+            for (int row = 0; row < expDlg.changesTable()->rowCount(); ++row) {
+                auto* item = expDlg.changesTable()->item(row, 0);
+                if (item->checkState() == Qt::Checked) {
+                    selectedChanges.append(item);
+                    item->setCheckState(Qt::Unchecked);
+                }
+            }
+            assert(!selectedChanges.isEmpty() && !expDlg.exportButton()->isEnabled());
+            expDlg.exportButton()->click();
+            for (auto* item : selectedChanges) item->setCheckState(Qt::Checked);
+            assert(expDlg.exportButton()->isEnabled());
+            const bool closedWithoutExport = expDlg.close();
+            QApplication::processEvents();
+            assert(closedWithoutExport && fs::is_empty(exportDir));
+            expDlg.show();
+            QApplication::processEvents();
+
             assert(expDlg.executeExportNow());
             assert(expDlg.lastResult().success);
             assert(expDlg.lastResult().collateralDriftCount == 0);
@@ -5900,6 +5919,24 @@ int main(int argc, char* argv[]) {
                 QtSessionBridge::toQString(expDlg.lastResult().summaryFilePath);
             assert(!summaryFileQ.isEmpty() && QFileInfo::exists(summaryFileQ));
             assert(!expDlg.verificationReportEdit()->toPlainText().isEmpty());
+
+            // 用同名目录阻止清单发布，检查本次警告不会复用上次成功的清单路径。
+            const auto summaryPath = fs::u8path(expDlg.lastResult().summaryFilePath);
+            const bool removedSummary = fs::remove(summaryPath);
+            const bool blockedSummary = fs::create_directory(summaryPath);
+            assert(removedSummary && blockedSummary);
+            const bool copyPublished = expDlg.executeExportNow();
+            const auto report = expDlg.verificationReportEdit()->toPlainText();
+            assert(copyPublished && expDlg.lastResult().success && QFileInfo::exists(exportSaveQ));
+            assert(!expDlg.lastResult().summaryWarning.empty() && expDlg.lastResult().summaryFilePath.empty());
+            assert(report.contains(QStringLiteral("部分成功")) && report.contains(QStringLiteral("清单写入失败")));
+            assert(!report.contains(QStringLiteral("变更与引导清单：")) && fs::is_directory(summaryPath));
+            const bool unblockedSummary = fs::remove(summaryPath);
+            const bool retried = expDlg.executeExportNow();
+            assert(unblockedSummary && retried && expDlg.lastResult().summaryWarning.empty());
+            assert(QFileInfo::exists(summaryFileQ) && !expDlg.lastResult().summaryFilePath.empty());
+            assert(!expDlg.verificationReportEdit()->toPlainText().contains(QStringLiteral("清单写入失败")));
+            std::cout << "  [PASS] NIMBY export deselection, close, summary warning and retry.\n";
 
             fs::remove_all(exportDir);
             topodia::test_support::finishRealSaveBranchPass(

@@ -473,7 +473,12 @@ bool NimbySaveExportDialog::executeExportNow() {
 
     QStringList lines;
     if (lastResult_.success) {
-        lines << QStringLiteral("状态：导出成功（已完成内存 Zstd 反向解压全量复读与零漂移校验）");
+        if (!lastResult_.summaryWarning.empty()) {
+            lines << QStringLiteral("状态：部分成功，存档副本已通过校验并写入，清单写入失败。")
+                  << QStringLiteral("警告：%1").arg(QtSessionBridge::toQString(lastResult_.summaryWarning));
+        } else {
+            lines << QStringLiteral("状态：导出成功（已完成内存 Zstd 反向解压全量复读与零漂移校验）");
+        }
         lines << QStringLiteral("目标存档：%1")
                      .arg(QtSessionBridge::toQString(lastResult_.targetSavePath));
         lines << QStringLiteral("已应用补丁：模板停站 %1 项，排班规则 %2 项")

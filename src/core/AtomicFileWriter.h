@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <string_view>
 
 namespace topodia::persistence::detail {
 
@@ -12,8 +13,9 @@ namespace topodia::persistence::detail {
 enum class FileStep { ReadBackup, Write, Flush, Close, Replace };
 using FileCheck = std::function<bool(FileStep, const std::filesystem::path&)>;
 
+// 同步写入整个字节区间，允许包含 NUL，调用者持有内容至函数返回。
 core::OperationResult<void> writeAtomicFile(const std::string& targetPath,
-                                            const std::string& content,
+                                            std::string_view content,
                                             bool createBackup,
                                             const FileCheck& check = {});
 
