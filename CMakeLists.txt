@@ -35,6 +35,8 @@ add_library(topodia_core STATIC
     src/core/Json.h
     src/core/Validation.cpp
     src/core/Validation.h
+    src/core/AtomicFileWriter.cpp
+    src/core/AtomicFileWriter.h
     src/core/Persistence.cpp
     src/core/Persistence.h
 )

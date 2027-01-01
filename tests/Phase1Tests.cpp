@@ -2,6 +2,7 @@
 #include "core/Json.h"
 #include "core/Persistence.h"
 #include "core/Validation.h"
+#include "AtomicFileWriterTests.h"
 
 #include <cassert>
 #include <filesystem>
@@ -1066,6 +1067,7 @@ void testDepotCorePersistenceAndValidation() {
 }
 
 int main() {
+    topodia::test_support::atomic_save::run();
     testDepotCorePersistenceAndValidation();
     testStationYard();
     testTimeAndLevelConfig();

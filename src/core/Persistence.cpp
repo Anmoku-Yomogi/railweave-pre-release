@@ -1,4 +1,5 @@
 #include "Persistence.h"
+#include "AtomicFileWriter.h"
 #include "Validation.h"
 
 #include <algorithm>
@@ -19,30 +20,6 @@ using namespace topodia::json;
 
 fs::path pathFromUtf8(const std::string& utf8Path) {
     return fs::u8path(utf8Path);
-}
-
-bool copyFileOverwrite(const fs::path& src, const fs::path& dst, std::string& errOut) {
-    std::ifstream in(src, std::ios::binary);
-    if (!in.is_open()) {
-        errOut = "Cannot open source file for backup.";
-        return false;
-    }
-    std::error_code rmEc;
-    fs::remove(dst, rmEc);
-    std::ofstream out(dst, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) {
-        errOut = "Cannot open destination backup file for writing.";
-        return false;
-    }
-    if (in.peek() != std::ifstream::traits_type::eof()) {
-        out << in.rdbuf();
-    }
-    out.flush();
-    if (in.bad() || !out.good()) {
-        errOut = "I/O error while copying backup file.";
-        return false;
-    }
-    return true;
 }
 
 void rebalanceOverlappingParallelSectionsOnLoad(ProjectDocument& doc,
@@ -324,69 +301,6 @@ std::optional<ServiceTime> getOptionalServiceTime(const JsonValue& obj, const st
     if (!v || v->isNull()) return std::nullopt;
     if (v->isInt()) return ServiceTime{v->asInt()};
     return std::nullopt;
-}
-
-OperationResult<void> writeAtomicFile(const std::string& targetPath,
-                                      const std::string& content,
-                                      bool createBackup) {
-    std::error_code ec;
-    const fs::path target = pathFromUtf8(targetPath);
-    const fs::path parent = target.parent_path();
-    if (!parent.empty() && !fs::exists(parent, ec)) {
-        if (!fs::create_directories(parent, ec)) {
-            return OperationResult<void>::fail("IO_CREATE_DIR_FAILED",
-                                               "Failed to create directory: " + parent.u8string());
-        }
-    }
-
-    const std::string tempPathUtf8 = targetPath + ".tmp";
-    const fs::path tempPath = pathFromUtf8(tempPathUtf8);
-    {
-        std::ofstream ofs(tempPath, std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) {
-            return OperationResult<void>::fail("IO_OPEN_FAILED",
-                                               "Failed to open temp file for writing: " +
-                                                   tempPathUtf8);
-        }
-        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-        ofs.flush();
-        if (!ofs.good()) {
-            ofs.close();
-            fs::remove(tempPath, ec);
-            return OperationResult<void>::fail("IO_WRITE_FAILED",
-                                               "Failed while writing temp file: " +
-                                                   tempPathUtf8);
-        }
-    }
-
-    if (createBackup && fs::exists(target, ec)) {
-        const std::string backupPathUtf8 = targetPath + ".bak";
-        const fs::path backupPath = pathFromUtf8(backupPathUtf8);
-        std::string copyErr;
-        if (!copyFileOverwrite(target, backupPath, copyErr)) {
-            fs::remove(tempPath, ec);
-            return OperationResult<void>::fail("IO_BACKUP_FAILED",
-                                               "Failed to create backup file: " +
-                                                   backupPathUtf8 + " (" + copyErr + ")");
-        }
-    }
-
-    fs::rename(tempPath, target, ec);
-    if (ec) {
-        // 部分文件系统下 rename 不直接覆盖已存在目标，尝试移除后重命名
-        std::error_code rmEc;
-        if (fs::exists(target, rmEc)) {
-            fs::remove(target, rmEc);
-            ec.clear();
-            fs::rename(tempPath, target, ec);
-        }
-        if (ec) {
-            return OperationResult<void>::fail("IO_RENAME_FAILED",
-                                               "Failed to finalize saved file: " + ec.message());
-        }
-    }
-
-    return OperationResult<void>::ok();
 }
 
 // 向量保留原始顺序（含 order 相同的项），避免 Free 版重排站台分组。
@@ -859,7 +773,7 @@ OperationResult<void> ProjectWriter::saveToFile(const ProjectDocument& doc,
     if (!serialized.success) {
         return OperationResult<void>::fail(serialized.errorCode, serialized.errorMessage);
     }
-    return writeAtomicFile(filePath, serialized.value, createBackup);
+    return detail::writeAtomicFile(filePath, serialized.value, createBackup);
 }
 
 std::string ProjectWriter::recoveryFilePath(const std::string& projectFilePath) {
@@ -875,7 +789,7 @@ OperationResult<void> ProjectWriter::saveRecoverySnapshot(const ProjectDocument&
     if (!serialized.success) {
         return OperationResult<void>::fail(serialized.errorCode, serialized.errorMessage);
     }
-    return writeAtomicFile(recoveryFilePath(projectFilePath), serialized.value, false);
+    return detail::writeAtomicFile(recoveryFilePath(projectFilePath), serialized.value, false);
 }
 
 bool ProjectWriter::hasRecoverySnapshot(const std::string& projectFilePath) {
