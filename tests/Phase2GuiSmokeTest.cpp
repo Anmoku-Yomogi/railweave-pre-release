@@ -38,6 +38,7 @@
 #include "support/gui/NimbySaveExportDialog.h"
 #include "support/gui/NimbySaveSyncDialog.h"
 #include "support/gui/NimbySaveWatcher.h"
+#include "NimbySaveWatcherRetryTests.h"
 #endif
 
 #include <QApplication>
@@ -5587,6 +5588,9 @@ int main(int argc, char* argv[]) {
                 watcherResolved) == topodia::test_support::RealSaveBranchDecision::Run) {
             const QString sampleNimby = QString::fromUtf8(watcherResolved.pathUtf8.c_str());
             topodia::import::setNimbyZstdSearchHint(topodia::test_support::zstdSearchHintUtf8());
+#ifdef Q_OS_WIN
+            topodia::test_support::testNimbySaveWatcherRetry(sampleNimby);
+#endif
             const fs::path watchDir = tempDir / "nimby_watch_m3";
             fs::create_directories(watchDir);
             const QString watchDirQ = QString::fromStdString(watchDir.string());

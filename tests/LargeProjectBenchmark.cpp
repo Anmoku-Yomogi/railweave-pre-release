@@ -1,6 +1,8 @@
 // Run each mode in a fresh process from the repository root.
 // large_project_benchmark <save.nimbyrails5> <split|gui|diagnose> [proposal count, default 3]
 // TOPODIA_BENCHMARK_AI_EDIT=1 adds middle withdrawal, a live edit, redo and a second undo.
+// TOPODIA_BENCHMARK_HISTORY_MEMORY=1 (gui mode only, mutually exclusive with TOPODIA_BENCHMARK_HISTORY=1)
+// measures process memory across import, undo and redo without serialization or AI/conflict phases.
 #include "app/Commands.h"
 #include "app/AiProposalProbe.h"
 #include "app/ImportCommitProbe.h"
@@ -53,6 +55,7 @@
 #include <windows.h>
 #include <psapi.h>
 #endif
+#include "HistoryMemoryBenchmark.h"
 
 namespace {
 using namespace topodia;
@@ -871,7 +874,18 @@ void guiRun(Probe& probe, const QString& path, int count, bool diagnose) {
     window.show();
     refresh(window);
     const bool history = qEnvironmentVariableIntValue("TOPODIA_BENCHMARK_HISTORY") == 1;
+    const bool historyMemory = qEnvironmentVariableIntValue("TOPODIA_BENCHMARK_HISTORY_MEMORY") == 1;
+    check(!(history && historyMemory),
+          "TOPODIA_BENCHMARK_HISTORY and TOPODIA_BENCHMARK_HISTORY_MEMORY cannot be enabled together");
+    check(!(historyMemory && diagnose),
+          "TOPODIA_BENCHMARK_HISTORY_MEMORY requires gui mode");
     const bool timings = qEnvironmentVariableIntValue("TOPODIA_BENCHMARK_COMMIT") == 1;
+    const auto initialMemoryCounts =
+        topodia::test_support::history_memory::captureCounts(bridge->document());
+    if (historyMemory) {
+        check(!bridge->session().canUndo() && !bridge->session().canRedo(),
+              "history memory expected clean undo/redo state before import");
+    }
     QByteArray initial;
     std::vector<std::vector<core::DataChangedEvent>> notifications;
     QObject historyObserver;
@@ -902,6 +916,10 @@ void guiRun(Probe& probe, const QString& path, int count, bool diagnose) {
             dialog.goToStep(NimbySaveImportDialog::StepConfirm);
             refresh(dialog);
         });
+        if (historyMemory) {
+            topodia::test_support::history_memory::reportStage(
+                "before_commit", bridge->session(), check);
+        }
         if (history) {
             initial = projectDigest(bridge->document());
             QObject::connect(bridge, &QtSessionBridge::dataChanged, &historyObserver,
@@ -916,9 +934,19 @@ void guiRun(Probe& probe, const QString& path, int count, bool diagnose) {
         });
         check(dialog.importedStationCount() > 0 && dialog.importedSectionCount() > 0, "empty import");
     }
+    if (historyMemory) {
+        topodia::test_support::history_memory::reportStage(
+            "after_dialog_destroyed_before_gui", bridge->session(), check);
+    }
     {
         app::ImportCommitProbe phase("main.refresh_window");
         refresh(window);
+    }
+    if (historyMemory) {
+        app::ImportCommitProbe::sink = nullptr;
+        topodia::test_support::history_memory::runAfterImport(
+            probe, window, initialMemoryCounts, [&] { refresh(window); }, check);
+        return;
     }
     if (history) {
         verifyImportHistory(probe, window, initial, notifications);
@@ -1004,7 +1032,11 @@ int main(int argc, char** argv) {
                   << " bytes=" << save.size() << " proposals=" << (diagnose ? 0 : count)
                   << " day=Monday scope=all heartbeat_ms=10" << std::endl;
         Probe probe;
-        if (mode == "split") split(probe, save.absoluteFilePath());
+        if (mode == "split") {
+            check(qEnvironmentVariableIntValue("TOPODIA_BENCHMARK_HISTORY_MEMORY") != 1,
+                  "TOPODIA_BENCHMARK_HISTORY_MEMORY requires gui mode");
+            split(probe, save.absoluteFilePath());
+        }
         else guiRun(probe, save.absoluteFilePath(), count, diagnose);
         std::cout << "status=success";
         probe.report();

@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <sstream>
 
@@ -36,6 +37,15 @@ constexpr std::array<uint8_t, 12> kVerified1205Header = {
     0x4E, 0x4D, 0x42, 0x59, 0x02, 0x00, 0x01, 0x00, 0x14, 0x00, 0x05, 0x00};
 
 using binary::pathFromUtf8;
+
+constexpr std::size_t kMaxDecompressedSize = 512ULL * 1024 * 1024;
+
+constexpr bool canAppendDecompressedBytes(std::size_t current, std::size_t additional) {
+    return current <= kMaxDecompressedSize && additional <= kMaxDecompressedSize - current;
+}
+
+static_assert(canAppendDecompressedBytes(kMaxDecompressedSize - 1, 1));
+static_assert(!canAppendDecompressedBytes(kMaxDecompressedSize, 1));
 
 struct ZstdApi {
     using GetFrameSizeFn = unsigned long long (*)(const void* src, std::size_t srcSize);
@@ -267,7 +277,7 @@ bool decompressZstdFrame(const uint8_t* src,
     }
 
     if (contentSize != kContentSizeUnknown) {
-        if (contentSize > 512ULL * 1024ULL * 1024ULL) {
+        if (contentSize > kMaxDecompressedSize) {
             errorMessage = "存档解压后体积超过 512 MB 安全上限。";
             return false;
         }
@@ -287,40 +297,46 @@ bool decompressZstdFrame(const uint8_t* src,
         return false;
     }
 
-    void* zds = api.createDStream();
+    const std::unique_ptr<void, ZstdApi::FreeDStreamFn> zds(api.createDStream(), api.freeDStream);
     if (!zds) {
         errorMessage = "无法分配 Zstd 解压流上下文。";
         return false;
     }
-    const std::size_t initRes = api.initDStream(zds);
+    const std::size_t initRes = api.initDStream(zds.get());
     if (api.isError(initRes)) {
         errorMessage = std::string("Zstd 流初始化失败: ") + api.getErrorName(initRes);
-        api.freeDStream(zds);
         return false;
     }
 
     std::vector<uint8_t> chunk(1024 * 1024);
     ZstdApi::InBuffer inBuf{src, srcSize, 0};
-    while (inBuf.pos < inBuf.size) {
+    while (true) {
+        const std::size_t previousInputPos = inBuf.pos;
         ZstdApi::OutBuffer outBuf{chunk.data(), chunk.size(), 0};
-        const std::size_t ret = api.decompressStream(zds, &outBuf, &inBuf);
+        const std::size_t ret = api.decompressStream(zds.get(), &outBuf, &inBuf);
         if (api.isError(ret)) {
             errorMessage = std::string("Zstd 流式解压失败: ") + api.getErrorName(ret);
-            api.freeDStream(zds);
-            out.clear();
-            return false;
+            break;
+        }
+        if (!canAppendDecompressedBytes(out.size(), outBuf.pos)) {
+            errorMessage = "存档解压后体积超过 512 MB 安全上限。";
+            break;
         }
         out.insert(out.end(), chunk.data(), chunk.data() + outBuf.pos);
-        if (out.size() > 512ULL * 1024ULL * 1024ULL) {
-            errorMessage = "存档解压后体积超过 512 MB 安全上限。";
-            api.freeDStream(zds);
-            out.clear();
-            return false;
+        if (ret == 0) return true;
+
+        // 输出缓冲区写满时，解码器可能还有待排出的数据。仅返回 0 表示当前帧完整结束。
+        if (inBuf.pos == inBuf.size && outBuf.pos < outBuf.size) {
+            errorMessage = "Zstd 数据帧被截断，存档不完整。";
+            break;
         }
-        if (ret == 0) break;
+        if (inBuf.pos == previousInputPos && outBuf.pos == 0) {
+            errorMessage = "Zstd 流式解压无法继续，未消耗输入也未产生输出。";
+            break;
+        }
     }
-    api.freeDStream(zds);
-    return true;
+    out.clear();
+    return false;
 }
 
 bool compressZstdFrame(const uint8_t* src,

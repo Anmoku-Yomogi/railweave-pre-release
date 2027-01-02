@@ -64,6 +64,7 @@ private:
 
     std::optional<core::TrainType> removedType_;
     std::vector<std::pair<core::TrainID, core::TrainTypeID>> migratedTrains_;
+    std::vector<core::NumberRangeID> affectedRanges_;
     std::vector<core::TrainType> previousChildren_;
 };
 
@@ -77,6 +78,7 @@ public:
 
 private:
     std::unordered_map<core::TrainTypeID, core::TrainType> previousTypes_;
+    std::vector<std::pair<core::NumberRangeID, core::TrainTypeID>> clearedRangeBindings_;
 };
 
 // ============================================================================

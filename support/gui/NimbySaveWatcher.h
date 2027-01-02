@@ -50,6 +50,7 @@ private:
     QFileSystemWatcher fsWatcher_;
     QTimer debounceTimer_;
     int debounceMs_ = 1500;
+    int retryCount_ = 0;
 
     bool watching_ = false;
     QString targetSavePath_;

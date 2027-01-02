@@ -1,6 +1,7 @@
 #include "Validation.h"
 
 #include <algorithm>
+#include <cmath>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -435,9 +436,9 @@ std::vector<ValidationResult> ProjectValidator::validateBasic(const ProjectDocum
             results.push_back(makeResult(ValidationSeverity::Basic, "EMPTY_TRAIN_TYPE_NAME",
                                          "TrainType name cannot be empty.", {tt.id}));
         }
-        if (tt.runTimeFactor <= 0.0) {
+        if (!std::isfinite(tt.runTimeFactor) || tt.runTimeFactor <= 0.0) {
             results.push_back(makeResult(ValidationSeverity::Basic, "INVALID_RUNTIME_FACTOR",
-                                         "TrainType runTimeFactor must be positive.", {tt.id}));
+                                         "TrainType runTimeFactor must be finite and positive.", {tt.id}));
         }
         if (tt.parentTypeId) {
             if (*tt.parentTypeId == tt.id) {

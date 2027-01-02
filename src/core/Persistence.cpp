@@ -1,5 +1,6 @@
 #include "Persistence.h"
 #include "AtomicFileWriter.h"
+#include "ProjectFileRead.h"
 #include "Validation.h"
 
 #include <algorithm>
@@ -7,7 +8,6 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
-#include <sstream>
 #include <utility>
 
 namespace topodia::persistence {
@@ -336,7 +336,22 @@ void writeStationYard(JsonObject& obj, const Station& st) {
     }
 }
 
-void readStationYard(const JsonValue& obj, Station& st) {
+template <typename Enum>
+bool readYardEnum(const JsonValue& item, const char* key, Enum maximum, Enum& target) {
+    const auto* value = item.find(key);
+    if (!value) return true;  // 缺字段保留模型默认值，显式 null 等非整数不能代替默认值。
+    if (!value->isInt()) return false;
+    const auto raw = value->asInt();
+    if (raw < 0 || raw > static_cast<int64_t>(maximum)) return false;
+    target = static_cast<Enum>(raw);
+    return true;
+}
+
+OperationResult<void> readStationYard(const JsonValue& obj, Station& st) {
+    auto invalidEnum = [&](const char* collection, std::size_t index, const char* key) {
+        return OperationResult<void>::fail("INVALID_STATION_YARD_ENUM",
+            "Invalid enum in station " + st.id + " at " + collection + "[" + std::to_string(index) + "]." + key);
+    };
     auto array = [](const JsonValue& parent, const char* key) -> const JsonArray& {
         static const JsonArray empty;
         auto* v = parent.find(key);
@@ -356,8 +371,10 @@ void readStationYard(const JsonValue& obj, Station& st) {
             track.code = getString(t, "code");
             track.name = getString(t, "name");
             track.order = number(t, "order");
-            track.direction = static_cast<StationTrackDirection>(number(t, "direction"));
-            track.endKind = static_cast<StationTrackEndKind>(number(t, "endKind"));
+            if (!readYardEnum(t, "direction", StationTrackDirection::RightToLeft, track.direction))
+                return invalidEnum("yard.tracks", st.yard.tracks.size(), "direction");
+            if (!readYardEnum(t, "endKind", StationTrackEndKind::DeadEndRight, track.endKind))
+                return invalidEnum("yard.tracks", st.yard.tracks.size(), "endKind");
             if (auto* c = t.find("capabilities"); c && c->isObject()) {
                 auto flag = [&](const char* key, bool fallback = false) {
                     auto* v = c->find(key);
@@ -368,16 +385,36 @@ void readStationYard(const JsonValue& obj, Station& st) {
             }
             st.yard.tracks.push_back(std::move(track));
         }
-        for (const auto& a : array(*y, "attachments"))
-            st.yard.attachments.push_back({getString(a, "sectionId"), getString(a, "layerId"),
-                static_cast<StationThroatSide>(number(a, "side")), number(a, "order")});
-        for (const auto& l : array(*y, "links"))
-            st.yard.links.push_back({getString(l, "sectionId"), getString(l, "trackId"),
-                static_cast<StationThroatSide>(number(l, "side"))});
+        for (const auto& a : array(*y, "attachments")) {
+            StationThroatAttachment attachment;
+            if (!readYardEnum(a, "side", StationThroatSide::Right, attachment.side))
+                return invalidEnum("yard.attachments", st.yard.attachments.size(), "side");
+            attachment.sectionId = getString(a, "sectionId");
+            attachment.layerId = getString(a, "layerId");
+            attachment.order = number(a, "order");
+            st.yard.attachments.push_back(std::move(attachment));
+        }
+        for (const auto& l : array(*y, "links")) {
+            StationThroatLink link;
+            if (!readYardEnum(l, "side", StationThroatSide::Right, link.side))
+                return invalidEnum("yard.links", st.yard.links.size(), "side");
+            link.sectionId = getString(l, "sectionId");
+            link.trackId = getString(l, "trackId");
+            st.yard.links.push_back(std::move(link));
+        }
     }
-    for (const auto& p : array(obj, "platformAppearances"))
-        st.platformAppearances.push_back({getString(p, "id"), getString(p, "name"), getString(p, "layerId"),
-            static_cast<StationPlatformKind>(number(p, "kind", 1)), jsonToStringVec(p.find("trackIds")), number(p, "order")});
+    for (const auto& p : array(obj, "platformAppearances")) {
+        StationPlatformAppearance platform;
+        if (!readYardEnum(p, "kind", StationPlatformKind::Bay, platform.kind))
+            return invalidEnum("platformAppearances", st.platformAppearances.size(), "kind");
+        platform.id = getString(p, "id");
+        platform.name = getString(p, "name");
+        platform.layerId = getString(p, "layerId");
+        platform.trackIds = jsonToStringVec(p.find("trackIds"));
+        platform.order = number(p, "order");
+        st.platformAppearances.push_back(std::move(platform));
+    }
+    return OperationResult<void>::ok();
 }
 
 }  // namespace
@@ -907,7 +944,10 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
                 st.level = static_cast<int>(lvl->asInt());
             }
             st.notes = getString(item, "notes");
-            readStationYard(item, st);
+            const auto yardResult = readStationYard(item, st);
+            if (!yardResult.success) {
+                return OperationResult<LoadResult>::fail(yardResult.errorCode, yardResult.errorMessage);
+            }
             if (const auto* ddVal = item.find("depotData"); ddVal && ddVal->isObject()) {
                 st.depotDataJson = ddVal->dump(0);
             }
@@ -1328,24 +1368,20 @@ OperationResult<LoadResult> ProjectParser::parseFromString(const std::string& js
 
 OperationResult<LoadResult> ProjectParser::loadFromFile(const std::string& filePath,
                                                         bool runValidation) {
-    if (filePath.empty()) {
-        return OperationResult<LoadResult>::fail("INVALID_PATH", "File path cannot be empty.");
-    }
-    std::ifstream ifs(pathFromUtf8(filePath), std::ios::binary);
-    if (!ifs.is_open()) {
-        ifs.open(fs::path(filePath), std::ios::binary);
-    }
-    if (!ifs.is_open()) {
-        return OperationResult<LoadResult>::fail("IO_OPEN_FAILED",
-                                                 "Failed to open project file: " + filePath);
-    }
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    if (ifs.bad()) {
-        return OperationResult<LoadResult>::fail("IO_READ_FAILED",
-                                                 "Failed while reading project file: " + filePath);
-    }
-    return parseFromString(oss.str(), runValidation);
+    return detail::guardProjectLoad([&] {
+        if (filePath.empty()) {
+            return OperationResult<LoadResult>::fail("INVALID_PATH", "File path cannot be empty.");
+        }
+        std::ifstream input(pathFromUtf8(filePath), std::ios::binary);
+        if (!input.is_open()) {
+            input.open(fs::path(filePath), std::ios::binary);
+        }
+        if (!input.is_open()) {
+            return OperationResult<LoadResult>::fail("IO_OPEN_FAILED",
+                                                     "Failed to open project file: " + filePath);
+        }
+        return detail::readProjectStream(input, runValidation);
+    });
 }
 
 }  // namespace topodia::persistence

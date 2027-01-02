@@ -3,6 +3,11 @@
 #include "core/Persistence.h"
 #include "core/Validation.h"
 #include "AtomicFileWriterTests.h"
+#include "JsonUnicodeTests.h"
+#include "JsonNumberLocaleTests.h"
+#include "ProjectFileReadTests.h"
+#include "AtomicInterruptionTests.h"
+#include "StationYardEnumTests.h"
 
 #include <cassert>
 #include <filesystem>
@@ -1066,8 +1071,17 @@ void testDepotCorePersistenceAndValidation() {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (const int childCode = topodia::test_support::atomic_interruption::maybeRunChild(argc, argv);
+        childCode >= 0) {
+        return childCode;
+    }
+    topodia::test_support::json_unicode::run();
+    topodia::test_support::json_numbers::run();
+    topodia::test_support::station_yard_enums::run();
     topodia::test_support::atomic_save::run();
+    topodia::test_support::project_read::run();
+    topodia::test_support::atomic_interruption::run();
     testDepotCorePersistenceAndValidation();
     testStationYard();
     testTimeAndLevelConfig();

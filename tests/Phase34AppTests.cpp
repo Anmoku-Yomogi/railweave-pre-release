@@ -1,5 +1,8 @@
 #include "app/Commands.h"
 #include "MacroCommandRecoveryTests.h"
+#include "TrainTypeRangeBindingTests.h"
+#include "TrainTypeRunTimeFactorTests.h"
+#include "TrainTemplateBindingTests.h"
 #include "app/AiBridgeService.h"
 #include "app/ProjectSession.h"
 #include "app/TrainCommands.h"
@@ -487,6 +490,71 @@ void testNumberRangeValidationAllocationAndBatchGenerateSyncUndo() {
     assert(reloaded.document().trains.at("tr_child_1").syncWithBase);
     assert(reloaded.document().trains.at("tr_child_1").baseTimeOffsetSeconds == 3600);
     std::cout << "  [OK] testNumberRangeValidationAllocationAndBatchGenerateSyncUndo\n";
+}
+
+void testNumberRangeIdsAfterReopen() {
+    namespace fs = std::filesystem;
+    const auto tempDir = fs::temp_directory_path() /
+        ("topodia_range_ids_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!fs::create_directory(tempDir)) throw std::runtime_error("Cannot create range test directory");
+    const auto path = tempDir / "ranges.tdproj";
+    auto create = [](ProjectSession& session, const TrainNumberRange& range) {
+        return session.execute(std::make_unique<CreateTrainNumberRangeCommand>(range), false);
+    };
+
+    ProjectSession original;
+    TrainNumberRange oldRoot{"nr_1", "Original", "K", 1, 999, 1, 0, "tt_local", std::nullopt};
+    TrainNumberRange oldChild{"nr_2", "Original child", "K", 1, 199, 1, 0, std::nullopt, oldRoot.id};
+    const auto first = create(original, oldRoot);
+    const auto second = create(original, oldChild);
+    assert(first.success && second.success);
+    const auto saved = original.saveAs(path.u8string());
+    assert(saved.success);
+    const auto initialCount = original.document().trainNumberRanges.size();
+
+    ProjectSession reopened;
+    const auto loaded = reopened.loadFromFile(path.u8string());
+    assert(loaded.success);
+    const auto& ranges = reopened.document().trainNumberRanges;
+    TrainNumberRange root{reopened.generateId("nr"), "New", "S", 1, 999, 1, 0, "tt_local", std::nullopt};
+    const auto added = create(reopened, root);
+    if (!added.success) std::cerr << "After reopen, create " << root.id << " failed: " << added.errorCode << '\n';
+    assert(added.success && original.document().trainNumberRanges.count(root.id) == 0);
+    TrainNumberRange child{reopened.generateId("nr"), "New child", "S", 1, 199, 1, 0, std::nullopt, root.id};
+    assert(ranges.count(child.id) == 0);
+    const auto addedChild = create(reopened, child);
+    assert(addedChild.success && ranges.at(child.id).parentRangeId == root.id);
+
+    const auto undone = reopened.undo();
+    assert(undone.success && ranges.count(child.id) == 0 && ranges.count(root.id) == 1);
+    auto duplicate = root;
+    duplicate.id = oldRoot.id;
+    const auto rejected = create(reopened, duplicate);
+    assert(!rejected.success && rejected.errorCode == "DUPLICATE_NUMBER_RANGE_ID");
+    assert(ranges.size() == initialCount + 1 && ranges.at(oldRoot.id).label == oldRoot.label);
+    assert(reopened.canUndo() && reopened.canRedo());
+    const auto redone = reopened.redo();
+    assert(redone.success && ranges.at(child.id).parentRangeId == root.id);
+    const auto resaved = reopened.save();
+    assert(resaved.success);
+
+    ProjectSession verified;
+    const auto reloaded = verified.loadFromFile(path.u8string());
+    assert(reloaded.success);
+    const auto& persisted = verified.document().trainNumberRanges;
+    assert(persisted.size() == initialCount + 2);
+    for (const auto& expected : {oldRoot, oldChild, root, child}) {
+        const auto& actual = persisted.at(expected.id);
+        assert(actual.label == expected.label && actual.parentRangeId == expected.parentRangeId);
+        assert(actual.startNumber == expected.startNumber && actual.endNumber == expected.endNumber);
+    }
+    reopened.loadDocument(verified.document());
+    const auto next = reopened.generateId("nr");
+    assert(persisted.count(next) == 0);
+    fs::remove(path);
+    fs::remove(tempDir / "ranges.tdproj.bak");
+    fs::remove(tempDir);
+    std::cout << "  [OK] testNumberRangeIdsAfterReopen\n";
 }
 
 void testMultiLevelNumberRangeHierarchyPersistenceAndValidation() {
@@ -1433,12 +1501,16 @@ int main() {
     testAiBridgeProposals();
     testDepotTrainCommandsAndAnchorMaintenance();
     testTrainTypePresetsInheritanceAndDelete();
+    testTrainTypeRangeBindings();
+    testTrainTypeRunTimeFactors();
     testTrainScheduleAndSectionSavePoints();
     testRouteScheduleValidationAndRoundTrip();
     testCascadeDeletionClearsTrainRoutesAtomically();
     testNumberRangeValidationAllocationAndBatchGenerateSyncUndo();
+    testNumberRangeIdsAfterReopen();
     testMultiLevelNumberRangeHierarchyPersistenceAndValidation();
     testDerivedTrainTypeSyncAndUndo();
+    testTrainTemplateBindings();
     // Stage 7A M3: 拆入信号场同步迁移既有车次与时刻表 + 禁停/进路命令行拦截
     {
         ProjectSession session;

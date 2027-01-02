@@ -1,7 +1,9 @@
 #include "app/TrainCommands.h"
+#include "app/TrainTemplateBinding.h"
 #include <charconv>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <stdexcept>
 #include <unordered_map>
@@ -24,9 +26,9 @@ OperationResult<void> validateTrainTypeCandidate(const ProjectDocument& doc,
         return OperationResult<void>::fail("EMPTY_TRAIN_TYPE_NAME",
                                            "TrainType name cannot be empty.");
     }
-    if (tt.runTimeFactor <= 0.0) {
+    if (!std::isfinite(tt.runTimeFactor) || tt.runTimeFactor <= 0.0) {
         return OperationResult<void>::fail("INVALID_RUNTIME_FACTOR",
-                                           "TrainType runTimeFactor must be positive.");
+                                           "TrainType runTimeFactor must be finite and positive.");
     }
     if (tt.parentTypeId) {
         if (*tt.parentTypeId == tt.id) {
@@ -210,7 +212,7 @@ void syncDerivedChildrenSchedules(ProjectDocument& doc,
 
     for (const auto& cid : childIds) {
         Train& child = doc.trains.at(cid);
-        if (child.route.occurrences.size() != baseTrain.schedule.records.size()) {
+        if (!template_binding::stationsMatch(child.route, baseTrain.schedule)) {
             continue;
         }
         savedOldChildren.emplace_back(cid, child.schedule);
@@ -382,6 +384,16 @@ OperationResult<void> DeleteTrainTypeCommand::execute(ProjectDocument& doc) {
             "TrainType has child types that must be promoted or handled first.");
     }
 
+    affectedRanges_.clear();
+    for (const auto& [rangeId, range] : doc.trainNumberRanges) {
+        if (range.defaultTrainTypeId == targetId_) affectedRanges_.push_back(rangeId);
+    }
+    if (!affectedRanges_.empty() && migrateTrainsToId_ &&
+        (*migrateTrainsToId_ == targetId_ || doc.trainTypes.count(*migrateTrainsToId_) == 0)) {
+        return OperationResult<void>::fail(
+            "TRAIN_TYPE_IN_USE", "Number ranges require a valid migration target or no target.");
+    }
+
     removedType_ = it->second;
     migratedTrains_.clear();
     previousChildren_.clear();
@@ -409,6 +421,13 @@ OperationResult<void> DeleteTrainTypeCommand::execute(ProjectDocument& doc) {
                                DataChangedEvent::ChangeType::Modified, tid});
     }
 
+    for (const auto& rangeId : affectedRanges_) {
+        doc.trainNumberRanges.at(rangeId).defaultTrainTypeId = migrateTrainsToId_;
+        events_.push_back({DataChangedEvent::EntityType::TrainNumberRange,
+                           DataChangedEvent::ChangeType::Modified, rangeId});
+        undoEvents_.push_back(events_.back());
+    }
+
     doc.trainTypes.erase(it);
     events_.push_back({DataChangedEvent::EntityType::TrainType,
                        DataChangedEvent::ChangeType::Deleted, targetId_});
@@ -422,6 +441,9 @@ OperationResult<void> DeleteTrainTypeCommand::undo(ProjectDocument& doc) {
         return OperationResult<void>::fail("CANNOT_UNDO", "Missing TrainType snapshot.");
     }
     doc.trainTypes[targetId_] = *removedType_;
+    for (const auto& rangeId : affectedRanges_) {
+        doc.trainNumberRanges.at(rangeId).defaultTrainTypeId = targetId_;
+    }
     for (const auto& child : previousChildren_) {
         doc.trainTypes[child.id] = child;
     }
@@ -454,12 +476,23 @@ OperationResult<void> ResetDefaultTrainTypesCommand::execute(ProjectDocument& do
     }
     events_ = {{DataChangedEvent::EntityType::TrainType,
                 DataChangedEvent::ChangeType::Modified, ""}};
+    clearedRangeBindings_.clear();
+    for (auto& [rangeId, range] : doc.trainNumberRanges) {
+        if (!range.defaultTrainTypeId || presetIds.count(*range.defaultTrainTypeId) != 0) continue;
+        clearedRangeBindings_.emplace_back(rangeId, *range.defaultTrainTypeId);
+        range.defaultTrainTypeId.reset();
+        events_.push_back({DataChangedEvent::EntityType::TrainNumberRange,
+                           DataChangedEvent::ChangeType::Modified, rangeId});
+    }
     undoEvents_ = events_;
     return OperationResult<void>::ok();
 }
 
 OperationResult<void> ResetDefaultTrainTypesCommand::undo(ProjectDocument& doc) {
     doc.trainTypes = previousTypes_;
+    for (const auto& [rangeId, typeId] : clearedRangeBindings_) {
+        doc.trainNumberRanges.at(rangeId).defaultTrainTypeId = typeId;
+    }
     return OperationResult<void>::ok();
 }
 
@@ -493,6 +526,10 @@ CreateTrainCommand::CreateTrainCommand(Train train) : train_(std::move(train)) {
 OperationResult<void> CreateTrainCommand::execute(ProjectDocument& doc) {
     auto result = validateNewTrain(doc, train_);
     if (!result.success) return result;
+    if (train_.baseTrainId) {
+        result = template_binding::validate(doc, train_.id, train_.route, *train_.baseTrainId);
+        if (!result.success) return result;
+    }
     if (train_.schedule.id.empty()) train_.schedule.id = "sched_" + train_.id;
 
     doc.trains.emplace(train_.id, train_);
@@ -775,15 +812,10 @@ OperationResult<void> SetTrainTemplateOptionsCommand::execute(ProjectDocument& d
     if (it == doc.trains.end()) {
         return OperationResult<void>::fail("TRAIN_NOT_FOUND", "Train not found: " + trainId_);
     }
-    if (baseTrainId_) {
-        if (*baseTrainId_ == trainId_) {
-            return OperationResult<void>::fail("SELF_BASE_TRAIN",
-                                               "Train cannot use itself as base train.");
-        }
-        if (doc.trains.count(*baseTrainId_) == 0) {
-            return OperationResult<void>::fail("BASE_TRAIN_NOT_FOUND",
-                                               "Base train not found: " + *baseTrainId_);
-        }
+    // A broken legacy link must still be pausable or removable.
+    if (baseTrainId_ && (syncWithBase_ || baseTrainId_ != it->second.baseTrainId)) {
+        auto result = template_binding::validate(doc, trainId_, it->second.route, *baseTrainId_);
+        if (!result.success) return result;
     }
 
     oldTemplateOnly_ = it->second.isTemplateOnly;
@@ -808,13 +840,11 @@ OperationResult<void> SetTrainTemplateOptionsCommand::execute(ProjectDocument& d
             oldTrainTypeIfResynced_ = it->second.trainTypeId;
             it->second.trainTypeId = base.trainTypeId;
         }
-        if (it->second.route.occurrences.size() == base.schedule.records.size()) {
-            oldScheduleIfResynced_ = it->second.schedule;
-            buildDerivedScheduleFromBase(base.schedule, it->second.route,
-                                         it->second.baseTimeOffsetSeconds, it->second.schedule);
-            events_.push_back({DataChangedEvent::EntityType::Schedule,
-                               DataChangedEvent::ChangeType::Modified, trainId_});
-        }
+        oldScheduleIfResynced_ = it->second.schedule;
+        buildDerivedScheduleFromBase(base.schedule, it->second.route,
+                                     it->second.baseTimeOffsetSeconds, it->second.schedule);
+        events_.push_back({DataChangedEvent::EntityType::Schedule,
+                           DataChangedEvent::ChangeType::Modified, trainId_});
     }
 
     undoEvents_ = events_;

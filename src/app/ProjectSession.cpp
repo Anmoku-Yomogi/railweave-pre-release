@@ -316,6 +316,7 @@ std::string ProjectSession::generateId(const std::string& prefix) {
         if (doc_.networkLayouts.count(candidate) > 0) return true;
         if (doc_.diagramConfigs.count(candidate) > 0) return true;
         if (doc_.trainTypes.count(candidate) > 0) return true;
+        if (doc_.trainNumberRanges.count(candidate) > 0) return true;
         if (doc_.trains.count(candidate) > 0) return true;
         return false;
     };

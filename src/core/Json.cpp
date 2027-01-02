@@ -2,9 +2,12 @@
 
 #include <cctype>
 #include <cerrno>
+#include <charconv>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <locale>
 #include <sstream>
 
 namespace topodia::json {
@@ -86,6 +89,7 @@ void dumpImpl(std::ostringstream& oss, const JsonValue& val, int indent, int dep
                 oss << "null";
             } else {
                 std::ostringstream num;
+                num.imbue(std::locale::classic());
                 num.precision(15);
                 num << d;
                 oss << num.str();
@@ -323,6 +327,9 @@ private:
                                 setError("Unpaired high surrogate in string.");
                                 return false;
                             }
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            setError("Unpaired low surrogate in string.");
+                            return false;
                         }
                         appendUtf8(out, cp);
                         break;
@@ -386,7 +393,7 @@ private:
             }
         }
 
-        const std::string token = input_.substr(start, pos_ - start);
+        std::string token = input_.substr(start, pos_ - start);
         if (!isFloat) {
             char* endPtr = nullptr;
             errno = 0;
@@ -397,12 +404,27 @@ private:
             }
         }
 
-        char* endPtr = nullptr;
-        errno = 0;
-        const double val = std::strtod(token.c_str(), &endPtr);
-        if (errno == ERANGE || endPtr != token.c_str() + token.size() || !std::isfinite(val)) {
+        double val = 0.0;
+        const auto end = token.data() + token.size();
+        const auto result = std::from_chars(token.data(), end, val);
+        if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(val)) {
             setError("Number out of range.");
             return false;
+        }
+        if (std::fpclassify(val) == FP_SUBNORMAL) {
+            // from_chars accepts rounded subnormals. Preserve strtod's ERANGE
+            // check without rejecting exact values or changing the global locale.
+            const auto point = token.find('.');
+            if (point != std::string::npos) {
+                token.replace(point, 1, std::localeconv()->decimal_point);
+            }
+            char* endPtr = nullptr;
+            errno = 0;
+            std::strtod(token.c_str(), &endPtr);
+            if (errno == ERANGE || endPtr != token.c_str() + token.size()) {
+                setError("Number out of range.");
+                return false;
+            }
         }
         out = JsonValue(val);
         return true;
@@ -558,6 +580,7 @@ JsonValue& JsonValue::operator[](const std::string& key) {
 
 std::string JsonValue::dump(int indent) const {
     std::ostringstream oss;
+    oss.imbue(std::locale::classic());
     dumpImpl(oss, *this, indent, 0);
     return oss.str();
 }

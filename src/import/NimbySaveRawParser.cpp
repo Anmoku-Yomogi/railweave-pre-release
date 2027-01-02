@@ -573,10 +573,10 @@ bool tryParseStationRegistry(const uint8_t* raw,
     if (count == 0 || count > 300000) return false;
 
     idsOut.clear();
-    idsOut.reserve(static_cast<std::size_t>(count));
-    std::unordered_set<uint64_t> uniqueIds;
-    uniqueIds.reserve(static_cast<std::size_t>(count));
-
+    // 扫描时可能命中伪表头。先验证槽位和记录头，不按未经验证的槽位数分配内存。
+    const std::size_t slotsStart = cursor;
+    std::size_t activeCount = 0;
+    uint64_t firstActiveId = 0;
     for (uint64_t slot = 0; slot < count; ++slot) {
         uint64_t value = 0;
         if (!tryReadUvarint(raw, size, cursor, value, cursor)) {
@@ -584,6 +584,7 @@ bool tryParseStationRegistry(const uint8_t* raw,
         }
         const uint64_t signMask = (value & 1ULL) ? ~0ULL : 0ULL;
         const uint64_t ident = (value >> 1) ^ signMask;
+        // ID 的第 16～47 位必须等于当前槽号，跨槽重复的 ID 在这里必然被拒绝。
         if (((ident >> 16) & 0xFFFFFFFFULL) != slot) return false;
         if ((ident & 0xFFFFULL) == 0ULL) return false;
         if (value & 1ULL) {
@@ -591,20 +592,27 @@ bool tryParseStationRegistry(const uint8_t* raw,
             continue;
         }
         if ((ident >> 48) != kTypeStation) return false;
-        if (!uniqueIds.insert(ident).second) return false;
-        idsOut.push_back(ident);
+        if (activeCount == 0) firstActiveId = ident;
+        ++activeCount;
     }
 
-    if (idsOut.empty()) return false;
+    if (activeCount == 0) return false;
+    const std::size_t slotsEnd = cursor;
     uint64_t objectCount = 0;
     if (!tryReadUvarint(raw, size, cursor, objectCount, recordsStartOut)) return false;
-    if (objectCount != idsOut.size()) return false;
+    if (objectCount != activeCount) return false;
 
     uint64_t firstRecordIdVal = 0;
     std::size_t dummy = 0;
     if (!tryReadUvarint(raw, size, recordsStartOut, firstRecordIdVal, dummy)) return false;
-    if ((firstRecordIdVal & 1ULL) || (firstRecordIdVal >> 1) != idsOut.front()) {
-        return false;
+    if ((firstRecordIdVal & 1ULL) || (firstRecordIdVal >> 1) != firstActiveId) return false;
+
+    idsOut.reserve(activeCount);
+    cursor = slotsStart;
+    while (cursor < slotsEnd) {
+        uint64_t value = 0;
+        if (!tryReadUvarint(raw, slotsEnd, cursor, value, cursor)) return false;
+        if ((value & 1ULL) == 0) idsOut.push_back(value >> 1);
     }
     return true;
 }

@@ -15,6 +15,8 @@
 #endif
 #include "import/NimbyZstdCodec.h"
 #include "NimbyTestSamples.h"
+#include "NimbyZstdIntegrityTests.h"
+#include "NimbyStationRegistryTests.h"
 
 #include <algorithm>
 #include <cassert>
@@ -5203,6 +5205,9 @@ int main() {
         return preflightCode;
     }
 
+    setNimbyZstdSearchHint(topodia::test_support::zstdSearchHintUtf8());
+    topodia::test_support::testNimbyZstdIntegrity();
+    topodia::test_support::testNimbyStationRegistry();
     testTrackSignalParsingAndDirectionImport();
     testSyntheticCrossovers();
     testShikokuCrossover();

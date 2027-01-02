@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <algorithm>
+#include <iterator>
 
 namespace topodia::gui {
 
@@ -62,6 +63,7 @@ void NimbySaveWatcher::setTarget(const QString& savePath,
 void NimbySaveWatcher::stopWatching() {
     watching_ = false;
     debounceTimer_.stop();
+    retryCount_ = 0;
     runner_.cancel();
     recheckPending_ = false;
 
@@ -95,6 +97,7 @@ void NimbySaveWatcher::setDebounceMs(int ms) {
 void NimbySaveWatcher::triggerCheckNow() {
     if (!watching_ || targetSavePath_.isEmpty()) return;
     debounceTimer_.stop();
+    retryCount_ = 0;
     lastDispatchedFingerprint_.clear();
     onDebounceTimeout();
 }
@@ -104,6 +107,7 @@ void NimbySaveWatcher::onDirectoryChanged(const QString& dirPath) {
     if (QDir::cleanPath(dirPath).compare(QDir::cleanPath(watchedDir_), Qt::CaseInsensitive) != 0) {
         return;
     }
+    retryCount_ = 0;
     debounceTimer_.start(debounceMs_);
 }
 
@@ -127,6 +131,7 @@ void NimbySaveWatcher::onDebounceTimeout() {
     struct Result {
         QString fingerprint;
         std::shared_ptr<import::NimbySaveParseResult> parsed;
+        bool unchanged = false;
         bool changedAgain = false;
     };
     auto result = std::make_shared<Result>();
@@ -136,7 +141,8 @@ void NimbySaveWatcher::onDebounceTimeout() {
         if (resolved.isEmpty()) return;
         const auto utf8 = QtSessionBridge::fromQString(resolved);
         result->fingerprint = QtSessionBridge::toQString(nimbyFingerprint(utf8));
-        if (result->fingerprint == known || result->fingerprint == sent) return;
+        result->unchanged = result->fingerprint == known || result->fingerprint == sent;
+        if (result->unchanged) return;
         import::NimbyImportProgress::checkpoint();
         auto save = import::NimbySaveStationImporter::parseSaveFile(utf8);
         import::NimbyImportProgress::checkpoint();
@@ -145,13 +151,30 @@ void NimbySaveWatcher::onDebounceTimeout() {
             result->parsed = std::make_shared<import::NimbySaveParseResult>(std::move(save.value));
     }, [this, path, result](const std::string& error) {
         if (!watching_ || targetSavePath_ != path) return;
+        // 检查期间的新目录事件已安排下一次防抖，旧结果不能覆盖它。
+        if (debounceTimer_.isActive()) {
+            recheckPending_ = false;
+            return;
+        }
         if (recheckPending_ || result->changedAgain) {
             recheckPending_ = false;
+            retryCount_ = 0;
             debounceTimer_.start(debounceMs_);
             return;
         }
-        if (!error.empty() || !result->parsed || result->fingerprint == lastKnownFingerprint_
-            || result->fingerprint == lastDispatchedFingerprint_) return;
+        if (result->unchanged || (!result->fingerprint.isEmpty()
+            && (result->fingerprint == lastKnownFingerprint_ || result->fingerprint == lastDispatchedFingerprint_))) {
+            retryCount_ = 0;
+            return;
+        }
+        if (!error.empty() || !result->parsed) {
+            // 替换间隙或独占写锁解除后可能不再产生目录事件。
+            constexpr int delaysMs[] = {500, 1000, 2000, 4000};
+            if (retryCount_ < static_cast<int>(std::size(delaysMs)))
+                debounceTimer_.start(delaysMs[retryCount_++]);
+            return;
+        }
+        retryCount_ = 0;
         lastDispatchedFingerprint_ = result->fingerprint;
         emit saveChangedOnDisk(path, result->fingerprint, std::move(result->parsed));
     });
